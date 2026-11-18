@@ -16,6 +16,7 @@ The design may still change before it is frozen. The spec's Section 17 lists the
 | --- | --- |
 | [`spec.md`](spec.md) | The specification. It decides behaviour: Paykit's scopes and authorization, app records, message kinds, shared records, paying, payment flows and features, re-sends, threat model, guarantees and performance targets. Start here. |
 | [`wire-format.md`](wire-format.md) | The wire format. It decides bytes: Paykit's encodings, derivations, signature, certificate and record checks, messages and shared record values, so that a second team can build a compatible implementation. |
+| [`capabilities-and-routing.md`](capabilities-and-routing.md) | Draft architecture and specification breakdown for Paykit Capabilities, sibling Pubky Dispatch `swap` integration, and shared route solving (`paykit-solver`: `cheapest`, `fastest`, `most_private`) across Contacts Allowances, Pubky swaps, Orchestra swaps, and Arkade swaps ([#448](https://github.com/pubky/paykit-rs/issues/448)). |
 | [`vectors/`](vectors/) | Test vectors for the wire format, as JSON files. Its `README.md` lists the files and how they were made. They are self-contained: Paykit's own fixed keys, certificates and records, built with the Dispatch's algorithms. |
 | [`conformance.md`](conformance.md) | Observable wallet and service outcomes, including ordering, retry, restore and refusal. |
 | [`implementation.md`](implementation.md) | Library, vector and wallet evidence for the published implementation and its remaining limits. |
