@@ -2,8 +2,8 @@
 //! scripted Dispatch at an origin of its own, one `Router` between the Dispatches, a shared
 //! Homeserver, a test clock started at the browser's wall clock, and the SDK's fake rail.
 //!
-//! The `request_flow` and `pay_flow` targets both include this module. The items only one of
-//! them uses allow `dead_code`, as the other target builds them unused.
+//! Several test targets include this module by path. `request_flow` and `pay_flow` build all of
+//! it, so an item one of them does not use allows `dead_code` and names that target.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use pubky_dispatch_client::testing::{
 };
 
 pub const HOUR_MS: u64 = 3_600_000;
-#[allow(dead_code)] // `pay_flow` only.
+#[allow(dead_code)] // Unused in `request_flow`.
 pub const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// Where the payer's Dispatch is.
@@ -92,7 +92,7 @@ impl World {
     }
 
     /// The payer's wallet, holding `paykit_pay`, which has not invited the payee.
-    #[allow(dead_code)] // `request_flow` only.
+    #[allow(dead_code)] // Unused in `pay_flow`.
     pub async fn uninvited_wallet(&self) -> Paykit {
         self.uninvited_wallet_with(Arc::new(MemoryStore::new()), PaykitConfig::default())
             .await
@@ -131,7 +131,7 @@ impl World {
 
     /// The payer's app `app_id`, loaded again from `store` with `config`, as a host does after
     /// a restart.
-    #[allow(dead_code)] // `pay_flow` only.
+    #[allow(dead_code)] // Unused in `request_flow`.
     pub async fn reload_wallet(
         &self,
         store: Arc<dyn StateStore>,
@@ -232,7 +232,7 @@ pub async fn send(shop: &mut Paykit, payer: [u8; 32], draft: RequestDraft) -> Re
 
 /// The Payment Request as the payer's activity record for `view` stores it, from the copy
 /// `wallet` holds: the message the payee signed (Paykit wire 5.3).
-#[allow(dead_code)] // `request_flow` only.
+#[allow(dead_code)] // Unused in `pay_flow`.
 pub async fn stored_request(wallet: &Paykit, view: &RequestView) -> PaymentRequest {
     let record = wallet
         .app()
