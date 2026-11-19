@@ -25,13 +25,9 @@ extern "C" {
 
 /// The longest delay `setTimeout` takes: `2^31 - 1` milliseconds, about 24.8 days.
 ///
-/// Public, but hidden from the docs, only so the tests in `tests/host/` can check the steps of
-/// a sleep: this crate's library has no test binary of its own.
-///
 /// Browsers store the delay as a signed 32-bit integer, and a longer one overflows: the timer
 /// then fires at once instead of late.
-#[doc(hidden)]
-pub const MAX_TIMEOUT_MS: u32 = 2_147_483_647;
+const MAX_TIMEOUT_MS: u32 = 2_147_483_647;
 
 /// The delay of the next `setTimeout` for a sleep with `remaining_ms` milliseconds left, or
 /// `None` once no time is left.
@@ -40,16 +36,29 @@ pub const MAX_TIMEOUT_MS: u32 = 2_147_483_647;
 /// its delay never wakes before the deadline, and at most [`MAX_TIMEOUT_MS`]: a longer sleep
 /// takes several timeouts. Zero, a negative remainder and a remainder that is not a number
 /// all give `None`.
-///
-/// Public, but hidden from the docs, only for the tests in `tests/host/`, as
-/// [`MAX_TIMEOUT_MS`] is.
-#[doc(hidden)]
-pub fn next_timeout_ms(remaining_ms: f64) -> Option<u32> {
+fn next_timeout_ms(remaining_ms: f64) -> Option<u32> {
     if remaining_ms > 0.0 {
         // The value is at least 1 and at most `MAX_TIMEOUT_MS`, so the cast is exact.
         Some(remaining_ms.ceil().min(f64::from(MAX_TIMEOUT_MS)) as u32)
     } else {
         None
+    }
+}
+
+/// The steps of a sleep, for the tests in `tests/host/`, which reach only public items.
+///
+/// Test-only: it exists only with this crate's `test-support` feature, which no production
+/// build enables.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod testing {
+    /// The longest delay `setTimeout` takes, which [`JsTimer`](super::JsTimer) never exceeds.
+    pub const MAX_TIMEOUT_MS: u32 = super::MAX_TIMEOUT_MS;
+
+    /// The delay of the next `setTimeout` of a [`JsTimer`](super::JsTimer) sleep with
+    /// `remaining_ms` milliseconds left, or `None` once no time is left.
+    pub fn next_timeout_ms(remaining_ms: f64) -> Option<u32> {
+        super::next_timeout_ms(remaining_ms)
     }
 }
 

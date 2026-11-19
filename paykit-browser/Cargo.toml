@@ -15,6 +15,13 @@ publish = false
 test = false
 doctest = false
 
+[features]
+# Test-only: `fetch::FetchTransport::allowing_localhost_for_loopback_tests`, for test rigs that
+# run a Dispatch on the local machine, and `timer::testing`, the steps of a sleep for the tests
+# in `tests/host/`. No production build enables it; this crate's own tests turn it on through
+# the dev-dependency below.
+test-support = []
+
 [dependencies]
 paykit-lib.workspace = true
 paykit-sdk = { path = "../paykit-sdk" }
@@ -45,9 +52,35 @@ futures-channel = "0.3.34"
 js-sys = "0.3.107"
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"
+# The fetch transport (`src/fetch.rs`): the browser's `fetch`, its request, answer, header and
+# body stream types, `AbortController`, and the URL parser it checks the signed path with.
+web-sys = { version = "0.3.107", features = [
+  "AbortController",
+  "AbortSignal",
+  "Headers",
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "ReadableStreamReadResult",
+  "ReferrerPolicy",
+  "Request",
+  "RequestCache",
+  "RequestCredentials",
+  "RequestInit",
+  "RequestMode",
+  "RequestRedirect",
+  "Response",
+  "ResponseType",
+  "Url",
+] }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+# The native check of the fetch transport's defaults (`tests/host/native.rs`) reads the
+# client's `HttpConfig`, which its `http` feature builds. As a dev-dependency of a native-only
+# target table it stays out of every wasm32 graph and of every plain build.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+pubky-dispatch-client = { workspace = true, features = ["http"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 # Each wasm-bindgen-test release requires one exact wasm-bindgen version, so Cargo.lock keeps the
@@ -59,3 +92,6 @@ wasm-bindgen-test = "0.3.80"
 # when a target that needs them, such as this crate's tests, is built.
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+# This crate's own test-only feature: the tests use `FetchTransport`'s loopback test constructor
+# and the timer's steps.
+paykit-browser = { path = ".", features = ["test-support"] }
