@@ -2,16 +2,18 @@
 //! linker's 1 MiB default. `rustc-link-arg-tests` does not reach the library's unit-test binary,
 //! which keeps the 1 MiB default.
 //!
-//! The network flow in `tests/dispatch_flow/` and the pay flow in `tests/pay_flow/` are the
-//! deepest of the test targets measured; the store targets were not measured. Measured with
-//! rustc 1.100.1 and `-zstack-size`, in Chromium, in a page and in a dedicated worker, in steps
-//! of 64 KiB: their debug test builds pass at 640 KiB and fail at 576 KiB, and that of the flow
-//! in `tests/request_flow/` passes at 576 KiB and fails at 512 KiB
-//! (`--release`, in steps of 32 KiB: each passes at 192 KiB and fails at 160 KiB). That fits
-//! the default with about 37 percent to spare; 2 MiB is more than three times the largest need
-//! measured, so a test path a little deeper than these does not trap. The setting is for the
-//! test binaries only: a web app that links Paykit into its own WebAssembly module sets that
-//! module's stack size itself.
+//! Of the test targets measured, the network flow in `tests/dispatch_flow/` and the pay flow in
+//! `tests/pay_flow/` need the most in a debug build, and the vectors in `tests/vectors/` in a
+//! `--release` build; the store targets were not measured. Measured with rustc 1.100.1 and
+//! `-zstack-size`, in Chromium, in a page and in a dedicated worker, debug builds in steps of
+//! 64 KiB and `--release` builds in steps of 32 KiB. In debug, the network flow and the pay flow
+//! pass at 640 KiB and fail at 576 KiB, the flow in `tests/request_flow/` passes at 576 KiB and
+//! fails at 512 KiB, and the vectors pass at 512 KiB and fail at 448 KiB. In `--release`, the
+//! three flows pass at 192 KiB and fail at 160 KiB, and the vectors pass at 320 KiB and fail at
+//! 288 KiB. That fits the default with about 37 percent to spare; 2 MiB is more than three
+//! times the largest need measured, so a test path a little deeper than these does not trap.
+//! The setting is for the test binaries only: a web app that links Paykit into its own
+//! WebAssembly module sets that module's stack size itself.
 //!
 //! This linker argument comes after those of `RUSTFLAGS`, so it wins over them, as the initial
 //! value of `__stack_pointer` in the measurement binaries showed. To measure again, edit the
