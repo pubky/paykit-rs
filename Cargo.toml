@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"]
+members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver", "paykit-browser"]
 
 [workspace.package]
 version = "0.2.0-rc1"
@@ -19,7 +19,7 @@ thiserror = "2"
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
 pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea", default-features = false }
 pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
 pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
 
