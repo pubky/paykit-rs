@@ -1874,7 +1874,7 @@ pub(crate) struct Answered {
     /// acceptance, so the age counted from it is never short.
     pub(crate) wall_ms: u64,
     /// The monotonic clock just before the attempt was sent.
-    pub(crate) at: std::time::Instant,
+    pub(crate) at: web_time::Instant,
 }
 
 impl Answered {
@@ -1900,7 +1900,7 @@ pub(crate) enum Handoff {
         /// claim's `orphan_after` (seconds) and the fresh claim read's `(service_time_ms,
         /// instant)` so the fence verifies funding completes before the attempt can be
         /// orphaned (Dispatch spec 10.2).
-        staged_window: Option<(u64, (u64, std::time::Instant))>,
+        staged_window: Option<(u64, (u64, web_time::Instant))>,
     },
     /// A repeat under the same idempotency key, harmless only within the method's
     /// idempotency retention (Paykit spec 7.2), and made only while it can complete before
@@ -1917,7 +1917,7 @@ pub(crate) enum Handoff {
         /// The highest service time verified once that read is answered, with the monotonic
         /// clock taken before it was sent: their sum later is never short of service time,
         /// the read's own time included, whatever the device clock was set to meanwhile.
-        read_at: (u64, std::time::Instant),
+        read_at: (u64, web_time::Instant),
     },
 }
 
@@ -5498,7 +5498,7 @@ impl Paykit {
         // [`crate::PRE_HANDOFF_BUDGET_MS`]) counts from before it is sent, on both device
         // clocks: the request, the answer and the answer's local commit are all in it, so
         // the age is never less than the time since the service accepted the attempt.
-        let (answered_wall_ms, answered_at) = (self.now(), std::time::Instant::now());
+        let (answered_wall_ms, answered_at) = (self.now(), web_time::Instant::now());
         // The client checks the attempt's proof: only one that shows this app's own open
         // attempt lets money move (Paykit spec 7.2; Dispatch wire 6.5 "Binding").
         let submitted = self.submit(batch).await;
@@ -5736,7 +5736,7 @@ impl Paykit {
             .may_attempt(by == Initiator::Automatic)
             .map_err(held_back)?;
         let read_wall_ms = self.now();
-        let read_instant = std::time::Instant::now();
+        let read_instant = web_time::Instant::now();
         let Some(claim_read) = self.app.read_claim(&entry.obligation).await? else {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.2: the staged attempt's claim is no longer present".into(),
@@ -7961,7 +7961,7 @@ impl Paykit {
             // The monotonic clock before the read, with the service time verified once it is
             // answered: their sum later never falls short of service time, the read's own
             // time included.
-            let read_started = std::time::Instant::now();
+            let read_started = web_time::Instant::now();
             let Some(claim) = self.app.read_claim(&entry.obligation).await? else {
                 return Ok(Some(PayOutcome::Uncertain { attempt_id }));
             };
@@ -8598,7 +8598,7 @@ impl Paykit {
     fn repeat_completes_before_orphaned(
         &self,
         now: u64,
-        read_at: (u64, std::time::Instant),
+        read_at: (u64, web_time::Instant),
         opened_at_ms: u64,
         orphan_after_s: u64,
         longest_completion_ms: u64,
