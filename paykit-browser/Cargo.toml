@@ -125,3 +125,5 @@ pubky-dispatch-client = { workspace = true, features = ["test-support"] }
 # This crate's own test-only feature: the tests use `FetchTransport`'s loopback test constructor
 # and the timer's steps.
 paykit-browser = { path = ".", features = ["test-support"] }
+# The tests remove the stores they create from the Origin Private File System.
+web-sys = { version = "0.3.107", features = ["FileSystemRemoveOptions"] }
