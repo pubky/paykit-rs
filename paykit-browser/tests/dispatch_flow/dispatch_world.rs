@@ -20,29 +20,13 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::{json, Value};
 use wasm_bindgen_test::wasm_bindgen_test;
 
-use crate::dispatch_rig::{config, origin, request, transport};
+use crate::dispatch_rig::{config, origin, request, rig_token, transport};
 
 /// How long the rig may take to enroll a world, in milliseconds: it runs the real signer for
 /// every identity and app, on a service other engines and contexts of the run also use. The
 /// rig stops its enrollment program after 45 s, so a slow enrollment fails with the rig's answer
 /// rather than this timeout.
 const WORLD_TIMEOUT_MS: u64 = 60_000;
-
-/// The token the rig requires for `POST /rig/world`, which `rig/test.sh --dispatch` makes for
-/// each run and sets at compile time: the rig refuses a request without it, so a page or
-/// program that does not know it cannot make the rig enroll.
-///
-/// # Panics
-///
-/// When the target was built without it: a network test never passes without its rig.
-fn rig_token() -> &'static str {
-    option_env!("PAYKIT_BROWSER_RIG_TOKEN").unwrap_or_else(|| {
-        panic!(
-            "PAYKIT_BROWSER_RIG_TOKEN is not set: run the network tests with \
-             `paykit-browser/rig/test.sh --dispatch`"
-        )
-    })
-}
 
 /// A world the rig enrolled on the real service for one test (`POST /rig/world`): its
 /// identities, enrolled by their signers, and their apps, approved but not joined yet; the
