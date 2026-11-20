@@ -17,11 +17,13 @@ use pubky_dispatch_client::transport::{Header, Request, Response, TimeoutClass, 
 use serde_json::Value;
 
 /// The rig's origin, `https://localhost:<rig port>`, as `rig/test.sh --dispatch` set it at
-/// compile time, or why it cannot be used: the build did not set it.
+/// compile time (or `rig/test.sh --harness`, for the harness bundle), or why it cannot be used:
+/// the build did not set it.
 pub fn try_origin() -> Result<&'static str, &'static str> {
     option_env!("PAYKIT_BROWSER_RIG_ORIGIN").ok_or(
         "PAYKIT_BROWSER_RIG_ORIGIN is not set: run the network tests with \
-         `paykit-browser/rig/test.sh --dispatch`",
+         `paykit-browser/rig/test.sh --dispatch`, or the harness with \
+         `paykit-browser/rig/test.sh --harness`",
     )
 }
 
@@ -43,7 +45,7 @@ pub fn try_port() -> Result<u16, &'static str> {
         .and_then(|port| port.parse().ok())
         .ok_or(
             "PAYKIT_BROWSER_RIG_ORIGIN must be https://localhost:<port>, as \
-             `rig/test.sh --dispatch` sets it",
+             `rig/test.sh --dispatch` and `rig/test.sh --harness` set it",
         )
 }
 
@@ -61,7 +63,8 @@ pub fn port() -> u16 {
 pub fn try_rig_token() -> Result<&'static str, &'static str> {
     option_env!("PAYKIT_BROWSER_RIG_TOKEN").ok_or(
         "PAYKIT_BROWSER_RIG_TOKEN is not set: run the network tests with \
-         `paykit-browser/rig/test.sh --dispatch`",
+         `paykit-browser/rig/test.sh --dispatch`, or the harness with \
+         `paykit-browser/rig/test.sh --harness`",
     )
 }
 
