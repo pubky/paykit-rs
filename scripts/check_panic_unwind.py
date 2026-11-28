@@ -15,6 +15,14 @@ MOBILE_BUILD_SCRIPTS = [
 ]
 # Other places a panic strategy can be set: the wrapper script, Cargo config, `RUSTFLAGS` and `CARGO_PROFILE_*`.
 OTHER_SOURCES = ["paykit-ffi/build.sh", ".cargo/config.toml", ".cargo/config"]
+# Cargo runs from `paykit-ffi/`, and the React Native package builds the same library for mobile.
+OTHER_SOURCES += [
+    "paykit-ffi/.cargo/config.toml",
+    "paykit-ffi/.cargo/config",
+    "paykit-react-native/ubrn.config.yaml",
+    "paykit-react-native/package.json",
+    ".github/actions/rn-android-setup/action.yml",
+]
 OTHER_SOURCES += [str(path) for path in Path(".github/workflows").glob("*.y*ml")]
 ABORT = re.compile(r"panic\s*=\s*[\"']?(immediate-)?abort|CARGO_PROFILE_\w+_PANIC|panic_immediate_abort")
 
