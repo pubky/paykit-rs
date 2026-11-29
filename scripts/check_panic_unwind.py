@@ -47,15 +47,19 @@ def panic_strategy(profiles, name):
 
 def built_profiles(script):
     """The profile of each command in `script` that builds for a mobile target."""
-    commands = Path(script).read_text().replace("\\\n", " ")
+    # A backslash at the end of a comment does not continue the line.
+    text = re.sub(r"(?m)^([ \t]*#.*|.*\s#[^\"'\n]*)\\$", r"\1", Path(script).read_text())
+    commands = text.replace("\\\n", " ")
     profiles = set()
     for line in commands.splitlines():
         if line.lstrip().startswith("#") or not re.search(r"\bcargo\b.*\sbuild\b", line):
             continue
         if not re.search(r"\s[\"']?--target[\"']?[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
             continue  # a host build, only used to generate bindings
-        named = re.search(r"--profile(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)", line)
-        release = re.search(r"\s([\"']?)(--release|-r)\1(?![\w-])", line)
+        # Flags are read only up to a `#`, so a comment cannot supply one.
+        flags = re.split(r"\s#", line)[0]
+        named = re.search(r"--profile(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)", flags)
+        release = re.search(r"\s([\"']?)(--release|-r)\1(?![\w-])", flags)
         profiles.add(re.sub(r"^([\"'])(.*)\1$", r"\2", named[1]) if named else "release" if release else None)
     return profiles
 
