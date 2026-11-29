@@ -25,7 +25,7 @@ OTHER_SOURCES += [
     ".github/actions/rn-android-setup/action.yml",
 ]
 OTHER_SOURCES += [str(path) for path in Path(".github/workflows").glob("*.y*ml")]
-ABORT = re.compile(r"panic\s*=\s*[\"']?(immediate-)?abort|CARGO_PROFILE_\w+_PANIC|panic_immediate_abort")
+ABORT = re.compile(r"panic[\\\"']*\s*=\s*[\\\"']*(immediate-)?abort|CARGO_PROFILE_\w+_PANIC|panic_immediate_abort")
 
 
 # What Cargo's built-in profiles inherit from.
@@ -52,13 +52,14 @@ def built_profiles(script):
     commands = Path(script).read_text().replace("\\\n", " ")
     profiles = set()
     for line in commands.splitlines():
-        if line.lstrip().startswith("#") or not re.search(r"\bcargo\b.*\sbuild\b", line):
+        line = re.sub(r"(^|\s)#.*", "", line)
+        if not re.search(r"\bcargo\b.*\sbuild\b", line):
             continue
-        if not re.search(r"\s--target[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
+        if not re.search(r"\s[\"']?--target[\"']?[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
             continue  # a host build, only used to generate bindings
         named = re.search(r"--profile(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)", line)
         release = re.search(r"\s(--release|-r)\b", line)
-        profiles.add(re.sub(r"^([\"'])(.*)\1$", r"\2", named[1]) if named else "release" if release else "dev")
+        profiles.add(re.sub(r"^([\"'])(.*)\1$", r"\2", named[1]) if named else "release" if release else None)
     return profiles
 
 
@@ -68,7 +69,10 @@ for script in MOBILE_BUILD_SCRIPTS:
     names = built_profiles(script)
     if not names:
         errors.append(f"{script}: no mobile build found, update this check")
-    for name in sorted(names):
+    for name in sorted(names, key=str):
+        if name is None:
+            errors.append(f"{script}: a mobile build without `--release` or `--profile`, update this check")
+            continue
         if not re.fullmatch(r"[\w-]+", name):
             errors.append(f"{script}: cannot resolve `--profile {name}`, update this check")
             continue
