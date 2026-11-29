@@ -30,6 +30,8 @@ ABORT = re.compile(r"panic[\\\"']*\s*=\s*[\\\"']*(immediate-)?abort|CARGO_PROFIL
 
 # What Cargo's built-in profiles inherit from.
 BUILT_IN = {"dev": None, "release": None, "test": "dev", "bench": "release"}
+# A quoted string (group 1, kept) or a comment (dropped).
+COMMENT = re.compile(r"""("(?:\\.|[^"\\\n])*"|'[^'\n]*')|(?<![^ \t\n;])#.*""")
 
 
 def panic_strategy(profiles, name):
@@ -49,16 +51,17 @@ def panic_strategy(profiles, name):
 
 def built_profiles(script):
     """The profile of each command in `script` that builds for a mobile target."""
-    commands = Path(script).read_text().replace("\\\n", " ")
+    # Quoted strings are matched first, so a `#` inside one does not start a comment.
+    text = re.sub(COMMENT, lambda match: match[1] or "", Path(script).read_text())
+    commands = text.replace("\\\n", " ")
     profiles = set()
     for line in commands.splitlines():
-        line = re.sub(r"(^|\s)#.*", "", line)
         if not re.search(r"\bcargo\b.*\sbuild\b", line):
             continue
         if not re.search(r"\s[\"']?--target[\"']?[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
             continue  # a host build, only used to generate bindings
         named = re.search(r"--profile(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)", line)
-        release = re.search(r"\s(--release|-r)\b", line)
+        release = re.search(r"\s([\"']?)(--release|-r)\1(?![^\s;&|)])", line)
         profiles.add(re.sub(r"^([\"'])(.*)\1$", r"\2", named[1]) if named else "release" if release else None)
     return profiles
 
