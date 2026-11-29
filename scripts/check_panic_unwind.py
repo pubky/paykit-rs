@@ -2,6 +2,7 @@
 """Fails if a mobile build of the bindings would abort on panic.
 
 UniFFI turns a Rust panic into a Kotlin or Swift error only when the library unwinds.
+Needs Python 3.11+ for `tomllib`.
 """
 
 import re
@@ -27,12 +28,22 @@ OTHER_SOURCES += [str(path) for path in Path(".github/workflows").glob("*.y*ml")
 ABORT = re.compile(r"panic\s*=\s*[\"']?(immediate-)?abort|CARGO_PROFILE_\w+_PANIC|panic_immediate_abort")
 
 
+# What Cargo's built-in profiles inherit from.
+BUILT_IN = {"dev": None, "release": None, "test": "dev", "bench": "release"}
+
+
 def panic_strategy(profiles, name):
+    seen = set()
     while name:
+        if name in seen:
+            return "an `inherits` cycle"
+        seen.add(name)
+        if name not in profiles and name not in BUILT_IN:
+            return "a profile missing from `Cargo.toml`"
         profile = profiles.get(name, {})
         if "panic" in profile:
             return profile["panic"]
-        name = profile.get("inherits")
+        name = profile.get("inherits", BUILT_IN.get(name))
     return "unwind"
 
 
@@ -45,9 +56,9 @@ def built_profiles(script):
             continue
         if not re.search(r"\s--target[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
             continue  # a host build, only used to generate bindings
-        named = re.search(r"--profile[ =][\"']?([\w-]+)", line)
+        named = re.search(r"--profile(?:=|\s+)(\"[^\"]*\"|'[^']*'|[^\s;&|)]+)", line)
         release = re.search(r"\s(--release|-r)\b", line)
-        profiles.add(named[1] if named else "release" if release else "dev")
+        profiles.add(re.sub(r"^([\"'])(.*)\1$", r"\2", named[1]) if named else "release" if release else "dev")
     return profiles
 
 
@@ -58,6 +69,9 @@ for script in MOBILE_BUILD_SCRIPTS:
     if not names:
         errors.append(f"{script}: no mobile build found, update this check")
     for name in sorted(names):
+        if not re.fullmatch(r"[\w-]+", name):
+            errors.append(f"{script}: cannot resolve `--profile {name}`, update this check")
+            continue
         strategy = panic_strategy(profiles, name)
         print(f"{script}: profile {name}: panic = {strategy}")
         if strategy != "unwind":
@@ -65,7 +79,9 @@ for script in MOBILE_BUILD_SCRIPTS:
 for source in MOBILE_BUILD_SCRIPTS + OTHER_SOURCES:
     path = Path(source)
     if path.is_file():
+        if ".cargo/config" in source and "include" in tomllib.loads(path.read_text()):
+            errors.append(f"{source}: included config files are not checked")
         for number, line in enumerate(path.read_text().splitlines(), 1):
             if not line.lstrip().startswith("#") and ABORT.search(line):
                 errors.append(f"{source}:{number}: overrides the panic strategy: {line.strip()}")
-sys.exit("\n".join(errors) or None)
+sys.exit("\n".join(dict.fromkeys(errors)) or None)
