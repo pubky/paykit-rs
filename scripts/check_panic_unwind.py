@@ -52,7 +52,7 @@ def built_profiles(script):
     commands = text.replace("\\\n", " ")
     profiles = set()
     for line in commands.splitlines():
-        if line.lstrip().startswith("#") or not re.search(r"\bcargo\b.*\sbuild\b", line):
+        if line.lstrip().startswith("#") or not re.search(r"\bcargo\b(.*\sbuild\b|[^#;&|]*\s(b|rustc)(?![^\s;&|)<>]))", line):
             continue
         if not re.search(r"\s[\"']?--target[\"']?[ =]|\bcargo(\s+\+\S+)?\s+ndk\s", line):
             continue  # a host build, only used to generate bindings
