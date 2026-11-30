@@ -234,12 +234,20 @@ jobs:
           cache-all-crates: true
           key: ${{ hashFiles('Cargo.lock') }}
 
+      # This job and the `android` job share one Gradle cache key but use
+      # different Gradle and Android Gradle plugin versions, so one entry
+      # cannot serve both. The `android` job writes it because it is the one
+      # pull requests run, and this job only reads it.
+      # The setup runs before the local stack starts because its Gradle step
+      # scans the workspace and must not race the stack's build under target/.
+      - uses: ./.github/actions/rn-android-setup
+        with:
+          gradle-cache-read-only: 'true'
+
       # Started early, so building pubky-testnet on a cache miss overlaps the
       # app build. Waited for before the smoke run.
       - name: Start the local Pubky stack
         run: bash example/scripts/start-local-stack.sh start "$RUNNER_TEMP/local-stack"
-
-      - uses: ./.github/actions/rn-android-setup
 
       - name: Build Rust libraries and bindings
         run: npm run build:android -- --targets x86_64
