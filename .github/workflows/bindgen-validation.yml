@@ -37,9 +37,10 @@ jobs:
           cache-provider: basic
           # The android-bindgen job uses the same cache key and builds far
           # more, so it writes the entry and this job only reads it. After a
-          # change to a Gradle file outside android-bindgen's trigger paths,
-          # this job runs without a cache until android-bindgen next runs on
-          # master.
+          # Gradle file change outside android-bindgen's trigger paths, or
+          # after an android-bindgen run on master is cancelled before it
+          # saves the cache, this job runs without a cache until
+          # android-bindgen next saves one on master.
           cache-read-only: true
 
       - name: Set up JDK 17
