@@ -9,7 +9,9 @@ use paykit_lib::identifiers::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
 };
 use paykit_lib::{Asset, Decimal, PaymentAmount};
-use paykit_sdk::{MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, RequestRef};
+use paykit_sdk::{
+    MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, RequestRef, SentRequest,
+};
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 use pubky_dispatch_harness::Backend;
 
@@ -104,34 +106,32 @@ async fn sending_and_receiving(lab: &Lab) -> TestResult {
     let payer_id = wallet.identity();
 
     let draft = invoice("0.00025", "order-1", "lnbc-1")?;
-    let first = Box::pin(lab.measure(&SEND_REQUEST_FIRST_CONTACT, async {
-        Ok(Box::pin(shop.send_request(payer_id, draft)).await?)
-    }))
+    let first = Box::pin(send_measured(
+        lab,
+        &SEND_REQUEST_FIRST_CONTACT,
+        shop,
+        payer_id,
+        draft,
+    ))
     .await?;
-    assert!(
-        matches!(first.delivery, MessageDelivery::Accepted { .. }),
-        "{first:?}"
-    );
-    let read = Box::pin(lab.measure(&RECEIVE_FIRST_FROM_NEW_SENDER, async {
-        Ok(Box::pin(wallet.receive(None)).await?)
-    }))
+    Box::pin(receive_measured(
+        lab,
+        &RECEIVE_FIRST_FROM_NEW_SENDER,
+        wallet,
+        &first,
+    ))
     .await?;
-    assert!(read.applied.contains(&first.msg_id), "{read:?}");
 
     let draft = invoice("0.0003", "order-2", "lnbc-2")?;
-    let second = Box::pin(lab.measure(&SEND_REQUEST_WARM, async {
-        Ok(Box::pin(shop.send_request(payer_id, draft)).await?)
-    }))
+    let second = Box::pin(send_measured(
+        lab,
+        &SEND_REQUEST_WARM,
+        shop,
+        payer_id,
+        draft,
+    ))
     .await?;
-    assert!(
-        matches!(second.delivery, MessageDelivery::Accepted { .. }),
-        "{second:?}"
-    );
-    let read = Box::pin(lab.measure(&RECEIVE_WARM, async {
-        Ok(Box::pin(wallet.receive(None)).await?)
-    }))
-    .await?;
-    assert!(read.applied.contains(&second.msg_id), "{read:?}");
+    Box::pin(receive_measured(lab, &RECEIVE_WARM, wallet, &second)).await?;
 
     let read = Box::pin(lab.measure(&RECEIVE_NOTHING_WAITING, async {
         Ok(Box::pin(wallet.receive(None)).await?)
@@ -165,37 +165,18 @@ async fn paying_requests(lab: &Lab) -> TestResult {
     let first = Box::pin(request_received(wallet, shop, "order-1")).await?;
     let second = Box::pin(request_received(wallet, shop, "order-2")).await?;
 
-    let outcome = Box::pin(lab.measure(&PAY_REQUEST_FIRST_PAYEE, async {
-        Ok(Box::pin(wallet.pay_request(&first, PayOptions::default()))
-            .await
-            .outcome?)
-    }))
-    .await?;
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Box::pin(pay_measured(lab, &PAY_REQUEST_FIRST_PAYEE, wallet, &first)).await?;
     // The seller takes the acceptance and the proof, and the wallet what comes back.
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
-    let outcome = Box::pin(lab.measure(&PAY_REQUEST_WARM, async {
-        Ok(Box::pin(wallet.pay_request(&second, PayOptions::default()))
-            .await
-            .outcome?)
-    }))
-    .await?;
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Box::pin(pay_measured(lab, &PAY_REQUEST_WARM, wallet, &second)).await?;
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
     let third = Box::pin(request_received(wallet, shop, "order-3")).await?;
     lab.world.advance_ms(11 * 60_000);
-    let outcome = Box::pin(lab.measure(&PAY_REQUEST_STALE_PAYEE, async {
-        Ok(Box::pin(wallet.pay_request(&third, PayOptions::default()))
-            .await
-            .outcome?)
-    }))
-    .await?;
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    Ok(())
+    Box::pin(pay_measured(lab, &PAY_REQUEST_STALE_PAYEE, wallet, &third)).await
 }
 
 /// The wallet, holding a received request, is opened again from its store, and then idles
@@ -231,8 +212,66 @@ async fn loading_and_idling(lab: &Lab) -> TestResult {
     Ok(())
 }
 
+/// Measure `action`: the shop sends `draft` to `payer`, whose inbox accepts it.
+pub async fn send_measured(
+    lab: &Lab,
+    action: &Action,
+    shop: &mut Paykit,
+    payer: [u8; 32],
+    draft: RequestDraft,
+) -> TestResult<SentRequest> {
+    let sent = Box::pin(lab.measure(action, async {
+        Ok(Box::pin(shop.send_request(payer, draft)).await?)
+    }))
+    .await?;
+    assert!(
+        matches!(sent.delivery, MessageDelivery::Accepted { .. }),
+        "{}: {sent:?}",
+        action.name
+    );
+    Ok(sent)
+}
+
+/// Measure `action`: the wallet receives, and applies the request `sent`.
+pub async fn receive_measured(
+    lab: &Lab,
+    action: &Action,
+    wallet: &mut Paykit,
+    sent: &SentRequest,
+) -> TestResult {
+    let read =
+        Box::pin(lab.measure(action, async { Ok(Box::pin(wallet.receive(None)).await?) })).await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    Ok(())
+}
+
+/// Measure `action`: the wallet pays `request`, as its user taps Pay.
+pub async fn pay_measured(
+    lab: &Lab,
+    action: &Action,
+    wallet: &mut Paykit,
+    request: &RequestRef,
+) -> TestResult {
+    let outcome = Box::pin(lab.measure(action, async {
+        Ok(Box::pin(wallet.pay_request(request, PayOptions::default()))
+            .await
+            .outcome?)
+    }))
+    .await?;
+    assert!(
+        matches!(outcome, PayOutcome::Paid { .. }),
+        "{}: {outcome:?}",
+        action.name
+    );
+    Ok(())
+}
+
 /// The shop sends `wallet` a request under `reference`, and the wallet receives it.
-async fn request_received(
+pub async fn request_received(
     wallet: &mut Paykit,
     shop: &mut Paykit,
     reference: &str,
@@ -277,7 +316,7 @@ async fn foreground(lab: &Lab, wallet: &mut Paykit, until: Option<u64>) -> TestR
     }
 }
 
-fn invoice(value: &str, reference: &str, invoice: &str) -> TestResult<RequestDraft> {
+pub fn invoice(value: &str, reference: &str, invoice: &str) -> TestResult<RequestDraft> {
     let endpoints = [(
         PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
         PaymentEndpointPayload::new(invoice)?,

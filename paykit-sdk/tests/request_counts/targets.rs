@@ -336,6 +336,193 @@ const IDLE_FOREGROUND_10_MINUTES: Row = Row {
     },
 };
 
+/// The warm send's target ("Send a message", Paykit spec 14), plus "fetching a
+/// counterparty's `identity.json` in the background [...] when a copy it doesn't watch is
+/// more than 10 minutes old, to route messages" (Paykit spec 14, Homeserver calls outside the
+/// critical path): 3 requests in 1 round.
+const SEND_REQUEST_STALE_PEER_IDENTITY: Row = Row {
+    action: "send_request_stale_peer_identity",
+    cite: "Paykit spec 14, Send a message",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 3,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 3,
+                rounds: 3,
+            },
+            reason: "the payer's `identity.json` read runs between the own record write and \
+                     the append, each in a round of its own, instead of in the background",
+            tracking: None,
+        }),
+    },
+};
+
+/// The warm send's target: "Send a message [...] | 1 round trip: the append to the
+/// recipient's inbox and the shared record write at the sender's own Dispatch, in parallel"
+/// (Paykit spec 14). Section 14's design rule lists no read of the lists among the calls a
+/// send may add.
+const SEND_REQUEST_STALE_LISTS: Row = Row {
+    action: "send_request_stale_lists",
+    cite: "Paykit spec 14, Send a message and the design rule",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: WARM_SEND,
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 3,
+                rounds: 3,
+            },
+            reason: "the shop reads its lists (`GET allow`) before its own record write, a \
+                     call the design rule doesn't list for a send, and the own write and the \
+                     append go one round after the other",
+            tracking: None,
+        }),
+    },
+};
+
+/// "Receive key rotation | [...] A sender whose cached directory predates the rotation pays
+/// one extra round (`stale_key`), unless it refreshed the directory in the background", and
+/// the design rule allows "one re-send when the counterparty's inbox answers `stale_key`
+/// because a recipient app has just replaced its receive key" (Paykit spec 14): the warm
+/// send's target plus one request and one round, 3 requests in 2 rounds.
+const SEND_REQUEST_AFTER_KEY_ROTATION: Row = Row {
+    action: "send_request_after_key_rotation",
+    cite: "Paykit spec 14, Receive key rotation",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 3,
+            rounds: 2,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 3,
+                rounds: 3,
+            },
+            reason: "the own record write and the first append go one round after the other, \
+                     as in the warm send, before the append sealed again",
+            tracking: None,
+        }),
+    },
+};
+
+/// The receive target, "the shared record batch makes it durable in 1 round trip", plus
+/// "fetching a counterparty's `identity.json` in the background when an event names it, or
+/// when a copy it doesn't watch is more than 10 minutes old, [...] to check the apps it hears
+/// from" (Paykit spec 14): 2 requests in 1 round.
+const RECEIVE_STALE_PEER_IDENTITY: Row = Row {
+    action: "receive_stale_peer_identity",
+    cite: "Paykit spec 14, Receive a message",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 2,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 3,
+                rounds: 3,
+            },
+            reason: "besides reading the feed again, the wallet reads the seller's \
+                     `identity.json` from its Homeserver in a round of its own before the \
+                     batch, not in the background",
+            tracking: None,
+        }),
+    },
+};
+
+/// "Receive a message | Delivered on the open long-poll; the shared record batch makes it
+/// durable in 1 round trip" (Paykit spec 14). Section 14's design rule lists no read of the
+/// lists among the calls an action may add.
+const RECEIVE_STALE_LISTS: Row = Row {
+    action: "receive_stale_lists",
+    cite: "Paykit spec 14, Receive a message and the design rule",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 1,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 4,
+                rounds: 4,
+            },
+            reason: "before the batch, the wallet reads its lists twice (`GET allow`) and the \
+                     feed again, each in a round of its own",
+            tracking: None,
+        }),
+    },
+};
+
+/// The warm payment's target ("Pay a request", Paykit spec 14), plus the seller's
+/// `identity.json` fetched "when a copy it doesn't watch is more than 10 minutes old", a
+/// Homeserver call outside the critical path (Paykit spec 14): 4 requests in 2 rounds.
+const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
+    action: "pay_request_stale_peer_identity",
+    cite: "Paykit spec 14, Pay a request",
+    target: Target::Ceiling {
+        upto: Upto::MoneyCanMove,
+        ceiling: Cost {
+            requests: 4,
+            rounds: 2,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 8,
+                rounds: 7,
+            },
+            reason: "beyond the warm payment's extra rounds, the seller's `identity.json` read \
+                     and the seller's Dispatch's copy of it (`GET identity`) come before the \
+                     `attempt`, one round after the other",
+            tracking: None,
+        }),
+    },
+};
+
+/// The warm payment's target ("Pay a request", Paykit spec 14), plus "read the deny list
+/// from the payer's Dispatch when its copy is missing or too old under Section 8.1" (Paykit
+/// spec 14, Payment checks), counted as a round of its own: 4 requests in 3 rounds. The extra
+/// calls beyond that are the warm payment's.
+const PAY_REQUEST_STALE_LISTS: Row = Row {
+    action: "pay_request_stale_lists",
+    cite: "Paykit spec 14, Pay a request and Payment checks",
+    target: Target::Ceiling {
+        upto: Upto::MoneyCanMove,
+        ceiling: Cost {
+            requests: 4,
+            rounds: 3,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 7,
+                rounds: 7,
+            },
+            reason: WARM_PAY_GAP.reason,
+            tracking: Some(PAY_PATH_ISSUE),
+        }),
+    },
+};
+
+/// The warm payment's target ("Pay a request", Paykit spec 14). The rotation costs the
+/// acceptance and the proof an extra round (Paykit spec 14, Receive key rotation), and
+/// both go after money moves: "The acceptance, `done`, the record update and the proof
+/// follow in the background" (Paykit spec 14, Pay a request).
+const PAY_REQUEST_AFTER_KEY_ROTATION: Row = Row {
+    action: "pay_request_after_key_rotation",
+    cite: "Paykit spec 14, Pay a request and Receive key rotation",
+    target: Target::Ceiling {
+        upto: Upto::MoneyCanMove,
+        ceiling: WARM_PAY,
+        known_gap: Some(WARM_PAY_GAP),
+    },
+};
+
 /// Every counted action's row.
 pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
@@ -349,6 +536,14 @@ pub const TARGETS: &[Row] = &[
     PAY_REQUEST_STALE_PAYEE,
     LOAD_FRESH_HANDLE,
     IDLE_FOREGROUND_10_MINUTES,
+    SEND_REQUEST_STALE_PEER_IDENTITY,
+    SEND_REQUEST_STALE_LISTS,
+    SEND_REQUEST_AFTER_KEY_ROTATION,
+    RECEIVE_STALE_PEER_IDENTITY,
+    RECEIVE_STALE_LISTS,
+    PAY_REQUEST_STALE_PEER_IDENTITY,
+    PAY_REQUEST_STALE_LISTS,
+    PAY_REQUEST_AFTER_KEY_ROTATION,
 ];
 
 /// Check `text`, an action's observed text as this run measured it, against the row of

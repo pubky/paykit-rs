@@ -108,6 +108,15 @@
 //! grows, and also when it shrinks or the gap closes, so the row is updated with the change
 //! that closed it.
 //!
+//! # Cache states
+//!
+//! What an action costs depends on what the app holds and on how much time has passed (Paykit
+//! spec 14): a new peer or a warm one, copies of the peer's `identity.json` or of the lists
+//! older than 10 minutes, no service time taken in the last minute, a recipient that rotated
+//! its receive key, a handle just loaded. `request_counts/cache_states.rs` counts sending,
+//! receiving and paying in each of these states that changes them, and each action's `what:`
+//! line states its clock schedule.
+//!
 //! # Outside the count
 //!
 //! - The signer's requests: approving an app and the identity's own management go through
@@ -123,6 +132,8 @@
 //!   service fails at once if any other action sends such a read.
 #![recursion_limit = "256"]
 
+#[path = "request_counts/cache_states.rs"]
+mod cache_states;
 #[path = "request_counts/calls.rs"]
 mod calls;
 #[path = "request_counts/decorators.rs"]
