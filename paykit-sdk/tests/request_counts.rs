@@ -111,6 +111,14 @@
 //! grows, and also when it shrinks or the gap closes, so the row is updated with the change
 //! that closed it.
 //!
+//! # The summary table
+//!
+//! `request_counts/summary.rs` builds a Markdown table of every action in the targets
+//! table: its requests and rounds up to the mark it is judged at, as its observed file holds
+//! them, its spec ceiling and whether it has a known gap. A run with
+//! `PAYKIT_REQUEST_COUNTS_SUMMARY` set to a file's path appends the table to that file; CI
+//! points it at the step summary of its run.
+//!
 //! # Cache states
 //!
 //! What an action costs depends on what the app holds and on how much time has passed (Paykit
@@ -172,6 +180,8 @@ mod observed;
 mod report;
 #[path = "request_counts/scenarios.rs"]
 mod scenarios;
+#[path = "request_counts/summary.rs"]
+mod summary;
 #[path = "request_counts/targets.rs"]
 mod targets;
 #[path = "request_counts/virtual_time.rs"]

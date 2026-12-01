@@ -68,6 +68,47 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # What each user action costs in requests and rounds, against the observed files and
+      # the Paykit spec 14 targets (paykit-sdk/tests/request_counts/README.md). Built with
+      # the workspace's features, as the next step builds them, so that step reuses the
+      # build. The step summary gets the table of counts; a count that changed is an error
+      # that names the action and the call added or removed.
+      - name: Request counts per action (Paykit spec 14)
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/request_counts.log"
+          status=0
+          PAYKIT_REQUEST_COUNTS_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            cargo test --workspace --all-features --test request_counts -- --test-threads=6 \
+            2>&1 | tee "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            awk '
+              function annotate(title, file, message) {
+                sub(/^(Error: )?((Scripted|Service): )?/, "", message)
+                gsub(/%/, "%25", message)
+                if (seen[message]++) return
+                print "::error " (file == "" ? "" : "file=" file ",") "title=" title "::" message
+                found = 1
+              }
+              match($0, /[a-z0-9_\/]+: request counts differ from [^ ]+:$/) {
+                split(substr($0, RSTART, RLENGTH - 1), part, ": request counts differ from ")
+                action = part[1]
+                file = part[2]
+                next
+              }
+              action != "" && /^  (added|removed) call: / {
+                annotate("Request counts of " action " changed", file, action ": " substr($0, 3))
+              }
+              /makes a known gap worse|above the spec ceiling|the gap closed or shrank/ {
+                annotate("Request counts against Paykit spec 14", "", $0)
+              }
+              END {
+                if (!found) print "::error title=Request counts::The request counts failed: see this step'\''s log."
+              }
+            ' "$log"
+            printf '\n**This run failed.** The table shows the counts the observed files hold; the errors of this step name each call that changed.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
       - run: cargo test --workspace --all-features -- --test-threads=6
 
   doc:

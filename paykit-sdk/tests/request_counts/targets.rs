@@ -34,7 +34,7 @@ pub enum Upto {
 
 impl Upto {
     /// The mark's name in the observed files.
-    fn mark(self) -> &'static str {
+    pub fn mark(self) -> &'static str {
         match self {
             Upto::UserSeesResult => "user_sees_result",
             Upto::MoneyCanMove => "money_can_move",
@@ -778,14 +778,28 @@ pub fn check(action: &str, text: &str) -> Result<(), String> {
 /// The cost up to `upto` in an observed text: its mark's line,
 /// `  <mark>: <ms> ms, rounds <rounds>, requests <requests>`.
 pub fn cost_at(text: &str, upto: Upto) -> Option<Cost> {
-    let prefix = format!("  {}: ", upto.mark());
-    let line = text.lines().find_map(|line| line.strip_prefix(&prefix))?;
-    let (_, counts) = line.split_once(" ms, rounds ")?;
-    let (rounds, requests) = counts.split_once(", requests ")?;
+    let (requests, rounds) = counts_at(text, upto.mark())?;
     Some(Cost {
-        requests: requests.parse().ok()?,
-        rounds: rounds.parse().ok()?,
+        requests,
+        rounds: rounds?,
     })
+}
+
+/// The requests up to the mark `mark` in an observed text, and the rounds, which a window
+/// of time has none of: the mark's line, `  <mark>: <ms> ms, rounds <rounds>, requests
+/// <requests>`, or `  <mark>: <ms> ms, requests <requests>` for a window.
+pub fn counts_at(text: &str, mark: &str) -> Option<(u64, Option<u64>)> {
+    let prefix = format!("  {mark}: ");
+    let line = text.lines().find_map(|line| line.strip_prefix(&prefix))?;
+    let (_, counts) = line.split_once(" ms, ")?;
+    let (rounds, requests) = match counts.strip_prefix("rounds ") {
+        Some(counts) => {
+            let (rounds, requests) = counts.split_once(", requests ")?;
+            (Some(rounds.parse().ok()?), requests)
+        }
+        None => (None, counts.strip_prefix("requests ")?),
+    };
+    Some((requests.parse().ok()?, rounds))
 }
 
 /// Judge `measured` against `row`'s target.
@@ -921,6 +935,12 @@ mod tests {
         assert_eq!(cost_at(text, Upto::MoneyCanMove), Some(cost(6, 6)));
         assert_eq!(cost_at(text, Upto::UserSeesResult), Some(cost(8, 7)));
         assert_eq!(cost_at("marks\n", Upto::MoneyCanMove), None);
+        // A window counts requests and no rounds.
+        let window =
+            "marks\n  start: 0 ms, requests 0\n  background_done: 602160 ms, requests 27\n";
+        assert_eq!(counts_at(window, "background_done"), Some((27, None)));
+        assert_eq!(cost_at(window, Upto::UserSeesResult), None);
+        assert_eq!(counts_at(text, "user_sees_result"), Some((8, Some(7))));
     }
 
     #[test]
