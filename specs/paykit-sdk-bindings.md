@@ -341,6 +341,26 @@ Fields that are protocol-required but nullable should be represented clearly in
 platform docs and wrappers. Apps should not mistake "required and null" for
 "field may be omitted from protocol JSON".
 
+### Installed v0.2 Wallet Outcome Delivery And Event Families
+
+For installed v0.2 wallet bindings ([Installed wallet bindings](v0.2/spec.md#installed-wallet-bindings)):
+
+- **Exactly-once payment outcome delivery:** each payment outcome is durably
+  tracked per attempt until the host explicitly acknowledges that exact outcome.
+  Outcomes computed during `pay`, `resume_payments`, `reconcile`, or a
+  background settle stay readable via the wallet's pending payment outcome list
+  and subsequent resume or reconcile calls across cancelled host calls,
+  restarts, and restores until acknowledged. Once acknowledged, no later call
+  reports that same outcome again; a newer, more conclusive outcome for the same
+  attempt (such as `Paid` after an earlier `Pending` or `Failed`) becomes
+  unacknowledged and is delivered once, and acknowledging a stale outcome never
+  hides a newer one.
+- **Event families:** generated receive event enums are grouped by domain family
+  (inbox, delivery, record, key, account, recovery) under a small top-level
+  discriminated union (`WalletEventData`), with an unknown-case fallback at both
+  levels, so every generated FFI type remains well within UniFFI metadata buffer
+  limits.
+
 ## Errors
 
 Bindings should preserve SDK error categories and stable machine-readable error
