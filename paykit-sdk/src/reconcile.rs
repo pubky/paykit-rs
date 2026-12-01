@@ -635,6 +635,7 @@ impl Paykit {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: Some(KeptMessage::of(stored)),
@@ -858,24 +859,58 @@ impl Paykit {
         };
         if batch.is_empty() {
             if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
+                let ask = entry.may_have_handed_off()
+                    && entry.rail_proof.is_none()
+                    && !entry.failed_by_method
+                    && !entry.failed_before_call
+                    && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
-                self.set_stage(entry, Stage::Finished).await?;
+                entry.ask_method = ask;
+                entry.stage = Stage::Finished;
+                if ask {
+                    self.learn(entry, |facts| {
+                        if facts.proof.is_none() && !facts.method_failed {
+                            facts.ask_again = true;
+                        }
+                    })
+                    .await?;
+                } else {
+                    self.set_stage(entry, Stage::Finished).await?;
+                }
                 self.mark_user_resolved_outcome(attempt, resolved).await?;
             }
             return Ok(());
         }
         let finished_here = entry.as_ref().is_some_and(|e| e.open());
+        let mut ask_after = false;
         if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }
+            let ask = entry.may_have_handed_off()
+                && entry.rail_proof.is_none()
+                && !entry.failed_by_method
+                && !entry.failed_before_call
+                && !entry.never_dispatched;
             entry.user_resolved = Some(resolved);
+            entry.ask_method = ask;
             entry.stage = Stage::Finished;
+            ask_after = ask;
             batch = batch.local(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
         if finished_here {
             self.mark_user_resolved_outcome(attempt, resolved).await?;
+        }
+        if ask_after {
+            if let Some(own) = entry.as_mut() {
+                self.learn(own, |facts| {
+                    if facts.proof.is_none() && !facts.method_failed {
+                        facts.ask_again = true;
+                    }
+                })
+                .await?;
+            }
         }
         if let Some(own) = entry
             .as_ref()
