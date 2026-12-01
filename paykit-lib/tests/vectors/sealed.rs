@@ -4245,6 +4245,25 @@ fn test_record_transitions_compare_versions_of_one_record() {
     };
     let error = list.check_later_write(&other_app).unwrap_err().to_string();
     assert!(error.contains("another payee app's"), "{error}");
+    // A valid payment_lists record of the same payee app, addressed to another recipient.
+    let other_recipient_list = resign_with(&keys, "private_payment_list", |m| {
+        m.to = [9u8; 32];
+        let version = paykit_lib::ListVersion::from_value(&m.body["version"]).unwrap();
+        m.body
+            .insert("version".into(), version.next().unwrap().to_value());
+    });
+    let other_recipient = PaymentListRecord {
+        list: other_recipient_list,
+        ..list.clone()
+    };
+    let error = list
+        .check_later_write(&other_recipient)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Paykit wire 5.4") && error.contains("another recipient"),
+        "{error}"
+    );
     // An allowances record with another counterparty, its messages unchanged.
     let (accepted, _) = allowance_cases(&keys);
     let ended = accepted[0].1.clone();

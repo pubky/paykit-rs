@@ -509,3 +509,118 @@ async fn test_recurring_reassociation_built_on_a_version_skipped_taken() {
         .unwrap();
     assert_eq!(kept.content.value(), Some(moved.as_slice()));
 }
+
+#[tokio::test]
+async fn test_recurring_kept_settled_claim_evidence_refuses_period_payment_when_service_shows_no_claim(
+) {
+    // The Billing Period path uses `payable_claim` too: when the service shows no claim past
+    // an earlier pin's deletion time while the wallet still keeps SETTLED claim evidence,
+    // paying that Billing Period is refused as AlreadyPaid (Paykit spec 7.2, Kept proofs;
+    // Dispatch spec 6.3; Dispatch wire 6.8).
+    use paykit_lib::periods::PeriodRef;
+    use pubky_dispatch_client::app::{ClaimOp, ObligationDeadline, OpBatch};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+
+    let w = World::new();
+    let _shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    // Start in 2026-01-01 so a 3-month first Billing Period spans 90 days.
+    let starts_at = pubky_dispatch_core::time::parse_rfc3339("2026-01-01T00:00:00.000Z").unwrap();
+    let ends_at = pubky_dispatch_core::time::parse_rfc3339("2026-04-01T00:00:00.000Z").unwrap();
+    w.clock.set_ms(starts_at + HOUR_MS);
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "plan-quarterly",
+        "proposal_expires_at": pubky_dispatch_core::time::rfc3339(starts_at + 24 * HOUR_MS),
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": {
+            "anchor": "2026-01-01T00:00:00.000Z",
+            "ends_at": null,
+            "every": 3,
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "unit": "month"
+        }
+    });
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id(), phone.app_id()],
+        "paykit.payment_request",
+        Vec::new(),
+        body.as_object().cloned().unwrap(),
+    );
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let request = wallet.requests().await.unwrap()[0].request;
+    wallet.accept_subscription(&request).await.unwrap();
+
+    let period = PeriodRef { starts_at, ends_at };
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&request.payee),
+        &wallet.app().blind(&request.request_hash),
+        period.start_secs(),
+    );
+    let earlier_pin = w.clock.now_ms() + HOUR_MS;
+    let attempt = [8u8; 16];
+    phone
+        .app_mut()
+        .submit_batch(
+            OpBatch::new()
+                .op(ClaimOp::attempt(obligation, 0, attempt, 300, Some(earlier_pin)).kind()),
+        )
+        .await
+        .unwrap();
+    phone
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(
+                ClaimOp::done(obligation, 1, attempt, Basis::Owner, Some([4; 32]))
+                    .unwrap()
+                    .kind(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let seen = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seen.view.status, ClaimStatus::Settled);
+    wallet
+        .app_mut()
+        .set_obligation_deadline(&obligation, ObligationDeadline::At(ends_at))
+        .await
+        .unwrap();
+
+    w.clock.set_ms(earlier_pin + RECONCILIATION_MS + 1_000);
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let evidence = wallet
+        .app()
+        .claim_evidence(&obligation)
+        .await
+        .unwrap()
+        .expect("kept SETTLED evidence remains");
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+
+    let refused = wallet
+        .pay_period(&request, &period, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}

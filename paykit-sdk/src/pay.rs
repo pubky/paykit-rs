@@ -2899,13 +2899,15 @@ impl Paykit {
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
-    /// SETTLED claim is paid; another open attempt is another wallet's; a pinned deadline
-    /// other than this app's may already be paid, with no confirmation passing it. Otherwise
-    /// the doubt, `restored` with the claim's and a provider loss's for `request`, or its
-    /// Billing Period named by `period`, read now: a doubtful one is refused
-    /// with it ([`PaymentDoubt`]) unless the user confirmed exactly it, and one a provider
-    /// loss leaves in doubt is refused an automatic payment `by` whatever was confirmed.
-    /// A Billing Period with unresolved pre-loss history also holds a manual payment.
+    /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows no
+    /// claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8); another open
+    /// attempt is another wallet's; a pinned deadline other than this app's may already be
+    /// paid, with no confirmation passing it. Otherwise the doubt, `restored` with the claim's
+    /// and a provider loss's for `request`, or its Billing Period named by `period`, read now:
+    /// a doubtful one is refused with it ([`PaymentDoubt`]) unless the user confirmed exactly
+    /// it, and one a provider loss leaves in doubt is refused an automatic payment `by`
+    /// whatever was confirmed. A Billing Period with unresolved pre-loss history also holds a
+    /// manual payment.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn payable_claim(
         &mut self,
@@ -2927,6 +2929,18 @@ impl Paykit {
                 }
                 .into());
             }
+        } else if self
+            .app
+            .claim_evidence(obligation)
+            .await?
+            .is_some_and(|evidence| {
+                evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some()
+            })
+        {
+            // Past the claim's deletion time the service may show no claim while this app
+            // still keeps its SETTLED view or proof and treats the obligation as paid
+            // (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+            return Err(Refusal::AlreadyPaid.into());
         }
         let kept = self.app.claim_doubt(obligation).await?.unwrap_or_default();
         let ids = |ids: Vec<[u8; 16]>| {
