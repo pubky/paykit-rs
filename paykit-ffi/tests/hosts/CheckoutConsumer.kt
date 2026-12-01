@@ -108,7 +108,7 @@ private suspend fun restoreCheckout(
             var asked = false
             repeat(8) {
                 if (!asked) asked = wallet.receive().events.any {
-                    (it.data as? WalletEventData.RestoreQuestion)?.n == listOf(1uL)
+                    ((it.data as? WalletEventData.Recovery)?.event as? RecoveryEvent.RestoreQuestion)?.n == listOf(1uL)
                 }
             }
             check(asked && wallet.restoreState().registrations == listOf(1uL))
@@ -191,6 +191,9 @@ private suspend fun restoreCheckout(
                 method.release.complete(Unit)
                 val result = wallet.payRequest(original, options.copy(confirmedRefusals = listOf(confirmation)))
                 val paid = (result.decision as PaymentDecision.Outcome).outcome as PaymentOutcome.Paid
+                check(wallet.paymentOutcomes().contains(paid))
+                wallet.acknowledgePaymentOutcome(paid)
+                check(wallet.paymentOutcomes().none { it == paid })
                 val receipt = fixture.confirmPayment(original)
                 wallet.finishReceive()
                 val paidReceipt = wallet.requestReceipts(original).single()
@@ -301,7 +304,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         val notice = checkNotNull(wallet.recoveryRequired())
                         check(stopped.stopped)
                         val event = stopped.events.single {
-                            (it.data as? WalletEventData.RecoveryRequired)?.notice == notice
+                            ((it.data as? WalletEventData.Recovery)?.event as? RecoveryEvent.RecoveryRequired)?.notice == notice
                         }
                         check(event.owners == listOf("paykit"))
                         wallet.shutdown()
@@ -317,7 +320,7 @@ private fun driveCheckout(recovery: CheckoutReview, restore: String? = null) = r
                         check(wallet.recoveryRequired() == notice)
                         fixture.setAccountMissing(false)
                         check(wallet.receive().events.any {
-                            (it.data as? WalletEventData.RecoveryNoticeCleared)?.generation == notice.generation
+                            ((it.data as? WalletEventData.Recovery)?.event as? RecoveryEvent.RecoveryNoticeCleared)?.generation == notice.generation
                         })
                         wallet.allowConnect(fixture.payee())
                         if (recovery == CheckoutReview.PROVIDER_LOSS) {

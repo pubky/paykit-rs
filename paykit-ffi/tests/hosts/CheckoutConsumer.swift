@@ -146,7 +146,7 @@ private func restoreCheckout(
     for _ in 0..<8 where !asked {
         let report = try await restored.receive()
         asked = report.events.contains {
-            if case let .restoreQuestion(numbers) = $0.data { return numbers == [1] }
+            if case let .recovery(.restoreQuestion(numbers)) = $0.data { return numbers == [1] }
             return false
         }
     }
@@ -436,7 +436,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     let stop = try await first.receive()
     let notice = try await first.recoveryRequired()
     guard stop.stopped, let notice, let duty = stop.events.first(where: { event in
-        if case let .recoveryRequired(seen) = event.data { return seen == notice }
+        if case let .recovery(.recoveryRequired(seen)) = event.data { return seen == notice }
         return false
     })?.id else { preconditionFailure("missing verified notice") }
     try await first.shutdown()
@@ -450,7 +450,7 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     try await fixture.setAccountMissing(missing: false)
     let cleared = try await payer.receive()
     precondition(cleared.events.contains { e in
-        if case let .recoveryNoticeCleared(generation) = e.data { return generation == notice.generation }
+        if case let .recovery(.recoveryNoticeCleared(generation)) = e.data { return generation == notice.generation }
         return false
     })
     try await payer.allowConnect(payee: fixture.payee())
@@ -504,7 +504,17 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     precondition(entries.count == 1 && [.railPaid, .acceptanceOwed, .finished].contains(entries[0].stage))
     precondition(entries[0].paidByMethod)
     precondition(entries[0].amount.value == "7")
-    _ = try await reopened.resumePayments()
+    let pendingOutcomes = try await reopened.paymentOutcomes()
+    precondition(pendingOutcomes.contains {
+        if case let .paid(id, _) = $0 { return id == entries[0].attemptId }
+        return false
+    })
+    for outcome in pendingOutcomes {
+        try await reopened.acknowledgePaymentOutcome(outcome: outcome)
+    }
+    precondition(try await reopened.paymentOutcomes().isEmpty)
+    let resumedOutcomes = try await reopened.resumePayments()
+    precondition(resumedOutcomes.isEmpty)
     precondition(method.calls == 1)
     if let shown {
         try await reopened.shutdown()

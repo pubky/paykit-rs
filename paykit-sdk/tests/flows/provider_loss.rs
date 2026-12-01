@@ -129,7 +129,15 @@ pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
         );
         reconciled = app.reconcile().await;
     }
-    reconciled.unwrap();
+    let report = reconciled.unwrap();
+    for outcome in &report.resolved {
+        if matches!(
+            outcome,
+            PayOutcome::Paid { .. } | PayOutcome::Failed { .. } | PayOutcome::Resolved { .. }
+        ) {
+            app.acknowledge_payment_outcome(outcome).await.unwrap();
+        }
+    }
     app.end_reconcile(UserConfirmed::new()).await.unwrap();
     until
 }
@@ -4387,7 +4395,15 @@ async fn reconcile_and_end(app: &mut Paykit) {
         );
         reconciled = app.reconcile().await;
     }
-    reconciled.unwrap();
+    let report = reconciled.unwrap();
+    for outcome in &report.resolved {
+        if matches!(
+            outcome,
+            PayOutcome::Paid { .. } | PayOutcome::Failed { .. } | PayOutcome::Resolved { .. }
+        ) {
+            app.acknowledge_payment_outcome(outcome).await.unwrap();
+        }
+    }
     app.end_reconcile(UserConfirmed::new()).await.unwrap();
 }
 

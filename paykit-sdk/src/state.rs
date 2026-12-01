@@ -32,6 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
+//! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
 //! | `qs/<msg_id>` | a held message this app queued (a rejection or payer's cancellation, a payment request, period details, a list request or a subscription acceptance): its kind, counterparty, request, signed hash, `created_at` and the activity record that holds it, written in the commit that queues it, so the receive step ends its outbox copy past 30 days, telling the host as its request record decides, with that decision; gone once neither the outbox nor a report of its end the host hasn't acknowledged names it (`send_holds.rs`); restored whole, since a restored outbox can hold the copy and a restored client an unacknowledged report of its end | |
@@ -1909,6 +1910,22 @@ impl Stored for crate::allowances::AppliedReply {
     }
 }
 
+impl sealed::Sealed for crate::outcomes::KeptPaymentOutcome {}
+
+/// A durable payment outcome (`p/po/<attempt_id>`): its attempt ID must match the key and its
+/// inner fields must satisfy structural validation (Paykit spec 7.2).
+impl Stored for crate::outcomes::KeptPaymentOutcome {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        let StateKey::PaymentOutcome(attempt) = family else {
+            return corrupt();
+        };
+        if self.attempt()? != *attempt || self.attempt_id != attempt.to_text() {
+            return corrupt();
+        }
+        self.outcome.check()
+    }
+}
+
 impl sealed::Sealed for NoticeTarget {}
 
 impl sealed::Sealed for EndOrigin {}
@@ -2046,6 +2063,7 @@ pub(crate) mod key {
     pub(crate) const MISSED: &str = "missed/";
     pub(crate) const MISSED_ITEMS: &str = "mi/";
     pub(crate) const JOURNAL: &str = "j/";
+    pub(crate) const PAYMENT_OUTCOMES: &str = "po/";
     pub(crate) const PEERS: &str = "peer/";
     pub(crate) const KEPT_CANCELLATIONS: &str = "kc/";
     pub(crate) const CURSOR_TIME: &str = "ct";
@@ -2428,6 +2446,10 @@ pub(crate) mod key {
         format!("{JOURNAL}{}", attempt_id.to_text())
     }
 
+    pub(crate) fn payment_outcome(attempt_id: &AttemptId) -> String {
+        format!("{PAYMENT_OUTCOMES}{}", attempt_id.to_text())
+    }
+
     pub(crate) fn offline_batch(attempt: &AttemptId) -> String {
         format!("off/{}", attempt.to_text())
     }
@@ -2630,6 +2652,8 @@ pub(crate) enum StateKey {
     },
     /// `j/<attempt ID>`: a journal entry.
     Journal(AttemptId),
+    /// `po/<attempt ID>`: a payment outcome kept until acknowledged by the host.
+    PaymentOutcome(AttemptId),
     /// The original Dispatch batch ID of a paid offline attempt.
     OfflineBatch(AttemptId),
     /// A requested receipt delivery, awaiting its answer or holding its verified application.
@@ -3047,15 +3071,17 @@ impl StateKey {
                             delete: b64_32(hash)?,
                         }
                     }
-                    "j" | "off" => {
+                    "j" | "off" | "po" => {
                         let attempt = AttemptId::parse(rest).ok()?;
                         if attempt.to_text() != rest {
                             return None;
                         }
                         if family == "j" {
                             Self::Journal(attempt)
-                        } else {
+                        } else if family == "off" {
                             Self::OfflineBatch(attempt)
+                        } else {
+                            Self::PaymentOutcome(attempt)
                         }
                     }
                     "ask" => {
@@ -4595,6 +4621,10 @@ mod tests {
                 },
             ),
             (key::grant_batch(&pubky), StateKey::GrantBatch(pubky)),
+            (
+                key::payment_outcome(&attempt),
+                StateKey::PaymentOutcome(attempt),
+            ),
         ];
         for (built, family) in cases {
             assert_eq!(StateKey::parse(built.as_bytes()), Some(family), "{built}");

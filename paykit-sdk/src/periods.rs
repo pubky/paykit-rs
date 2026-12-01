@@ -1131,10 +1131,7 @@ impl Paykit {
             Ok(plan) => on_heap(|| self.execute(plan)).await,
             Err(error) => Err(error),
         };
-        PayResult {
-            outcome,
-            public_failures,
-        }
+        self.finish_pay_result(outcome, public_failures).await
     }
 
     async fn plan_period_payment(
