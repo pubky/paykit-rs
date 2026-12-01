@@ -7539,8 +7539,8 @@ mod tests {
             assert_eq!(merged.paid_at_ms, Some(5));
             assert!(left.grows_to(&merged) && right.grows_to(&merged));
         }
-        // Unequal present immutable values (different proofs, payment times, or proof_msg_id)
-        // never merge in either order.
+        // Unequal present immutable values (different proofs or payment times) never merge in
+        // either order.
         let other_proof: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"ref":"b"}"#).unwrap();
         for (what, conflicting) in [
@@ -7558,13 +7558,6 @@ mod tests {
                     ..sent.clone()
                 },
             ),
-            (
-                "different proof_msg_id",
-                AttemptFacts {
-                    proof_msg_id: Some("other".into()),
-                    ..sent.clone()
-                },
-            ),
         ] {
             assert!(
                 sent.clone().merged(conflicting.clone()).is_err(),
@@ -7575,6 +7568,29 @@ mod tests {
                 "{what} (conflicting vs sent)"
             );
         }
+        // When proofs and payment times agree, differing `proof_msg_id` values (two healthy
+        // stores' own send records) merge preferring the second operand (`other`, the
+        // installation's record during `backup.merged(kept)`).
+        let other_sent = AttemptFacts {
+            proof_msg_id: Some("other".into()),
+            ..sent.clone()
+        };
+        assert_eq!(
+            sent.clone()
+                .merged(other_sent.clone())
+                .unwrap()
+                .proof_msg_id
+                .as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            other_sent
+                .merged(sent.clone())
+                .unwrap()
+                .proof_msg_id
+                .as_deref(),
+            Some("m")
+        );
         // Two attempts' facts never merge.
         assert!(sent
             .clone()

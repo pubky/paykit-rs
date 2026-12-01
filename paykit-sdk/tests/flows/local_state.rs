@@ -655,9 +655,10 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
 
 #[tokio::test]
 async fn test_local_state_refuses_journal_and_facts_disagreement() {
-    // A journal entry and its AttemptFacts record that disagree on the proof, payment time,
-    // or proof_msg_id are refused as a corrupt store on read, while compatible missing
-    // metadata on the entry is filled from the facts (Paykit spec 7.2).
+    // A journal entry and its AttemptFacts record that disagree on the proof or payment time
+    // are refused as a corrupt store on read, while a differing proof_msg_id with equal proof
+    // and time (from two healthy stores) and compatible missing metadata are accepted (Paykit
+    // spec 7.2).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -692,12 +693,6 @@ async fn test_local_state_refuses_journal_and_facts_disagreement() {
                 d["paid_at_ms"] = json!(paid_at_ms + 1);
             }),
         ),
-        (
-            "different proof_msg_id",
-            Box::new(|d: &mut Value| {
-                d["proof_msg_id"] = json!("corrupted-msg-id");
-            }),
-        ),
     ] {
         let mut bad_facts = orig_facts.clone();
         mutate(&mut bad_facts["d"]);
@@ -705,6 +700,14 @@ async fn test_local_state_refuses_journal_and_facts_disagreement() {
         let err = wallet.payments().await.unwrap_err();
         assert!(corrupt(&err), "{what}: {err:?}");
     }
+
+    // Equal proof and payment time with a differing proof_msg_id reads cleanly.
+    let mut other_msg_facts = orig_facts.clone();
+    other_msg_facts["d"]["proof_msg_id"] = json!("other-store-msg-id");
+    put(&mut wallet, &facts_key, &other_msg_facts).await;
+    let views = wallet.payments().await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views[0].paid_by_method);
 
     // Restoring compatible facts with missing metadata on the journal entry succeeds.
     put(&mut wallet, &facts_key, &orig_facts).await;

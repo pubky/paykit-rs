@@ -519,11 +519,15 @@ impl AttemptFacts {
             && (!self.method_failed || next.method_failed)
     }
 
-    /// The facts both copies of one attempt hold, for an in-place restore: the proof, its
-    /// payment time and the `msg_id` it was sent under where either copy holds them (Paykit
-    /// spec 7.2), and the method's failure where either says it. The recheck asks again where
-    /// either still asks and no proof answers it. Copies of two attempts, malformed facts, or
-    /// unequal present values for the proof, payment time or `msg_id` are a corrupt store.
+    /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
+    /// payment time where either copy holds them (Paykit spec 7.2), and the method's failure
+    /// where either says it. The recheck asks again where either still asks and no proof
+    /// answers it. Copies of two attempts, malformed facts, or unequal present values for the
+    /// proof or payment time are a corrupt store. When the proofs agree, `proof_msg_id` is an
+    /// installation's send record rather than the method's word, so two healthy stores of one
+    /// wallet can hold different `msg_id`s for the same payment proof; `other.proof_msg_id`
+    /// takes precedence over `self.proof_msg_id`, keeping the installation's send record during
+    /// `backup.merged(kept)` (Dispatch spec 12.4).
     pub(crate) fn merged(self, other: Self) -> Result<Self> {
         self.check()?;
         other.check()?;
@@ -532,7 +536,7 @@ impl AttemptFacts {
         }
         let proof = merge_immutable(self.proof, other.proof)?;
         let paid_at_ms = merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
-        let proof_msg_id = merge_immutable(self.proof_msg_id, other.proof_msg_id)?;
+        let proof_msg_id = other.proof_msg_id.or(self.proof_msg_id);
         Ok(Self {
             attempt_id: self.attempt_id,
             ask_again: (self.ask_again || other.ask_again) && proof.is_none(),
@@ -575,8 +579,11 @@ impl JournalEntry {
     /// ([`members_hold`]).
     ///
     /// Returns a corrupt store if `facts` is malformed, names another attempt, or disagrees
-    /// with a proof, payment time or `msg_id` already present on the entry; compatible
-    /// missing metadata on the entry is filled from `facts`.
+    /// with a proof or payment time already present on the entry; compatible missing metadata
+    /// on the entry is filled from `facts`. When the proofs agree, `facts.proof_msg_id` takes
+    /// precedence over the entry's `proof_msg_id`, matching [`AttemptFacts::merged`] so an
+    /// in-place restore of a backup from another healthy store keeps the installation's send
+    /// record.
     pub(crate) fn with_facts(mut self, facts: Option<&AttemptFacts>) -> Result<Self> {
         let Some(facts) = facts else {
             return Ok(self);
@@ -590,7 +597,7 @@ impl JournalEntry {
             let had_msg_id = self.proof_msg_id.is_some();
             self.rail_proof = merge_immutable(self.rail_proof, Some(proof.clone()))?;
             self.paid_at_ms = merge_immutable(self.paid_at_ms, facts.paid_at_ms)?;
-            self.proof_msg_id = merge_immutable(self.proof_msg_id, facts.proof_msg_id.clone())?;
+            self.proof_msg_id = facts.proof_msg_id.clone().or(self.proof_msg_id);
             if !had_proof {
                 // Its outcome is built again on what the claim and the record show now.
                 self.step = None;
@@ -1662,18 +1669,9 @@ mod tests {
                 },
             ),
             (
-                "different proof_msg_id",
-                AttemptFacts {
-                    proof: Some(proof_a.clone()),
-                    paid_at_ms: Some(5),
-                    proof_msg_id: Some("other".into()),
-                    ..none.clone()
-                },
-            ),
-            (
                 "different attempt",
                 AttemptFacts {
-                    proof: Some(proof_a),
+                    proof: Some(proof_a.clone()),
                     paid_at_ms: Some(5),
                     proof_msg_id: Some("sent".into()),
                     ..AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([8; 16]))
@@ -1683,7 +1681,7 @@ mod tests {
                 "malformed facts",
                 AttemptFacts {
                     paid_at_ms: Some(5),
-                    ..none
+                    ..none.clone()
                 },
             ),
         ] {
@@ -1693,6 +1691,25 @@ mod tests {
                 "{what}: expected corrupt store, got {err:?}"
             );
         }
+        // When proof and paid_at_ms agree, a differing `proof_msg_id` (an installation's own
+        // send record) is accepted, taking `facts.proof_msg_id` when present and keeping the
+        // entry's when `facts.proof_msg_id` is absent.
+        let other_msg = AttemptFacts {
+            proof: Some(proof_a.clone()),
+            paid_at_ms: Some(5),
+            proof_msg_id: Some("other".into()),
+            ..none.clone()
+        };
+        let overlaid = base.clone().with_facts(Some(&other_msg)).unwrap();
+        assert_eq!(overlaid.proof_msg_id.as_deref(), Some("other"));
+        let no_msg = AttemptFacts {
+            proof: Some(proof_a),
+            paid_at_ms: Some(5),
+            proof_msg_id: None,
+            ..none
+        };
+        let kept = base.with_facts(Some(&no_msg)).unwrap();
+        assert_eq!(kept.proof_msg_id.as_deref(), Some("sent"));
     }
 
     #[test]
