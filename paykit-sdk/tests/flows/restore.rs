@@ -2261,6 +2261,184 @@ async fn test_restore_refuses_a_payments_facts_under_another_attempts_key() {
     .await;
 }
 
+#[tokio::test]
+async fn test_restore_refuses_conflicting_attempt_facts_between_backup_and_installation() {
+    // An in-place restore merges the backup's and the installation's facts for one attempt:
+    // unequal present values for the proof, payment time or proof_msg_id are refused rather
+    // than choosing one side, writing nothing and leaving the installation's facts intact
+    // (Paykit spec 7.2).
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected paid");
+    };
+    let app_id = wallet.app_id();
+    let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let installed_before = wallet
+        .app()
+        .protocol_get("paykit", facts_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("installed facts present");
+    let installed_json: serde_json::Value = serde_json::from_slice(&installed_before).unwrap();
+    let paid_at_ms = installed_json["d"]["paid_at_ms"]
+        .as_u64()
+        .expect("paid_at_ms present");
+    drop(wallet);
+
+    let layer = layer_of(&good);
+    let facts_pos = layer
+        .iter()
+        .position(|(k, _)| k == facts_key.as_bytes())
+        .expect("facts in backup");
+    for (what, mutate) in [
+        (
+            "different proof",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof"] = serde_json::json!({"ref": "conflicting-backup-proof"});
+            }) as Box<dyn Fn(&mut serde_json::Value)>,
+        ),
+        (
+            "different paid_at_ms",
+            Box::new(move |d: &mut serde_json::Value| {
+                d["paid_at_ms"] = serde_json::json!(paid_at_ms + 1);
+            }),
+        ),
+        (
+            "different proof_msg_id",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof_msg_id"] = serde_json::json!("conflicting-msg-id");
+            }),
+        ),
+    ] {
+        let mut edited = layer.clone();
+        mutate(&mut edited[facts_pos].1["d"]);
+        let fault = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+        let error = refused_restore(
+            &w,
+            with_layer(&good, edited),
+            Arc::clone(&fault) as Arc<dyn StateStore>,
+        )
+        .await;
+        assert!(is_refused(&error), "{what}: {error:?}");
+        assert_eq!(fault.commits(), 0, "{what}");
+    }
+    // The installation was left untouched and still loads with its original facts.
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let installed_after = reopened
+        .app()
+        .protocol_get("paykit", facts_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("installed facts kept");
+    assert_eq!(installed_after, installed_before);
+}
+
+#[tokio::test]
+async fn test_restore_refuses_journal_and_facts_disagreement_and_fills_missing_metadata() {
+    // Overlaying a payment's facts onto its journal entry refuses any disagreement on the
+    // proof, payment time or proof_msg_id (writing nothing), while applying compatible
+    // missing metadata from the facts (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected paid");
+    };
+    let app_id = wallet.app_id();
+    let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let layer = layer_of(&good);
+    let journal_key = format!("j/{}", attempt_id.to_text());
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let journal_pos = layer
+        .iter()
+        .position(|(k, _)| k == journal_key.as_bytes())
+        .expect("journal in backup");
+    let facts_pos = layer
+        .iter()
+        .position(|(k, _)| k == facts_key.as_bytes())
+        .expect("facts in backup");
+    let expected_paid_at = layer[facts_pos].1["d"]["paid_at_ms"]
+        .as_u64()
+        .expect("paid_at_ms present");
+    let expected_msg_id = layer[facts_pos].1["d"]["proof_msg_id"]
+        .as_str()
+        .expect("proof_msg_id present")
+        .to_owned();
+
+    for (what, mutate) in [
+        (
+            "different proof",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof"] = serde_json::json!({"ref": "conflicting-facts-proof"});
+            }) as Box<dyn Fn(&mut serde_json::Value)>,
+        ),
+        (
+            "different paid_at_ms",
+            Box::new(move |d: &mut serde_json::Value| {
+                d["paid_at_ms"] = serde_json::json!(expected_paid_at + 1);
+            }),
+        ),
+        (
+            "different proof_msg_id",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof_msg_id"] = serde_json::json!("conflicting-facts-msg-id");
+            }),
+        ),
+    ] {
+        let mut edited = layer.clone();
+        mutate(&mut edited[facts_pos].1["d"]);
+        refused_writing_nothing(&w, with_layer(&good, edited), app_id, what).await;
+    }
+
+    // Compatible missing metadata on the journal entry is filled from the facts during
+    // restore.
+    let mut missing_meta = layer;
+    missing_meta[journal_pos].1["d"]["paid_at_ms"] = serde_json::Value::Null;
+    missing_meta[journal_pos].1["d"]["proof_msg_id"] = serde_json::Value::Null;
+    let backup =
+        PaykitBackup::from_bytes(&serde_json::to_vec(&with_layer(&good, missing_meta)).unwrap())
+            .unwrap();
+    let app = restored(&w, &backup).await;
+    let stored = app
+        .app()
+        .protocol_get("paykit", journal_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("restored journal present");
+    let stored_json: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored_json["d"]["paid_at_ms"], expected_paid_at);
+    assert_eq!(stored_json["d"]["proof_msg_id"], expected_msg_id);
+}
+
 /// A backup of alice's wallet with a payment priced by a rate in flight, confirmed at the
 /// amount the request's fixed rate gives its invoice, and the wallet's App ID.
 async fn backup_with_a_priced_payment(w: &World) -> (serde_json::Value, [u8; 16]) {

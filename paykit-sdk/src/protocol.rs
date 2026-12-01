@@ -1646,7 +1646,13 @@ pub(crate) fn restore_paykit_layer(
         if stored.in_progress() && !stored.restored() && !open.insert(stored.obligation()) {
             return Err("Paykit spec 7.2: two open journal entries for one obligation".into());
         }
-        let mut entry = stored.with_facts(facts.get(&attempt));
+        let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
+            format!(
+                "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
+                 it disagree (restore into an empty store, or from another backup)",
+                attempt.to_text()
+            )
+        })?;
         if entry.offline == Some(crate::journal::OfflineRecording::AwaitingRecording)
             && entry.rail_proof.is_some()
         {

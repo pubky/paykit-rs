@@ -2588,7 +2588,7 @@ impl Paykit {
                 // A scan names each value by its key past the prefix: the attempt ID.
                 let kept = facts.remove(&attempt.to_text());
                 Ok((
-                    stored.with_facts(kept.as_ref()),
+                    stored.with_facts(kept.as_ref())?,
                     kept.map_or_else(
                         || AttemptFacts::of(&attempt),
                         state::StoredFacts::into_facts,
@@ -2610,10 +2610,10 @@ impl Paykit {
         let facts = self
             .local_get::<state::StoredFacts>(&key::attempt_facts(attempt))
             .await?;
-        Ok(self
-            .local_get::<state::StoredEntry>(&key::journal(attempt))
+        self.local_get::<state::StoredEntry>(&key::journal(attempt))
             .await?
-            .map(|entry| entry.with_facts(facts.as_ref())))
+            .map(|entry| entry.with_facts(facts.as_ref()))
+            .transpose()
     }
 
     /// What this app keeps beside `attempt`'s journal entry ([`AttemptFacts`]).
@@ -2646,7 +2646,7 @@ impl Paykit {
         if !held.grows_to(&next) {
             return Err(PaykitError::corrupt());
         }
-        *entry = entry.clone().with_facts(Some(&next));
+        *entry = entry.clone().with_facts(Some(&next))?;
         entry.check_bound(|input| self.app.blind(input))?;
         let mut tx = state::Tx::default();
         tx.put(&key::journal(&attempt), entry)?
@@ -5785,19 +5785,25 @@ impl Paykit {
         proof: serde_json::Map<String, serde_json::Value>,
         paid_at_ms: Option<u64>,
     ) -> Result<()> {
-        entry.rail_proof = Some(proof.clone());
-        entry.paid_at_ms = paid_at_ms;
-        entry.failed_by_method = false;
-        entry.stage = Stage::RailPaid;
-        self.learn(entry, |facts| {
-            // A proof the facts hold already is this attempt's, and stays as it is.
+        let mut updated = entry.clone();
+        updated.rail_proof = Some(proof.clone());
+        updated.paid_at_ms = paid_at_ms;
+        updated.failed_by_method = false;
+        updated.stage = Stage::RailPaid;
+        self.learn(&mut updated, |facts| {
+            // A proof the facts hold already is this attempt's, and stays as it is; a
+            // missing payment time for the same proof may still be learned.
             if facts.proof.is_none() {
                 facts.proof = Some(proof);
+                facts.paid_at_ms = paid_at_ms;
+            } else if facts.proof.as_ref() == Some(&proof) && facts.paid_at_ms.is_none() {
                 facts.paid_at_ms = paid_at_ms;
             }
             facts.ask_again = false;
         })
-        .await
+        .await?;
+        *entry = updated;
+        Ok(())
     }
 
     /// Keep the method's word that `entry`'s payment failed, and the entry with that failure
@@ -7517,19 +7523,57 @@ mod tests {
         assert!(merged.method_failed && !merged.ask_again);
         assert!(sent.grows_to(&merged.clone().merged(asking.clone()).unwrap()));
         // One proof in both copies, its time and message in only one: both are kept, either
-        // way round.
-        for merged in [
-            paid.clone().merged(sent.clone()).unwrap(),
-            sent.clone().merged(paid.clone()).unwrap(),
-            AttemptFacts {
-                paid_at_ms: None,
-                ..sent.clone()
-            }
-            .merged(paid.clone())
-            .unwrap(),
+        // way round, and both operands grow to the merge.
+        let no_time_sent = AttemptFacts {
+            paid_at_ms: None,
+            ..sent.clone()
+        };
+        for (left, right) in [
+            (paid.clone(), sent.clone()),
+            (sent.clone(), paid.clone()),
+            (no_time_sent.clone(), paid.clone()),
+            (paid.clone(), no_time_sent.clone()),
         ] {
+            let merged = left.clone().merged(right.clone()).unwrap();
             assert_eq!(merged.proof_msg_id.as_deref(), Some("m"));
             assert_eq!(merged.paid_at_ms, Some(5));
+            assert!(left.grows_to(&merged) && right.grows_to(&merged));
+        }
+        // Unequal present immutable values (different proofs, payment times, or proof_msg_id)
+        // never merge in either order.
+        let other_proof: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"ref":"b"}"#).unwrap();
+        for (what, conflicting) in [
+            (
+                "different proof",
+                AttemptFacts {
+                    proof: Some(other_proof),
+                    ..sent.clone()
+                },
+            ),
+            (
+                "different paid_at_ms",
+                AttemptFacts {
+                    paid_at_ms: Some(9),
+                    ..sent.clone()
+                },
+            ),
+            (
+                "different proof_msg_id",
+                AttemptFacts {
+                    proof_msg_id: Some("other".into()),
+                    ..sent.clone()
+                },
+            ),
+        ] {
+            assert!(
+                sent.clone().merged(conflicting.clone()).is_err(),
+                "{what} (sent vs conflicting)"
+            );
+            assert!(
+                conflicting.merged(sent.clone()).is_err(),
+                "{what} (conflicting vs sent)"
+            );
         }
         // Two attempts' facts never merge.
         assert!(sent

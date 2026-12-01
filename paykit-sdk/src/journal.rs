@@ -488,6 +488,16 @@ pub(crate) struct AttemptFacts {
     pub(crate) ask_again: bool,
 }
 
+/// Combine two optional immutable values: equal or one-sided values merge, while unequal
+/// present values are a corrupt store.
+fn merge_immutable<T: PartialEq>(left: Option<T>, right: Option<T>) -> Result<Option<T>> {
+    match (left, right) {
+        (Some(a), Some(b)) if a != b => Err(PaykitError::corrupt()),
+        (Some(a), _) => Ok(Some(a)),
+        (None, right) => Ok(right),
+    }
+}
+
 impl AttemptFacts {
     /// No facts yet of `attempt`.
     pub(crate) fn of(attempt: &AttemptId) -> Self {
@@ -503,31 +513,26 @@ impl AttemptFacts {
     /// refused.
     pub(crate) fn grows_to(&self, next: &Self) -> bool {
         next.attempt_id == self.attempt_id
-            && (self.proof.is_none()
-                || (next.proof == self.proof && next.paid_at_ms == self.paid_at_ms))
+            && (self.proof.is_none() || next.proof == self.proof)
+            && (self.paid_at_ms.is_none() || next.paid_at_ms == self.paid_at_ms)
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
     }
 
-    /// The facts both copies of one attempt hold, for an in-place restore: a proof either
-    /// holds, the first one where both do (Paykit spec 7.2), with the `msg_id` it was sent
-    /// under, and the method's failure where either says it. The recheck asks again where
-    /// either still asks and no proof answers it. Copies of two attempts are a corrupt store.
+    /// The facts both copies of one attempt hold, for an in-place restore: the proof, its
+    /// payment time and the `msg_id` it was sent under where either copy holds them (Paykit
+    /// spec 7.2), and the method's failure where either says it. The recheck asks again where
+    /// either still asks and no proof answers it. Copies of two attempts, malformed facts, or
+    /// unequal present values for the proof, payment time or `msg_id` are a corrupt store.
     pub(crate) fn merged(self, other: Self) -> Result<Self> {
+        self.check()?;
+        other.check()?;
         if self.attempt_id != other.attempt_id {
             return Err(PaykitError::corrupt());
         }
-        let (proof, paid_at_ms, proof_msg_id) = match (self.proof, other.proof) {
-            // One proof in both: what either copy learned of it, its time and its message.
-            (Some(proof), Some(theirs)) if proof == theirs => (
-                Some(proof),
-                self.paid_at_ms.or(other.paid_at_ms),
-                self.proof_msg_id.or(other.proof_msg_id),
-            ),
-            (Some(proof), _) => (Some(proof), self.paid_at_ms, self.proof_msg_id),
-            (None, Some(proof)) => (Some(proof), other.paid_at_ms, other.proof_msg_id),
-            (None, None) => (None, None, None),
-        };
+        let proof = merge_immutable(self.proof, other.proof)?;
+        let paid_at_ms = merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
+        let proof_msg_id = merge_immutable(self.proof_msg_id, other.proof_msg_id)?;
         Ok(Self {
             attempt_id: self.attempt_id,
             ask_again: (self.ask_again || other.ask_again) && proof.is_none(),
@@ -568,39 +573,44 @@ impl JournalEntry {
     /// A payment the method's word says reached the method is never one that ended before
     /// its call. Whatever the copy, the entry read holds the journal's member rules
     /// ([`members_hold`]).
-    pub(crate) fn with_facts(mut self, facts: Option<&AttemptFacts>) -> Self {
+    ///
+    /// Returns a corrupt store if `facts` is malformed, names another attempt, or disagrees
+    /// with a proof, payment time or `msg_id` already present on the entry; compatible
+    /// missing metadata on the entry is filled from `facts`.
+    pub(crate) fn with_facts(mut self, facts: Option<&AttemptFacts>) -> Result<Self> {
         let Some(facts) = facts else {
-            return self;
+            return Ok(self);
         };
+        facts.check()?;
+        if facts.attempt_id != self.attempt_id {
+            return Err(PaykitError::corrupt());
+        }
         if let Some(proof) = &facts.proof {
-            if self.rail_proof.is_none() {
-                self.rail_proof = Some(proof.clone());
-                self.paid_at_ms = facts.paid_at_ms;
-                self.proof_msg_id = facts.proof_msg_id.clone();
+            let had_proof = self.rail_proof.is_some();
+            let had_msg_id = self.proof_msg_id.is_some();
+            self.rail_proof = merge_immutable(self.rail_proof, Some(proof.clone()))?;
+            self.paid_at_ms = merge_immutable(self.paid_at_ms, facts.paid_at_ms)?;
+            self.proof_msg_id = merge_immutable(self.proof_msg_id, facts.proof_msg_id.clone())?;
+            if !had_proof {
                 // Its outcome is built again on what the claim and the record show now.
                 self.step = None;
                 self.stage = if self.proof_msg_id.is_none() {
                     Stage::RailPaid
-                } else if self.stage == Stage::AcceptanceOwed
-                    || self.owes_acceptance().unwrap_or(false)
-                {
+                } else if self.stage == Stage::AcceptanceOwed || self.owes_acceptance()? {
                     Stage::AcceptanceOwed
                 } else {
                     Stage::Finished
                 };
-            } else if self.proof_msg_id.is_none() && facts.proof_msg_id.is_some() {
+            } else if !had_msg_id && self.proof_msg_id.is_some() && self.stage == Stage::RailPaid {
                 // A copy from before its outcome was written, which the record says sent its
                 // proof: finished as that outcome left it, nothing held for it any more.
-                self.proof_msg_id = facts.proof_msg_id.clone();
-                if self.stage == Stage::RailPaid {
-                    self.step = None;
-                    self.record_held = false;
-                    self.stage = if self.owes_acceptance().unwrap_or(false) {
-                        Stage::AcceptanceOwed
-                    } else {
-                        Stage::Finished
-                    };
-                }
+                self.step = None;
+                self.record_held = false;
+                self.stage = if self.owes_acceptance()? {
+                    Stage::AcceptanceOwed
+                } else {
+                    Stage::Finished
+                };
             }
         } else if facts.method_failed
             && matches!(
@@ -616,7 +626,7 @@ impl JournalEntry {
             self.never_dispatched = false;
             self.failed_before_call = false;
         }
-        self
+        Ok(self)
     }
 
     /// The members whose values only go together as the journal's writers leave them
@@ -1468,11 +1478,13 @@ mod tests {
         // Any copy of an entry a kept batch may write back, whatever the call that wrote it
         // knew, is read through what the method said, kept apart from every batch: no copy
         // takes that word back, and nothing has to put it back after a write.
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
         let proof: Map<String, Value> = serde_json::from_str(r#"{"ref":"a"}"#).unwrap();
         let paid = AttemptFacts {
             proof: Some(proof.clone()),
             paid_at_ms: Some(5),
-            ..AttemptFacts::default()
+            ..none.clone()
         };
         // A proof the history pass journaled, then a copy from before it written back by a
         // replayed batch, or after a crash by the restart's flush: the proof stands, and the
@@ -1489,7 +1501,7 @@ mod tests {
             copy.never_dispatched = true;
             copy.failed_before_call = older == Stage::Finished;
             copy.user_resolved = (older == Stage::Finished).then_some(UserResolution::Failed);
-            let read = copy.with_facts(Some(&paid));
+            let read = copy.with_facts(Some(&paid)).unwrap();
             assert_eq!(read.rail_proof.as_ref(), Some(&proof), "{older:?}");
             assert_eq!(read.paid_at_ms, Some(5));
             assert_eq!(read.stage, Stage::RailPaid, "{older:?}");
@@ -1507,12 +1519,12 @@ mod tests {
         };
         let mut finished = an_entry(Stage::Finished);
         finished.user_resolved = Some(UserResolution::Failed);
-        let owed = finished.clone().with_facts(Some(&paid));
+        let owed = finished.clone().with_facts(Some(&paid)).unwrap();
         assert_eq!(
             (owed.stage, owed.proof_msg_id.as_deref()),
             (Stage::RailPaid, None)
         );
-        let done = finished.with_facts(Some(&delivered));
+        let done = finished.with_facts(Some(&delivered)).unwrap();
         assert_eq!(
             (done.stage, done.proof_msg_id.as_deref()),
             (Stage::Finished, Some("sent"))
@@ -1524,7 +1536,7 @@ mod tests {
         unwritten.paid_at_ms = Some(5);
         unwritten.record_held = true;
         unwritten.step = Some(4);
-        let read = unwritten.with_facts(Some(&delivered));
+        let read = unwritten.with_facts(Some(&delivered)).unwrap();
         assert_eq!(
             (
                 read.stage,
@@ -1534,12 +1546,30 @@ mod tests {
             ),
             (Stage::Finished, Some("sent"), false, None)
         );
+        // Compatible missing metadata on the entry is filled from the facts without conflict,
+        // and metadata present only on the entry is kept when the facts lack it.
+        let mut no_time = an_entry(Stage::Finished);
+        no_time.rail_proof = Some(proof.clone());
+        no_time.paid_at_ms = None;
+        no_time.proof_msg_id = None;
+        let filled = no_time.with_facts(Some(&delivered)).unwrap();
+        assert_eq!(filled.paid_at_ms, Some(5));
+        assert_eq!(filled.proof_msg_id.as_deref(), Some("sent"));
+        let bare_facts = AttemptFacts {
+            proof: Some(proof.clone()),
+            paid_at_ms: None,
+            proof_msg_id: None,
+            ..none.clone()
+        };
+        let kept = filled.with_facts(Some(&bare_facts)).unwrap();
+        assert_eq!(kept.paid_at_ms, Some(5));
+        assert_eq!(kept.proof_msg_id.as_deref(), Some("sent"));
         // The user's `done` off the claim stays beside a proof laid over it.
         let mut paid_off_claim = an_entry(Stage::Finished);
         paid_off_claim.restored = true;
         paid_off_claim.user_paid = true;
         paid_off_claim.user_resolved = Some(UserResolution::Done);
-        assert!(paid_off_claim.with_facts(Some(&paid)).user_paid);
+        assert!(paid_off_claim.with_facts(Some(&paid)).unwrap().user_paid);
         // A proof the recheck found after the method's failure was written: the same, from
         // the one place every read goes through, wherever in the call it was learned.
         let found = AttemptFacts {
@@ -1548,7 +1578,7 @@ mod tests {
         };
         let mut failed = an_entry(Stage::Finished);
         failed.failed_by_method = true;
-        let read = failed.with_facts(Some(&found));
+        let read = failed.with_facts(Some(&found)).unwrap();
         assert_eq!(read.rail_proof.as_ref(), Some(&proof));
         assert!(!read.failed_by_method);
         // The method's failure laid over a copy holding the user's `done` or `unknown` on
@@ -1556,12 +1586,12 @@ mod tests {
         let asking = AttemptFacts {
             method_failed: true,
             ask_again: true,
-            ..AttemptFacts::default()
+            ..none.clone()
         };
         for resolution in [UserResolution::Done, UserResolution::Unknown] {
             let mut resolved = an_entry(Stage::Finished);
             resolved.user_resolved = Some(resolution);
-            let read = resolved.with_facts(Some(&asking));
+            let read = resolved.with_facts(Some(&asking)).unwrap();
             assert_eq!(read.user_resolved, Some(resolution));
             assert!(read.failed_by_method);
         }
@@ -1574,16 +1604,16 @@ mod tests {
         };
         let mut stale = an_entry(Stage::Finished);
         stale.failed_by_method = true;
-        assert!(!stale.with_facts(Some(&past)).failed_by_method);
+        assert!(!stale.with_facts(Some(&past)).unwrap().failed_by_method);
         let mut before_the_word = an_entry(Stage::Paying);
         before_the_word.never_dispatched = true;
-        let read = before_the_word.with_facts(Some(&asking));
+        let read = before_the_word.with_facts(Some(&asking)).unwrap();
         assert!(read.failed_by_method && !read.never_dispatched);
         // And stands where the method's failure is written, as its writers leave it.
         assert_eq!(read.stage, Stage::RailFailed);
         for older in [Stage::Recorded, Stage::Attempted, Stage::Paying] {
             for facts in [&asking, &past] {
-                let read = an_entry(older).with_facts(Some(facts));
+                let read = an_entry(older).with_facts(Some(facts)).unwrap();
                 assert_eq!(read.stage, Stage::RailFailed, "{older:?}");
                 assert!(members_hold(&EntryMembers {
                     stage: Some(read.stage),
@@ -1595,14 +1625,81 @@ mod tests {
         // An entry nothing was learned of reads as it was written.
         let mut plain = an_entry(Stage::Paying);
         plain.failed_by_method = true;
-        assert!(plain.with_facts(None).failed_by_method);
+        assert!(plain.with_facts(None).unwrap().failed_by_method);
+    }
+
+    #[test]
+    fn test_journal_with_facts_rejects_disagreement_on_immutable_values() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let proof_a: Map<String, Value> = serde_json::from_str(r#"{"ref":"a"}"#).unwrap();
+        let proof_b: Map<String, Value> = serde_json::from_str(r#"{"ref":"b"}"#).unwrap();
+
+        let mut base = an_entry(Stage::Finished);
+        base.rail_proof = Some(proof_a.clone());
+        base.paid_at_ms = Some(5);
+        base.proof_msg_id = Some("sent".into());
+
+        // Different proof, different payment time, different proof_msg_id, different attempt,
+        // or malformed facts are all refused as a corrupt store.
+        for (what, facts) in [
+            (
+                "different proof",
+                AttemptFacts {
+                    proof: Some(proof_b),
+                    paid_at_ms: Some(5),
+                    proof_msg_id: Some("sent".into()),
+                    ..none.clone()
+                },
+            ),
+            (
+                "different paid_at_ms",
+                AttemptFacts {
+                    proof: Some(proof_a.clone()),
+                    paid_at_ms: Some(9),
+                    proof_msg_id: Some("sent".into()),
+                    ..none.clone()
+                },
+            ),
+            (
+                "different proof_msg_id",
+                AttemptFacts {
+                    proof: Some(proof_a.clone()),
+                    paid_at_ms: Some(5),
+                    proof_msg_id: Some("other".into()),
+                    ..none.clone()
+                },
+            ),
+            (
+                "different attempt",
+                AttemptFacts {
+                    proof: Some(proof_a),
+                    paid_at_ms: Some(5),
+                    proof_msg_id: Some("sent".into()),
+                    ..AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([8; 16]))
+                },
+            ),
+            (
+                "malformed facts",
+                AttemptFacts {
+                    paid_at_ms: Some(5),
+                    ..none
+                },
+            ),
+        ] {
+            let err = base.clone().with_facts(Some(&facts)).unwrap_err();
+            assert!(
+                err.is_corrupt_state(),
+                "{what}: expected corrupt store, got {err:?}"
+            );
+        }
     }
 
     #[test]
     fn test_journal_facts_laid_over_any_entry_hold_as_the_journals_writers_leave_one() {
-        // Whatever copy of an entry the store holds, and whatever the record says of its
-        // attempt, the entry read holds as the journal's own rules require: the store never
-        // refuses its own journal because of the overlay (an abandoned copy beside the
+        // Whatever copy of an entry the store holds, and whatever compatible record says of
+        // its attempt, the entry read holds as the journal's own rules require: the store
+        // never refuses its own journal because of the overlay (an abandoned copy beside the
         // method's failure, a finished failed copy beside a proof, and every other pair).
         use UserResolution::{Done, Failed, Unknown};
         let proof: Map<String, Value> = serde_json::from_str(r#"{"ref":"a"}"#).unwrap();
@@ -1653,8 +1750,8 @@ mod tests {
                         && !members.proof
                         && !members.failed_by_method;
                     if members.proof {
-                        entry.paid_at_ms = Some(1);
-                        entry.proof_msg_id = (stage == Stage::Finished).then(|| "own".into());
+                        entry.paid_at_ms = Some(5);
+                        entry.proof_msg_id = (stage == Stage::Finished).then(|| "sent".into());
                     } else if bit(9) {
                         continue;
                     }
@@ -1691,7 +1788,7 @@ mod tests {
         );
         for entry in &entries {
             for facts in &records {
-                let read = entry.clone().with_facts(Some(facts));
+                let read = entry.clone().with_facts(Some(facts)).unwrap();
                 assert!(
                     members_hold(&read.members()),
                     "{:?} under {facts:?}: {:?}",
