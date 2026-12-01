@@ -5,7 +5,6 @@
 
 action: load_fresh_handle
 what: Paykit::load opens the wallet again from its store, as after a cold start
-backend: scripted
 latency: 80 ms per request
 
 totals

@@ -12,16 +12,32 @@
 //! 2 s timer (Paykit spec 7.2; Dispatch spec 4.3, "No added latency"): a timer that fires at
 //! once, or a real sleep against a clock that stands still, changes which side wins, and so
 //! changes the outcome being counted.
+//!
+//! # Requests in flight
+//!
+//! The scripted Dispatch answers at once, but the Dispatch service answers after real work in
+//! PostgreSQL, on tasks of its own: a future can wait on it with no timer due. So each request
+//! runs on a task of its own (`decorators.rs`), and the clock moves only when no request is in
+//! flight ([`VirtualClock::in_flight`]): every request sent has its answer, whether or not its
+//! caller is polling it, and what is left to wait for is the virtual clock alone. A request's
+//! latency counts from when it was sent, so requests sent together end together on either
+//! backend, whatever order the service answers them in, and the rounds are the same.
+//!
+//! A feed read the Dispatch holds (Dispatch wire 7.4.4) is the one request the clock must move
+//! for: it is answered once its wait passes. The scripted Dispatch looks at the virtual clock
+//! for that, so such a read doesn't hold the clock. The service waits on the runtime's real
+//! timer instead, which the virtual clock can't move: a run on the service fails at once if a
+//! held read is in flight rather than count a wait that is only sometimes right.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 
 use pubky_dispatch_client::clock::{Clock as _, TestClock};
-use pubky_dispatch_harness::World;
+use pubky_dispatch_harness::{Backend, World};
 
 /// How long every request takes on the virtual clock, from the moment it is sent to its
 /// answer: one round. 80 ms is the round trip of the mobile profile in Paykit spec 18.
@@ -35,6 +51,31 @@ const MAX_JUMP_MS: u64 = 24 * 60 * 60 * 1000;
 pub struct VirtualClock {
     clock: Arc<TestClock>,
     timers: Mutex<Timers>,
+    /// The requests sent and not answered yet, held feed reads apart.
+    answering: AtomicUsize,
+    /// The feed reads sent that asked the Dispatch to hold them, not answered yet.
+    held: AtomicUsize,
+    /// The run waiting for a request's answer before it moves the clock.
+    idle: Mutex<Option<Waker>>,
+}
+
+/// A request in flight ([`VirtualClock::in_flight`]), until it is dropped.
+pub struct InFlight {
+    clock: Arc<VirtualClock>,
+    held: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.clock.counter(self.held).fetch_sub(1, Ordering::SeqCst);
+        if let Some(run) = lock(&self.clock.idle).take() {
+            run.wake();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Default)]
@@ -50,12 +91,34 @@ impl VirtualClock {
         Arc::new(Self {
             clock,
             timers: Mutex::new(Timers::default()),
+            answering: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+            idle: Mutex::new(None),
         })
     }
 
     /// The time now, in Unix milliseconds.
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// Note a request sent, until the returned guard is dropped with its answer: a feed read
+    /// the Dispatch may hold when `held`, any other request otherwise. While one that isn't
+    /// held is in flight, the clock doesn't move.
+    pub fn in_flight(self: &Arc<Self>, held: bool) -> InFlight {
+        self.counter(held).fetch_add(1, Ordering::SeqCst);
+        InFlight {
+            clock: self.clone(),
+            held,
+        }
+    }
+
+    fn counter(&self, held: bool) -> &AtomicUsize {
+        if held {
+            &self.held
+        } else {
+            &self.answering
+        }
     }
 
     /// A future that resolves once `ms` milliseconds have passed on the clock, counted from
@@ -73,12 +136,17 @@ impl VirtualClock {
         }
     }
 
-    /// Run `future` to its end. Whenever a poll leaves it waiting and nothing woke it during
-    /// that poll, the world's clock moves to the earliest timer due ([`World::advance_ms`],
-    /// which also lets the Dispatch answer the feed reads it holds), the timers due wake, and
-    /// it is polled again. With no timer waiting it waits for an outside wake, as a future on
-    /// the runtime does: the scripted backend makes none, so the caller bounds the run in
-    /// wall time.
+    /// Run `future` to its end. Whenever a poll leaves it waiting, nothing woke it during
+    /// that poll and no request is in flight but held feed reads, the world's clock moves to
+    /// the earliest timer due ([`World::advance_ms`], which also lets the Dispatch answer the
+    /// feed reads it holds), the timers due wake, and it is polled again. Otherwise it waits
+    /// for an outside wake, as a future on the runtime does: the service's answer gives one,
+    /// and the caller bounds the run in wall time for a future that gets none.
+    ///
+    /// # Panics
+    ///
+    /// On the service backend, when a feed read the Dispatch may hold is in flight: the
+    /// service holds it on a real timer, which this clock can't move (see the module docs).
     pub async fn run<F: Future>(&self, world: &World, future: F) -> F::Output {
         let mut future = pin!(future);
         std::future::poll_fn(|cx| loop {
@@ -93,6 +161,17 @@ impl VirtualClock {
             // Woken during its own poll, as a yield does: the runtime polls it again, and
             // other tasks run first.
             if woken.woken.load(Ordering::SeqCst) {
+                return Poll::Pending;
+            }
+            assert!(
+                world.backend() == Backend::Scripted || self.held.load(Ordering::SeqCst) == 0,
+                "a feed read the service holds waits on a real timer, which the virtual clock \
+                 can't move: such an action is counted on the scripted backend only"
+            );
+            // A request still being answered wakes the run when its answer comes, whether or
+            // not the future is polling that request.
+            *lock(&self.idle) = Some(cx.waker().clone());
+            if self.answering.load(Ordering::SeqCst) > 0 {
                 return Poll::Pending;
             }
             let Some(due_ms) = self.next_due_ms() else {
@@ -141,7 +220,7 @@ impl VirtualClock {
     }
 
     fn lock(&self) -> MutexGuard<'_, Timers> {
-        self.timers.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.timers)
     }
 }
 
@@ -237,6 +316,42 @@ mod tests {
             .await;
         // Two sleeps armed together end together; the next starts after them.
         assert_eq!(ended, (LATENCY_MS, 2 * LATENCY_MS));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_clock_waits_for_a_request_in_flight() -> TestResult {
+        let world = scripted_world()?;
+        let clock = VirtualClock::new(world.clock().clone());
+        let start = clock.now_ms();
+        let in_flight = clock.in_flight(false);
+        let answered_at = {
+            let clock = clock.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let at = clock.now_ms();
+                drop(in_flight);
+                at
+            })
+        };
+        // A timer is due, but the clock waits for the answer, which wakes the run.
+        let run = clock.run(&world, clock.sleep(LATENCY_MS));
+        tokio::time::timeout(std::time::Duration::from_secs(10), run).await?;
+        assert_eq!(answered_at.await?, start);
+        assert_eq!(clock.now_ms() - start, LATENCY_MS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_clock_moves_past_a_held_feed_read() -> TestResult {
+        let world = scripted_world()?;
+        let clock = VirtualClock::new(world.clock().clone());
+        let start = clock.now_ms();
+        let held = clock.in_flight(true);
+        clock.run(&world, clock.sleep(LATENCY_MS)).await;
+        // The scripted Dispatch answers a held read once the clock passes its wait.
+        assert_eq!(clock.now_ms() - start, LATENCY_MS);
+        drop(held);
         Ok(())
     }
 

@@ -3,30 +3,28 @@
 # only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
 # change in the pull request.
 
-action: receive_first_from_new_sender
-what: the wallet receives the first request of a seller it never heard from
-backend: scripted
+action: receive_nothing_waiting
+what: the wallet reads its feed with nothing waiting
 latency: 80 ms per request
 
 totals
-  requests: 3
-  requests by callee: own-dispatch 2, peer-dispatch 0, own-homeserver 0, peer-homeserver 1
+  requests: 1
+  requests by callee: own-dispatch 1, peer-dispatch 0, own-homeserver 0, peer-homeserver 0
   requests still open at the end: 0
-  virtual time: 240 ms
-  rounds: 3
-  wire bytes: up 4637, down 6442
-  store calls: get 136, scan 78, commit 6, commit_if 0, acquire 0
-  store bytes: read 14982, scanned 10585, written 28252
+  virtual time: 80 ms
+  rounds: 1
+  wire bytes: up 0, down 6371
+  store calls: get 89, scan 72, commit 2, commit_if 0, acquire 0
+  store bytes: read 34931, scanned 20239, written 2668
   timers armed: none
   rail calls: none
 
 marks
   start: 0 ms, rounds 0, requests 0
-  user_sees_result: 240 ms, rounds 3, requests 3
-  background_done: 240 ms, rounds 3, requests 3
+  user_sees_result: 80 ms, rounds 1, requests 1
+  background_done: 80 ms, rounds 1, requests 1
 
 store bytes scanned by key family
-  chain/: 103
   clcert/: 0
   clread/: 0
   duty/: 0
@@ -52,7 +50,7 @@ store bytes scanned by key family
   p/paykit/end/: 0
   p/paykit/eo/: 0
   p/paykit/ex/: 0
-  p/paykit/fo/: 71
+  p/paykit/fo/: 0
   p/paykit/ha/: 0
   p/paykit/hw/: 0
   p/paykit/ir/: 0
@@ -69,15 +67,13 @@ store bytes scanned by key family
   p/paykit/ri/: 0
   p/paykit/se/: 0
   p/paykit/ud/: 0
-  proct/: 0
+  proct/: 264
   rcread/: 0
-  rec/: 9558
+  rec/: 19122
   sent/: 0
 
 calls in order
   0 ms | mark start
-  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 4427
-  round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
-  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1209
-  240 ms | mark user_sees_result
-  240 ms | mark background_done
+  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 6371
+  80 ms | mark user_sees_result
+  80 ms | mark background_done

@@ -5,7 +5,6 @@
 
 action: pay_request_stale_payee
 what: the wallet pays a seller it paid before, 11 minutes later: its copies of the seller's identity.json and of its own deny list are older than 10 minutes (Paykit spec 7.2, 14)
-backend: scripted
 latency: 80 ms per request
 
 totals

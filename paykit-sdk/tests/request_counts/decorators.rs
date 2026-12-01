@@ -4,6 +4,7 @@
 //! [`LATENCY_MS`] on the virtual clock: the request reaches its callee at once, and its
 //! answer comes back one round later.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
@@ -25,7 +26,7 @@ use pubky_dispatch_core::enc::zbase32_encode;
 use crate::calls::{
     key_family, CallId, CallKind, Callee, Calls, NetAnswer, NetCall, StoreCall, StoreMethod,
 };
-use crate::virtual_time::{held_until, VirtualClock, LATENCY_MS};
+use crate::virtual_time::{held_until, InFlight, VirtualClock, LATENCY_MS};
 
 /// What every decorator of one app shares: the record, the clock, the app's name and its
 /// identity's Pubky ID.
@@ -69,12 +70,15 @@ impl Recording {
         self.calls.record(self.clock.now_ms(), kind)
     }
 
-    /// Record the request `call`, wait for `answer`, held as long as a feed read asks, then
-    /// for the round's latency, and record the answer `outcome` gives.
+    /// Record the request `call`, wait for `answer` and for the round's latency, and record
+    /// the answer `outcome` gives. `answer` is the request sent ([`Recording::on_own_task`]):
+    /// its latency counts from now, so that an answer the caller takes late still came one
+    /// round after the request. A feed read the Dispatch may hold waits as long as it asks
+    /// first, and its latency counts from its answer.
     async fn request<T>(
         &self,
         call: NetCall,
-        answer: impl std::future::Future<Output = T>,
+        answer: impl Future<Output = T>,
         outcome: impl FnOnce(&T) -> (String, usize),
     ) -> T {
         let long_poll_s = call.long_poll_s;
@@ -82,11 +86,17 @@ impl Recording {
         let answer = match long_poll_s {
             Some(seconds) => {
                 let deadline = self.clock.sleep(u64::from(seconds) * 1_000);
-                held_until(deadline, answer).await
+                let answer = held_until(deadline, answer).await;
+                self.clock.sleep(LATENCY_MS).await;
+                answer
             }
-            None => answer.await,
+            None => {
+                let latency = self.clock.sleep(LATENCY_MS);
+                let answer = answer.await;
+                latency.await;
+                answer
+            }
         };
-        self.clock.sleep(LATENCY_MS).await;
         let (text, down) = outcome(&answer);
         self.calls.update(
             id,
@@ -102,6 +112,22 @@ impl Recording {
             self.clock.now_ms(),
         );
         answer
+    }
+
+    /// Send `answer`, a request, on a task of its own, in flight on the clock until the task
+    /// has its answer ([`VirtualClock::in_flight`]). The Dispatch then answers whether or not
+    /// the caller polls the request, as over a network: the SDK keeps the payee's Dispatch
+    /// lookup and looks at it only later (Dispatch spec 4.3, "No added latency"), and the
+    /// clock waits for the answer, not for that look.
+    fn on_own_task<T: Send + 'static>(
+        &self,
+        answer: impl Future<Output = T> + Send + 'static,
+    ) -> BoxFuture<'static, T> {
+        let task = tokio::spawn(answered(self.clock.in_flight(false), answer));
+        Box::pin(async move {
+            task.await
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+        })
     }
 
     /// The callee of a request to `identity`'s Dispatch or Homeserver.
@@ -121,6 +147,13 @@ impl Recording {
             bytes,
         }));
     }
+}
+
+/// `answer`, with `in_flight` ended as soon as it resolves.
+async fn answered<T>(in_flight: InFlight, answer: impl Future<Output = T>) -> T {
+    let answer = answer.await;
+    drop(in_flight);
+    answer
 }
 
 /// The identity a Dispatch path names: the account segment of `/v1/<Pubky ID>/...`
@@ -175,9 +208,17 @@ impl Transport for RecordingTransport {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let call = self.call(&request, false);
-            self.recording
-                .request(call, self.inner.send(request), dispatch_outcome)
-                .await
+            let answer = if call.long_poll_s.is_some() {
+                // A feed read the scripted Dispatch holds stays on the caller's task: it
+                // looks at the clock again in the poll right after the clock moves.
+                let in_flight = self.recording.clock.in_flight(true);
+                Box::pin(answered(in_flight, self.inner.send(request)))
+            } else {
+                let inner = self.inner.clone();
+                self.recording
+                    .on_own_task(async move { inner.send(request).await })
+            };
+            self.recording.request(call, answer, dispatch_outcome).await
         })
     }
 
@@ -188,13 +229,12 @@ impl Transport for RecordingTransport {
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
         Box::pin(async move {
             let call = self.call(&request, true);
-            self.recording
-                .request(
-                    call,
-                    self.inner.send_before(request, first),
-                    dispatch_outcome,
-                )
-                .await
+            // `first` is borrowed, so this request can't go to a task of its own: it is in
+            // flight until its caller takes the answer, and a caller that kept it unpolled
+            // would hold the clock until the scenario's wall-time limit fails it.
+            let in_flight = self.recording.clock.in_flight(false);
+            let answer = answered(in_flight, self.inner.send_before(request, first));
+            self.recording.request(call, answer, dispatch_outcome).await
         })
     }
 }
@@ -235,16 +275,16 @@ impl HomeserverReader for RecordingReader {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             let call = homeserver_call(&self.recording, "GET", &identity, &path, 0);
+            let inner = self.inner.clone();
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.get(identity, path).await });
             self.recording
-                .request(
-                    call,
-                    self.inner.get(identity, path),
-                    |answer| match answer {
-                        Ok(Some(bytes)) => ("found".to_owned(), bytes.len()),
-                        Ok(None) => ("missing".to_owned(), 0),
-                        Err(_) => ("failed".to_owned(), 0),
-                    },
-                )
+                .request(call, answer, |answer| match answer {
+                    Ok(Some(bytes)) => ("found".to_owned(), bytes.len()),
+                    Ok(None) => ("missing".to_owned(), 0),
+                    Err(_) => ("failed".to_owned(), 0),
+                })
                 .await
         })
     }
@@ -272,9 +312,11 @@ impl HomeserverWriter for RecordingWriter {
     ) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             let call = homeserver_call(&self.recording, "PUT", &identity, &path, bytes.len());
-            self.recording
-                .request(call, self.inner.put(identity, path, bytes), written)
-                .await
+            let inner = self.inner.clone();
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.put(identity, path, bytes).await });
+            self.recording.request(call, answer, written).await
         })
     }
 
@@ -285,9 +327,11 @@ impl HomeserverWriter for RecordingWriter {
     ) -> BoxFuture<'_, Result<(), TransportError>> {
         Box::pin(async move {
             let call = homeserver_call(&self.recording, "DELETE", &identity, &path, 0);
-            self.recording
-                .request(call, self.inner.delete(identity, path), written)
-                .await
+            let inner = self.inner.clone();
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.delete(identity, path).await });
+            self.recording.request(call, answer, written).await
         })
     }
 }

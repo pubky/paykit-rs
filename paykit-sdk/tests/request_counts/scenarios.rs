@@ -13,7 +13,7 @@ use paykit_sdk::{MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, 
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 use pubky_dispatch_harness::Backend;
 
-use crate::lab::{on_backend, Lab};
+use crate::lab::{on_both_backends, Lab};
 use crate::report::Action;
 use crate::TestResult;
 
@@ -69,8 +69,7 @@ const LOAD_FRESH_HANDLE: Action = Action {
 };
 const IDLE_FOREGROUND_10_MINUTES: Action = Action {
     name: "idle_foreground_10_minutes",
-    what:
-        "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits",
+    what: "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer",
     window: true,
 };
 
@@ -79,22 +78,22 @@ const IDLE_WINDOW_MS: u64 = 10 * 60_000;
 
 #[tokio::test]
 async fn test_request_counts_sending_and_receiving_match_observed() -> TestResult {
-    on_backend(Backend::Scripted, sending_and_receiving).await
+    on_both_backends(sending_and_receiving).await
 }
 
 #[tokio::test]
 async fn test_request_counts_first_contact_unadmitted_matches_observed() -> TestResult {
-    on_backend(Backend::Scripted, first_contact_unadmitted).await
+    on_both_backends(first_contact_unadmitted).await
 }
 
 #[tokio::test]
 async fn test_request_counts_paying_requests_matches_observed() -> TestResult {
-    on_backend(Backend::Scripted, paying_requests).await
+    on_both_backends(paying_requests).await
 }
 
 #[tokio::test]
 async fn test_request_counts_loading_and_idling_match_observed() -> TestResult {
-    on_backend(Backend::Scripted, loading_and_idling).await
+    on_both_backends(loading_and_idling).await
 }
 
 /// The shop's first request to the payer, received; a second, received; and a read with
@@ -214,6 +213,13 @@ async fn loading_and_idling(lab: &Lab) -> TestResult {
     }))
     .await?;
 
+    // The foreground loop waits on feed reads the Dispatch holds, which the service holds on
+    // a real timer the virtual clock can't move, up to 25 s each (Dispatch wire 7.4.4): the
+    // idle window would take 10 minutes of wall time there, so it is counted on the scripted
+    // backend only (see virtual_time.rs, "Requests in flight").
+    if lab.world.backend() == Backend::Service {
+        return Ok(());
+    }
     // The loop settles first: a loaded app reads at once and catches up.
     Box::pin(read_all(&mut wallet)).await?;
     Box::pin(foreground(lab, &mut wallet, None)).await?;

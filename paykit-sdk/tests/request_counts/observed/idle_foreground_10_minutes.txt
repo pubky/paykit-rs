@@ -4,8 +4,7 @@
 # change in the pull request.
 
 action: idle_foreground_10_minutes
-what: the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits
-backend: scripted
+what: the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer
 latency: 80 ms per request
 
 totals

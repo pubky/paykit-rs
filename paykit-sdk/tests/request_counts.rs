@@ -21,6 +21,14 @@
 //!   they read, scanned and wrote, and the bytes scanned per key family (`dir/`, `p/jr/`);
 //! - the timers the app armed, and the calls to the payment method.
 //!
+//! # Both backends
+//!
+//! Each scenario runs on both backends, each on a fresh world: the client's scripted Dispatch
+//! services and the Dispatch service on PostgreSQL, as the journeys do, and a failure names
+//! its backend. The service backend needs `PUBKY_DISPATCH_TEST_DATABASE_URL`. Without it the
+//! service run is skipped, as in the other service tests, unless `PUBKY_DISPATCH_REQUIRE_DB`
+//! is set, which CI sets; with it, a database that can't be reached fails the test.
+//!
 //! # Rounds and the virtual clock
 //!
 //! A round is one sequential network round trip. The scripted Dispatch answers at once, so
@@ -31,6 +39,13 @@
 //! divided by 80 ms. The timer has to be on the same clock: the SDK races the payee's
 //! Dispatch lookup against a 2 s timer, and a timer that fires at once, or a real sleep
 //! against a clock that stands still, changes which side wins.
+//!
+//! The service does real work for each request, on a task of its own and in PostgreSQL, so
+//! "everything is waiting" has one more condition there: no request is in flight. Each
+//! request goes to a task of its own (`decorators.rs` says which can't), and the clock moves
+//! only once every request sent has its answer, whether or not the caller is polling it; its
+//! 80 ms count from when it was sent. The service's answers then come at the same virtual times as the scripted ones, and
+//! the files hold the same rounds and marks for both.
 //!
 //! # Marks
 //!
@@ -50,27 +65,38 @@
 //!
 //! # The observed files
 //!
-//! `request_counts/observed/<backend>/<action>.txt` holds one action each: its totals, its
-//! marks, the bytes it scanned per key family and then its calls in order, one per line. A
-//! run compares its text with the file exactly: the requests, their order, rounds and wire
-//! bytes, and the store call counts and bytes. On a mismatch the test names each call added
-//! or removed and shows the changed lines.
+//! `request_counts/observed/<action>.txt` holds one action each: its totals, its marks, the
+//! bytes it scanned per key family and then its calls in order, one per line. A run compares
+//! its text with the file exactly: the requests, their order, rounds and wire bytes, and the
+//! store call counts and bytes. On a mismatch the test names each call added or removed and
+//! shows the changed lines.
+//!
+//! Both backends' runs match that one file. Where the service answers differently, the
+//! service has a file of its own, `request_counts/observed/service/<action>.txt`, and a diff
+//! of the two files shows the difference. The service's refusals carry a longer `message`
+//! than the scripted Dispatch's (a `404` to a claim read, a `403` to a sender not admitted),
+//! so the actions that meet one have their own service file: their requests, statuses and
+//! rounds are the same, and only those answers' bytes, and the store bytes of a refusal the
+//! app keeps, differ.
 //!
 //! Nothing in a file depends on wall time or on the random values a run makes: record and
 //! claim keys in routes show as placeholders, a query shows only its keys, and every byte
-//! count of these actions is the same in every run. One source of variation lies outside
-//! them: a payee crediting a settlement stores the settlement's bucket number (Paykit wire
-//! 1.5), derived from the random settlement ID, as a decimal, so its store bytes vary by a
-//! byte or two between runs. An action that credits a settlement would compare its store
-//! bytes against a ceiling instead.
+//! count of these actions is the same in every run on either backend. One source of
+//! variation lies outside them: a payee crediting a settlement stores the settlement's bucket
+//! number (Paykit wire 1.5), derived from the random settlement ID, as a decimal, so its
+//! store bytes vary by a byte or two between runs. An action that credits a settlement would
+//! compare its store bytes against a ceiling instead.
 //!
 //! Fix the code that changed a count; if the change is intended, write the files again with
 //!
 //! ```text
-//! PAYKIT_WRITE_REQUEST_COUNTS=1 cargo test -p paykit-sdk --test request_counts
+//! PAYKIT_WRITE_REQUEST_COUNTS=1 PUBKY_DISPATCH_TEST_DATABASE_URL=<url> \
+//!     cargo test -p paykit-sdk --test request_counts
 //! ```
 //!
 //! and explain the change in the pull request. Never write them again only to make CI pass.
+//! Writing needs the test database: it writes both backends' files, and without the database
+//! it refuses before writing any.
 //!
 //! # Outside the count
 //!
@@ -80,9 +106,11 @@
 //!   `identity.json`, and the work of the services themselves.
 //! - Compute and wall time: a count says how many requests and rounds an action needs, not
 //!   how long its code runs.
-//! - The PostgreSQL service backend: these scenarios run on the scripted backend, which
-//!   answers every request at once, so every wait is on the virtual clock. `Lab` takes the
-//!   backend as a parameter; the files are kept per backend.
+//! - Idling in the foreground on the service backend: its feed reads ask the Dispatch to hold
+//!   them (Dispatch wire 7.4.4), and the service holds one on a real timer, up to 25 s, which
+//!   the virtual clock can't move. The 10 minute window would take 10 minutes of wall time,
+//!   so `idle_foreground_10_minutes` is counted on the scripted backend only, and a run on the
+//!   service fails at once if any other action sends such a read.
 #![recursion_limit = "256"]
 
 #[path = "request_counts/calls.rs"]

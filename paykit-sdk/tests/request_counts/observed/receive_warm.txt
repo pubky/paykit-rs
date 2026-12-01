@@ -5,7 +5,6 @@
 
 action: receive_warm
 what: the wallet receives a request from a seller it heard from before
-backend: scripted
 latency: 80 ms per request
 
 totals

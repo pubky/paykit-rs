@@ -5,7 +5,6 @@
 
 action: send_request_warm
 what: the shop sends a request to a payer it has sent to before
-backend: scripted
 latency: 80 ms per request
 
 totals

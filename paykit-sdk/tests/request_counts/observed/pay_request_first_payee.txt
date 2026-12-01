@@ -5,7 +5,6 @@
 
 action: pay_request_first_payee
 what: the wallet pays a request of a seller it never paid: its first message to that seller's Dispatch
-backend: scripted
 latency: 80 ms per request
 
 totals

@@ -149,11 +149,11 @@ fn rounds(ms: u64) -> u64 {
     ms.div_ceil(LATENCY_MS)
 }
 
-/// The text of the observed file of `action`, from its `span` and `calls`, on `backend`.
-/// `harness` gives each Dispatch request, in order, the name of its service call.
+/// The text of the observed file of `action`, from its `span` and `calls`. `harness` gives
+/// each Dispatch request, in order, the name of its service call. Nothing in it names the
+/// backend, so that the backends can share the file where their counts agree.
 pub fn render(
     action: &Action,
-    backend: &str,
     span: &ActionSpan,
     calls: &[Call],
     names: &Names,
@@ -167,7 +167,7 @@ pub fn render(
          # `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it\n\
          # only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the\n\
          # change in the pull request.\n\n\
-         action: {}\nwhat: {}\nbackend: {backend}\nlatency: {LATENCY_MS} ms per request\n",
+         action: {}\nwhat: {}\nlatency: {LATENCY_MS} ms per request\n",
         action.name, action.what
     );
     totals(&mut out, action, calls, start, end);
@@ -609,7 +609,7 @@ mod tests {
                 call: Some("ops"),
             },
         ];
-        let text = render(&PAY, "scripted", &span, &calls, &names, &harness);
+        let text = render(&PAY, &span, &calls, &names, &harness);
         for expected in [
             "  requests: 4\n",
             "  requests by callee: own-dispatch 2, peer-dispatch 2, own-homeserver 0, peer-homeserver 0\n",
@@ -646,7 +646,7 @@ mod tests {
             start: stamp(0, 0),
             end: Some(stamp(5, 0)),
         };
-        let text = render(&PAY, "scripted", &span, &[open], &names, &[]);
+        let text = render(&PAY, &span, &[open], &names, &[]);
         assert!(
             text.contains("  requests still open at the end: 1\n"),
             "{text}"

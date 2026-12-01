@@ -5,7 +5,10 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use paykit_sdk::rail::FakeRail;
@@ -13,6 +16,7 @@ use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestedScopes};
 use pubky_dispatch_client::app::AppEnv;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::enc::{hash, zbase32_encode};
+use pubky_dispatch_harness::service::database_configured;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use pubky_dispatch_signer::{Protocols, Signer};
 
@@ -27,9 +31,44 @@ use crate::TestResult;
 /// reaches this waits on something other than the virtual clock.
 const SCENARIO_WALL_LIMIT: Duration = Duration::from_secs(120);
 
+/// Run `scenario` in a fresh [`Lab`] on each backend, the scripted one first, and fail with
+/// every backend's failures, each named by its backend. The service backend runs only when
+/// the harness finds a test database: without `PUBKY_DISPATCH_TEST_DATABASE_URL` its run is
+/// skipped, unless `PUBKY_DISPATCH_REQUIRE_DB` is set, as CI sets it, and then it fails. A
+/// panic, as a failed assertion raises, is that backend's failure, and the other still runs.
+///
+/// Writing the observed files ([`observed::writing`]) needs both backends, so that the
+/// service's files are never left behind the scripted ones: without a test database it
+/// refuses before running anything.
+pub async fn on_both_backends<F>(scenario: F) -> TestResult
+where
+    F: AsyncFn(&Lab) -> TestResult,
+{
+    if observed::writing() && !database_configured()? {
+        return Err(Box::new(Failure(format!(
+            "{} writes the files of both backends, and the service backend needs a test \
+             database: set PUBKY_DISPATCH_TEST_DATABASE_URL",
+            observed::WRITE_REQUEST_COUNTS
+        ))));
+    }
+    let mut failures = Vec::new();
+    for backend in [Backend::Scripted, Backend::Service] {
+        match Caught(Box::pin(on_backend(backend, &scenario))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(format!("{backend:?}: {error}")),
+            Err(panic) => failures.push(format!("{backend:?}: panicked: {panic}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Box::new(Failure(failures.join("\n\n"))))
+    }
+}
+
 /// Run `scenario` in a fresh [`Lab`] on `backend`, then check every action it measured
 /// against its observed file, and close the world. Every failure is reported at once.
-pub async fn on_backend<F>(backend: Backend, scenario: F) -> TestResult
+async fn on_backend<F>(backend: Backend, scenario: &F) -> TestResult
 where
     F: AsyncFn(&Lab) -> TestResult,
 {
@@ -48,6 +87,26 @@ where
         }
     }
     Box::pin(lab.finish()).await
+}
+
+/// A future whose panic is caught and returned as its message.
+struct Caught<F>(Pin<Box<F>>);
+
+impl<F: Future> Future for Caught<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(panic) => Poll::Ready(Err(panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .unwrap_or_else(|| "a panic without a message".to_owned()))),
+        }
+    }
 }
 
 /// An identity with its own Dispatch and its own signer.
@@ -102,14 +161,6 @@ impl Lab {
             identities: Mutex::new(Vec::new()),
             measured: Mutex::new(Vec::new()),
         }))
-    }
-
-    /// The backend's name in the observed files' folder.
-    fn backend(&self) -> &'static str {
-        match self.world.backend() {
-            Backend::Scripted => "scripted",
-            Backend::Service => "service",
-        }
     }
 
     /// Create `name`'s identity, its Dispatch at an origin of its own, and its signer.
@@ -293,7 +344,7 @@ impl Lab {
                 "the decorators counted {read} identity.json reads and the Homeserver served {served}"
             ));
         }
-        let text = render(action, self.backend(), &span, &calls, &names, &harness);
+        let text = render(action, &span, &calls, &names, &harness);
         lock(&self.measured).push(Measured {
             action: *action,
             text,
@@ -311,7 +362,7 @@ impl Lab {
                 failures.push(format!("{}: {disagreement}", measured.action.name));
             }
             if let Err(mismatch) =
-                observed::check(self.backend(), measured.action.name, &measured.text)
+                observed::check(self.world.backend(), measured.action.name, &measured.text)
             {
                 failures.push(format!("{}: {mismatch}", measured.action.name));
             }
@@ -351,4 +402,41 @@ pub struct Checkout {
     /// The wallet's store, for opening it again.
     pub wallet_store: Arc<MemoryStore>,
     pub shop: Paykit,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_request_counts_report_a_failure_on_each_backend() -> TestResult {
+        let runs = AtomicUsize::new(0);
+        let result = on_both_backends(async |lab: &Lab| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                lab.world.backend() != Backend::Scripted,
+                "a failed assertion"
+            );
+            Err("a failure the scenario returned".into())
+        })
+        .await;
+        let failure = result.err().ok_or("a failing scenario passed")?.to_string();
+        // Scripted fails its assertion, and the service, when it is configured, still runs
+        // and reports the failure it returned.
+        assert!(
+            failure.contains("Scripted: panicked: a failed assertion"),
+            "{failure}"
+        );
+        match runs.load(Ordering::SeqCst) {
+            1 => {}
+            2 => assert!(
+                failure.contains("Service: a failure the scenario returned"),
+                "{failure}"
+            ),
+            other => return Err(format!("the scenario ran {other} times").into()),
+        }
+        Ok(())
+    }
 }

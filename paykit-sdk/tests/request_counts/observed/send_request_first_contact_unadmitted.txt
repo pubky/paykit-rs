@@ -5,7 +5,6 @@
 
 action: send_request_first_contact_unadmitted
 what: the shop sends its first request to a payer that has not admitted it: the request waits for admission
-backend: scripted
 latency: 80 ms per request
 
 totals

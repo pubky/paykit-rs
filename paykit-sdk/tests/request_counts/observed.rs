@@ -1,55 +1,123 @@
-//! The committed observed files, one per action under `observed/<backend>/`, and the check
-//! of each run against them. A run compares its text with the file line for line; it
-//! writes the files instead only when [`WRITE_REQUEST_COUNTS`] is set to `1`.
+//! The committed observed files and the check of each run against them. A run compares its
+//! text with the file line for line; it writes the files instead only when
+//! [`WRITE_REQUEST_COUNTS`] is set to `1`.
+//!
+//! Both backends count the same requests, so an action has one file, `observed/<action>.txt`,
+//! which both backends' runs must match. Only where the service's text differs does it have a
+//! file of its own, `observed/service/<action>.txt`, which its run matches instead; a diff of
+//! the two files shows the difference. Writing the files writes the shared one from the
+//! scripted run, and then the service's own only if the service's text differs from it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use pubky_dispatch_harness::Backend;
 
 /// The environment variable that makes a run write the observed files instead of comparing
 /// with them, after an intended change: `PAYKIT_WRITE_REQUEST_COUNTS=1`.
 pub const WRITE_REQUEST_COUNTS: &str = "PAYKIT_WRITE_REQUEST_COUNTS";
 
 /// The command that writes the files again.
-const REGENERATE: &str =
-    "PAYKIT_WRITE_REQUEST_COUNTS=1 cargo test -p paykit-sdk --test request_counts";
+const REGENERATE: &str = "PAYKIT_WRITE_REQUEST_COUNTS=1 PUBKY_DISPATCH_TEST_DATABASE_URL=<url> \
+     cargo test -p paykit-sdk --test request_counts";
 
 /// Whether this run writes the observed files.
 pub fn writing() -> bool {
     std::env::var_os(WRITE_REQUEST_COUNTS).is_some_and(|value| value == "1")
 }
 
-/// The observed file of `action` on `backend`.
-pub fn path(backend: &str, action: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/request_counts/observed")
-        .join(backend)
-        .join(format!("{action}.txt"))
+/// The folder of the observed files.
+fn folder() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/request_counts/observed")
+}
+
+/// The observed file of `action` that both backends share.
+pub fn shared_path(action: &str) -> PathBuf {
+    folder().join(format!("{action}.txt"))
+}
+
+/// The service's own observed file of `action`, kept only where its text differs.
+pub fn service_path(action: &str) -> PathBuf {
+    folder().join("service").join(format!("{action}.txt"))
 }
 
 /// The file's path as a reader of the repository finds it.
-fn shown(path: &std::path::Path) -> String {
+fn shown(path: &Path) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let relative = path.strip_prefix(&root).unwrap_or(path);
     format!("paykit-sdk/{}", relative.display())
 }
 
-/// Compare the text of this run with the observed file of `action` on `backend`, or write
-/// the file when [`writing`]. A mismatch is the readable failure of [`compare`].
-pub fn check(backend: &str, action: &str, text: &str) -> Result<(), String> {
-    let path = path(backend, action);
-    if writing() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("{}: {error}", shown(&path)))?;
-        }
-        return std::fs::write(&path, text).map_err(|error| format!("{}: {error}", shown(&path)));
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", shown(path))),
     }
-    let observed = std::fs::read_to_string(&path).map_err(|error| {
+}
+
+/// The lines that open the service's own file, before its text.
+const SERVICE_HEADER: &str = "\
+# The Dispatch service's own file of this action: the service's text differs from the file\n\
+# of the same name one folder up, which the scripted backend matches. Diff the two files to\n\
+# see where.\n";
+
+/// What writing the files does with one backend's text of an action.
+#[derive(Debug, PartialEq, Eq)]
+enum Write {
+    /// Write the shared file.
+    Shared,
+    /// Write the service's own file: its text differs from the shared one.
+    Service,
+    /// Remove the service's own file, if there is one: its text is the shared one.
+    NoService,
+}
+
+/// What to write for `backend`'s `text`, given the shared file's text as the scripted run
+/// of this same scenario just wrote it.
+fn to_write(backend: Backend, text: &str, shared: Option<&str>) -> Write {
+    match backend {
+        Backend::Scripted => Write::Shared,
+        Backend::Service if shared == Some(text) => Write::NoService,
+        Backend::Service => Write::Service,
+    }
+}
+
+/// Compare `backend`'s text of `action` with its observed file (the service's own if it has
+/// one, the shared file otherwise), or write the files when [`writing`]. A mismatch is the
+/// readable failure of [`compare`].
+pub fn check(backend: Backend, action: &str, text: &str) -> Result<(), String> {
+    let (shared, service) = (shared_path(action), service_path(action));
+    let service_text = format!("{SERVICE_HEADER}{text}");
+    if writing() {
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap_or(path))
+                .and_then(|()| std::fs::write(path, text))
+                .map_err(|error| format!("{}: {error}", shown(path)))
+        };
+        return match to_write(backend, text, read(&shared)?.as_deref()) {
+            Write::Shared => write(&shared, text),
+            Write::Service => write(&service, &service_text),
+            Write::NoService => match std::fs::remove_file(&service) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    Err(format!("{}: {error}", shown(&service)))
+                }
+                _ => Ok(()),
+            },
+        };
+    }
+    if backend == Backend::Service {
+        if let Some(observed) = read(&service)? {
+            return compare(&shown(&service), &observed, &service_text);
+        }
+    }
+    let observed = read(&shared)?.ok_or_else(|| {
         format!(
-            "{}: {error}. A new action has no observed file yet: write it with\n  {REGENERATE}\nand commit it.",
-            shown(&path)
+            "{}: no such file. A new action has no observed file yet: write it with\n  \
+             {REGENERATE}\nand commit it.",
+            shown(&shared)
         )
     })?;
-    compare(&shown(&path), &observed, text)
+    compare(&shown(&shared), &observed, text)
 }
 
 /// One line of a diff.
@@ -245,11 +313,24 @@ mod tests {
 
     #[test]
     fn test_request_counts_observed_files_live_beside_the_test() {
-        let file = path("scripted", "send_request_warm");
-        assert!(file.ends_with("tests/request_counts/observed/scripted/send_request_warm.txt"));
+        let file = shared_path("send_request_warm");
+        assert!(file.ends_with("tests/request_counts/observed/send_request_warm.txt"));
         assert_eq!(
             shown(&file),
-            "paykit-sdk/tests/request_counts/observed/scripted/send_request_warm.txt"
+            "paykit-sdk/tests/request_counts/observed/send_request_warm.txt"
         );
+        assert_eq!(
+            shown(&service_path("send_request_warm")),
+            "paykit-sdk/tests/request_counts/observed/service/send_request_warm.txt"
+        );
+    }
+
+    #[test]
+    fn test_request_counts_writing_keeps_a_service_file_only_where_it_differs() {
+        assert_eq!(to_write(Backend::Scripted, "a", Some("b")), Write::Shared);
+        assert_eq!(to_write(Backend::Service, "a", Some("a")), Write::NoService);
+        assert_eq!(to_write(Backend::Service, "a", Some("b")), Write::Service);
+        // No shared file to share: the service keeps its own.
+        assert_eq!(to_write(Backend::Service, "a", None), Write::Service);
     }
 }

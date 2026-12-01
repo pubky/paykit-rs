@@ -5,7 +5,6 @@
 
 action: send_request_first_contact
 what: the shop sends its first request to a payer that admitted it: its first message to a new counterparty
-backend: scripted
 latency: 80 ms per request
 
 totals
