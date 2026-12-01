@@ -1,6 +1,7 @@
 //! The summary table: one Markdown row per action of the targets table, with its requests
-//! and rounds up to the mark it is judged at, as its observed file holds them, its Paykit
-//! spec 14 ceiling, and its known gap, if it has one. CI shows it on the run's page: a run
+//! and rounds up to the mark it is judged at, or, for an action that counts background work,
+//! until that work is done, as its observed file holds them, its Paykit spec 14 ceiling, and
+//! its known gap, if it has one. CI shows it on the run's page: a run
 //! with [`SUMMARY`] set appends the table to the file it names.
 //!
 //! The table reads the committed files, not this run's counts. A run that passes counted
@@ -21,11 +22,20 @@ pub const SUMMARY: &str = "PAYKIT_REQUEST_COUNTS_SUMMARY";
 /// window of time, such as idling, to its end.
 const UNJUDGED_MARKS: [&str; 3] = ["money_can_move", "user_sees_result", "background_done"];
 
+/// The actions without a spec ceiling that exist to count background work, the payer's
+/// follow-ups after paying and the payee's handling (Paykit spec 14, "reported
+/// separately"): they show their counts at `background_done`, when that work is done.
+const BACKGROUND_ACTIONS: [&str; 2] = [
+    "pay_request_until_receipt_visible",
+    "record_public_payment_late",
+];
+
 /// The table, one row per row of [`TARGETS`], in that order.
 fn table() -> String {
     let mut table = String::from(
         "### Request counts per action (Paykit spec 14)\n\n\
-         Requests and sequential rounds up to the mark each action is judged at, as the \
+         Requests and sequential rounds up to the mark each action is judged at, or until \
+         the background work is done for an action that counts it, as the \
          observed files in `paykit-sdk/tests/request_counts/observed/` hold them. See \
          `paykit-sdk/tests/request_counts/README.md`.\n\n\
          | Action | Up to | Requests | Rounds | Spec ceiling (requests / rounds) | Known gap |\n\
@@ -53,6 +63,9 @@ fn line(row: &Row, text: &str) -> String {
                 None => "known gap".to_owned(),
             }),
         ),
+        Target::None { .. } if BACKGROUND_ACTIONS.contains(&row.action) => {
+            (vec!["background_done"], "none set".to_owned(), None)
+        }
         Target::None { .. } => (UNJUDGED_MARKS.to_vec(), "none set".to_owned(), None),
     };
     let counted = marks
@@ -168,5 +181,34 @@ mod tests {
             line(&row, ""),
             "| `pay` | no observed count | - | - | none set |  |\n"
         );
+    }
+
+    #[test]
+    fn test_request_counts_summary_shows_background_work_until_done() {
+        let row = Row {
+            action: "pay_request_until_receipt_visible",
+            cite: "Paykit spec 14",
+            target: Target::None { why: "background" },
+        };
+        let marks = format!("{MARKS}  background_done: 1440 ms, rounds 18, requests 18\n");
+        assert_eq!(
+            line(&row, &marks),
+            "| `pay_request_until_receipt_visible` | `background_done` | 18 | 18 | none set |  |\n"
+        );
+        assert_eq!(
+            line(&row, MARKS),
+            "| `pay_request_until_receipt_visible` | no observed count | - | - | none set |  |\n"
+        );
+    }
+
+    #[test]
+    fn test_request_counts_summary_background_actions_have_no_ceiling() {
+        for action in BACKGROUND_ACTIONS {
+            let row = TARGETS.iter().find(|row| row.action == action);
+            assert!(
+                row.is_some_and(|row| matches!(row.target, Target::None { .. })),
+                "{action} is no action without a ceiling in the targets table"
+            );
+        }
     }
 }

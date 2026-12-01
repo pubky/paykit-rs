@@ -511,7 +511,11 @@ fn render(subject: &Subject, pairs: &[Pair]) -> String {
                 both([n.bytes, n8.bytes])
             );
         }
-        let _ = writeln!(out, "  verdict: {}", verdict(subject, pair));
+        let _ = writeln!(
+            out,
+            "  verdict: {}",
+            verdict(subject, axis, pair, GROWTH_GAPS)
+        );
     }
     out
 }
@@ -552,8 +556,10 @@ fn per_item(from: u64, to: u64) -> String {
     format!("{sign}{}.{}", tenths / 10, tenths % 10)
 }
 
-/// What the counts on one axis show, for the file.
-fn verdict(subject: &Subject, pair: &Pair) -> String {
+/// What the counts on `axis` show, for the file. A growth of an action on a single record is
+/// called a known gap only when `gaps` has an entry for its action and axis; [`judge`] says
+/// whether the growth matches that entry.
+fn verdict(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> String {
     let [n, n8] = pair;
     if n.requests != n8.requests || n.rounds != n8.rounds {
         return "the requests or rounds grow with history".to_owned();
@@ -569,10 +575,18 @@ fn verdict(subject: &Subject, pair: &Pair) -> String {
             per_item(n.scanned, n8.scanned)
         );
     }
-    format!(
-        "known gap: the store work grows with unrelated history, in {}",
-        growing_families(pair).join(", ")
-    )
+    let families = growing_families(pair).join(", ");
+    if gaps
+        .iter()
+        .any(|gap| gap.action == subject.action.name && gap.axis == axis)
+    {
+        format!("known gap: the store work grows with unrelated history, in {families}")
+    } else {
+        format!(
+            "the store work grows with unrelated history, not recorded as a known gap, in \
+             {families}"
+        )
+    }
 }
 
 /// Judge `subject`'s `pair` on `axis` against `gaps`.
@@ -670,7 +684,7 @@ mod tests {
     fn test_request_counts_growth_accepts_flat_store_work() {
         let pair = [cost(10, 5), cost(10, 5)];
         assert_eq!(judge(&PAY, Axis::Journal, &pair, &[]), Ok(()));
-        assert_eq!(verdict(&PAY, &pair), "flat");
+        assert_eq!(verdict(&PAY, Axis::Journal, &pair, &[]), "flat");
     }
 
     #[test]
@@ -731,6 +745,20 @@ mod tests {
     }
 
     #[test]
+    fn test_request_counts_growth_verdict_calls_only_a_recorded_growth_a_known_gap() {
+        let pair = [cost(10, 5), cost(10, 33)];
+        assert_eq!(
+            verdict(&PAY, Axis::Journal, &pair, &[GAP]),
+            "known gap: the store work grows with unrelated history, in p/paykit/j/"
+        );
+        let unrecorded = "the store work grows with unrelated history, not recorded as a known \
+                          gap, in p/paykit/j/";
+        assert_eq!(verdict(&PAY, Axis::Journal, &pair, &[]), unrecorded);
+        // The entry is of its own axis only.
+        assert_eq!(verdict(&PAY, Axis::Records, &pair, &[GAP]), unrecorded);
+    }
+
+    #[test]
     fn test_request_counts_growth_refuses_a_known_gap_that_stopped() {
         let pair = [cost(10, 5), cost(10, 5)];
         let error = judge(&PAY, Axis::Journal, &pair, &[GAP]).expect_err("a stop passed");
@@ -744,7 +772,7 @@ mod tests {
         let pair = [cost(40, 10), cost(40 + added, 10 + 2 * added)];
         assert_eq!(judge(&LOAD, Axis::Records, &pair, &[]), Ok(()));
         assert_eq!(
-            verdict(&LOAD, &pair),
+            verdict(&LOAD, Axis::Records, &pair, &[]),
             "slope of 1.0 store calls, 2.0 entries and 200.0 bytes scanned per item added"
         );
     }
@@ -756,7 +784,7 @@ mod tests {
         // tenth per item, and its 100 bytes.
         let pair = [cost(40 + added, 10), cost(40, 9)];
         assert_eq!(
-            verdict(&LOAD, &pair),
+            verdict(&LOAD, Axis::Records, &pair, &[]),
             "slope of -1.0 store calls, -0.0 entries and -7.1 bytes scanned per item added"
         );
         assert_eq!(per_item(10, 10), "0.0");

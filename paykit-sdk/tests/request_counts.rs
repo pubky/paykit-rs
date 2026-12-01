@@ -118,8 +118,9 @@
 //! # The summary table
 //!
 //! `request_counts/summary.rs` builds a Markdown table of every action in the targets
-//! table: its requests and rounds up to the mark it is judged at, as its observed file holds
-//! them, its spec ceiling and whether it has a known gap. A run with
+//! table: its requests and rounds up to the mark it is judged at, or, for an action that
+//! counts background work, until that work is done, as its observed file holds them, its
+//! spec ceiling and whether it has a known gap. A run with
 //! `PAYKIT_REQUEST_COUNTS_SUMMARY` set to a file's path appends the table to that file; CI
 //! points it at the step summary of its run.
 //!

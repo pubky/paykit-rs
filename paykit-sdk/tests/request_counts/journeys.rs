@@ -22,6 +22,7 @@ use pubky_dispatch_core::enc::zbase32_encode;
 
 use crate::cache_states::warm_up;
 use crate::calls::{Call, CallKind, Callee};
+use crate::decorators::path_identity;
 use crate::lab::{on_both_backends, Lab, Parties};
 use crate::report::Action;
 use crate::scenarios::{invoice, paid, read_all, request_received};
@@ -223,6 +224,7 @@ async fn public_endpoint(lab: &Lab) -> TestResult {
     .await?;
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     lookup_answer_taken_before_pay(lab, &seller)?;
+    lookup_has_no_round_of_its_own(lab, &seller)?;
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
@@ -245,7 +247,10 @@ async fn public_endpoint(lab: &Lab) -> TestResult {
 
     // Paykit spec 14 compares the sequential requests before handoff with and without the
     // lookup: it runs beside the other reads and adds none (Dispatch spec 4.3, "No added
-    // latency").
+    // latency"). Here the lookup is still sent, and fails in the round it would have been
+    // answered in, so both actions hold it in the same place: this comparison shows only that
+    // its answer adds no round, and `lookup_has_no_round_of_its_own` above shows that the
+    // lookup itself adds none.
     let [with, without] =
         [&PAY_PUBLIC_ENDPOINT, &PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP].map(|action| {
             lab.text_of(action.name)
@@ -257,8 +262,74 @@ async fn public_endpoint(lab: &Lab) -> TestResult {
     );
     assert!(
         with.rounds <= without.rounds,
-        "the lookup adds sequential requests before handoff: {with} with it, {without} without"
+        "the lookup's answer adds sequential requests before handoff: {with} with it, \
+         {without} without"
     );
+    Ok(())
+}
+
+/// Paykit spec 14, "Paying a public endpoint": the lookup adds no sequential request before
+/// handoff. In `pay_public_endpoint`, the SDK sent the lookup of the shop's `identity.json`
+/// at its Dispatch beside a read of the shop's Homeserver, before the rail's `pay` was
+/// entered (`money_can_move`).
+fn lookup_has_no_round_of_its_own(lab: &Lab, seller: &[u8; 32]) -> TestResult {
+    let calls = lab
+        .calls_of(PAY_PUBLIC_ENDPOINT.name)
+        .ok_or("pay_public_endpoint was not measured")?;
+    let lookup = format!("/v1/{}/identity", zbase32_encode(seller));
+    lookup_sent_beside_a_homeserver_read(&calls, &lookup)
+        .map_err(|error| format!("pay_public_endpoint: {error}").into())
+}
+
+/// Whether every lookup `GET <lookup>` at a counterparty's Dispatch in `calls` was sent
+/// before the rail's `pay` was entered, at the same virtual time as a read of that
+/// counterparty's Homeserver also sent before `pay`: the reads the payer makes anyway, beside
+/// which the lookup runs (Dispatch spec 4.3, "No added latency"). Requests sent at one virtual
+/// time share a round, so such a lookup sits in no round of its own before handoff, and at
+/// least one lookup must have been sent.
+///
+/// What the record can't show is what each later request waited for. On the virtual clock
+/// the lookup and the read beside it are answered together, so a request that waits for the
+/// lookup is sent no later than one that waits for the read. That costs no round only when
+/// the payment waits for that read anyway: if the read beside the lookup were one nothing
+/// waits for, a request held for the lookup's answer would add a round this check can't see.
+fn lookup_sent_beside_a_homeserver_read(calls: &[Call], lookup: &str) -> Result<(), String> {
+    let pay = calls
+        .iter()
+        .find(|call| matches!(call.kind, CallKind::Rail { method: "pay", .. }))
+        .ok_or("the rail's pay was never entered")?;
+    let payee_files = format!("/{}/", path_identity(lookup));
+    let is_lookup = |call: &&Call| {
+        matches!(&call.kind, CallKind::Net(net)
+            if net.callee == Callee::PeerDispatch && net.method == "GET" && net.path == lookup)
+    };
+    let mut lookups = calls.iter().filter(is_lookup).peekable();
+    if lookups.peek().is_none() {
+        return Err(format!("no lookup GET {lookup} at the payee's Dispatch"));
+    }
+    for sent in lookups {
+        if sent.at.seq > pay.at.seq {
+            return Err(format!(
+                "the lookup was sent at {} ms, after the SDK entered the rail's pay at {} ms",
+                sent.at.ms, pay.at.ms
+            ));
+        }
+        let beside_a_read = calls.iter().any(|call| {
+            call.at.ms == sent.at.ms
+                && call.at.seq < pay.at.seq
+                && matches!(&call.kind, CallKind::Net(net)
+                    if net.callee == Callee::PeerHomeserver
+                        && net.method == "GET"
+                        && net.path.starts_with(&payee_files))
+        });
+        if !beside_a_read {
+            return Err(format!(
+                "the lookup was sent at {} ms in a round of its own: no read of the payee's \
+                 Homeserver went out beside it before the rail's pay",
+                sent.at.ms
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -643,5 +714,108 @@ mod tests {
         let calls = payment(Some(3), "200");
         assert!(answer_taken_before_pay(&calls, "/v1/otherpubkyid/identity").is_err());
         assert!(answer_taken_before_pay(&calls[..1], LOOKUP).is_err());
+    }
+
+    /// The payee's `identity.json` and its app record on its Homeserver.
+    const IDENTITY: &str = "/sellerpubkyid/pub/pubky-dispatch/v1/identity.json";
+    const RECORD: &str = "/sellerpubkyid/pub/pubky-dispatch/v1/apps/shop.json";
+
+    /// A request to `callee` at `path`, sent at seq `seq` and `ms` on the virtual clock.
+    fn sent(seq: u64, ms: u64, callee: Callee, path: &str) -> Call {
+        Call {
+            action: Some(0),
+            at: Stamp { seq, ms },
+            kind: CallKind::Net(NetCall {
+                caller: "wallet".into(),
+                callee,
+                method: "GET".into(),
+                path: path.into(),
+                query: String::new(),
+                long_poll_s: None,
+                first_send: false,
+                up: 0,
+                answer: None,
+            }),
+        }
+    }
+
+    /// The rail's `pay`, entered at seq `seq` and `ms`.
+    fn pay_entered(seq: u64, ms: u64) -> Call {
+        Call {
+            action: Some(0),
+            at: Stamp { seq, ms },
+            kind: CallKind::Rail {
+                method: "pay",
+                returned: None,
+            },
+        }
+    }
+
+    #[test]
+    fn test_request_counts_lookup_beside_the_record_read_passes() {
+        let calls = [
+            sent(1, 80, Callee::PeerHomeserver, IDENTITY),
+            sent(2, 160, Callee::PeerDispatch, LOOKUP),
+            sent(3, 160, Callee::PeerHomeserver, RECORD),
+            pay_entered(9, 480),
+        ];
+        assert_eq!(lookup_sent_beside_a_homeserver_read(&calls, LOOKUP), Ok(()));
+    }
+
+    #[test]
+    fn test_request_counts_lookup_in_a_round_of_its_own_fails() {
+        // The SDK waits for the lookup before it reads the app record.
+        let calls = [
+            sent(1, 80, Callee::PeerHomeserver, IDENTITY),
+            sent(2, 160, Callee::PeerDispatch, LOOKUP),
+            sent(3, 240, Callee::PeerHomeserver, RECORD),
+            pay_entered(9, 560),
+        ];
+        let error = lookup_sent_beside_a_homeserver_read(&calls, LOOKUP)
+            .expect_err("a lookup in a round of its own passed");
+        assert!(error.contains("in a round of its own"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_lookup_sent_after_pay_fails() {
+        // Beside a read of the payee's Homeserver, but only once the rail's pay was entered.
+        let calls = [
+            sent(1, 80, Callee::PeerHomeserver, IDENTITY),
+            sent(2, 160, Callee::PeerHomeserver, RECORD),
+            pay_entered(5, 480),
+            sent(6, 480, Callee::PeerDispatch, LOOKUP),
+            sent(7, 480, Callee::PeerHomeserver, RECORD),
+        ];
+        let error = lookup_sent_beside_a_homeserver_read(&calls, LOOKUP)
+            .expect_err("a lookup sent after pay passed");
+        assert!(
+            error.contains("after the SDK entered the rail's pay"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_request_counts_lookup_beside_other_requests_only_fails() {
+        // Beside a Dispatch request and a read of the payer's own Homeserver, none of them a
+        // read of the payee's Homeserver.
+        let calls = [
+            sent(1, 80, Callee::PeerHomeserver, IDENTITY),
+            sent(2, 160, Callee::PeerDispatch, LOOKUP),
+            sent(3, 160, Callee::OwnDispatch, "/v1/payerpubkyid/claims/id1"),
+            sent(
+                4,
+                160,
+                Callee::OwnHomeserver,
+                "/payerpubkyid/pub/identity.json",
+            ),
+            sent(5, 240, Callee::PeerHomeserver, RECORD),
+            pay_entered(9, 480),
+        ];
+        let error = lookup_sent_beside_a_homeserver_read(&calls, LOOKUP)
+            .expect_err("a lookup beside no read of the payee's Homeserver passed");
+        assert!(error.contains("in a round of its own"), "{error}");
+        // No lookup, or no pay.
+        assert!(lookup_sent_beside_a_homeserver_read(&calls, "/v1/otherpubkyid/identity").is_err());
+        assert!(lookup_sent_beside_a_homeserver_read(&calls[..5], LOOKUP).is_err());
     }
 }

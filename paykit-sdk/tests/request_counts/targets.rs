@@ -540,10 +540,11 @@ const SET_PUBLIC_ENDPOINTS: Row = Row {
 /// In every sample, verify that the lookup answered before handoff [...]. Compare the
 /// number of sequential requests before handoff with and without the public-service
 /// lookup" (Paykit spec 14). The scenario checks that the lookup answered before handoff,
-/// and compares this action's rounds until money can move with those of
-/// [`PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP`]: the lookup runs beside the read of the payee's
-/// app record and adds no sequential request. A payment without a request "follows Section
-/// 8.4" (Paykit spec 14, Payment checks), and no row gives it a count.
+/// that it was sent before handoff beside a read of the payee's Homeserver, in no round of
+/// its own, and that this action's rounds until money can move are no more than those of
+/// [`PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP`], where the lookup is sent and fails in the same
+/// place: its answer adds no sequential request. A payment without a request "follows
+/// Section 8.4" (Paykit spec 14, Payment checks), and no row gives it a count.
 const PAY_PUBLIC_ENDPOINT: Row = Row {
     action: "pay_public_endpoint",
     cite: "Paykit spec 14, Paying a public endpoint",
