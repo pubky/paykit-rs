@@ -87,6 +87,7 @@
 - **Test-only code stays test-only:** fault injection, the fake rail and any fixed randomness the vectors need go behind `cfg(test)` or a test-only feature that no production build enables.
 - **End-to-end tests** run the Paykit flows against the Dispatch service and a local Pubky testnet. Tests that need a Dispatch service CI can't start yet are `#[ignore]`d with a reason, so CI skips them, and are turned on once the service is available as a dependency. No service code is committed here for them.
 - Aim for full coverage of serialization, parsing and signature paths: they handle network data.
+- **Request counts:** `paykit-sdk/tests/request_counts` counts the requests and rounds of each user action, against its committed files under `observed/` and the Paykit spec 14 targets in `targets.rs`; its `README.md` explains both. Run `cargo test -p paykit-sdk --test request_counts` before opening a PR that touches `paykit-sdk` or moves the pinned `pubky-dispatch` commit. Never write the observed counts again, or edit a target or a known gap, to make CI pass. A target changes only with Paykit spec 14, or when a known gap closes or shrinks.
 
 ## Comments, Docs and Public Material
 These rules apply to everything that goes into this repository: code, comments, docs, test names and commit messages.
@@ -99,6 +100,7 @@ These rules apply to everything that goes into this repository: code, comments, 
 - Each PR describes its motivation, lists its protocol impact, and cites the Paykit and Dispatch sections it implements; include the `cargo fmt`, `cargo clippy` and `cargo test` results, or say what was skipped.
 - Highlight changes to public structs, enums, error codes or scope strings, so the language bindings can follow when they are built.
 - A PR that moves the pinned `pubky-dispatch` commit says why, and what changed in the Dispatch crates it uses.
+- A PR that changes a file under `paykit-sdk/tests/request_counts/observed/` or the targets table (`paykit-sdk/tests/request_counts/targets.rs`) has a `Performance impact` entry: which action changed, by how many requests and rounds, and why.
 
 ## Security & Configuration Tips
 - Never commit real keys or secrets; stub them with env vars or fixture files ignored by git. Test keys come from the vector sets.

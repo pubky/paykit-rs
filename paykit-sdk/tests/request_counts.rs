@@ -4,6 +4,9 @@
 //! compares its counts with that file, so a change that adds a request or a sequential round
 //! to an action fails here, and the file's diff shows which call it added.
 //!
+//! `request_counts/README.md` is the practical guide: how to run this target with and
+//! without PostgreSQL, a walk through one observed file, and what to do when it fails.
+//!
 //! # What is counted
 //!
 //! A Paykit app takes its collaborators as trait objects: the Dispatch client's

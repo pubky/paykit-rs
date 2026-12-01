@@ -1,0 +1,154 @@
+# Request counts
+
+Paykit spec 14 sets performance targets for each user action, such as sending a request or
+paying one, and measures them by counting requests. The `request_counts` test target runs
+each action in a test world and records every request it sends, in order: to which Dispatch
+or Homeserver, which route, in which round, and how many bytes went each way. It also
+records the state store calls, the timers and the payment rail calls. Each action's record
+is committed as a text file under `observed/`. Every run compares what it counts with those
+files, and checks each action against its spec 14 target in `targets.rs`. So a change that
+adds a request or a round to an action fails the test, and the failure names the call.
+
+The module docs of `../request_counts.rs` explain how the counting works; this page is the
+practical guide.
+
+## Run it
+
+Without PostgreSQL, only the scripted Dispatch runs, and the service half is skipped:
+
+```text
+cargo test -p paykit-sdk --test request_counts
+```
+
+With PostgreSQL, each scenario also runs on the Dispatch service. The database user must be
+allowed to `CREATE DATABASE`: each test creates a database of its own and drops it.
+
+```text
+PUBKY_DISPATCH_TEST_DATABASE_URL=postgres://user:password@127.0.0.1:5432/postgres \
+    cargo test -p paykit-sdk --test request_counts
+```
+
+CI runs it with PostgreSQL, so both backends run, and also sets `PUBKY_DISPATCH_REQUIRE_DB=1`,
+which fails the run when the database can't be reached. Don't set it without the URL: then
+every scenario fails.
+
+To run one scenario, add part of its test name, for example `sending_and_receiving`. To
+write the summary table CI shows, name a file to append it to:
+
+```text
+PAYKIT_REQUEST_COUNTS_SUMMARY=/tmp/request-counts.md cargo test -p paykit-sdk --test request_counts summary
+```
+
+## Read an observed file
+
+This is `observed/send_request_warm.txt`, a shop sending a request to a payer it has sent to
+before:
+
+```text
+action: send_request_warm
+what: the shop sends a request to a payer it has sent to before
+latency: 80 ms per request
+```
+
+The file's name, what the action is, and the virtual time each request takes (see below).
+The four `#` lines above them in the file say how the file was made.
+
+```text
+totals
+  requests: 2
+  requests by callee: own-dispatch 1, peer-dispatch 1, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 160 ms
+  rounds: 2
+  wire bytes: up 5640, down 1327
+  store calls: get 94, scan 39, commit 9, commit_if 0, acquire 0
+  store bytes: read 12525, scanned 44578, written 45472
+  timers armed: none
+  rail calls: none
+```
+
+Two requests: one to the shop's own Dispatch, one to the payer's. Both finished before the
+action ended. They took 160 ms of virtual time, which is 2 rounds. Request and answer bodies
+together were 5640 bytes sent and 1327 received. Then the calls to the app's local state
+store, by method, and the bytes they read, scanned and wrote. The action armed no timer and
+made no payment rail call.
+
+```text
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 160 ms, rounds 2, requests 2
+  background_done: 160 ms, rounds 2, requests 2
+```
+
+The cost up to each named moment: when the user sees the result, and when the background
+follow-ups are done. A payment also has `money_can_move`, when the rail's `pay` starts.
+
+Next, `store bytes scanned by key family` splits the scanned bytes by key prefix, such as
+`chain/`, to spot a scan that grows.
+
+```text
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4616, down 1209
+  round 2, 80 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
+  160 ms | mark user_sees_result
+  160 ms | mark background_done
+```
+
+Every request in order: the round and the virtual time it was sent at, the app that sent it,
+where it went, the method and route (IDs show as names such as `{payer}` or placeholders
+such as `{id1}`), the Dispatch call name in brackets, the answer's status, and its bytes up
+and down. Here the shop writes its own record, and only then appends to the payer's inbox.
+Spec 14 wants both in one round, so `targets.rs` records this action as a known gap.
+
+`observed/service/` holds an action's file for the Dispatch service only where the
+service's answers differ in bytes; diff it with the file of the same name. `observed/growth/`
+holds the cost of the same actions at two sizes of wallet history.
+
+## Rounds and virtual time
+
+A round is one sequential network round trip: requests sent together, in parallel, share a
+round, and a request that waits for another's answer starts a new one. The scripted Dispatch
+answers at once, so wall time can't show which requests overlapped. Instead every request
+takes a fixed 80 ms on a virtual clock, which moves only when everything is waiting. An
+action's rounds are its virtual time divided by 80 ms. This keeps the counts the same on
+every machine and every run, so they can be compared exactly.
+
+## When it fails
+
+A failure names the action, each call added or removed, and the changed lines (`-` is the
+committed file, `+` is this run). A failure against the targets says which ceiling or known
+gap the action's cost no longer matches.
+
+1. If the change wasn't meant to cost more, fix the code.
+2. If it was meant, write the files again, with the test database, and commit them:
+
+   ```text
+   PAYKIT_WRITE_REQUEST_COUNTS=1 PUBKY_DISPATCH_TEST_DATABASE_URL=<url> \
+       cargo test -p paykit-sdk --test request_counts
+   ```
+
+   Then add a `Performance impact` entry to the pull request: which action changed, by how
+   many requests and rounds, and why.
+
+Never write the files again, or edit a target, only to make CI pass.
+
+## The targets table and known gaps
+
+`targets.rs` has one row per action: the ceiling spec 14 sets for it, in requests and rounds
+up to the mark it is judged at (for a payment, until money can move), or the reason the spec
+sets none. Each row quotes the spec. Where the code costs more than the ceiling today, the
+row records that cost as a known gap, with the reason and the tracking issue, if there is
+one. The test fails when such a cost grows, and also when it shrinks, so the row is updated
+in the pull request that improved it.
+
+A row changes only when Paykit spec 14 changes, or when a known gap closes or shrinks.
+
+## Outside the count
+
+- The signer's requests, except in `approve_app`.
+- Homeserver traffic the app doesn't make, and the services' own work.
+- Compute and wall time: a count says how many requests and rounds an action needs, not how
+  long its code runs.
+- Idling on the Dispatch service: `idle_foreground_10_minutes` runs on the scripted backend
+  only, because the service holds each feed read on a real timer.
