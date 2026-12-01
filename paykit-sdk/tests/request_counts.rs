@@ -98,6 +98,16 @@
 //! Writing needs the test database: it writes both backends' files, and without the database
 //! it refuses before writing any.
 //!
+//! # The spec's targets
+//!
+//! Each action also has a row in `request_counts/targets.rs`: the ceiling Paykit spec 14 sets
+//! for it, in requests and sequential rounds up to the mark the spec judges (for a payment,
+//! until money can move), or the reason the spec sets none. Every run checks each action
+//! against its row, writing the files included. Where the code costs more than the spec
+//! allows today, the row records the cost as a known gap, and the check fails when that cost
+//! grows, and also when it shrinks or the gap closes, so the row is updated with the change
+//! that closed it.
+//!
 //! # Outside the count
 //!
 //! - The signer's requests: approving an app and the identity's own management go through
@@ -125,6 +135,8 @@ mod observed;
 mod report;
 #[path = "request_counts/scenarios.rs"]
 mod scenarios;
+#[path = "request_counts/targets.rs"]
+mod targets;
 #[path = "request_counts/virtual_time.rs"]
 mod virtual_time;
 

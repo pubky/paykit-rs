@@ -24,6 +24,7 @@ use crate::calls::{CallKind, Calls};
 use crate::decorators::{Recording, RecordingRail, RecordingTimer};
 use crate::observed;
 use crate::report::{agree, dispatch_labels, render, Action, HarnessRequest, Names};
+use crate::targets;
 use crate::virtual_time::VirtualClock;
 use crate::TestResult;
 
@@ -353,8 +354,9 @@ impl Lab {
         Ok(output)
     }
 
-    /// Check every action measured against its observed file (or write the files), and
-    /// close the world. Fails with every mismatch and disagreement found.
+    /// Check every action measured against its observed file (or write the files) and
+    /// against its Paykit spec 14 target (`targets.rs`), and close the world. Fails with
+    /// every mismatch, disagreement and missed target found.
     async fn finish(self) -> TestResult {
         let mut failures = Vec::new();
         for measured in lock(&self.measured).iter() {
@@ -365,6 +367,9 @@ impl Lab {
                 observed::check(self.world.backend(), measured.action.name, &measured.text)
             {
                 failures.push(format!("{}: {mismatch}", measured.action.name));
+            }
+            if let Err(miss) = targets::check(measured.action.name, &measured.text) {
+                failures.push(miss);
             }
         }
         self.world.close().await?;
