@@ -1417,6 +1417,14 @@ impl StoredEntry {
         self.0.restored
     }
 
+    /// Whether the installation's offline payment still has an uninterrupted local
+    /// submission history (Paykit spec 8.4).
+    pub(crate) fn offline_uninterrupted(&self) -> bool {
+        !self.0.restored
+            || self.0.offline
+                == Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted)
+    }
+
     /// Whether the entry, as written, is a payment in progress: open, and holding no proof of
     /// a payment made.
     pub(crate) fn in_progress(&self) -> bool {
@@ -2542,8 +2550,10 @@ pub(crate) mod key {
         format!("{PAYMENT_OUTCOMES}{}", attempt_id.to_text())
     }
 
+    pub(crate) const OFFLINE_BATCH: &str = "off/";
+
     pub(crate) fn offline_batch(attempt: &AttemptId) -> String {
-        format!("off/{}", attempt.to_text())
+        format!("{OFFLINE_BATCH}{}", attempt.to_text())
     }
 
     /// A rejection or payer's cancellation `msg_id` to `payee`, recorded while sends to it

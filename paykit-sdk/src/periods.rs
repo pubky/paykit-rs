@@ -1508,6 +1508,7 @@ impl Paykit {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: Some(KeptMessage::of(&stored)),

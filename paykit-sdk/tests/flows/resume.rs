@@ -1438,6 +1438,7 @@ async fn slow_repeating_wallet(
         )
         .with_history(true)
         .with_history_retention_ms(10 * 60_000)
+        .with_history_survives_restore(true)
         .with_idempotent(true)
         .with_idempotency_retention_ms(10 * DAY_MS),
     );
@@ -1892,4 +1893,274 @@ async fn test_resume_stops_returning_refused_recheck_lookup_once_ask_again_clear
         .resume_payments()
         .await
         .expect("recheck must stop asking and succeed once history retention closes");
+}
+
+#[tokio::test]
+async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
+    // A handed-off payment finishes without a method answer when the user resolves it (or a
+    // restored entry's claim is already resolved on the Dispatch). The wallet keeps the entry
+    // and asks the method's history on resume; once the payment completes, it reports it paid
+    // once and delivers its proof to the payee (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // The user resolves the in-flight attempt as failed on the claim without a method answer.
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Finished);
+    // While still pending at the method, resume asks once, reports nothing, and does not prune
+    // the entry even past the claim's reconciliation window.
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Finished);
+
+    // The payment settles after all: the next resume reports it paid once and sends the proof.
+    w.rail.settle(&attempt_id, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. }] if *paid == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    for outcome in &outcomes {
+        wallet.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, paykit_sdk::PayeeStatus::ProofReceived);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_resume_finished_handoff_stops_asking_on_method_failed_and_at_history_window() {
+    // Subcase 1: a restored handoff whose claim was already resolved finishes without a method
+    // answer, then the method reports it failed -> asking stops.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = wallet.backup().await.unwrap();
+    // After the backup, the owner resolves the attempt as failed on the claim without a proof.
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    // Method reports failed: the restored entry finishes via `finish_resolved` and asks once
+    // in the same resume, stopping on `RailOutcome::Failed`.
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Resolved { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    for outcome in &outcomes {
+        restored.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    // Asking stopped on the method's failed answer: a later flip in the fake rail is never read.
+    w.rail.complete_after_failure(&attempt_id);
+    assert!(restored.resume_payments().await.unwrap().is_empty());
+
+    // Subcase 2: history window closes while the payment is still pending -> asking stops.
+    let w2 = World::new();
+    w2.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(crate::common::HOUR_MS)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet2 = w2.wallet("wallet").await;
+    let mut shop2 = w2.shop().await;
+    let req2 = request_from(&mut shop2, w2.alice_id(), draft("1", w2.clock.now_ms())).await;
+    wallet2.receive(None).await.unwrap();
+    w2.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: attempt2,
+        ..
+    } = wallet2
+        .pay_request(&req2, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obl2 = wallet2.payments().await.unwrap()[0].obligation;
+    wallet2
+        .resolve_attempt(
+            &obl2,
+            attempt2,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    // Advance past the 1-hour history retention before settling paid.
+    w2.clock.advance_ms(crate::common::HOUR_MS + 1);
+    w2.rail.settle(&attempt2, true);
+    assert!(wallet2.resume_payments().await.unwrap().is_empty());
+    assert!(!wallet2.payments().await.unwrap()[0].paid_by_method);
+}
+
+#[tokio::test]
+async fn test_resume_restored_finished_handoff_not_asked_when_history_does_not_survive_restore() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = wallet.backup().await.unwrap();
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    w.rail.settle(&attempt_id, true);
+    // Method history does not survive restore: restored wallet finishes via `finish_resolved`
+    // and never asks the method about the restored entry.
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Resolved { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    for outcome in &outcomes {
+        restored.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    assert!(restored.resume_payments().await.unwrap().is_empty());
+    assert!(!restored.payments().await.unwrap()[0].paid_by_method);
+}
+
+#[tokio::test]
+async fn test_resume_finished_handoff_lookup_that_waits_retried_next_resume() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt_id, true);
+    w.rail.set_lookup_unavailable(&attempt_id, true);
+    // A lookup that cannot answer now waits and is retried at the next resume.
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    assert!(!wallet.payments().await.unwrap()[0].paid_by_method);
+
+    w.rail.set_lookup_unavailable(&attempt_id, false);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. }] if *paid == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    for outcome in &outcomes {
+        wallet.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
 }
