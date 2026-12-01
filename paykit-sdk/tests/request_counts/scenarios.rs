@@ -23,56 +23,67 @@ const SEND_REQUEST_FIRST_CONTACT: Action = Action {
     name: "send_request_first_contact",
     what: "the shop sends its first request to a payer that admitted it: its first message to a new counterparty",
     window: false,
+    store_bytes_vary: false,
 };
 const SEND_REQUEST_FIRST_CONTACT_UNADMITTED: Action = Action {
     name: "send_request_first_contact_unadmitted",
     what: "the shop sends its first request to a payer that has not admitted it: the request waits for admission",
     window: false,
+    store_bytes_vary: false,
 };
 const SEND_REQUEST_WARM: Action = Action {
     name: "send_request_warm",
     what: "the shop sends a request to a payer it has sent to before",
     window: false,
+    store_bytes_vary: false,
 };
 const RECEIVE_FIRST_FROM_NEW_SENDER: Action = Action {
     name: "receive_first_from_new_sender",
     what: "the wallet receives the first request of a seller it never heard from",
     window: false,
+    store_bytes_vary: false,
 };
 const RECEIVE_WARM: Action = Action {
     name: "receive_warm",
     what: "the wallet receives a request from a seller it heard from before",
     window: false,
+    store_bytes_vary: false,
 };
 const RECEIVE_NOTHING_WAITING: Action = Action {
     name: "receive_nothing_waiting",
     what: "the wallet reads its feed with nothing waiting",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_FIRST_PAYEE: Action = Action {
     name: "pay_request_first_payee",
     what: "the wallet pays a request of a seller it never paid: its first message to that seller's Dispatch",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_WARM: Action = Action {
     name: "pay_request_warm",
     what: "the wallet pays a request of a seller it paid before",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_STALE_PAYEE: Action = Action {
     name: "pay_request_stale_payee",
     what: "the wallet pays a seller it paid before, 11 minutes later: its copies of the seller's identity.json and of its own deny list are older than 10 minutes (Paykit spec 7.2, 14)",
     window: false,
+    store_bytes_vary: false,
 };
 const LOAD_FRESH_HANDLE: Action = Action {
     name: "load_fresh_handle",
     what: "Paykit::load opens the wallet again from its store, as after a cold start",
     window: false,
+    store_bytes_vary: false,
 };
 const IDLE_FOREGROUND_10_MINUTES: Action = Action {
     name: "idle_foreground_10_minutes",
     what: "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer",
     window: true,
+    store_bytes_vary: false,
 };
 
 /// The length of the idle window.
@@ -256,17 +267,15 @@ pub async fn pay_measured(
     wallet: &mut Paykit,
     request: &RequestRef,
 ) -> TestResult {
-    let outcome = Box::pin(lab.measure(action, async {
-        Ok(Box::pin(wallet.pay_request(request, PayOptions::default()))
-            .await
-            .outcome?)
-    }))
-    .await?;
-    assert!(
-        matches!(outcome, PayOutcome::Paid { .. }),
-        "{}: {outcome:?}",
-        action.name
-    );
+    Box::pin(lab.measure(action, paid(wallet, request))).await
+}
+
+/// The wallet pays `request`, as its user taps Pay, and the payment is made.
+pub async fn paid(wallet: &mut Paykit, request: &RequestRef) -> TestResult {
+    let outcome = Box::pin(wallet.pay_request(request, PayOptions::default()))
+        .await
+        .outcome?;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     Ok(())
 }
 
@@ -284,7 +293,7 @@ pub async fn request_received(
 }
 
 /// Read until a read says there is no more to read.
-async fn read_all(wallet: &mut Paykit) -> TestResult {
+pub async fn read_all(wallet: &mut Paykit) -> TestResult {
     while Box::pin(wallet.receive(None)).await?.report.more {}
     Ok(())
 }

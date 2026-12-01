@@ -523,6 +523,201 @@ const PAY_REQUEST_AFTER_KEY_ROTATION: Row = Row {
     },
 };
 
+/// Section 14's table has no row for publishing public Payment Endpoints. Its design rule
+/// allows "at most one call to each Pubky Dispatch involved" and lists the only other calls
+/// allowed, but the app record this action exists to write goes to the Homeserver (Paykit
+/// spec 4), a call that list doesn't name.
+const SET_PUBLIC_ENDPOINTS: Row = Row {
+    action: "set_public_endpoints",
+    cite: "Paykit spec 14, design rule",
+    target: Target::None {
+        why: "Section 14 has no row for publishing public endpoints, and its design rule \
+              doesn't list the Homeserver write of the app record they are published in",
+    },
+};
+
+/// "Paying a public endpoint. Measure the lookup under Section 7.2, Check the destination.
+/// In every sample, verify that the lookup answered before handoff [...]. Compare the
+/// number of sequential requests before handoff with and without the public-service
+/// lookup" (Paykit spec 14). The scenario checks that the lookup answered before handoff,
+/// and compares this action's rounds until money can move with those of
+/// [`PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP`]: the lookup runs beside the read of the payee's
+/// app record and adds no sequential request. A payment without a request "follows Section
+/// 8.4" (Paykit spec 14, Payment checks), and no row gives it a count.
+const PAY_PUBLIC_ENDPOINT: Row = Row {
+    action: "pay_public_endpoint",
+    cite: "Paykit spec 14, Paying a public endpoint",
+    target: Target::None {
+        why: "the spec asks to measure the lookup and to compare the sequential requests \
+              before handoff with and without it, and sets no ceiling",
+    },
+};
+
+/// The comparison of [`PAY_PUBLIC_ENDPOINT`], without the public-service lookup's answer:
+/// the payee's Dispatch can't be reached, and the user confirms the Homeserver's copy
+/// (Dispatch spec 4.3).
+const PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP: Row = Row {
+    action: "pay_public_endpoint_without_lookup",
+    cite: "Paykit spec 14, Paying a public endpoint",
+    target: Target::None {
+        why: "the comparison the spec asks for, without the lookup's answer; it sets no \
+              ceiling",
+    },
+};
+
+/// "A payment without a request skips the floor read and follows Section 8.4, including
+/// its public-endpoint exception when the payer's Dispatch is unavailable" (Paykit spec 14,
+/// Payment checks).
+const PAY_PUBLIC_ENDPOINT_DISPATCH_UNREACHABLE: Row = Row {
+    action: "pay_public_endpoint_dispatch_unreachable",
+    cite: "Paykit spec 14, Payment checks",
+    target: Target::None {
+        why: "the spec sends a payment while the payer's Dispatch is unavailable to Section \
+              8.4's public-endpoint exception and sets it no count",
+    },
+};
+
+/// Recording the attempt after the payer's Dispatch comes back is the payer's follow-up:
+/// "Background processing, such as the payer's follow-ups after paying, [...] [is]
+/// reported separately" (Paykit spec 14).
+const RECORD_PUBLIC_PAYMENT_LATE: Row = Row {
+    action: "record_public_payment_late",
+    cite: "Paykit spec 14",
+    target: Target::None {
+        why: "background processing, such as the payer's follow-ups after paying, is \
+              reported separately, with no count",
+    },
+};
+
+/// "Reserve and publish a Private Payment List | A read of the own counter record, then
+/// one batch with the conditional counter write and the signed list, then the recipient's
+/// delivery calls" (Paykit spec 14). To a recipient the shop has sent to before, the
+/// delivery is the append: 3 requests, one after the other.
+const PUBLISH_LIST_TO: Row = Row {
+    action: "publish_list_to",
+    cite: "Paykit spec 14, Reserve and publish a Private Payment List",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 3,
+            rounds: 3,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 4,
+                rounds: 4,
+            },
+            reason: "the shop first reads its own `identity.json` from its Homeserver, in a \
+                     round of its own, a call the row doesn't list",
+            tracking: None,
+        }),
+    },
+};
+
+/// The design rule names only the acceptance of an Allowance among its actions, and
+/// Section 8.3.1 orders a proposal's reads of the pending and permanent keys before its
+/// create and again before each append (Paykit spec 8.3.1, Reading and writing; Delivery),
+/// which the rule's "at most one call to each Pubky Dispatch involved" for other actions
+/// can't hold.
+const PROPOSE_ALLOWANCE: Row = Row {
+    action: "propose_allowance",
+    cite: "Paykit spec 14, design rule; 8.3.1",
+    target: Target::None {
+        why: "Section 14 has no row for a proposal, and Section 8.3.1 orders its reads \
+              without a count Section 14 adopts",
+    },
+};
+
+/// "Allowance acceptance uses the ordered own-service reads and conditional write in
+/// Section 8.3.1 before delivery to the counterparty" (Paykit spec 14, design rule). In
+/// Section 8.3.1, "An app reads the pending key first, then the permanent `allowances`
+/// key", writes "one batch", and "Before each inbox append it needs the verified result of
+/// the whole original accepting batch, current ordered reads of the pending and permanent
+/// keys": 2 ordered reads, the batch, 2 ordered reads and the append, 6 requests in 6
+/// rounds.
+const ACCEPT_ALLOWANCE: Row = Row {
+    action: "accept_allowance",
+    cite: "Paykit spec 14, design rule; 8.3.1",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 6,
+            rounds: 6,
+        },
+        known_gap: None,
+    },
+};
+
+/// "For each automatic handoff of a one-time request [...], also read the current request
+/// record and the `block_floor` record, and check that answer against the app's own
+/// `identity.json` [...]. The Dispatch serves each in a separate call. Count any reads
+/// needed to confirm the same current state" (Paykit spec 14, Payment checks). The reads
+/// are listed, not their rounds, and this action also receives the request.
+const PAY_UNDER_ALLOWANCE: Row = Row {
+    action: "pay_under_allowance",
+    cite: "Paykit spec 14, Payment checks",
+    target: Target::None {
+        why: "the spec lists the reads an automatic handoff adds and asks to count them, \
+              with no ceiling in requests or rounds",
+    },
+};
+
+/// "Before handing off a Billing Period by hand or automatically, read the subscription
+/// and period records (Section 8.2). On a first handoff, read both before and after
+/// recording in the journal that payment is starting" (Paykit spec 14, Payment checks).
+const PAY_PERIOD_UNDER_ALLOWANCE: Row = Row {
+    action: "pay_period_under_allowance",
+    cite: "Paykit spec 14, Payment checks",
+    target: Target::None {
+        why: "the spec lists the reads before a Billing Period's handoff, with no ceiling in \
+              requests or rounds",
+    },
+};
+
+/// "Background processing, such as the payer's follow-ups after paying, the payee's
+/// handling of an acceptance and a proof, [...] [is] reported separately" (Paykit spec 14).
+/// The payment's own part until money can move is `pay_request_warm`'s.
+const PAY_REQUEST_UNTIL_RECEIPT_VISIBLE: Row = Row {
+    action: "pay_request_until_receipt_visible",
+    cite: "Paykit spec 14",
+    target: Target::None {
+        why: "the payer's follow-ups and the payee's handling are background processing, \
+              reported separately, with no count",
+    },
+};
+
+/// Section 14 has no row for a restore or for reconciling.
+const RESTORE_AND_RECONCILE: Row = Row {
+    action: "restore_and_reconcile",
+    cite: "Paykit spec 14",
+    target: Target::None {
+        why: "Section 14 sets no target for a restore or for reconciling",
+    },
+};
+
+/// "Add or revoke an app | One operation each for the service, `identity.json` and key
+/// bundles, whatever the number of peers" (Paykit spec 14): a count of operations, not of
+/// requests or rounds. These are the signer's calls, outside the app.
+const APPROVE_APP: Row = Row {
+    action: "approve_app",
+    cite: "Paykit spec 14, Add or revoke an app",
+    target: Target::None {
+        why: "the spec counts adding an app in operations, one each for the service, \
+              identity.json and key bundles, not in requests or rounds",
+    },
+};
+
+/// "New app catch-up | 1 list call per collection, then the feed" (Paykit spec 14): a
+/// count by collection, with no rounds.
+const JOIN_APP: Row = Row {
+    action: "join_app",
+    cite: "Paykit spec 14, New app catch-up",
+    target: Target::None {
+        why: "the spec sets one list call per collection, then the feed, a count that \
+              depends on the app's collections and states no rounds",
+    },
+};
+
 /// Every counted action's row.
 pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
@@ -544,6 +739,20 @@ pub const TARGETS: &[Row] = &[
     PAY_REQUEST_STALE_PEER_IDENTITY,
     PAY_REQUEST_STALE_LISTS,
     PAY_REQUEST_AFTER_KEY_ROTATION,
+    SET_PUBLIC_ENDPOINTS,
+    PAY_PUBLIC_ENDPOINT,
+    PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP,
+    PAY_PUBLIC_ENDPOINT_DISPATCH_UNREACHABLE,
+    RECORD_PUBLIC_PAYMENT_LATE,
+    PUBLISH_LIST_TO,
+    PROPOSE_ALLOWANCE,
+    ACCEPT_ALLOWANCE,
+    PAY_UNDER_ALLOWANCE,
+    PAY_PERIOD_UNDER_ALLOWANCE,
+    PAY_REQUEST_UNTIL_RECEIPT_VISIBLE,
+    RESTORE_AND_RECONCILE,
+    APPROVE_APP,
+    JOIN_APP,
 ];
 
 /// Check `text`, an action's observed text as this run measured it, against the row of
@@ -568,7 +777,7 @@ pub fn check(action: &str, text: &str) -> Result<(), String> {
 
 /// The cost up to `upto` in an observed text: its mark's line,
 /// `  <mark>: <ms> ms, rounds <rounds>, requests <requests>`.
-fn cost_at(text: &str, upto: Upto) -> Option<Cost> {
+pub fn cost_at(text: &str, upto: Upto) -> Option<Cost> {
     let prefix = format!("  {}: ", upto.mark());
     let line = text.lines().find_map(|line| line.strip_prefix(&prefix))?;
     let (_, counts) = line.split_once(" ms, rounds ")?;

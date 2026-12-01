@@ -1,6 +1,7 @@
 //! Recording decorators: each implements one of the traits an app takes its collaborators
 //! through ([`AppEnv`]'s transport, store and Homeservers, and the SDK's [`Rail`] and
-//! [`Timer`]), records every call in [`Calls`] and forwards it unchanged. Requests take
+//! [`Timer`]), or a signer its own ([`SignerEnv`]'s transport, store and Homeserver), records
+//! every call in [`Calls`] and forwards it unchanged. Requests take
 //! [`LATENCY_MS`] on the virtual clock: the request reaches its callee at once, and its
 //! answer comes back one round later.
 
@@ -22,6 +23,7 @@ use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError,
 };
 use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_signer::{Homeserver as SignerHomeserver, SignerEnv};
 
 use crate::calls::{
     key_family, CallId, CallKind, Callee, Calls, NetAnswer, NetCall, StoreCall, StoreMethod,
@@ -63,6 +65,26 @@ impl Recording {
                     recording: self.clone(),
                 }) as Arc<dyn HomeserverWriter>
             }),
+        }
+    }
+
+    /// A signer's `env` with its store, its transport and its own Homeserver wrapped in
+    /// recording decorators, for an action that counts the signer's calls too.
+    pub fn wrap_signer(&self, env: SignerEnv) -> SignerEnv {
+        SignerEnv {
+            store: StoreHandle::inline(Arc::new(RecordingStore {
+                inner: env.store.store().clone(),
+                recording: self.clone(),
+            })),
+            transport: Arc::new(RecordingTransport {
+                inner: env.transport,
+                recording: self.clone(),
+            }),
+            homeserver: Arc::new(RecordingOwnFiles {
+                inner: env.homeserver,
+                recording: self.clone(),
+            }),
+            ..env
         }
     }
 
@@ -140,11 +162,12 @@ impl Recording {
         }
     }
 
-    fn store_call(&self, method: StoreMethod, family: String, bytes: u64) {
+    fn store_call(&self, method: StoreMethod, family: String, bytes: u64, entries: usize) {
         self.record(CallKind::Store(StoreCall {
             method,
             family,
             bytes,
+            entries: entries as u64,
         }));
     }
 }
@@ -279,14 +302,16 @@ impl HomeserverReader for RecordingReader {
             let answer = self
                 .recording
                 .on_own_task(async move { inner.get(identity, path).await });
-            self.recording
-                .request(call, answer, |answer| match answer {
-                    Ok(Some(bytes)) => ("found".to_owned(), bytes.len()),
-                    Ok(None) => ("missing".to_owned(), 0),
-                    Err(_) => ("failed".to_owned(), 0),
-                })
-                .await
+            self.recording.request(call, answer, found).await
         })
+    }
+}
+
+fn found(answer: &Result<Option<Vec<u8>>, TransportError>) -> (String, usize) {
+    match answer {
+        Ok(Some(bytes)) => ("found".to_owned(), bytes.len()),
+        Ok(None) => ("missing".to_owned(), 0),
+        Err(_) => ("failed".to_owned(), 0),
     }
 }
 
@@ -336,6 +361,63 @@ impl HomeserverWriter for RecordingWriter {
     }
 }
 
+/// Records each call of a signer to its identity's own Homeserver.
+struct RecordingOwnFiles {
+    inner: Arc<dyn SignerHomeserver>,
+    recording: Recording,
+}
+
+impl RecordingOwnFiles {
+    fn call(&self, method: &str, path: &str, up: usize) -> NetCall {
+        NetCall {
+            caller: self.recording.caller.clone(),
+            callee: Callee::OwnHomeserver,
+            method: method.to_owned(),
+            path: format!("/{}{path}", self.recording.own_id),
+            query: String::new(),
+            long_poll_s: None,
+            first_send: false,
+            up,
+            answer: None,
+        }
+    }
+}
+
+impl SignerHomeserver for RecordingOwnFiles {
+    fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        let call = self.call("GET", path, 0);
+        let (inner, path) = (self.inner.clone(), path.to_owned());
+        Box::pin(async move {
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.get(&path).await });
+            self.recording.request(call, answer, found).await
+        })
+    }
+
+    fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
+        let call = self.call("PUT", path, bytes.len());
+        let (inner, path) = (self.inner.clone(), path.to_owned());
+        Box::pin(async move {
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.put(&path, bytes).await });
+            self.recording.request(call, answer, written).await
+        })
+    }
+
+    fn delete(&self, path: &str) -> BoxFuture<'_, Result<(), TransportError>> {
+        let call = self.call("DELETE", path, 0);
+        let (inner, path) = (self.inner.clone(), path.to_owned());
+        Box::pin(async move {
+            let answer = self
+                .recording
+                .on_own_task(async move { inner.delete(&path).await });
+            self.recording.request(call, answer, written).await
+        })
+    }
+}
+
 /// Records every store call, with the key family it reads and the bytes it moves. Store
 /// calls take no virtual time: the store is local.
 struct RecordingStore {
@@ -346,12 +428,12 @@ struct RecordingStore {
 impl StateStore for RecordingStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let answer = self.inner.get(ns, key);
-        let bytes = match &answer {
-            Ok(Some(value)) => value.len() as u64,
-            _ => 0,
+        let (bytes, entries) = match &answer {
+            Ok(Some(value)) => (value.len() as u64, 1),
+            _ => (0, 0),
         };
         self.recording
-            .store_call(StoreMethod::Get, key_family(key), bytes);
+            .store_call(StoreMethod::Get, key_family(key), bytes, entries);
         answer
     }
 
@@ -363,25 +445,27 @@ impl StateStore for RecordingStore {
         limit: u32,
     ) -> Result<Vec<KeyValue>, StoreError> {
         let answer = self.inner.scan(ns, prefix, after, limit);
-        let bytes = answer.as_ref().map_or(0, |rows| {
-            rows.iter()
+        let (bytes, entries) = answer.as_ref().map_or((0, 0), |rows| {
+            let bytes = rows
+                .iter()
                 .map(|(key, value)| (key.len() + value.len()) as u64)
-                .sum()
+                .sum();
+            (bytes, rows.len())
         });
         self.recording
-            .store_call(StoreMethod::Scan, key_family(prefix), bytes);
+            .store_call(StoreMethod::Scan, key_family(prefix), bytes, entries);
         answer
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
         self.recording
-            .store_call(StoreMethod::Commit, String::new(), batch.size());
+            .store_call(StoreMethod::Commit, String::new(), batch.size(), 0);
         self.inner.commit(batch)
     }
 
     fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
         self.recording
-            .store_call(StoreMethod::Acquire, String::new(), 0);
+            .store_call(StoreMethod::Acquire, String::new(), 0, 0);
         self.inner.acquire(ns, owner)
     }
 
@@ -392,7 +476,7 @@ impl StateStore for RecordingStore {
         batch: WriteBatch,
     ) -> Result<CommitOutcome, StoreError> {
         self.recording
-            .store_call(StoreMethod::CommitIf, String::new(), batch.size());
+            .store_call(StoreMethod::CommitIf, String::new(), batch.size(), 0);
         self.inner.commit_if(ns, owner, batch)
     }
 }

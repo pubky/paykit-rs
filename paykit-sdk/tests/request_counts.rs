@@ -84,8 +84,11 @@
 //! count of these actions is the same in every run on either backend. One source of
 //! variation lies outside them: a payee crediting a settlement stores the settlement's bucket
 //! number (Paykit wire 1.5), derived from the random settlement ID, as a decimal, so its
-//! store bytes vary by a byte or two between runs. An action that credits a settlement would
-//! compare its store bytes against a ceiling instead.
+//! store bytes vary by a byte or two between runs. And a value that holds random bytes as a
+//! JSON array of numbers, as the state of a Private Payment List, of an Allowance or of the
+//! signer does, varies in length. An action whose store bytes vary so says
+//! `store_bytes_vary` (`report.rs`): its file shows its store calls and the key families it
+//! scanned, and leaves out their bytes, "not compared: they vary from run to run".
 //!
 //! Fix the code that changed a count; if the change is intended, write the files again with
 //!
@@ -117,10 +120,29 @@
 //! receiving and paying in each of these states that changes them, and each action's `what:`
 //! line states its clock schedule.
 //!
+//! # Growth with history
+//!
+//! What sending, receiving and paying a request cost must not grow with the wallet's
+//! history. `request_counts/growth.rs` counts them, and `Paykit::load`, at a history of N
+//! and of 8N items on three axes, records held, messages sent and payment journal entries,
+//! and checks that their requests and rounds stay the same and that the store work of an
+//! action on one record doesn't grow with unrelated history, a known growth recorded as
+//! such. Its files are `request_counts/observed/growth/<action>.txt`.
+//!
+//! # The other journeys
+//!
+//! `request_counts/journeys.rs` counts the rest of a wallet's journeys: public Payment
+//! Endpoints published and paid, with and without the payee's Dispatch lookup and with the
+//! payer's own Dispatch unreachable; a Private Payment List published; an Allowance
+//! proposed, accepted and paid under, once and for a Billing Period; the payer's follow-ups
+//! until the receipt is visible; a restore; and an app's enrolment, its signer's approval
+//! counted too (`approve_app`).
+//!
 //! # Outside the count
 //!
-//! - The signer's requests: approving an app and the identity's own management go through
-//!   the signer, not the app, and happen before the measured actions.
+//! - The signer's requests, but for `approve_app`: approving an app and the identity's own
+//!   management go through the signer, not the app, and happen before the measured
+//!   actions.
 //! - Homeserver traffic the app doesn't make, such as the signer's writes of
 //!   `identity.json`, and the work of the services themselves.
 //! - Compute and wall time: a count says how many requests and rounds an action needs, not
@@ -138,6 +160,10 @@ mod cache_states;
 mod calls;
 #[path = "request_counts/decorators.rs"]
 mod decorators;
+#[path = "request_counts/growth.rs"]
+mod growth;
+#[path = "request_counts/journeys.rs"]
+mod journeys;
 #[path = "request_counts/lab.rs"]
 mod lab;
 #[path = "request_counts/observed.rs"]

@@ -21,52 +21,62 @@
 //!
 //! Each action's `what:` line states its clock schedule.
 
-use paykit_sdk::{PayOptions, PayOutcome, Paykit};
+use paykit_sdk::Paykit;
 
 use crate::lab::{on_both_backends, Checkout, Lab};
 use crate::report::Action;
-use crate::scenarios::{invoice, pay_measured, receive_measured, request_received, send_measured};
+use crate::scenarios::{
+    invoice, paid, pay_measured, receive_measured, request_received, send_measured,
+};
 use crate::TestResult;
 
 const SEND_REQUEST_STALE_PEER_IDENTITY: Action = Action {
     name: "send_request_stale_peer_identity",
     what: "the shop sends a request to a payer it sent to before, its copy of the payer's identity.json older than 10 minutes and its lists fresh; clock: 11 minutes after the warm-up, both apps receive with nothing waiting, which reads their lists, then the shop sends",
     window: false,
+    store_bytes_vary: false,
 };
 const RECEIVE_STALE_PEER_IDENTITY: Action = Action {
     name: "receive_stale_peer_identity",
     what: "the wallet receives a request from a seller it heard from before, its copy of the seller's identity.json older than 10 minutes and its lists fresh; clock: right after send_request_stale_peer_identity",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_STALE_PEER_IDENTITY: Action = Action {
     name: "pay_request_stale_peer_identity",
     what: "the wallet pays a seller it paid before, its copy of the seller's identity.json older than 10 minutes and its lists fresh; clock: 11 minutes after receive_stale_peer_identity, both apps receive with nothing waiting, which reads their lists, then the wallet pays",
     window: false,
+    store_bytes_vary: false,
 };
 const SEND_REQUEST_STALE_LISTS: Action = Action {
     name: "send_request_stale_lists",
     what: "the shop sends a request to a payer it sent to before, its copies of the allowlist and deny list older than 10 minutes and of the payer's identity.json fresh; clock: 11 minutes after the warm-up, each app reads its peer's identity.json again (App::identity_of), then the shop sends",
     window: false,
+    store_bytes_vary: false,
 };
 const RECEIVE_STALE_LISTS: Action = Action {
     name: "receive_stale_lists",
     what: "the wallet receives a request from a seller it heard from before, its copies of the allowlist and deny list older than 10 minutes and of the seller's identity.json fresh; clock: right after send_request_stale_lists",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_STALE_LISTS: Action = Action {
     name: "pay_request_stale_lists",
     what: "the wallet pays a seller it paid before, its copies of the allowlist and deny list older than 10 minutes and of the seller's identity.json fresh; clock: 11 minutes after receive_stale_lists, each app reads its peer's identity.json again (App::identity_of), then the wallet pays",
     window: false,
+    store_bytes_vary: false,
 };
 const SEND_REQUEST_AFTER_KEY_ROTATION: Action = Action {
     name: "send_request_after_key_rotation",
     what: "the shop sends a request to a payer it sent to before, whose wallet rotated its receive key since (App::rotate): the shop's copy of the payer's directory predates the rotation; clock: right after the warm-up and the rotation",
     window: false,
+    store_bytes_vary: false,
 };
 const PAY_REQUEST_AFTER_KEY_ROTATION: Action = Action {
     name: "pay_request_after_key_rotation",
     what: "the wallet pays a seller it paid before, whose shop rotated its receive key since (App::rotate): the wallet's copy of the seller's directory predates the rotation; clock: right after send_request_after_key_rotation, the wallet's receive of that request and the rotation",
     window: false,
+    store_bytes_vary: false,
 };
 
 /// Older than the 10 minutes a copy of an `identity.json` or of the lists counts as fresh
@@ -92,15 +102,18 @@ async fn test_request_counts_key_rotation_matches_observed() -> TestResult {
 /// request, the wallet received and paid it, and each took what the other sent back.
 async fn warm_checkout(lab: &Lab) -> TestResult<Checkout> {
     let mut checkout = Box::pin(lab.checkout(true)).await?;
-    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    Box::pin(warm_up(&mut checkout.wallet, &mut checkout.shop)).await?;
+    Ok(checkout)
+}
+
+/// The shop sends the wallet a request, the wallet receives and pays it, and each takes
+/// what the other sent back: past their first contact and their first payment.
+pub async fn warm_up(wallet: &mut Paykit, shop: &mut Paykit) -> TestResult {
     let first = Box::pin(request_received(wallet, shop, "order-1")).await?;
-    let outcome = Box::pin(wallet.pay_request(&first, PayOptions::default()))
-        .await
-        .outcome?;
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Box::pin(paid(wallet, &first)).await?;
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
-    Ok(checkout)
+    Ok(())
 }
 
 /// The copy of the peer's `identity.json` older than 10 minutes, the lists fresh: a receive

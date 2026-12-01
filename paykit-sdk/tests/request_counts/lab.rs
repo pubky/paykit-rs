@@ -12,15 +12,15 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestedScopes};
+use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig, RequestedScopes};
 use pubky_dispatch_client::app::AppEnv;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::enc::{hash, zbase32_encode};
 use pubky_dispatch_harness::service::database_configured;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use pubky_dispatch_signer::{Protocols, Signer};
+use pubky_dispatch_signer::{ApprovedRequest, Protocols, Signer};
 
-use crate::calls::{CallKind, Calls};
+use crate::calls::{ActionSpan, Call, CallKind, Calls};
 use crate::decorators::{Recording, RecordingRail, RecordingTimer};
 use crate::observed;
 use crate::report::{agree, dispatch_labels, render, Action, HarnessRequest, Names};
@@ -127,6 +127,8 @@ struct Measured {
 pub struct Lab {
     pub world: World,
     pub clock: Arc<VirtualClock>,
+    /// The payment method every app pays with, behind the recording one.
+    pub fake_rail: Arc<FakeRail>,
     calls: Arc<Calls>,
     rail: Arc<RecordingRail>,
     timer: Arc<RecordingTimer>,
@@ -150,7 +152,12 @@ impl Lab {
         let calls = Arc::new(Calls::default());
         let fake = Arc::new(FakeRail::with_clock(world.clock().clone()));
         Ok(Some(Self {
-            rail: Arc::new(RecordingRail::new(fake, calls.clone(), clock.clone())),
+            rail: Arc::new(RecordingRail::new(
+                fake.clone(),
+                calls.clone(),
+                clock.clone(),
+            )),
+            fake_rail: fake,
             timer: Arc::new(RecordingTimer {
                 calls: calls.clone(),
                 clock: clock.clone(),
@@ -166,17 +173,61 @@ impl Lab {
 
     /// Create `name`'s identity, its Dispatch at an origin of its own, and its signer.
     pub async fn enroll(&self, name: &str) -> TestResult<Owner> {
-        let identity = self.world.identity(name)?;
-        lock(&self.names).add(identity.key().id(), name.to_owned());
-        lock(&self.identities).push(identity.public());
+        Box::pin(self.enroll_with(name, false)).await
+    }
+
+    /// [`Lab::enroll`], with the signer's own calls recorded too, under the caller
+    /// `<name>-signer`, for an action that counts its approval of an app.
+    pub async fn enroll_with_recorded_signer(&self, name: &str) -> TestResult<Owner> {
+        Box::pin(self.enroll_with(name, true)).await
+    }
+
+    async fn enroll_with(&self, name: &str, record_signer: bool) -> TestResult<Owner> {
         let origin = format!("https://{name}.counts.test");
-        Box::pin(self.world.add_dispatch(&origin, &[&identity])).await?;
+        Box::pin(self.add_dispatch(&origin, &[name])).await?;
+        Box::pin(self.signer(name, &origin, record_signer)).await
+    }
+
+    /// Create the identities `names` and their signers, all hosted by one Dispatch at an
+    /// origin of its own: one service and one test database for them all.
+    pub async fn enroll_on_one_dispatch(&self, names: &[&str]) -> TestResult<Vec<Owner>> {
+        let origin = format!("https://{}.counts.test", names.join("-"));
+        Box::pin(self.add_dispatch(&origin, names)).await?;
+        let mut owners = Vec::with_capacity(names.len());
+        for name in names {
+            owners.push(Box::pin(self.signer(name, &origin, false)).await?);
+        }
+        Ok(owners)
+    }
+
+    /// Create the identities `names` and a Dispatch at `origin` hosting them.
+    async fn add_dispatch(&self, origin: &str, names: &[&str]) -> TestResult {
+        let mut identities = Vec::with_capacity(names.len());
+        for name in names {
+            let identity = self.world.identity(name)?;
+            lock(&self.names).add(identity.key().id(), (*name).to_owned());
+            lock(&self.identities).push(identity.public());
+            identities.push(identity);
+        }
+        let hosted: Vec<_> = identities.iter().collect();
+        Box::pin(self.world.add_dispatch(origin, &hosted)).await?;
+        Ok(())
+    }
+
+    /// The signer of `name`'s identity, at its Dispatch at `origin`.
+    async fn signer(&self, name: &str, origin: &str, record_signer: bool) -> TestResult<Owner> {
+        let identity = self.world.identity(name)?;
         let mut env = self
             .world
             .signer_env(&identity, Arc::new(MemoryStore::new()))?;
+        if record_signer {
+            env = self
+                .recording(name, &format!("{name}-signer"))?
+                .wrap_signer(env);
+        }
         env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
         let mut signer =
-            Box::pin(Signer::create(env, self.world.keyring(&identity)?, &origin)).await?;
+            Box::pin(Signer::create(env, self.world.keyring(&identity)?, origin)).await?;
         Box::pin(signer.resume()).await?;
         Ok(Owner {
             name: name.to_owned(),
@@ -184,15 +235,21 @@ impl Lab {
         })
     }
 
-    /// `owner`'s app `app` on `store`, every collaborator recorded.
-    fn env(&self, owner: &Owner, app: &str, store: Arc<MemoryStore>) -> TestResult<AppEnv> {
-        let recording = Recording {
+    /// The decorators' shared state for the caller `caller` of `identity`.
+    fn recording(&self, identity: &str, caller: &str) -> TestResult<Recording> {
+        Ok(Recording {
             calls: self.calls.clone(),
             clock: self.clock.clone(),
-            caller: app.to_owned(),
-            own_id: self.world.identity(&owner.name)?.key().id(),
-        };
-        Ok(recording.wrap(self.world.app_env(store)))
+            caller: caller.to_owned(),
+            own_id: self.world.identity(identity)?.key().id(),
+        })
+    }
+
+    /// `owner`'s app `app` on `store`, every collaborator recorded.
+    fn env(&self, owner: &Owner, app: &str, store: Arc<MemoryStore>) -> TestResult<AppEnv> {
+        Ok(self
+            .recording(&owner.name, app)?
+            .wrap(self.world.app_env(store)))
     }
 
     /// Join `owner`'s Paykit app `app` with `scopes` on a store of its own, which it
@@ -204,6 +261,30 @@ impl Lab {
         app: &str,
         scopes: RequestedScopes,
     ) -> TestResult<(Paykit, Arc<MemoryStore>)> {
+        Box::pin(self.join_with(owner, app, scopes, PaykitConfig::default())).await
+    }
+
+    /// [`Lab::join`], the app on `config`.
+    pub async fn join_with(
+        &self,
+        owner: &mut Owner,
+        app: &str,
+        scopes: RequestedScopes,
+        config: PaykitConfig,
+    ) -> TestResult<(Paykit, Arc<MemoryStore>)> {
+        let approval = Box::pin(self.approve(owner, app, scopes)).await?;
+        self.world.advance_ms(1_000);
+        Box::pin(self.join_approved(owner, approval, config)).await
+    }
+
+    /// `owner`'s signer reviews and approves its app `app` with `scopes`, and notes the
+    /// approval delivered, as the signer does before the app joins.
+    pub async fn approve(
+        &self,
+        owner: &mut Owner,
+        app: &str,
+        scopes: RequestedScopes,
+    ) -> TestResult<Approval> {
         let identity = self.world.identity(&owner.name)?;
         let keys = self.world.app_keys(&identity, app)?;
         lock(&self.names).add(
@@ -215,11 +296,31 @@ impl Lab {
         let review = owner.signer.review(asking.request.signed(), &asking.auth)?;
         let approved = Box::pin(owner.signer.approve(review)).await?;
         Box::pin(owner.signer.claim_delivered(&approved.request)).await?;
-        self.world.advance_ms(1_000);
+        Ok(Approval {
+            app: app.to_owned(),
+            asking,
+            approved,
+        })
+    }
+
+    /// The app `approval` approved joins on `config` and a store of its own, which it
+    /// returns too, and reads its feed until its first listing is done.
+    pub async fn join_approved(
+        &self,
+        owner: &Owner,
+        approval: Approval,
+        config: PaykitConfig,
+    ) -> TestResult<(Paykit, Arc<MemoryStore>)> {
+        let Approval {
+            app,
+            asking,
+            approved,
+        } = approval;
+        let identity = self.world.identity(&owner.name)?;
         let store = Arc::new(MemoryStore::new());
         let mut paykit = Box::pin(Paykit::join(
-            self.env(owner, app, store.clone())?,
-            PaykitConfig::default(),
+            self.env(owner, &app, store.clone())?,
+            config,
             asking.join_request(identity.public(), &approved)?,
             self.rail.clone(),
             self.timer.clone(),
@@ -232,6 +333,24 @@ impl Lab {
             }
         }
         Err(format!("{app}'s first listing did not finish").into())
+    }
+
+    /// Restore `owner`'s app `app` from `backup` into a fresh store, as a host does on a new
+    /// device.
+    pub async fn restore(
+        &self,
+        owner: &Owner,
+        app: &str,
+        backup: &PaykitBackup,
+    ) -> TestResult<Paykit> {
+        Ok(Box::pin(Paykit::restore(
+            self.env(owner, app, Arc::new(MemoryStore::new()))?,
+            PaykitConfig::default(),
+            backup,
+            self.rail.clone(),
+            self.timer.clone(),
+        ))
+        .await?)
     }
 
     /// Open `owner`'s app `app`, with App ID `app_id`, again from `store`.
@@ -255,24 +374,26 @@ impl Lab {
     /// A payer's wallet and a seller's shop, each of an identity of its own; with `admit`,
     /// each admits the other, as a payer and a seller do at a checkout.
     pub async fn checkout(&self, admit: bool) -> TestResult<Checkout> {
+        let parties = Parties {
+            admit,
+            wallet: AppScopes::new().pay().manage_contacts().build()?,
+            shop: AppScopes::new().request().manage_contacts().build()?,
+            shop_config: PaykitConfig::default(),
+        };
+        Box::pin(self.checkout_with(parties)).await
+    }
+
+    /// [`Lab::checkout`], the apps' scopes and the shop's config as `parties` gives them.
+    pub async fn checkout_with(&self, parties: Parties) -> TestResult<Checkout> {
         let mut payer = Box::pin(self.enroll("payer")).await?;
         let mut seller = Box::pin(self.enroll("seller")).await?;
-        let (mut wallet, wallet_store) = Box::pin(self.join(
-            &mut payer,
-            "wallet",
-            AppScopes::new().pay().manage_contacts().build()?,
-        ))
-        .await?;
-        let (mut shop, _) = Box::pin(self.join(
-            &mut seller,
-            "shop",
-            AppScopes::new().request().manage_contacts().build()?,
-        ))
-        .await?;
-        if admit {
-            let (payer_id, seller_id) = (wallet.identity(), shop.identity());
-            Box::pin(wallet.allow_connect(&seller_id)).await?;
-            Box::pin(shop.allow_connect(&payer_id)).await?;
+        let (mut wallet, wallet_store) =
+            Box::pin(self.join(&mut payer, "wallet", parties.wallet)).await?;
+        let (mut shop, _) =
+            Box::pin(self.join_with(&mut seller, "shop", parties.shop, parties.shop_config))
+                .await?;
+        if parties.admit {
+            Box::pin(admit_each_other(&mut wallet, &mut shop)).await?;
         }
         Ok(Checkout {
             payer,
@@ -298,6 +419,35 @@ impl Lab {
         action: &Action,
         call: impl Future<Output = TestResult<T>>,
     ) -> TestResult<T> {
+        let (output, recorded, _) = Box::pin(self.record(action, call)).await?;
+        lock(&self.measured).push(recorded);
+        Ok(output)
+    }
+
+    /// Measure `call` as [`Lab::measure`] does, without an observed file of its own: for a
+    /// measure the caller files itself, as `growth.rs` files the cost at two history sizes
+    /// in one file. A disagreement with the harness fails at once. Returns what `call`
+    /// returned, and the action's span and calls.
+    pub async fn measure_unfiled<T>(
+        &self,
+        action: &Action,
+        call: impl Future<Output = TestResult<T>>,
+    ) -> TestResult<(T, ActionSpan, Vec<Call>)> {
+        let (output, recorded, (span, calls)) = Box::pin(self.record(action, call)).await?;
+        if let Some(disagreement) = recorded.disagreement {
+            return Err(format!("{}: {disagreement}", action.name).into());
+        }
+        Ok((output, span, calls))
+    }
+
+    /// Record everything the apps do while `call` runs, and check the Dispatch requests
+    /// against the harness's own record of them. Returns what `call` returned, the action
+    /// measured, and its span and calls.
+    async fn record<T>(
+        &self,
+        action: &Action,
+        call: impl Future<Output = TestResult<T>>,
+    ) -> TestResult<(T, Measured, (ActionSpan, Vec<Call>))> {
         let trace_from = self.world.trace().lines.len();
         let reads_from = self.identity_reads();
         let index = self.calls.start_action(self.clock.now_ms());
@@ -346,12 +496,20 @@ impl Lab {
             ));
         }
         let text = render(action, &span, &calls, &names, &harness);
-        lock(&self.measured).push(Measured {
+        let recorded = Measured {
             action: *action,
             text,
             disagreement: (!disagreements.is_empty()).then(|| disagreements.join("\n")),
-        });
-        Ok(output)
+        };
+        Ok((output, recorded, (span, calls)))
+    }
+
+    /// The text of the action `name` measured so far, as its observed file holds it.
+    pub fn text_of(&self, name: &str) -> Option<String> {
+        lock(&self.measured)
+            .iter()
+            .find(|measured| measured.action.name == name)
+            .map(|measured| measured.text.clone())
     }
 
     /// Check every action measured against its observed file (or write the files) and
@@ -407,6 +565,30 @@ pub struct Checkout {
     /// The wallet's store, for opening it again.
     pub wallet_store: Arc<MemoryStore>,
     pub shop: Paykit,
+}
+
+/// What [`Lab::checkout_with`] sets up: whether the two admit each other, each app's
+/// scopes, and the shop's config.
+pub struct Parties {
+    pub admit: bool,
+    pub wallet: RequestedScopes,
+    pub shop: RequestedScopes,
+    pub shop_config: PaykitConfig,
+}
+
+/// An app its signer approved ([`Lab::approve`]), not joined yet.
+pub struct Approval {
+    app: String,
+    asking: Asking,
+    approved: ApprovedRequest,
+}
+
+/// `a` and `b` admit each other, each allowing the other to connect.
+pub async fn admit_each_other(a: &mut Paykit, b: &mut Paykit) -> TestResult {
+    let (a_id, b_id) = (a.identity(), b.identity());
+    Box::pin(a.allow_connect(&b_id)).await?;
+    Box::pin(b.allow_connect(&a_id)).await?;
+    Ok(())
 }
 
 #[cfg(test)]

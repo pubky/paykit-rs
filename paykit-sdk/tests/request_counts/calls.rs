@@ -125,6 +125,8 @@ pub struct StoreCall {
     /// The bytes read (a value got, or the keys and values scanned) or written (every
     /// write's namespace, key and value, as the store counts a batch).
     pub bytes: u64,
+    /// The entries read: the value got, if any, or the keys scanned; none for a write.
+    pub entries: u64,
 }
 
 /// The key family of a store key or scan prefix: its first `/`-ended segment, such as

@@ -19,7 +19,13 @@ pub struct Action {
     /// Whether it is a window of time, such as idling in the foreground, rather than one
     /// call: a window has no rounds, and counts its requests per minute.
     pub window: bool,
+    /// Whether its store bytes vary from run to run, so that its file leaves them out (see
+    /// request_counts.rs, "The observed files").
+    pub store_bytes_vary: bool,
 }
+
+/// What a file says in place of store bytes that vary from run to run.
+const BYTES_VARY: &str = "not compared: they vary from run to run";
 
 /// The names of the IDs a scenario uses, as the harness names them: Pubky IDs by the
 /// identity's name, App IDs as `identity/app`.
@@ -130,8 +136,9 @@ pub fn dispatch_labels(calls: &[Call], names: &Names) -> Vec<String> {
 
 /// Check that the decorators' Dispatch requests are the harness's own, one for one, in
 /// order. The harness records every Dispatch request of the world; Homeserver requests and
-/// the store are outside it, and the signer's requests are outside the decorators, so only
-/// Dispatch requests are compared, over actions in which the signer sends nothing.
+/// the store are outside it, and a signer's requests are outside the decorators unless its
+/// own are recorded too ([`crate::lab::Lab::enroll_with_recorded_signer`]), so only Dispatch
+/// requests are compared, over actions in which no unrecorded signer sends anything.
 pub fn agree(ours: &[String], harness: &[HarnessRequest]) -> Result<(), String> {
     let theirs: Vec<&str> = harness.iter().map(|line| line.label.as_str()).collect();
     if ours.iter().map(String::as_str).eq(theirs.iter().copied()) {
@@ -145,7 +152,7 @@ pub fn agree(ours: &[String], harness: &[HarnessRequest]) -> Result<(), String> 
 }
 
 /// The rounds `ms` of virtual time take, rounded up.
-fn rounds(ms: u64) -> u64 {
+pub fn rounds(ms: u64) -> u64 {
     ms.div_ceil(LATENCY_MS)
 }
 
@@ -172,7 +179,7 @@ pub fn render(
     );
     totals(&mut out, action, calls, start, end);
     marks_section(&mut out, action, calls, &marks, start);
-    scanned(&mut out, calls);
+    scanned(&mut out, action, calls);
     in_order(&mut out, action, calls, &marks, names, harness, start, end);
     out
 }
@@ -246,14 +253,18 @@ fn totals(out: &mut String, action: &Action, calls: &[Call], start: Stamp, end: 
         .iter()
         .map(|method| format!("{} {}", method.name(), of(*method).0))
         .collect();
-    let _ = writeln!(
-        out,
-        "  store calls: {}\n  store bytes: read {}, scanned {}, written {}",
-        counts.join(", "),
-        of(StoreMethod::Get).1,
-        of(StoreMethod::Scan).1,
-        of(StoreMethod::Commit).1 + of(StoreMethod::CommitIf).1
-    );
+    let _ = writeln!(out, "  store calls: {}", counts.join(", "));
+    let _ = if action.store_bytes_vary {
+        writeln!(out, "  store bytes: {BYTES_VARY}")
+    } else {
+        writeln!(
+            out,
+            "  store bytes: read {}, scanned {}, written {}",
+            of(StoreMethod::Get).1,
+            of(StoreMethod::Scan).1,
+            of(StoreMethod::Commit).1 + of(StoreMethod::CommitIf).1
+        )
+    };
 
     let mut timers = Vec::new();
     let mut rail = Vec::new();
@@ -304,8 +315,9 @@ fn marks_section(
     }
 }
 
-/// The `store bytes scanned by key family` section.
-fn scanned(out: &mut String, calls: &[Call]) {
+/// The `store bytes scanned by key family` section: each family's bytes, or only its name
+/// where they vary from run to run.
+fn scanned(out: &mut String, action: &Action, calls: &[Call]) {
     let mut families: BTreeMap<&str, u64> = BTreeMap::new();
     for call in calls {
         if let CallKind::Store(store) = &call.kind {
@@ -324,7 +336,11 @@ fn scanned(out: &mut String, calls: &[Call]) {
         } else {
             family
         };
-        let _ = writeln!(out, "  {family}: {bytes}");
+        let _ = if action.store_bytes_vary {
+            writeln!(out, "  {family}: {BYTES_VARY}")
+        } else {
+            writeln!(out, "  {family}: {bytes}")
+        };
     }
 }
 
@@ -385,7 +401,12 @@ fn in_order(
 /// payment, `money_can_move` when the rail's `pay` is entered; `user_sees_result` when
 /// `pay` returns, or when the call returns for an action that pays nothing; and
 /// `background_done` when the call returns. A window has `start` and `background_done`.
-fn marks(action: &Action, calls: &[Call], start: Stamp, end: Stamp) -> Vec<(&'static str, Stamp)> {
+pub fn marks(
+    action: &Action,
+    calls: &[Call],
+    start: Stamp,
+    end: Stamp,
+) -> Vec<(&'static str, Stamp)> {
     let mut marks = vec![("start", start)];
     if !action.window {
         let pay = calls.iter().find_map(|call| match &call.kind {
@@ -502,6 +523,7 @@ mod tests {
         name: "pay",
         what: "a payment",
         window: false,
+        store_bytes_vary: false,
     };
 
     #[test]
@@ -585,6 +607,7 @@ mod tests {
                     method: StoreMethod::Scan,
                     family: "p/jr/".into(),
                     bytes: 7,
+                    entries: 1,
                 }),
             },
             request(
