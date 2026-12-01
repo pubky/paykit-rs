@@ -1,0 +1,83 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: receive_first_from_new_sender
+what: the wallet receives the first request of a seller it never heard from
+backend: scripted
+latency: 80 ms per request
+
+totals
+  requests: 3
+  requests by callee: own-dispatch 2, peer-dispatch 0, own-homeserver 0, peer-homeserver 1
+  requests still open at the end: 0
+  virtual time: 240 ms
+  rounds: 3
+  wire bytes: up 4637, down 6442
+  store calls: get 136, scan 78, commit 6, commit_if 0, acquire 0
+  store bytes: read 14982, scanned 10585, written 28252
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 240 ms, rounds 3, requests 3
+  background_done: 240 ms, rounds 3, requests 3
+
+store bytes scanned by key family
+  chain/: 103
+  clcert/: 0
+  clread/: 0
+  duty/: 0
+  ocert/: 853
+  opq/: 0
+  opqm/: 0
+  out/: 0
+  owed/: 0
+  p/paykit/ac/: 0
+  p/paykit/ans/: 0
+  p/paykit/ao/: 0
+  p/paykit/ap/: 0
+  p/paykit/aq/: 0
+  p/paykit/ask/: 0
+  p/paykit/bd/: 0
+  p/paykit/bk/: 0
+  p/paykit/bl/: 0
+  p/paykit/bw/: 0
+  p/paykit/dt/: 0
+  p/paykit/dv/: 0
+  p/paykit/dw/: 0
+  p/paykit/en/: 0
+  p/paykit/end/: 0
+  p/paykit/eo/: 0
+  p/paykit/ex/: 0
+  p/paykit/fo/: 71
+  p/paykit/ha/: 0
+  p/paykit/hw/: 0
+  p/paykit/ir/: 0
+  p/paykit/kc/: 0
+  p/paykit/kw/: 0
+  p/paykit/lh/: 0
+  p/paykit/lv/: 0
+  p/paykit/mi/: 0
+  p/paykit/missed/: 0
+  p/paykit/pd/: 0
+  p/paykit/pr/: 0
+  p/paykit/qs/: 0
+  p/paykit/ra/: 0
+  p/paykit/ri/: 0
+  p/paykit/se/: 0
+  p/paykit/ud/: 0
+  proct/: 0
+  rcread/: 0
+  rec/: 9558
+  sent/: 0
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 4427
+  round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
+  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1209
+  240 ms | mark user_sees_result
+  240 ms | mark background_done

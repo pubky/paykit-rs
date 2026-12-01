@@ -1,0 +1,354 @@
+//! The world a scenario runs in: identities with their own Dispatch and signer, as in the
+//! journeys, and Paykit apps whose every collaborator is wrapped in a recording decorator.
+//! [`Lab::measure`] brackets one action; [`Lab::finish`] checks every action measured.
+
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use paykit_sdk::rail::FakeRail;
+use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestedScopes};
+use pubky_dispatch_client::app::AppEnv;
+use pubky_dispatch_client::store::MemoryStore;
+use pubky_dispatch_core::enc::{hash, zbase32_encode};
+use pubky_dispatch_harness::{parties::Asking, Backend, World};
+use pubky_dispatch_signer::{Protocols, Signer};
+
+use crate::calls::{CallKind, Calls};
+use crate::decorators::{Recording, RecordingRail, RecordingTimer};
+use crate::observed;
+use crate::report::{agree, dispatch_labels, render, Action, HarnessRequest, Names};
+use crate::virtual_time::VirtualClock;
+use crate::TestResult;
+
+/// The longest a scenario may take in wall time. Virtual time costs none: a scenario that
+/// reaches this waits on something other than the virtual clock.
+const SCENARIO_WALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// Run `scenario` in a fresh [`Lab`] on `backend`, then check every action it measured
+/// against its observed file, and close the world. Every failure is reported at once.
+pub async fn on_backend<F>(backend: Backend, scenario: F) -> TestResult
+where
+    F: AsyncFn(&Lab) -> TestResult,
+{
+    let Some(lab) = Lab::start(backend)? else {
+        return Ok(());
+    };
+    let run = lab.clock.run(&lab.world, scenario(&lab));
+    match tokio::time::timeout(SCENARIO_WALL_LIMIT, run).await {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(format!(
+                "the scenario ran {SCENARIO_WALL_LIMIT:?} of wall time: it waits on something \
+                 other than the virtual clock"
+            )
+            .into())
+        }
+    }
+    Box::pin(lab.finish()).await
+}
+
+/// An identity with its own Dispatch and its own signer.
+pub struct Owner {
+    name: String,
+    signer: Signer,
+}
+
+/// An action measured: its file's text, and any disagreement with the harness.
+struct Measured {
+    action: Action,
+    text: String,
+    disagreement: Option<String>,
+}
+
+/// One scenario's world, its virtual clock, and the record of every measured app's calls.
+pub struct Lab {
+    pub world: World,
+    pub clock: Arc<VirtualClock>,
+    calls: Arc<Calls>,
+    rail: Arc<RecordingRail>,
+    timer: Arc<RecordingTimer>,
+    names: Mutex<Names>,
+    /// Each identity's public key, for the Homeserver's count of `identity.json` reads.
+    identities: Mutex<Vec<[u8; 32]>>,
+    measured: Mutex<Vec<Measured>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Lab {
+    /// A lab on a fresh world of `backend`; `None` when the backend isn't configured here.
+    fn start(backend: Backend) -> TestResult<Option<Self>> {
+        let Some(world) = World::start(backend)? else {
+            return Ok(None);
+        };
+        let clock = VirtualClock::new(world.clock().clone());
+        let calls = Arc::new(Calls::default());
+        let fake = Arc::new(FakeRail::with_clock(world.clock().clone()));
+        Ok(Some(Self {
+            rail: Arc::new(RecordingRail::new(fake, calls.clone(), clock.clone())),
+            timer: Arc::new(RecordingTimer {
+                calls: calls.clone(),
+                clock: clock.clone(),
+            }),
+            world,
+            clock,
+            calls,
+            names: Mutex::new(Names::default()),
+            identities: Mutex::new(Vec::new()),
+            measured: Mutex::new(Vec::new()),
+        }))
+    }
+
+    /// The backend's name in the observed files' folder.
+    fn backend(&self) -> &'static str {
+        match self.world.backend() {
+            Backend::Scripted => "scripted",
+            Backend::Service => "service",
+        }
+    }
+
+    /// Create `name`'s identity, its Dispatch at an origin of its own, and its signer.
+    pub async fn enroll(&self, name: &str) -> TestResult<Owner> {
+        let identity = self.world.identity(name)?;
+        lock(&self.names).add(identity.key().id(), name.to_owned());
+        lock(&self.identities).push(identity.public());
+        let origin = format!("https://{name}.counts.test");
+        Box::pin(self.world.add_dispatch(&origin, &[&identity])).await?;
+        let mut env = self
+            .world
+            .signer_env(&identity, Arc::new(MemoryStore::new()))?;
+        env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
+        let mut signer =
+            Box::pin(Signer::create(env, self.world.keyring(&identity)?, &origin)).await?;
+        Box::pin(signer.resume()).await?;
+        Ok(Owner {
+            name: name.to_owned(),
+            signer,
+        })
+    }
+
+    /// `owner`'s app `app` on `store`, every collaborator recorded.
+    fn env(&self, owner: &Owner, app: &str, store: Arc<MemoryStore>) -> TestResult<AppEnv> {
+        let recording = Recording {
+            calls: self.calls.clone(),
+            clock: self.clock.clone(),
+            caller: app.to_owned(),
+            own_id: self.world.identity(&owner.name)?.key().id(),
+        };
+        Ok(recording.wrap(self.world.app_env(store)))
+    }
+
+    /// Join `owner`'s Paykit app `app` with `scopes` on a store of its own, which it
+    /// returns too: the signer approves the scopes, and the app joins and reads its feed
+    /// until its first listing is done, as a joined wallet does.
+    pub async fn join(
+        &self,
+        owner: &mut Owner,
+        app: &str,
+        scopes: RequestedScopes,
+    ) -> TestResult<(Paykit, Arc<MemoryStore>)> {
+        let identity = self.world.identity(&owner.name)?;
+        let keys = self.world.app_keys(&identity, app)?;
+        lock(&self.names).add(
+            zbase32_encode(&keys.app_id_bytes()),
+            format!("{}/{app}", owner.name),
+        );
+        let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
+        let asking = Asking::for_scopes_with_paths(keys, &names, &[], hash(app.as_bytes()))?;
+        let review = owner.signer.review(asking.request.signed(), &asking.auth)?;
+        let approved = Box::pin(owner.signer.approve(review)).await?;
+        Box::pin(owner.signer.claim_delivered(&approved.request)).await?;
+        self.world.advance_ms(1_000);
+        let store = Arc::new(MemoryStore::new());
+        let mut paykit = Box::pin(Paykit::join(
+            self.env(owner, app, store.clone())?,
+            PaykitConfig::default(),
+            asking.join_request(identity.public(), &approved)?,
+            self.rail.clone(),
+            self.timer.clone(),
+        ))
+        .await?;
+        for _ in 0..8 {
+            let read = Box::pin(paykit.receive(None)).await?;
+            if !read.report.more && read.records_unlisted.is_none() {
+                return Ok((paykit, store));
+            }
+        }
+        Err(format!("{app}'s first listing did not finish").into())
+    }
+
+    /// Open `owner`'s app `app`, with App ID `app_id`, again from `store`.
+    pub async fn load(
+        &self,
+        owner: &Owner,
+        app: &str,
+        app_id: [u8; 16],
+        store: Arc<MemoryStore>,
+    ) -> TestResult<Paykit> {
+        Ok(Box::pin(Paykit::load(
+            self.env(owner, app, store)?,
+            PaykitConfig::default(),
+            app_id,
+            self.rail.clone(),
+            self.timer.clone(),
+        ))
+        .await?)
+    }
+
+    /// A payer's wallet and a seller's shop, each of an identity of its own; with `admit`,
+    /// each admits the other, as a payer and a seller do at a checkout.
+    pub async fn checkout(&self, admit: bool) -> TestResult<Checkout> {
+        let mut payer = Box::pin(self.enroll("payer")).await?;
+        let mut seller = Box::pin(self.enroll("seller")).await?;
+        let (mut wallet, wallet_store) = Box::pin(self.join(
+            &mut payer,
+            "wallet",
+            AppScopes::new().pay().manage_contacts().build()?,
+        ))
+        .await?;
+        let (mut shop, _) = Box::pin(self.join(
+            &mut seller,
+            "shop",
+            AppScopes::new().request().manage_contacts().build()?,
+        ))
+        .await?;
+        if admit {
+            let (payer_id, seller_id) = (wallet.identity(), shop.identity());
+            Box::pin(wallet.allow_connect(&seller_id)).await?;
+            Box::pin(shop.allow_connect(&payer_id)).await?;
+        }
+        Ok(Checkout {
+            payer,
+            wallet,
+            wallet_store,
+            shop,
+        })
+    }
+
+    /// How many times the Homeserver served an `identity.json`, of any identity.
+    fn identity_reads(&self) -> u64 {
+        lock(&self.identities)
+            .iter()
+            .map(|identity| self.world.files().identity_reads(identity))
+            .sum()
+    }
+
+    /// Measure `call`, one `action`: record everything the apps do from its start to its
+    /// end, check the Dispatch requests against the harness's own record of them, and keep
+    /// the action's text for [`Lab::finish`]. Returns what `call` returned.
+    pub async fn measure<T>(
+        &self,
+        action: &Action,
+        call: impl Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        let trace_from = self.world.trace().lines.len();
+        let reads_from = self.identity_reads();
+        let index = self.calls.start_action(self.clock.now_ms());
+        let output = call.await;
+        self.calls.end_action(self.clock.now_ms());
+        let output = output.map_err(|error| format!("{}: {error}", action.name))?;
+        let (span, calls) = self
+            .calls
+            .of_action(index)
+            .ok_or_else(|| format!("{}: the action was not recorded", action.name))?;
+
+        // The harness's lines of this action: its Dispatch requests, with the caller cut
+        // from each label, as `METHOD path`.
+        let harness: Vec<HarnessRequest> = self
+            .world
+            .trace()
+            .lines
+            .iter()
+            .skip(trace_from)
+            .filter(|line| !line.label.starts_with("outcome "))
+            .map(|line| HarnessRequest {
+                label: line
+                    .label
+                    .split_once(' ')
+                    .map_or(line.label.clone(), |(_, rest)| rest.to_owned()),
+                call: line.call,
+            })
+            .collect();
+        let names = lock(&self.names).clone();
+        let mut disagreements = Vec::new();
+        if let Err(disagreement) = agree(&dispatch_labels(&calls, &names), &harness) {
+            disagreements.push(disagreement);
+        }
+        let served = self.identity_reads().saturating_sub(reads_from);
+        let read = calls
+            .iter()
+            .filter(|call| {
+                matches!(&call.kind, CallKind::Net(net)
+                    if !net.callee.is_dispatch() && net.method == "GET"
+                        && net.path.ends_with("/identity.json"))
+            })
+            .count() as u64;
+        if served != read {
+            disagreements.push(format!(
+                "the decorators counted {read} identity.json reads and the Homeserver served {served}"
+            ));
+        }
+        let text = render(action, self.backend(), &span, &calls, &names, &harness);
+        lock(&self.measured).push(Measured {
+            action: *action,
+            text,
+            disagreement: (!disagreements.is_empty()).then(|| disagreements.join("\n")),
+        });
+        Ok(output)
+    }
+
+    /// Check every action measured against its observed file (or write the files), and
+    /// close the world. Fails with every mismatch and disagreement found.
+    async fn finish(self) -> TestResult {
+        let mut failures = Vec::new();
+        for measured in lock(&self.measured).iter() {
+            if let Some(disagreement) = &measured.disagreement {
+                failures.push(format!("{}: {disagreement}", measured.action.name));
+            }
+            if let Err(mismatch) =
+                observed::check(self.backend(), measured.action.name, &measured.text)
+            {
+                failures.push(format!("{}: {mismatch}", measured.action.name));
+            }
+        }
+        self.world.close().await?;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(Box::new(Failure(failures.join("\n\n"))))
+        }
+    }
+}
+
+/// The failures of a scenario. The test harness prints a failed test's error with `Debug`,
+/// which would quote a `String` on one line; this prints the text as written, so a diff
+/// reads line by line.
+struct Failure(String);
+
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Failure {}
+
+/// A payer's wallet and a seller's shop ([`Lab::checkout`]).
+pub struct Checkout {
+    pub payer: Owner,
+    pub wallet: Paykit,
+    /// The wallet's store, for opening it again.
+    pub wallet_store: Arc<MemoryStore>,
+    pub shop: Paykit,
+}

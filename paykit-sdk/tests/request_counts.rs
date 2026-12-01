@@ -1,0 +1,103 @@
+//! Request counts: what each user action costs on the network and in the store, counted the
+//! way Paykit spec 14 measures its performance targets ("Targets are measured by counting
+//! requests per action"). Each action's cost is kept in a committed text file, and every run
+//! compares its counts with that file, so a change that adds a request or a sequential round
+//! to an action fails here, and the file's diff shows which call it added.
+//!
+//! # What is counted
+//!
+//! A Paykit app takes its collaborators as trait objects: the Dispatch client's
+//! [`pubky_dispatch_client::app::AppEnv`] holds its transport, its store and its Homeserver
+//! reader and writer, and the SDK takes a payment method ([`paykit_sdk::Rail`]) and a timer
+//! ([`paykit_sdk::Timer`]). Each test app here gets every one of them wrapped in a recording
+//! decorator (`decorators.rs`): a small type that implements the same trait, notes each call,
+//! and forwards it. For each action this gives:
+//!
+//! - each request, in order: who it went to (the app's own Dispatch, a counterparty's
+//!   Dispatch, its own Homeserver or another identity's), its method and route, with IDs
+//!   replaced by names or by placeholders such as `{id1}`, the round it ran in, and the bytes
+//!   of its body sent and received;
+//! - the store calls, by method (`get`, `scan`, `commit`, `commit_if`, `acquire`), the bytes
+//!   they read, scanned and wrote, and the bytes scanned per key family (`dir/`, `p/jr/`);
+//! - the timers the app armed, and the calls to the payment method.
+//!
+//! # Rounds and the virtual clock
+//!
+//! A round is one sequential network round trip. The scripted Dispatch answers at once, so
+//! wall time can't show which requests overlapped. Instead every request takes a fixed 80 ms
+//! on the world's own test clock (`virtual_time.rs`), the host's timer sleeps on that same
+//! clock, and the clock only moves when everything is waiting. Requests sent together then
+//! end together and share a round, and an action's rounds are the virtual time it took
+//! divided by 80 ms. The timer has to be on the same clock: the SDK races the payee's
+//! Dispatch lookup against a 2 s timer, and a timer that fires at once, or a real sleep
+//! against a clock that stands still, changes which side wins.
+//!
+//! # Marks
+//!
+//! Each action is bracketed by named marks, so its time can later be read off the same way:
+//! `start`; for a payment, `money_can_move`, when the rail's `pay` is entered;
+//! `user_sees_result`, when `pay` returns, or when the call returns for an action that pays
+//! nothing; and `background_done`, when the call returns with its follow-ups done. Each
+//! mark shows the virtual time, the rounds and the requests up to it.
+//!
+//! # Agreement with the harness
+//!
+//! The harness's `World` records every Dispatch request of the world itself. For each action
+//! the decorators' Dispatch requests must be the harness's own, one for one and in order;
+//! the files take the service call names (`[append]`, `[get_claim]`) from the harness. The
+//! harness doesn't see Homeserver requests, so those are checked only by the Homeserver's
+//! own count of `identity.json` reads.
+//!
+//! # The observed files
+//!
+//! `request_counts/observed/<backend>/<action>.txt` holds one action each: its totals, its
+//! marks, the bytes it scanned per key family and then its calls in order, one per line. A
+//! run compares its text with the file exactly: the requests, their order, rounds and wire
+//! bytes, and the store call counts and bytes. On a mismatch the test names each call added
+//! or removed and shows the changed lines.
+//!
+//! Nothing in a file depends on wall time or on the random values a run makes: record and
+//! claim keys in routes show as placeholders, a query shows only its keys, and every byte
+//! count of these actions is the same in every run. One source of variation lies outside
+//! them: a payee crediting a settlement stores the settlement's bucket number (Paykit wire
+//! 1.5), derived from the random settlement ID, as a decimal, so its store bytes vary by a
+//! byte or two between runs. An action that credits a settlement would compare its store
+//! bytes against a ceiling instead.
+//!
+//! Fix the code that changed a count; if the change is intended, write the files again with
+//!
+//! ```text
+//! PAYKIT_WRITE_REQUEST_COUNTS=1 cargo test -p paykit-sdk --test request_counts
+//! ```
+//!
+//! and explain the change in the pull request. Never write them again only to make CI pass.
+//!
+//! # Outside the count
+//!
+//! - The signer's requests: approving an app and the identity's own management go through
+//!   the signer, not the app, and happen before the measured actions.
+//! - Homeserver traffic the app doesn't make, such as the signer's writes of
+//!   `identity.json`, and the work of the services themselves.
+//! - Compute and wall time: a count says how many requests and rounds an action needs, not
+//!   how long its code runs.
+//! - The PostgreSQL service backend: these scenarios run on the scripted backend, which
+//!   answers every request at once, so every wait is on the virtual clock. `Lab` takes the
+//!   backend as a parameter; the files are kept per backend.
+#![recursion_limit = "256"]
+
+#[path = "request_counts/calls.rs"]
+mod calls;
+#[path = "request_counts/decorators.rs"]
+mod decorators;
+#[path = "request_counts/lab.rs"]
+mod lab;
+#[path = "request_counts/observed.rs"]
+mod observed;
+#[path = "request_counts/report.rs"]
+mod report;
+#[path = "request_counts/scenarios.rs"]
+mod scenarios;
+#[path = "request_counts/virtual_time.rs"]
+mod virtual_time;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;

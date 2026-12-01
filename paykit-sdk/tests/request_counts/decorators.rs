@@ -1,0 +1,509 @@
+//! Recording decorators: each implements one of the traits an app takes its collaborators
+//! through ([`AppEnv`]'s transport, store and Homeservers, and the SDK's [`Rail`] and
+//! [`Timer`]), records every call in [`Calls`] and forwards it unchanged. Requests take
+//! [`LATENCY_MS`] on the virtual clock: the request reaches its callee at once, and its
+//! answer comes back one round later.
+
+use std::sync::Arc;
+
+use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
+use paykit_sdk::rail::{
+    AllowanceHandoff, EndpointSelection, PaymentEndpointCandidate, ProofCheck, Rail,
+    RailDeclaration, RailError, RailOutcome, RailPayment, Transfer,
+};
+use paykit_sdk::Timer;
+use pubky_dispatch_client::app::{AppEnv, HomeserverReader, HomeserverWriter};
+use pubky_dispatch_client::store::{
+    AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreError, StoreHandle, StoreOwner,
+    WriteBatch,
+};
+use pubky_dispatch_client::transport::{
+    BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError,
+};
+use pubky_dispatch_core::enc::zbase32_encode;
+
+use crate::calls::{
+    key_family, CallId, CallKind, Callee, Calls, NetAnswer, NetCall, StoreCall, StoreMethod,
+};
+use crate::virtual_time::{held_until, VirtualClock, LATENCY_MS};
+
+/// What every decorator of one app shares: the record, the clock, the app's name and its
+/// identity's Pubky ID.
+#[derive(Clone)]
+pub struct Recording {
+    pub calls: Arc<Calls>,
+    pub clock: Arc<VirtualClock>,
+    /// The app's name in the scenario, such as `wallet`.
+    pub caller: String,
+    /// The Pubky ID of the app's identity, as it appears in a Dispatch path.
+    pub own_id: String,
+}
+
+impl Recording {
+    /// `env` with every collaborator wrapped in a recording decorator.
+    pub fn wrap(&self, env: AppEnv) -> AppEnv {
+        AppEnv {
+            store: StoreHandle::inline(Arc::new(RecordingStore {
+                inner: env.store.store().clone(),
+                recording: self.clone(),
+            })),
+            transport: Arc::new(RecordingTransport {
+                inner: env.transport,
+                recording: self.clone(),
+            }),
+            clock: env.clock,
+            homeserver: Arc::new(RecordingReader {
+                inner: env.homeserver,
+                recording: self.clone(),
+            }),
+            homeserver_writer: env.homeserver_writer.map(|inner| {
+                Arc::new(RecordingWriter {
+                    inner,
+                    recording: self.clone(),
+                }) as Arc<dyn HomeserverWriter>
+            }),
+        }
+    }
+
+    fn record(&self, kind: CallKind) -> CallId {
+        self.calls.record(self.clock.now_ms(), kind)
+    }
+
+    /// Record the request `call`, wait for `answer`, held as long as a feed read asks, then
+    /// for the round's latency, and record the answer `outcome` gives.
+    async fn request<T>(
+        &self,
+        call: NetCall,
+        answer: impl std::future::Future<Output = T>,
+        outcome: impl FnOnce(&T) -> (String, usize),
+    ) -> T {
+        let long_poll_s = call.long_poll_s;
+        let id = self.record(CallKind::Net(call));
+        let answer = match long_poll_s {
+            Some(seconds) => {
+                let deadline = self.clock.sleep(u64::from(seconds) * 1_000);
+                held_until(deadline, answer).await
+            }
+            None => answer.await,
+        };
+        self.clock.sleep(LATENCY_MS).await;
+        let (text, down) = outcome(&answer);
+        self.calls.update(
+            id,
+            |kind, at| {
+                if let CallKind::Net(call) = kind {
+                    call.answer = Some(NetAnswer {
+                        at,
+                        outcome: text,
+                        down,
+                    });
+                }
+            },
+            self.clock.now_ms(),
+        );
+        answer
+    }
+
+    /// The callee of a request to `identity`'s Dispatch or Homeserver.
+    fn callee(&self, identity: &str, dispatch: bool) -> Callee {
+        match (identity == self.own_id, dispatch) {
+            (true, true) => Callee::OwnDispatch,
+            (false, true) => Callee::PeerDispatch,
+            (true, false) => Callee::OwnHomeserver,
+            (false, false) => Callee::PeerHomeserver,
+        }
+    }
+
+    fn store_call(&self, method: StoreMethod, family: String, bytes: u64) {
+        self.record(CallKind::Store(StoreCall {
+            method,
+            family,
+            bytes,
+        }));
+    }
+}
+
+/// The identity a Dispatch path names: the account segment of `/v1/<Pubky ID>/...`
+/// (Dispatch wire 7), or none for a path outside `/v1/`.
+pub fn path_identity(path: &str) -> &str {
+    let mut segments = path.split('/');
+    match (segments.next(), segments.next(), segments.next()) {
+        (Some(""), Some("v1"), Some(id)) => id,
+        _ => "",
+    }
+}
+
+fn dispatch_outcome(answer: &Result<Response, TransportError>) -> (String, usize) {
+    match answer {
+        Ok(response) => (response.status.to_string(), response.body.len()),
+        Err(_) => ("failed".to_owned(), 0),
+    }
+}
+
+/// Records each Dispatch request. It forwards [`Transport::send_before`] too: the trait's
+/// default refuses it with `FirstSendUnavailable` instead of forwarding, and the offline
+/// payment of a public endpoint depends on it.
+struct RecordingTransport {
+    inner: Arc<dyn Transport>,
+    recording: Recording,
+}
+
+impl RecordingTransport {
+    fn call(&self, request: &Request, first_send: bool) -> NetCall {
+        let (path, query) = request
+            .path_and_query
+            .split_once('?')
+            .unwrap_or((&request.path_and_query, ""));
+        NetCall {
+            caller: self.recording.caller.clone(),
+            callee: self.recording.callee(path_identity(path), true),
+            method: request.method.clone(),
+            path: path.to_owned(),
+            query: query.to_owned(),
+            long_poll_s: match request.timeout {
+                TimeoutClass::LongPoll { wait_s } => Some(wait_s),
+                _ => None,
+            },
+            first_send,
+            up: request.body.len(),
+            answer: None,
+        }
+    }
+}
+
+impl Transport for RecordingTransport {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let call = self.call(&request, false);
+            self.recording
+                .request(call, self.inner.send(request), dispatch_outcome)
+                .await
+        })
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let call = self.call(&request, true);
+            self.recording
+                .request(
+                    call,
+                    self.inner.send_before(request, first),
+                    dispatch_outcome,
+                )
+                .await
+        })
+    }
+}
+
+/// A Homeserver request: its path starts with the identity whose Homeserver it is.
+fn homeserver_call(
+    recording: &Recording,
+    method: &str,
+    identity: &[u8; 32],
+    path: &str,
+    up: usize,
+) -> NetCall {
+    let id = zbase32_encode(identity);
+    NetCall {
+        caller: recording.caller.clone(),
+        callee: recording.callee(&id, false),
+        method: method.to_owned(),
+        path: format!("/{id}{path}"),
+        query: String::new(),
+        long_poll_s: None,
+        first_send: false,
+        up,
+        answer: None,
+    }
+}
+
+/// Records each read of a Homeserver file.
+struct RecordingReader {
+    inner: Arc<dyn HomeserverReader>,
+    recording: Recording,
+}
+
+impl HomeserverReader for RecordingReader {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            let call = homeserver_call(&self.recording, "GET", &identity, &path, 0);
+            self.recording
+                .request(
+                    call,
+                    self.inner.get(identity, path),
+                    |answer| match answer {
+                        Ok(Some(bytes)) => ("found".to_owned(), bytes.len()),
+                        Ok(None) => ("missing".to_owned(), 0),
+                        Err(_) => ("failed".to_owned(), 0),
+                    },
+                )
+                .await
+        })
+    }
+}
+
+/// Records each write and deletion of a file on the app's own Homeserver.
+struct RecordingWriter {
+    inner: Arc<dyn HomeserverWriter>,
+    recording: Recording,
+}
+
+fn written(answer: &Result<(), TransportError>) -> (String, usize) {
+    match answer {
+        Ok(()) => ("written".to_owned(), 0),
+        Err(_) => ("failed".to_owned(), 0),
+    }
+}
+
+impl HomeserverWriter for RecordingWriter {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            let call = homeserver_call(&self.recording, "PUT", &identity, &path, bytes.len());
+            self.recording
+                .request(call, self.inner.put(identity, path, bytes), written)
+                .await
+        })
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            let call = homeserver_call(&self.recording, "DELETE", &identity, &path, 0);
+            self.recording
+                .request(call, self.inner.delete(identity, path), written)
+                .await
+        })
+    }
+}
+
+/// Records every store call, with the key family it reads and the bytes it moves. Store
+/// calls take no virtual time: the store is local.
+struct RecordingStore {
+    inner: Arc<dyn StateStore>,
+    recording: Recording,
+}
+
+impl StateStore for RecordingStore {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let answer = self.inner.get(ns, key);
+        let bytes = match &answer {
+            Ok(Some(value)) => value.len() as u64,
+            _ => 0,
+        };
+        self.recording
+            .store_call(StoreMethod::Get, key_family(key), bytes);
+        answer
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        let answer = self.inner.scan(ns, prefix, after, limit);
+        let bytes = answer.as_ref().map_or(0, |rows| {
+            rows.iter()
+                .map(|(key, value)| (key.len() + value.len()) as u64)
+                .sum()
+        });
+        self.recording
+            .store_call(StoreMethod::Scan, key_family(prefix), bytes);
+        answer
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.recording
+            .store_call(StoreMethod::Commit, String::new(), batch.size());
+        self.inner.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        self.recording
+            .store_call(StoreMethod::Acquire, String::new(), 0);
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.recording
+            .store_call(StoreMethod::CommitIf, String::new(), batch.size());
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+/// Records the calls to the payment method that do something: selecting, pricing, paying,
+/// reading a payment, its history and proofs. The declaration and the pure lookups of the
+/// method's identifiers and precision are forwarded unrecorded.
+pub struct RecordingRail {
+    inner: Arc<dyn Rail>,
+    calls: Arc<Calls>,
+    clock: Arc<VirtualClock>,
+}
+
+impl RecordingRail {
+    pub fn new(inner: Arc<dyn Rail>, calls: Arc<Calls>, clock: Arc<VirtualClock>) -> Self {
+        Self {
+            inner,
+            calls,
+            clock,
+        }
+    }
+
+    fn record(&self, method: &'static str) -> CallId {
+        self.calls.record(
+            self.clock.now_ms(),
+            CallKind::Rail {
+                method,
+                returned: None,
+            },
+        )
+    }
+
+    /// Record `method`, run it, and record when it returned.
+    async fn timed<T>(&self, method: &'static str, call: BoxFuture<'_, T>) -> T {
+        let id = self.record(method);
+        let answer = call.await;
+        self.calls.update(
+            id,
+            |kind, at| {
+                if let CallKind::Rail { returned, .. } = kind {
+                    *returned = Some(at);
+                }
+            },
+            self.clock.now_ms(),
+        );
+        answer
+    }
+}
+
+impl Rail for RecordingRail {
+    fn declaration(&self) -> RailDeclaration {
+        self.inner.declaration()
+    }
+
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        amount: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError> {
+        self.record("select_endpoints");
+        self.inner.select_endpoints(candidates, amount)
+    }
+
+    fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+        self.inner.endpoint_identifiers()
+    }
+
+    fn transfer(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> Transfer {
+        self.record("transfer");
+        self.inner.transfer(endpoint_id, payload, amount)
+    }
+
+    fn fraction_digits(&self, endpoint_id: &PaymentEndpointIdentifier) -> Option<u32> {
+        self.inner.fraction_digits(endpoint_id)
+    }
+
+    fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+        Box::pin(self.timed("pay", self.inner.pay(payment)))
+    }
+
+    fn payment(
+        &self,
+        idempotency_key: AttemptId,
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        Box::pin(self.timed("payment", self.inner.payment(idempotency_key)))
+    }
+
+    fn allowance_history(
+        &self,
+        payer: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
+        Box::pin(self.timed("allowance_history", self.inner.allowance_history(payer)))
+    }
+
+    fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+        Box::pin(self.timed("verify", self.inner.verify(check)))
+    }
+
+    fn settlement_id(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<u8>> {
+        self.record("settlement_id");
+        self.inner.settlement_id(endpoint_id, proof)
+    }
+}
+
+/// The host's timer, on the virtual clock: records each timer armed, and when it fires.
+pub struct RecordingTimer {
+    pub calls: Arc<Calls>,
+    pub clock: Arc<VirtualClock>,
+}
+
+impl Timer for RecordingTimer {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        let id = self
+            .calls
+            .record(self.clock.now_ms(), CallKind::Timer { ms, fired: None });
+        let (calls, clock) = (self.calls.clone(), self.clock.clone());
+        let sleep = clock.sleep(ms);
+        Box::pin(async move {
+            sleep.await;
+            calls.update(
+                id,
+                |kind, at| {
+                    if let CallKind::Timer { fired, .. } = kind {
+                        *fired = Some(at);
+                    }
+                },
+                clock.now_ms(),
+            );
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_request_counts_path_identity_reads_the_dispatch_account() {
+        assert_eq!(path_identity("/v1/abc/records/xyz"), "abc");
+        assert_eq!(path_identity("/v1/abc"), "abc");
+    }
+
+    #[test]
+    fn test_request_counts_path_identity_is_empty_without_an_account() {
+        assert_eq!(path_identity("/v1"), "");
+        assert_eq!(path_identity("/v2/abc/feed"), "");
+        assert_eq!(path_identity("v1/abc"), "");
+    }
+}
