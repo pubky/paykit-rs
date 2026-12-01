@@ -978,4 +978,21 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_request_counts_targets_cover_every_observed_file() -> std::io::Result<()> {
+        // A file whose action was renamed or removed would stay committed, compared by no
+        // run, and read as a current count.
+        for (sub, folder) in [("", "observed"), ("service", "observed/service")] {
+            for name in crate::observed::committed(sub)? {
+                assert!(
+                    TARGETS
+                        .iter()
+                        .any(|row| name == format!("{}.txt", row.action)),
+                    "{folder}/{name} is the file of no action in the targets table: remove it"
+                );
+            }
+        }
+        Ok(())
+    }
 }

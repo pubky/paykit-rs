@@ -41,7 +41,7 @@ calls in order
   round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
   160 ms | timer 2000 ms armed
   round 3, 160 ms | wallet -> peer-dispatch GET /v1/{seller}/identity [get_identity] -> 200, up 0, down 819
-  round 3, 160 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/wq9ipbano93d4tz3ymgjrks16r.json -> found, up 0, down 1912
+  round 3, 160 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> found, up 0, down 1912
   240 ms | rail select_endpoints
   240 ms | rail transfer
   round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 41

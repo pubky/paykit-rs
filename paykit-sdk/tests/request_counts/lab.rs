@@ -40,12 +40,15 @@ const SCENARIO_WALL_LIMIT: Duration = Duration::from_secs(120);
 ///
 /// Writing the observed files ([`observed::writing`]) needs both backends, so that the
 /// service's files are never left behind the scripted ones: without a test database it
-/// refuses before running anything.
+/// refuses before running anything. And the service's run decides whether to keep a file of
+/// its own by comparing its text with the shared file the scripted run just wrote, so while
+/// writing it runs only after the scripted run passed ([`runs_after`]).
 pub async fn on_both_backends<F>(scenario: F) -> TestResult
 where
     F: AsyncFn(&Lab) -> TestResult,
 {
-    if observed::writing() && !database_configured()? {
+    let writing = observed::writing();
+    if writing && !database_configured()? {
         return Err(Box::new(Failure(format!(
             "{} writes the files of both backends, and the service backend needs a test \
              database: set PUBKY_DISPATCH_TEST_DATABASE_URL",
@@ -54,6 +57,14 @@ where
     }
     let mut failures = Vec::new();
     for backend in [Backend::Scripted, Backend::Service] {
+        if !runs_after(backend, writing, !failures.is_empty()) {
+            failures.push(format!(
+                "{backend:?}: not run: {} writes the service's files against the shared \
+                 files the scripted run writes, and that run failed",
+                observed::WRITE_REQUEST_COUNTS
+            ));
+            continue;
+        }
         match Caught(Box::pin(on_backend(backend, &scenario))).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => failures.push(format!("{backend:?}: {error}")),
@@ -65,6 +76,14 @@ where
     } else {
         Err(Box::new(Failure(failures.join("\n\n"))))
     }
+}
+
+/// Whether `backend` runs after the backends before it, `failed` telling whether any of them
+/// failed. While `writing`, the service doesn't run after a failed scripted run: that run may
+/// have stopped before writing the shared files, and the service would then write or remove
+/// its own files against the old ones.
+fn runs_after(backend: Backend, writing: bool, failed: bool) -> bool {
+    !(writing && failed && backend == Backend::Service)
 }
 
 /// Run `scenario` in a fresh [`Lab`] on `backend`, then check every action it measured
@@ -116,10 +135,11 @@ pub struct Owner {
     signer: Signer,
 }
 
-/// An action measured: its file's text, and any disagreement with the harness.
+/// An action measured: its file's text, its calls, and any disagreement with the harness.
 struct Measured {
     action: Action,
     text: String,
+    calls: Vec<Call>,
     disagreement: Option<String>,
 }
 
@@ -499,6 +519,7 @@ impl Lab {
         let recorded = Measured {
             action: *action,
             text,
+            calls: calls.clone(),
             disagreement: (!disagreements.is_empty()).then(|| disagreements.join("\n")),
         };
         Ok((output, recorded, (span, calls)))
@@ -510,6 +531,14 @@ impl Lab {
             .iter()
             .find(|measured| measured.action.name == name)
             .map(|measured| measured.text.clone())
+    }
+
+    /// The calls of the action `name` measured so far, in their order.
+    pub fn calls_of(&self, name: &str) -> Option<Vec<Call>> {
+        lock(&self.measured)
+            .iter()
+            .find(|measured| measured.action.name == name)
+            .map(|measured| measured.calls.clone())
     }
 
     /// Check every action measured against its observed file (or write the files) and
@@ -596,6 +625,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn test_request_counts_writing_runs_the_service_only_after_the_scripted_run_passed() {
+        assert!(runs_after(Backend::Scripted, true, false));
+        assert!(runs_after(Backend::Service, true, false));
+        assert!(!runs_after(Backend::Service, true, true));
+        // Comparing, every backend runs and reports its own failures.
+        assert!(runs_after(Backend::Service, false, true));
+    }
 
     #[tokio::test]
     async fn test_request_counts_report_a_failure_on_each_backend() -> TestResult {

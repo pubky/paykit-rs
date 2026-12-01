@@ -78,23 +78,31 @@ impl<'a> Routes<'a> {
         }
     }
 
-    /// The template of `path` and `query`: the query's keys only, without their values.
+    /// The template of `path` and `query`: the query's keys only, without their values. A
+    /// file named for an ID, `<id>.json`, as a Homeserver's app record, is named or
+    /// templated by its stem: `{name}.json` or `{id1}.json`.
     pub fn template(&mut self, path: &str, query: &str) -> String {
         let named = self.names.named(path);
         let mut route = named
             .split('/')
             .map(|segment| {
-                if !is_unnamed_id(segment) {
+                let (stem, suffix) = segment
+                    .strip_suffix(".json")
+                    .map_or((segment, ""), |stem| (stem, ".json"));
+                if let Some(name) = self.names.by_id.get(stem) {
+                    return format!("{{{name}}}{suffix}");
+                }
+                if !is_unnamed_id(stem) {
                     return segment.to_owned();
                 }
-                let number = match self.seen.iter().position(|seen| seen == segment) {
+                let number = match self.seen.iter().position(|seen| seen == stem) {
                     Some(at) => at + 1,
                     None => {
-                        self.seen.push(segment.to_owned());
+                        self.seen.push(stem.to_owned());
                         self.seen.len()
                     }
                 };
-                format!("{{id{number}}}")
+                format!("{{id{number}}}{suffix}")
             })
             .collect::<Vec<_>>()
             .join("/");
@@ -577,6 +585,36 @@ mod tests {
     }
 
     #[test]
+    fn test_request_counts_routes_name_the_id_of_a_json_file() {
+        let mut names = names();
+        names.add("wq9ipbano93d4tz3ymgjrks16r".into(), "seller/shop".into());
+        let mut routes = Routes::new(&names);
+        let apps = "/sellerpubkyid000000000000000/pub/pubky-dispatch/v1/apps";
+        assert_eq!(
+            routes.template(&format!("{apps}/wq9ipbano93d4tz3ymgjrks16r.json"), ""),
+            "/{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json"
+        );
+        // An ID no name stands for is a placeholder, the same one for the same ID.
+        let unnamed = "ybndrfg8ejkmcpqxot1uwisza3";
+        assert_eq!(
+            routes.template(&format!("{apps}/{unnamed}.json"), ""),
+            "/{seller}/pub/pubky-dispatch/v1/apps/{id1}.json"
+        );
+        assert_eq!(
+            routes.template(
+                &format!("/v1/payerpubkyid0000000000000000/records/{unnamed}"),
+                ""
+            ),
+            "/v1/{payer}/records/{id1}"
+        );
+        // A file named by a word of the API keeps its name.
+        assert_eq!(
+            routes.template(&format!("{apps}/signer-backup.json"), ""),
+            "/{seller}/pub/pubky-dispatch/v1/apps/signer-backup.json"
+        );
+    }
+
+    #[test]
     fn test_request_counts_render_counts_rounds_and_marks() {
         let names = names();
         let payer = "/v1/payerpubkyid0000000000000000";
@@ -605,7 +643,7 @@ mod tests {
                 at: stamp(6, 160),
                 kind: CallKind::Store(StoreCall {
                     method: StoreMethod::Scan,
-                    family: "p/jr/".into(),
+                    family: "p/paykit/j/".into(),
                     bytes: 7,
                     entries: 1,
                 }),
@@ -643,7 +681,7 @@ mod tests {
             "  money_can_move: 160 ms, rounds 2, requests 3\n",
             "  user_sees_result: 160 ms, rounds 2, requests 3\n",
             "  background_done: 240 ms, rounds 3, requests 4\n",
-            "  p/jr/: 7\n",
+            "  p/paykit/j/: 7\n",
             "  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 10, down 20\n",
             "  round 2, 80 ms | wallet -> peer-dispatch GET /v1/{seller}/identity -> 200, up 10, down 20\n",
             "  160 ms | mark money_can_move\n  160 ms | rail pay\n  160 ms | mark user_sees_result\n",

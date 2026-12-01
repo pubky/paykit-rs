@@ -21,7 +21,8 @@
 //!   replaced by names or by placeholders such as `{id1}`, the round it ran in, and the bytes
 //!   of its body sent and received;
 //! - the store calls, by method (`get`, `scan`, `commit`, `commit_if`, `acquire`), the bytes
-//!   they read, scanned and wrote, and the bytes scanned per key family (`dir/`, `p/jr/`);
+//!   they read, scanned and wrote, and the bytes scanned per key family (`dir/`,
+//!   `p/paykit/j/`);
 //! - the timers the app armed, and the calls to the payment method.
 //!
 //! # Both backends

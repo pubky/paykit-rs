@@ -543,11 +543,13 @@ fn store_grows(pair: &Pair) -> bool {
     pair[0].store_calls != pair[1].store_calls || !growing_families(pair).is_empty()
 }
 
-/// `to - from` per item added between N and 8N, to a tenth.
+/// `to - from` per item added between N and 8N, to a tenth, negative where the work
+/// shrinks: `-0.0` is a shrink of less than a tenth per item.
 fn per_item(from: u64, to: u64) -> String {
     let added = (SIZES[1] - SIZES[0]) as u64;
-    let tenths = to.saturating_sub(from) * 10 / added;
-    format!("{}.{}", tenths / 10, tenths % 10)
+    let sign = if to < from { "-" } else { "" };
+    let tenths = to.abs_diff(from) * 10 / added;
+    format!("{sign}{}.{}", tenths / 10, tenths % 10)
 }
 
 /// What the counts on one axis show, for the file.
@@ -748,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn test_request_counts_growth_records_a_shrinking_slope_as_negative() {
+        let added = (SIZES[1] - SIZES[0]) as u64;
+        // One store call fewer for each item added, one entry fewer in all, less than a
+        // tenth per item, and its 100 bytes.
+        let pair = [cost(40 + added, 10), cost(40, 9)];
+        assert_eq!(
+            verdict(&LOAD, &pair),
+            "slope of -1.0 store calls, -0.0 entries and -7.1 bytes scanned per item added"
+        );
+        assert_eq!(per_item(10, 10), "0.0");
+        assert_eq!(per_item(10 + 3 * added, 10), "-3.0");
+    }
+
+    #[test]
     fn test_request_counts_growth_gaps_are_consistent() {
         for (at, gap) in GROWTH_GAPS.iter().enumerate() {
             assert!(
@@ -776,5 +792,18 @@ mod tests {
                 gap.action
             );
         }
+    }
+
+    #[test]
+    fn test_request_counts_growth_files_are_of_subjects_only() -> std::io::Result<()> {
+        for name in observed::committed("growth")? {
+            assert!(
+                SUBJECTS
+                    .iter()
+                    .any(|subject| name == format!("{}.txt", subject.action.name)),
+                "observed/growth/{name} is the file of no subject counted here: remove it"
+            );
+        }
+        Ok(())
     }
 }

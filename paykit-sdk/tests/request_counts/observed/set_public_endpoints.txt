@@ -31,7 +31,7 @@ calls in order
   0 ms | mark start
   round 1, 0 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 272
   round 2, 80 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 2926, down 1038
-  round 3, 160 ms | shop -> own-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/wq9ipbano93d4tz3ymgjrks16r.json -> found, up 0, down 1768
-  round 4, 240 ms | shop -> own-homeserver PUT /{seller}/pub/pubky-dispatch/v1/apps/wq9ipbano93d4tz3ymgjrks16r.json -> written, up 1912, down 0
+  round 3, 160 ms | shop -> own-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> found, up 0, down 1768
+  round 4, 240 ms | shop -> own-homeserver PUT /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> written, up 1912, down 0
   320 ms | mark user_sees_result
   320 ms | mark background_done

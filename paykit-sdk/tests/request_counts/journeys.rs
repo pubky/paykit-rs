@@ -21,11 +21,11 @@ use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
 use pubky_dispatch_core::enc::zbase32_encode;
 
 use crate::cache_states::warm_up;
+use crate::calls::{Call, CallKind, Callee};
 use crate::lab::{on_both_backends, Lab, Parties};
 use crate::report::Action;
 use crate::scenarios::{invoice, paid, read_all, request_received};
 use crate::targets::{cost_at, Upto};
-use crate::virtual_time::LATENCY_MS;
 use crate::TestResult;
 
 const SET_PUBLIC_ENDPOINTS: Action = Action {
@@ -222,7 +222,7 @@ async fn public_endpoint(lab: &Lab) -> TestResult {
     }))
     .await?;
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    lookup_answered_before_handoff(lab)?;
+    lookup_answer_taken_before_pay(lab, &seller)?;
     Box::pin(shop.receive(None)).await?;
     Box::pin(wallet.receive(None)).await?;
 
@@ -263,40 +263,61 @@ async fn public_endpoint(lab: &Lab) -> TestResult {
 }
 
 /// Paykit spec 14, "Paying a public endpoint": verify that the lookup answered before
-/// handoff. In `pay_public_endpoint`'s calls, the lookup of the shop's `identity.json` at
-/// its Dispatch is answered no later than `money_can_move`, when the rail's `pay` is
-/// entered.
-fn lookup_answered_before_handoff(lab: &Lab) -> TestResult {
-    let text = lab
-        .text_of(PAY_PUBLIC_ENDPOINT.name)
+/// handoff. In `pay_public_endpoint`, the SDK took the `200` answer of the lookup of the
+/// shop's `identity.json` at its Dispatch before the rail's `pay` was entered
+/// (`money_can_move`).
+fn lookup_answer_taken_before_pay(lab: &Lab, seller: &[u8; 32]) -> TestResult {
+    let calls = lab
+        .calls_of(PAY_PUBLIC_ENDPOINT.name)
         .ok_or("pay_public_endpoint was not measured")?;
-    let ms_of = |line: &str| -> Option<u64> {
-        let place = line.split(" | ").next()?;
-        place
-            .rsplit(", ")
-            .next()?
-            .trim()
-            .strip_suffix(" ms")?
-            .parse()
-            .ok()
-    };
-    let lookup = text
-        .lines()
-        .find(|line| line.contains("-> peer-dispatch GET /v1/{seller}/identity "))
-        .ok_or("pay_public_endpoint made no lookup at the shop's Dispatch")?;
-    let handoff = text
-        .lines()
-        .find(|line| line.ends_with("| mark money_can_move"))
-        .ok_or("pay_public_endpoint has no money_can_move mark")?;
-    let (sent, handed_off) = (
-        ms_of(lookup).ok_or("no time on the lookup's line")?,
-        ms_of(handoff).ok_or("no time on the mark's line")?,
-    );
-    assert!(lookup.contains("-> 200,"), "{lookup}");
-    assert!(
-        sent + LATENCY_MS <= handed_off,
-        "the lookup sent at {sent} ms was answered after the handoff at {handed_off} ms"
-    );
+    let lookup = format!("/v1/{}/identity", zbase32_encode(seller));
+    answer_taken_before_pay(&calls, &lookup)
+        .map_err(|error| format!("pay_public_endpoint: {error}").into())
+}
+
+/// Whether the SDK took the `200` answer of the lookup `GET <lookup>` at a counterparty's
+/// Dispatch before it entered the rail's `pay`, by the order of their stamps in `calls`.
+///
+/// What the record shows: a request runs on a task of its own, but the decorator stamps its
+/// answer in the future the SDK awaits, as that future completes for the SDK, once the
+/// answer is in and its round's latency has passed (`decorators.rs`). So a lookup the SDK
+/// sent early but awaited only after `pay` has its answer stamped after `pay`, or never. What
+/// the SDK then did with the answer it took, whether its destination check acted on it, is
+/// not in the record: showing that would need a hook in the SDK itself.
+fn answer_taken_before_pay(calls: &[Call], lookup: &str) -> Result<(), String> {
+    let request = calls
+        .iter()
+        .find_map(|call| match &call.kind {
+            CallKind::Net(net)
+                if net.callee == Callee::PeerDispatch
+                    && net.method == "GET"
+                    && net.path == lookup =>
+            {
+                Some(net)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("no lookup GET {lookup} at the payee's Dispatch"))?;
+    let pay = calls
+        .iter()
+        .find(|call| matches!(call.kind, CallKind::Rail { method: "pay", .. }))
+        .ok_or("the rail's pay was never entered")?;
+    let answer = request
+        .answer
+        .as_ref()
+        .ok_or("the SDK never took the lookup's answer")?;
+    if answer.outcome != "200" {
+        return Err(format!(
+            "the lookup was answered {}, not 200",
+            answer.outcome
+        ));
+    }
+    if answer.at.seq > pay.at.seq {
+        return Err(format!(
+            "the SDK took the lookup's answer at {} ms, after it entered the rail's pay at {} ms",
+            answer.at.ms, pay.at.ms
+        ));
+    }
     Ok(())
 }
 
@@ -545,4 +566,82 @@ async fn enrolment(lab: &Lab) -> TestResult {
     .await?;
     assert_eq!(wallet.identity(), lab.world.identity("payer")?.public());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::calls::{NetAnswer, NetCall, Stamp};
+
+    const LOOKUP: &str = "/v1/sellerpubkyid/identity";
+
+    /// The lookup, sent at seq 1, its answer `outcome` taken at seq `answered`, if it was
+    /// taken, and the rail's `pay` entered at seq 5.
+    fn payment(answered: Option<u64>, outcome: &str) -> Vec<Call> {
+        let lookup = Call {
+            action: Some(0),
+            at: Stamp { seq: 1, ms: 0 },
+            kind: CallKind::Net(NetCall {
+                caller: "wallet".into(),
+                callee: Callee::PeerDispatch,
+                method: "GET".into(),
+                path: LOOKUP.into(),
+                query: String::new(),
+                long_poll_s: None,
+                first_send: false,
+                up: 0,
+                answer: answered.map(|seq| NetAnswer {
+                    at: Stamp { seq, ms: seq * 40 },
+                    outcome: outcome.into(),
+                    down: 800,
+                }),
+            }),
+        };
+        let pay = Call {
+            action: Some(0),
+            at: Stamp { seq: 5, ms: 200 },
+            kind: CallKind::Rail {
+                method: "pay",
+                returned: Some(Stamp { seq: 6, ms: 200 }),
+            },
+        };
+        vec![lookup, pay]
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answer_taken_before_pay_passes() {
+        assert_eq!(
+            answer_taken_before_pay(&payment(Some(3), "200"), LOOKUP),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answer_taken_after_pay_fails() {
+        // Sent early and answered on the clock in time, but taken only after pay.
+        let error = answer_taken_before_pay(&payment(Some(7), "200"), LOOKUP)
+            .expect_err("an answer taken after pay passed");
+        assert!(error.contains("after it entered the rail's pay"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answer_never_taken_fails() {
+        let error = answer_taken_before_pay(&payment(None, "200"), LOOKUP)
+            .expect_err("an answer never taken passed");
+        assert!(error.contains("never took the lookup's answer"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answer_refused_fails() {
+        let error = answer_taken_before_pay(&payment(Some(3), "failed"), LOOKUP)
+            .expect_err("a failed lookup passed");
+        assert!(error.contains("answered failed, not 200"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answer_without_lookup_or_pay_fails() {
+        let calls = payment(Some(3), "200");
+        assert!(answer_taken_before_pay(&calls, "/v1/otherpubkyid/identity").is_err());
+        assert!(answer_taken_before_pay(&calls[..1], LOOKUP).is_err());
+    }
 }

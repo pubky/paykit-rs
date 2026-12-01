@@ -40,6 +40,21 @@ pub fn service_path(action: &str) -> PathBuf {
     folder().join("service").join(format!("{action}.txt"))
 }
 
+/// The names of the files committed in the observed folder `sub` (`""` for the folder
+/// itself, `service` or `growth`), sorted. Hidden files are left out.
+pub fn committed(sub: &str) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(folder().join(sub))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_file() && !name.starts_with('.') {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// The file's path as a reader of the repository finds it.
 fn shown(path: &Path) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
