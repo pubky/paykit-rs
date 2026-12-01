@@ -72,7 +72,8 @@ jobs:
       # the Paykit spec 14 targets (paykit-sdk/tests/request_counts/README.md). Built with
       # the workspace's features, as the next step builds them, so that step reuses the
       # build. The step summary gets the table of counts; a count that changed is an error
-      # that names the action and the call added or removed.
+      # that names the action and the call added or removed. A failure that no pattern
+      # annotates, or a panic, gets an error that points at this step's log.
       - name: Request counts per action (Paykit spec 14)
         shell: bash
         run: |
@@ -86,10 +87,20 @@ jobs:
               function annotate(title, file, message) {
                 sub(/^(Error: )?((Scripted|Service): )?/, "", message)
                 gsub(/%/, "%25", message)
+                hit = 1
                 if (seen[message]++) return
                 print "::error " (file == "" ? "" : "file=" file ",") "title=" title "::" message
                 found = 1
               }
+              function close_failure() {
+                if (open && !hit) unmatched = 1
+                open = 0
+              }
+              /^---- .* stdout ----$/ || /^failures:$/ { close_failure(); failing = 0; next }
+              /^Error: / { close_failure(); failing = 1; open = 1; hit = 0 }
+              failing && /^$/ { close_failure(); next }
+              failing && !open { open = 1; hit = 0 }
+              /^thread .* panicked at / { unmatched = 1 }
               match($0, /[a-z0-9_\/]+: request counts differ from [^ ]+:$/) {
                 split(substr($0, RSTART, RLENGTH - 1), part, ": request counts differ from ")
                 action = part[1]
@@ -102,14 +113,23 @@ jobs:
               /makes a known gap worse|above the spec ceiling|the gap closed or shrank/ {
                 annotate("Request counts against Paykit spec 14", "", $0)
               }
+              /, axis [a-z]+: (the requests or rounds grow with history|an action on a single record does more store work|the growth stopped|the growth changed)/ {
+                annotate("Request counts growth with history", "", $0)
+              }
+              /: no such file\. A new action has no observed file yet/ {
+                annotate("Request counts without an observed file", "", $0)
+              }
               END {
-                if (!found) print "::error title=Request counts::The request counts failed: see this step'\''s log."
+                close_failure()
+                if (!found || unmatched) print "::error title=Request counts::The request counts failed: see this step'\''s log."
               }
             ' "$log"
             printf '\n**This run failed.** The table shows the counts the observed files hold; the errors of this step name each call that changed.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
-      - run: cargo test --workspace --all-features -- --test-threads=6
+      # The request counts ran in the step above; every test of that target starts with
+      # test_request_counts_, and no other test does.
+      - run: cargo test --workspace --all-features -- --test-threads=6 --skip test_request_counts_
 
   doc:
     name: Docs
