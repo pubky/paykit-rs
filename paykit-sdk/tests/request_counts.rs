@@ -31,7 +31,9 @@
 //! services and the Dispatch service on PostgreSQL, as the journeys do, and a failure names
 //! its backend. The service backend needs `PUBKY_DISPATCH_TEST_DATABASE_URL`. Without it the
 //! service run is skipped, as in the other service tests, unless `PUBKY_DISPATCH_REQUIRE_DB`
-//! is set, which CI sets; with it, a database that can't be reached fails the test.
+//! is set, which CI sets; with it, a database that can't be reached fails the test. Two
+//! counts are the scripted backend's only: the growth with history (`growth.rs`) and the
+//! idle window (see "Outside the count").
 //!
 //! # Rounds and the virtual clock
 //!

@@ -54,22 +54,22 @@
 //! seconds on the scripted backend. The sent messages a send authenticates make the
 //! building itself grow faster than the history, so N = 4 already took ten.
 //!
-//! The growth is counted on the scripted backend only. Building the six histories on the
-//! Dispatch service took 74 seconds, against the 8 seconds of the rest of this target,
-//! and the service also refuses more than 20 notifying appends a minute from one sender to
-//! one account (Dispatch wire 9.4), so a history there would have to be spread over many
-//! minutes of virtual time. What is compared is the app's own work, its requests and its
-//! store, which the two backends' files show the same for every other action.
+//! The growth is counted on the scripted backend only, and no service world is started for
+//! it. Building the six histories on the Dispatch service took 74 seconds, against the 8
+//! seconds of the rest of this target, and the service also refuses more than 20 notifying
+//! appends a minute from one sender to one account (Dispatch wire 9.4), so a history there
+//! would have to be spread over many minutes of virtual time. What is compared is the app's
+//! own work, its requests and its store, which the two backends' files show the same for
+//! every other action.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use paykit_sdk::{AppScopes, MessageDelivery, Paykit};
-use pubky_dispatch_harness::Backend;
 
 use crate::cache_states::warm_up;
 use crate::calls::{ActionSpan, Call, CallKind, StoreMethod};
-use crate::lab::{admit_each_other, on_both_backends, Lab};
+use crate::lab::{admit_each_other, on_scripted_backend, Lab};
 use crate::observed;
 use crate::report::{marks, rounds, Action};
 use crate::scenarios::{invoice, paid, request_received};
@@ -367,15 +367,12 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
 
 #[tokio::test]
 async fn test_request_counts_growth_with_history_matches_observed() -> TestResult {
-    on_both_backends(growth).await
+    on_scripted_backend(growth).await
 }
 
 /// Count every subject on every axis at both sizes, then check each subject's file and its
 /// growth.
 async fn growth(lab: &Lab) -> TestResult {
-    if lab.world.backend() == Backend::Service {
-        return Ok(());
-    }
     // By subject, then by axis.
     let mut costs: Vec<Vec<Pair>> = vec![Vec::new(); SUBJECTS.len()];
     for axis in Axis::ALL {
@@ -627,11 +624,14 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
              8N. Remove its entry from GROWTH_GAPS in the same pull request."
         )),
         Some(gap) => {
+            // In the order the measured families come in, whatever the entry's order.
+            let mut families = gap.families.to_vec();
+            families.sort_unstable();
             let recorded = format!(
                 "store calls {}, entries {}, growing in [{}]",
                 both(gap.store_calls),
                 both(gap.entries),
-                gap.families.join(", ")
+                families.join(", ")
             );
             if recorded == measured {
                 return Ok(());
@@ -730,6 +730,36 @@ mod tests {
         assert_eq!(judge(&PAY, Axis::Journal, &pair, &[GAP]), Ok(()));
         // The entry is of its own axis only.
         assert!(judge(&PAY, Axis::Records, &pair, &[GAP]).is_err());
+    }
+
+    #[test]
+    fn test_request_counts_growth_accepts_a_known_gap_in_any_family_order() {
+        // Two families grow: the journal and the sent messages.
+        let grown = |entries: u64| {
+            let mut cost = cost(10, entries);
+            let reads = Reads {
+                calls: 1,
+                entries,
+                bytes: entries * 100,
+            };
+            cost.entries += entries;
+            cost.families.insert("sent/".to_owned(), reads);
+            cost
+        };
+        let pair = [grown(5), grown(33)];
+        let gap = GrowthGap {
+            entries: [10, 66],
+            families: &["sent/", "p/paykit/j/"],
+            ..GAP
+        };
+        assert_eq!(judge(&PAY, Axis::Journal, &pair, &[gap]), Ok(()));
+        // A family missing from the entry is still a change.
+        let gap = GrowthGap {
+            families: &["sent/"],
+            ..gap
+        };
+        let error = judge(&PAY, Axis::Journal, &pair, &[gap]).expect_err("a change passed");
+        assert!(error.contains("the growth changed"), "{error}");
     }
 
     #[test]

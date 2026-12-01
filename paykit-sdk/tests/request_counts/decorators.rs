@@ -457,10 +457,16 @@ impl StateStore for RecordingStore {
         answer
     }
 
+    /// A refused or failed commit counts as a call, with no bytes written: the store applied
+    /// none. The inner store is local and calls nothing recorded, so recording the call after
+    /// it keeps its place in the order.
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        let size = batch.size();
+        let answer = self.inner.commit(batch);
+        let written = if answer.is_ok() { size } else { 0 };
         self.recording
-            .store_call(StoreMethod::Commit, String::new(), batch.size(), 0);
-        self.inner.commit(batch)
+            .store_call(StoreMethod::Commit, String::new(), written, 0);
+        answer
     }
 
     fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
@@ -475,9 +481,15 @@ impl StateStore for RecordingStore {
         owner: StoreOwner,
         batch: WriteBatch,
     ) -> Result<CommitOutcome, StoreError> {
+        let size = batch.size();
+        let answer = self.inner.commit_if(ns, owner, batch);
+        let written = match answer {
+            Ok(CommitOutcome::Applied) => size,
+            Ok(CommitOutcome::NotOwner) | Err(_) => 0,
+        };
         self.recording
-            .store_call(StoreMethod::CommitIf, String::new(), batch.size(), 0);
-        self.inner.commit_if(ns, owner, batch)
+            .store_call(StoreMethod::CommitIf, String::new(), written, 0);
+        answer
     }
 }
 
@@ -620,7 +632,118 @@ impl Timer for RecordingTimer {
 
 #[cfg(test)]
 mod tests {
+    use pubky_dispatch_client::clock::TestClock;
+    use pubky_dispatch_client::store::MemoryStore;
+
     use super::*;
+    use crate::TestResult;
+
+    /// A store that refuses every commit, and grants ownership as the memory store does.
+    struct Refusing(MemoryStore);
+
+    impl StateStore for Refusing {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.0.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.0.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+            Err(StoreError::Unavailable)
+        }
+
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.0.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            _ns: &str,
+            _owner: StoreOwner,
+            _batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            Ok(CommitOutcome::NotOwner)
+        }
+    }
+
+    /// `inner` behind the recording store, and the record it writes to, with an action open.
+    fn recorded(inner: Arc<dyn StateStore>) -> (StoreHandle, Arc<Calls>, usize) {
+        let calls = Arc::new(Calls::default());
+        let store = RecordingStore {
+            inner,
+            recording: Recording {
+                calls: calls.clone(),
+                clock: VirtualClock::new(Arc::new(TestClock::new(0))),
+                caller: "wallet".to_owned(),
+                own_id: String::new(),
+            },
+        };
+        let action = calls.start_action(0);
+        (StoreHandle::inline(Arc::new(store)), calls, action)
+    }
+
+    /// The bytes each commit and conditional commit of `action` wrote, in order.
+    fn written(calls: &Calls, action: usize) -> Vec<(StoreMethod, u64)> {
+        calls
+            .of_action(action)
+            .map(|(_, recorded)| recorded)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|call| match call.kind {
+                CallKind::Store(store)
+                    if matches!(store.method, StoreMethod::Commit | StoreMethod::CommitIf) =>
+                {
+                    Some((store.method, store.bytes))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn put(ns: &str) -> TestResult<WriteBatch> {
+        let mut batch = WriteBatch::new();
+        batch.put(ns, b"key".to_vec(), b"value".to_vec())?;
+        Ok(batch)
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_store_counts_the_bytes_of_applied_commits() -> TestResult {
+        let (handle, calls, action) = recorded(Arc::new(MemoryStore::new()));
+        let (commit, owned) = (put("shared")?, put("owned")?);
+        let sizes = (commit.size(), owned.size());
+        handle.commit(commit).await?;
+        handle.acquire("owned").await?.commit(owned).await?;
+        assert_eq!(
+            written(&calls, action),
+            [
+                (StoreMethod::Commit, sizes.0),
+                (StoreMethod::CommitIf, sizes.1)
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_store_counts_no_bytes_for_refused_commits() -> TestResult {
+        let (handle, calls, action) = recorded(Arc::new(Refusing(MemoryStore::new())));
+        assert!(handle.commit(put("shared")?).await.is_err());
+        let mut owner = handle.acquire("owned").await?;
+        assert!(owner.commit(put("owned")?).await.is_err());
+        // Each call is still counted, with nothing written.
+        assert_eq!(
+            written(&calls, action),
+            [(StoreMethod::Commit, 0), (StoreMethod::CommitIf, 0)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_request_counts_path_identity_reads_the_dispatch_account() {

@@ -43,9 +43,13 @@ use pubky_dispatch_harness::{Backend, World};
 /// answer: one round. 80 ms is the round trip of the mobile profile in Paykit spec 18.
 pub const LATENCY_MS: u64 = 80;
 
-/// The longest a run may move the clock in one go before it is taken for a loop that never
-/// settles: a day.
-const MAX_JUMP_MS: u64 = 24 * 60 * 60 * 1000;
+/// The most virtual time one [`VirtualClock::run`] may take, counted from its start, before
+/// it is taken for a loop that never settles: two hours. The longest scenario takes about
+/// 22 minutes (`stale_peer_identity` in `cache_states.rs`: two 11 minute steps of the world's
+/// clock and the requests around them), and the 10 minute idle window about 11. A future that
+/// keeps arming timers with no request in flight moves the clock in one poll and never
+/// yields, so no wall-time limit can stop it: this one fails it the same way on every run.
+const MAX_RUN_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// The world's clock, with the timers waiting on it.
 pub struct VirtualClock {
@@ -147,8 +151,11 @@ impl VirtualClock {
     ///
     /// On the service backend, when a feed read the Dispatch may hold is in flight: the
     /// service holds it on a real timer, which this clock can't move (see the module docs).
+    /// And when moving the clock to the next timer would take the run past [`MAX_RUN_MS`]
+    /// of virtual time since it started.
     pub async fn run<F: Future>(&self, world: &World, future: F) -> F::Output {
         let mut future = pin!(future);
+        let started_ms = self.now_ms();
         std::future::poll_fn(|cx| loop {
             let woken = Arc::new(WokenFlag {
                 outer: cx.waker().clone(),
@@ -178,9 +185,11 @@ impl VirtualClock {
                 return Poll::Pending;
             };
             let jump = due_ms.saturating_sub(self.now_ms());
+            let ran_ms = due_ms.max(self.now_ms()).saturating_sub(started_ms);
             assert!(
-                jump <= MAX_JUMP_MS,
-                "the run waits {jump} ms for its next timer: it does not settle"
+                ran_ms <= MAX_RUN_MS,
+                "the run would take {ran_ms} ms of virtual time, over the {MAX_RUN_MS} ms \
+                 limit: it keeps arming timers and does not settle"
             );
             world.advance_ms(jump);
             self.wake_due();
@@ -369,6 +378,48 @@ mod tests {
             .await;
         // A dropped timer holds no time: the clock moved to the one awaited only.
         assert_eq!(passed, LATENCY_MS);
+        Ok(())
+    }
+
+    /// A run of a future that arms one timer after another forever never yields, so this
+    /// test runs it on a thread of its own and waits for it in real time: a run the limit
+    /// does not stop fails the test instead of hanging it.
+    #[test]
+    fn test_request_counts_clock_stops_a_run_that_never_settles() -> TestResult {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(|| -> TestResult {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async {
+                    let world = scripted_world()?;
+                    let clock = VirtualClock::new(world.clock().clone());
+                    clock
+                        .run(&world, async {
+                            loop {
+                                clock.sleep(LATENCY_MS).await;
+                            }
+                        })
+                        .await;
+                    Ok(())
+                })
+            });
+            let message = match outcome {
+                Ok(Ok(())) => "the run ended".to_owned(),
+                Ok(Err(error)) => error.to_string(),
+                Err(panic) => panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_else(|| "a panic without a message".to_owned()),
+            };
+            let _ = sender.send(message);
+        });
+        let message = receiver.recv_timeout(std::time::Duration::from_secs(60))?;
+        assert!(
+            message.contains("ms limit: it keeps arming timers and does not settle"),
+            "{message}"
+        );
         Ok(())
     }
 }

@@ -123,7 +123,8 @@ pub struct StoreCall {
     /// The key family read or scanned ([`key_family`]); empty for the other methods.
     pub family: String,
     /// The bytes read (a value got, or the keys and values scanned) or written (every
-    /// write's namespace, key and value, as the store counts a batch).
+    /// write's namespace, key and value, as the store counts a batch; none for a commit the
+    /// store refused or failed).
     pub bytes: u64,
     /// The entries read: the value got, if any, or the keys scanned; none for a write.
     pub entries: u64,

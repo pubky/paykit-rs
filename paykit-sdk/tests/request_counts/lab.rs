@@ -78,6 +78,18 @@ where
     }
 }
 
+/// Run `scenario` in a fresh [`Lab`] on the scripted backend only, for a scenario that counts
+/// nothing on the service (`growth.rs` says why): no test database is set up for it. Its
+/// failures are named by the backend, as [`on_both_backends`] names them.
+pub async fn on_scripted_backend<F>(scenario: F) -> TestResult
+where
+    F: AsyncFn(&Lab) -> TestResult,
+{
+    Box::pin(on_backend(Backend::Scripted, &scenario))
+        .await
+        .map_err(|error| Box::new(Failure(format!("{:?}: {error}", Backend::Scripted))).into())
+}
+
 /// Whether `backend` runs after the backends before it, `failed` telling whether any of them
 /// failed. While `writing`, the service doesn't run after a failed scripted run: that run may
 /// have stopped before writing the shared files, and the service would then write or remove
