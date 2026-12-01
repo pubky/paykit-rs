@@ -2738,3 +2738,130 @@ async fn test_one_time_cancellation_kept_after_an_old_backup_survives_its_in_pla
     );
     assert!(w.rail.all_executions().is_empty());
 }
+
+#[tokio::test]
+async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_shows_no_claim() {
+    // Past a claim's deletion time the service may show no claim while the wallet still keeps
+    // its SETTLED claim evidence: paying that obligation is refused as AlreadyPaid even when
+    // the activity record holds no proof. Without kept evidence and with no claim shown, the
+    // payment goes ahead (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{PaymentEndpointPayload, PaymentReference};
+    use paykit_sdk::RequestDraft;
+    use pubky_dispatch_client::app::{ClaimOp, ObligationDeadline, OpBatch};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let long_deadline = now + 90 * 24 * HOUR_MS;
+    let make_draft = |reference: &str| {
+        let mut endpoints = std::collections::BTreeMap::new();
+        endpoints.insert(
+            crate::common::endpoint("btc-lightning-bolt11"),
+            PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+        );
+        RequestDraft::new(
+            crate::common::btc("1"),
+            PaymentReference::new(reference).unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(long_deadline)
+    };
+    let settled_req = request_from(&mut shop, w.alice_id(), make_draft("order-settled")).await;
+    let fresh_req = request_from(&mut shop, w.alice_id(), make_draft("order-fresh")).await;
+    wallet.receive(None).await.unwrap();
+
+    // Settle the claim under an earlier pinned deadline without writing a proof to the
+    // payer's activity record, and record the wallet's own longer deadline so the kept
+    // SETTLED evidence outlives the earlier pin's deletion time.
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&settled_req.payee),
+        &wallet.app().blind(&settled_req.request_hash),
+        0,
+    );
+    let earlier_pin = now + HOUR_MS;
+    let attempt = [7u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new()
+                .op(ClaimOp::attempt(obligation, 0, attempt, 300, Some(earlier_pin)).kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(
+                ClaimOp::done(obligation, 1, attempt, Basis::Owner, Some([3; 32]))
+                    .unwrap()
+                    .kind(),
+            ),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .set_obligation_deadline(&obligation, ObligationDeadline::At(long_deadline))
+        .await
+        .unwrap();
+
+    // Advance past the earlier pin's deletion time, while the request's own deadline has not
+    // passed: the service shows no claim, while the wallet still keeps SETTLED evidence.
+    w.clock.set_ms(earlier_pin + RECONCILIATION_MS + 1_000);
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let evidence = wallet
+        .app()
+        .claim_evidence(&obligation)
+        .await
+        .unwrap()
+        .expect("kept SETTLED evidence remains");
+    assert_eq!(evidence.view.status, ClaimStatus::Settled);
+    assert!(evidence.settled_proof.is_some());
+
+    // Positive path: refused as AlreadyPaid, never handed to the payment method.
+    let refused = wallet
+        .pay_request(&settled_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+
+    // Failure path: with no claim shown and no kept evidence, the payment goes ahead.
+    let fresh_obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&fresh_req.payee),
+        &wallet.app().blind(&fresh_req.request_hash),
+        0,
+    );
+    assert!(wallet
+        .app_mut()
+        .read_claim(&fresh_obligation)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(wallet
+        .app()
+        .claim_evidence(&fresh_obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let paid = wallet
+        .pay_request(&fresh_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
