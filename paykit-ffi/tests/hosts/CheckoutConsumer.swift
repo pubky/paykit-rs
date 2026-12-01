@@ -512,7 +512,8 @@ private func driveCheckout(_ recovery: CheckoutReview, restore: String? = nil) a
     for outcome in pendingOutcomes {
         try await reopened.acknowledgePaymentOutcome(outcome: outcome)
     }
-    precondition(try await reopened.paymentOutcomes().isEmpty)
+    let remainingOutcomes = try await reopened.paymentOutcomes()
+    precondition(remainingOutcomes.isEmpty)
     let resumedOutcomes = try await reopened.resumePayments()
     precondition(resumedOutcomes.isEmpty)
     precondition(method.calls == 1)

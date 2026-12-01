@@ -100,18 +100,18 @@ impl StoredOutcome {
     ///
     /// - `0`: `Pending`
     /// - `10`: `Uncertain`
-    /// - `20`: `PaidOutcomeUnwritten`, `PaidUnreported`, `RecordHeld`, `RecordDivergent` (paid wait)
-    /// - `30`: `Failed`, `Resolved` (non-paid terminal)
+    /// - `20`: `Failed`, `Resolved` (non-paid terminal)
+    /// - `30`: `PaidOutcomeUnwritten`, `PaidUnreported`, `RecordHeld`, `RecordDivergent` (paid by method, record write pending)
     /// - `40`: `Paid` (paid terminal; highest)
     pub(crate) fn rank(&self) -> u8 {
         match self {
             Self::Pending => 0,
             Self::Uncertain => 10,
+            Self::Failed { .. } | Self::Resolved => 20,
             Self::PaidOutcomeUnwritten
             | Self::PaidUnreported
             | Self::RecordHeld
-            | Self::RecordDivergent { .. } => 20,
-            Self::Failed { .. } | Self::Resolved => 30,
+            | Self::RecordDivergent { .. } => 30,
             Self::Paid { .. } => 40,
         }
     }
@@ -419,12 +419,6 @@ impl Paykit {
     ) -> Result<()> {
         let outcome_key = key::payment_outcome(&attempt_id);
         let existing = self.local_get::<KeptPaymentOutcome>(&outcome_key).await?;
-        if existing
-            .as_ref()
-            .is_some_and(|kept| matches!(kept.outcome, StoredOutcome::Paid { .. }))
-        {
-            return Ok(());
-        }
         let outcome = match resolved {
             crate::journal::UserResolution::Failed => StoredOutcome::Failed {
                 reason: "the user resolved it as failed".into(),
@@ -433,6 +427,12 @@ impl Paykit {
                 StoredOutcome::Resolved
             }
         };
+        if existing
+            .as_ref()
+            .is_some_and(|kept| kept.outcome.rank() > outcome.rank())
+        {
+            return Ok(());
+        }
         let mut tx = Tx::default();
         tx.put(
             &outcome_key,
@@ -510,12 +510,20 @@ mod tests {
         assert_eq!(after_failed.outcome, StoredOutcome::of(&failed));
         after_failed.acknowledged = true;
 
+        let mut after_unwritten = KeptPaymentOutcome::merge(
+            Some(&after_failed),
+            &PayOutcome::PaidOutcomeUnwritten { attempt_id: id },
+        )
+        .expect("paid outcome unwritten supersedes failed");
+        assert!(!after_unwritten.acknowledged);
+        after_unwritten.acknowledged = true;
+
         let paid = PayOutcome::Paid {
             attempt_id: id,
             proof_msg_id: Some("123e4567-e89b-42d3-a456-426614174000".into()),
         };
-        let after_paid =
-            KeptPaymentOutcome::merge(Some(&after_failed), &paid).expect("paid supersedes failed");
+        let after_paid = KeptPaymentOutcome::merge(Some(&after_unwritten), &paid)
+            .expect("paid supersedes paid outcome unwritten");
         assert!(!after_paid.acknowledged);
         assert_eq!(after_paid.outcome, StoredOutcome::of(&paid));
 
