@@ -234,10 +234,9 @@ jobs:
           cache-all-crates: true
           key: ${{ hashFiles('Cargo.lock') }}
 
-      # This job and the `android` job share one Gradle cache key but use
-      # different Gradle and Android Gradle plugin versions, so one entry
-      # cannot serve both. The `android` job writes it because it is the one
-      # pull requests run, and this job only reads it.
+      # This job and the `android` job share one Gradle cache key. The
+      # `android` job writes it because it is the one pull requests run, and
+      # this job only reads it.
       # The setup runs before the local stack starts because its Gradle step
       # scans the workspace and must not race the stack's build under target/.
       - uses: ./.github/actions/rn-android-setup

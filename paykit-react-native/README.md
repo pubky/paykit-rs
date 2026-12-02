@@ -19,6 +19,12 @@ and work around ubrn issues; see [Development](#development).
 - 64-bit Android only (`arm64-v8a` and `x86_64`). See
   [Android: 64-bit only](#android-64-bit-only).
 
+The package is built and tested against React Native 0.88.1, with JDK 17,
+Xcode 16.1 or later, iOS 15.1 and Android API 24. On Android Gradle plugin 9,
+the Android library works both with built-in Kotlin and with the
+`android.builtInKotlin=false` and `android.newDsl=false` opt-outs that the
+React Native 0.88 app template sets.
+
 ### Android: 64-bit only
 
 The package ships `libpaykit.so` for `arm64-v8a` and `x86_64` only. The
@@ -85,8 +91,6 @@ post_install do |installer|
   end
 end
 ```
-
-The example app's [`Podfile`](example/ios/Podfile) does this.
 
 ### iOS simulator: arm64 only
 

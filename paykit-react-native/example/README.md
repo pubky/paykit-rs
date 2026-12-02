@@ -1,6 +1,6 @@
 # Paykit React Native example
 
-A bare React Native 0.83.10 app (New Architecture, TypeScript) that runs a
+A bare React Native 0.88.1 app (New Architecture, TypeScript) that runs a
 smoke test of `@synonymdev/react-native-paykit` against a real Pubky
 homeserver. It is the package's test harness and a reference for
 integrators.
@@ -9,6 +9,8 @@ integrators.
 and `@react-native-community/cli*` packages, because they follow the React
 Native release. When you upgrade React Native, check both holds and move
 those packages in the same change.
+
+The Android app needs Android SDK platform 37 and build-tools 37.0.0.
 
 The app installs the package from an `npm pack` tarball, not a symlink, so it
 tests what npm users get: the published files, the prebuilt native
