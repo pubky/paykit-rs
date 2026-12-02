@@ -33,7 +33,12 @@ def isNewArchitectureEnabled() {
 }
 
 apply plugin: "com.android.library"
-apply plugin: "kotlin-android"
+// Paykit: AGP 9 compiles Kotlin itself and already registers the `kotlin`
+// extension; applying kotlin-android on top of it fails. Older AGP, or AGP 9
+// with android.builtInKotlin=false, still needs the plugin.
+if (project.extensions.findByName("kotlin") == null) {
+  apply plugin: "kotlin-android"
+}
 
 if (isNewArchitectureEnabled()) {
   apply plugin: "com.facebook.react"
@@ -129,8 +134,9 @@ android {
     disable "GradleCompatible"
   }
 
-  // Paykit: Java 17 like React Native 0.78; Kotlin 2 targets 17 by default,
-  // and AGP 8 rejects a Java/Kotlin JVM target mismatch.
+  // Paykit: Java 17, the JVM target React Native's Gradle plugin sets for
+  // apps. Kotlin 2 targets 17 by default, and AGP rejects a Java/Kotlin JVM
+  // target mismatch.
   compileOptions {
     sourceCompatibility JavaVersion.VERSION_17
     targetCompatibility JavaVersion.VERSION_17
