@@ -147,6 +147,11 @@ jobs:
       - name: Assemble and check the Android library
         run: npm run android:assemble
 
+      # Also build the kotlin-android fallback, which apps that opt out of
+      # built-in Kotlin use. It reuses the outputs of the step above.
+      - name: Assemble with built-in Kotlin off
+        run: npm run android:assemble -- -Pandroid.builtInKotlin=false -Pandroid.newDsl=false
+
   ios:
     name: iOS native build
     permissions:
