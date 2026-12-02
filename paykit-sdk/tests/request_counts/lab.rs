@@ -100,6 +100,11 @@ fn runs_after(backend: Backend, writing: bool, failed: bool) -> bool {
 
 /// Run `scenario` in a fresh [`Lab`] on `backend`, then check every action it measured
 /// against its observed file, and close the world. Every failure is reported at once.
+///
+/// A scenario that fails, by an error, a panic or the wall-time limit, still has the actions
+/// it measured before checked and its world closed, and its own failure comes first. Once
+/// the limit is reached the scenario's future is dropped, so the [`Lab`] is free again and
+/// the same holds; closing then ends the requests still running at the service.
 async fn on_backend<F>(backend: Backend, scenario: &F) -> TestResult
 where
     F: AsyncFn(&Lab) -> TestResult,
@@ -107,18 +112,17 @@ where
     let Some(lab) = Lab::start(backend)? else {
         return Ok(());
     };
-    let run = lab.clock.run(&lab.world, scenario(&lab));
-    match tokio::time::timeout(SCENARIO_WALL_LIMIT, run).await {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(format!(
-                "the scenario ran {SCENARIO_WALL_LIMIT:?} of wall time: it waits on something \
-                 other than the virtual clock"
-            )
-            .into())
-        }
-    }
-    Box::pin(lab.finish()).await
+    let run = Caught(Box::pin(lab.clock.run(&lab.world, scenario(&lab))));
+    let failed = match tokio::time::timeout(SCENARIO_WALL_LIMIT, run).await {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(error))) => Some(error.to_string()),
+        Ok(Err(panic)) => Some(format!("panicked: {panic}")),
+        Err(_) => Some(format!(
+            "the scenario ran {SCENARIO_WALL_LIMIT:?} of wall time: it waits on something \
+             other than the virtual clock"
+        )),
+    };
+    Box::pin(lab.finish(failed)).await
 }
 
 /// A future whose panic is caught and returned as its message.
@@ -555,28 +559,54 @@ impl Lab {
 
     /// Check every action measured against its observed file (or write the files) and
     /// against its Paykit spec 14 target (`targets.rs`), and close the world. Fails with
-    /// every mismatch, disagreement and missed target found.
-    async fn finish(self) -> TestResult {
+    /// every mismatch, disagreement and missed target found, and with `failed`, the
+    /// scenario's own failure, if it failed, first.
+    ///
+    /// The actions checked are those whose call returned: [`Lab::measure`] keeps an action
+    /// only then, so an action the scenario's failure cut short is never checked as if it were
+    /// whole. A failed scenario writes no file: while writing, its actions are not compared
+    /// either.
+    async fn finish(self, failed: Option<String>) -> TestResult {
         let mut failures = Vec::new();
+        let files_checked = failed.is_none() || !observed::writing();
+        if let Some(error) = failed {
+            failures.push(format!("the scenario failed: {error}"));
+            if !files_checked {
+                failures.push(format!(
+                    "no observed file was written: {} writes only from a scenario that passed",
+                    observed::WRITE_REQUEST_COUNTS
+                ));
+            }
+        }
         for measured in lock(&self.measured).iter() {
             if let Some(disagreement) = &measured.disagreement {
                 failures.push(format!("{}: {disagreement}", measured.action.name));
             }
-            if let Err(mismatch) =
-                observed::check(self.world.backend(), measured.action.name, &measured.text)
-            {
-                failures.push(format!("{}: {mismatch}", measured.action.name));
+            if files_checked {
+                if let Err(mismatch) =
+                    observed::check(self.world.backend(), measured.action.name, &measured.text)
+                {
+                    failures.push(format!("{}: {mismatch}", measured.action.name));
+                }
             }
             if let Err(miss) = targets::check(measured.action.name, &measured.text) {
                 failures.push(miss);
             }
         }
-        self.world.close().await?;
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(Box::new(Failure(failures.join("\n\n"))))
-        }
+        report(failures, self.world.close().await)
+    }
+}
+
+/// `failures`, with the world's failure to close, if it failed, after them, as one failure;
+/// none when there are none.
+fn report(mut failures: Vec<String>, closed: Result<(), impl fmt::Display>) -> TestResult {
+    if let Err(error) = closed {
+        failures.push(format!("closing the world: {error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Box::new(Failure(failures.join("\n\n"))))
     }
 }
 
@@ -663,17 +693,89 @@ mod tests {
         // Scripted fails its assertion, and the service, when it is configured, still runs
         // and reports the failure it returned.
         assert!(
-            failure.contains("Scripted: panicked: a failed assertion"),
+            failure.contains("Scripted: the scenario failed: panicked: a failed assertion"),
             "{failure}"
         );
         match runs.load(Ordering::SeqCst) {
             1 => {}
             2 => assert!(
-                failure.contains("Service: a failure the scenario returned"),
+                failure.contains("Service: the scenario failed: a failure the scenario returned"),
                 "{failure}"
             ),
             other => return Err(format!("the scenario ran {other} times").into()),
         }
         Ok(())
+    }
+
+    /// An action with no observed file and no row in the targets table.
+    const UNFILED: Action = Action {
+        name: "unfiled_test_action",
+        what: "an action only the test of a failed scenario measures",
+        window: false,
+        store_bytes_vary: false,
+    };
+
+    #[tokio::test]
+    async fn test_request_counts_report_the_actions_measured_before_a_failed_scenario() -> TestResult
+    {
+        let runs = AtomicUsize::new(0);
+        let result = on_both_backends(async |lab: &Lab| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Box::pin(lab.measure(&UNFILED, async { Ok(()) })).await?;
+            panic!("a failed assertion after the measure");
+        })
+        .await;
+        let failure = result.err().ok_or("a failing scenario passed")?.to_string();
+        // The scenario's failure first, then the checks of the action it measured.
+        assert!(
+            failure.starts_with(
+                "Scripted: the scenario failed: panicked: a failed assertion after the measure"
+            ),
+            "{failure}"
+        );
+        assert!(
+            failure.contains("unfiled_test_action has no row in the targets table"),
+            "{failure}"
+        );
+        if observed::writing() {
+            assert!(
+                failure.contains("no observed file was written"),
+                "{failure}"
+            );
+            assert!(!observed::shared_path(UNFILED.name).exists());
+        } else {
+            assert!(
+                failure.contains(
+                    "unfiled_test_action: paykit-sdk/tests/request_counts/observed/\
+                     unfiled_test_action.txt: no such file"
+                ),
+                "{failure}"
+            );
+        }
+        match runs.load(Ordering::SeqCst) {
+            1 => {}
+            2 => assert!(
+                failure.contains("Service: the scenario failed: panicked"),
+                "{failure}"
+            ),
+            other => return Err(format!("the scenario ran {other} times").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_request_counts_report_keeps_the_failures_when_closing_fails() {
+        let failure = report(
+            vec!["send_request_warm: request counts differ".to_owned()],
+            Err("the database could not be dropped"),
+        )
+        .expect_err("a failed close passed");
+        assert_eq!(
+            failure.to_string(),
+            "send_request_warm: request counts differ\n\n\
+             closing the world: the database could not be dropped"
+        );
+        assert!(report(Vec::new(), Err("the database could not be dropped")).is_err());
+        assert!(report(Vec::new(), Ok::<(), &str>(())).is_ok());
     }
 }

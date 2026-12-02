@@ -219,13 +219,21 @@ pub struct Cost {
 }
 
 impl Cost {
-    /// The cost of `subject`'s measured `calls` in `span`, up to its mark.
-    fn of(subject: &Subject, span: &ActionSpan, calls: &[Call]) -> Self {
+    /// The cost of `subject`'s measured `calls` in `span`, up to its mark. Fails when the
+    /// calls have no such mark, as `targets::check` does: a payment that never entered the
+    /// rail's `pay` has no `money_can_move`.
+    fn of(subject: &Subject, span: &ActionSpan, calls: &[Call]) -> Result<Self, String> {
         let end = span.end.unwrap_or(span.start);
         let upto = marks(&subject.action, calls, span.start, end)
             .into_iter()
             .find(|(name, _)| *name == subject.upto)
-            .map_or(end, |(_, at)| at);
+            .map(|(_, at)| at)
+            .ok_or_else(|| {
+                format!(
+                    "{}: the action has no `{}` mark",
+                    subject.action.name, subject.upto
+                )
+            })?;
         let mut cost = Cost {
             rounds: rounds(upto.ms.saturating_sub(span.start.ms)),
             ..Cost::default()
@@ -249,7 +257,7 @@ impl Cost {
                 _ => {}
             }
         }
-        cost
+        Ok(cost)
     }
 }
 
@@ -437,19 +445,19 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
         matches!(sent.delivery, MessageDelivery::Accepted { .. }),
         "{sent:?}"
     );
-    costs.push(Cost::of(&SEND, &span, &calls));
+    costs.push(Cost::of(&SEND, &span, &calls)?);
 
     let (read, span, calls) = Box::pin(lab.measure_unfiled(&RECEIVE.action, async {
         Ok(Box::pin(wallet.receive(None)).await?)
     }))
     .await?;
     assert!(read.applied.contains(&sent.msg_id), "{read:?}");
-    costs.push(Cost::of(&RECEIVE, &span, &calls));
+    costs.push(Cost::of(&RECEIVE, &span, &calls)?);
 
     let request = sent.request.ok_or("the request was not recorded")?;
     let ((), span, calls) =
         Box::pin(lab.measure_unfiled(&PAY.action, paid(&mut wallet, &request))).await?;
-    costs.push(Cost::of(&PAY, &span, &calls));
+    costs.push(Cost::of(&PAY, &span, &calls)?);
 
     let app_id = wallet.app_id();
     drop(wallet);
@@ -458,7 +466,7 @@ async fn history(lab: &Lab, axis: Axis, items: usize) -> TestResult<Vec<Cost>> {
         lab.load(&owners[0], "wallet", app_id, wallet_store),
     ))
     .await?;
-    costs.push(Cost::of(&LOAD, &span, &calls));
+    costs.push(Cost::of(&LOAD, &span, &calls)?);
     Ok(costs)
 }
 
@@ -652,6 +660,7 @@ fn judge(subject: &Subject, axis: Axis, pair: &Pair, gaps: &[GrowthGap]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::Stamp;
 
     /// A cost of `store_calls` calls, reading `entries` journal entries.
     fn cost(store_calls: u64, entries: u64) -> Cost {
@@ -679,6 +688,43 @@ mod tests {
         reason: "it reads the whole journal",
         tracking: None,
     };
+
+    /// An action from 0 ms to 160 ms whose only call is the rail's `pay`, entered at 80 ms
+    /// and returned at 120 ms, if `paid`.
+    fn span_and_calls(paid: bool) -> (ActionSpan, Vec<Call>) {
+        let span = ActionSpan {
+            start: Stamp { seq: 0, ms: 0 },
+            end: Some(Stamp { seq: 3, ms: 160 }),
+        };
+        let pay = Call {
+            action: Some(0),
+            at: Stamp { seq: 1, ms: 80 },
+            kind: CallKind::Rail {
+                method: "pay",
+                returned: Some(Stamp { seq: 2, ms: 120 }),
+            },
+        };
+        (span, if paid { vec![pay] } else { Vec::new() })
+    }
+
+    #[test]
+    fn test_request_counts_growth_counts_up_to_the_mark() {
+        let (span, calls) = span_and_calls(true);
+        assert_eq!(Cost::of(&PAY, &span, &calls).map(|cost| cost.rounds), Ok(1));
+    }
+
+    #[test]
+    fn test_request_counts_growth_refuses_a_missing_mark() {
+        // A payment that never entered the rail's pay has no money_can_move mark.
+        let (span, calls) = span_and_calls(false);
+        let error = Cost::of(&PAY, &span, &calls).expect_err("a missing mark passed");
+        assert_eq!(
+            error,
+            "pay_request_warm: the action has no `money_can_move` mark"
+        );
+        // An action judged when the user sees the result always has that mark.
+        assert!(Cost::of(&SEND, &span, &calls).is_ok());
+    }
 
     #[test]
     fn test_request_counts_growth_accepts_flat_store_work() {

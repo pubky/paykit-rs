@@ -12,9 +12,10 @@ pub struct Stamp {
     pub ms: u64,
 }
 
-/// Who answers a request. The identity is read from the request (the path of a Dispatch
-/// request, the identity of a Homeserver read), not from the origin, so that two
-/// identities served by one Dispatch still read apart.
+/// Who answers a request. The identity is read from the request (the account a Dispatch
+/// request's path names, or the identity an enrollment is signed for; the identity of a
+/// Homeserver read), not from the origin, so that two identities served by one Dispatch
+/// still read apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Callee {
     /// The Dispatch of the calling app's own identity.

@@ -346,8 +346,10 @@ fn lookup_answer_taken_before_pay(lab: &Lab, seller: &[u8; 32]) -> TestResult {
         .map_err(|error| format!("pay_public_endpoint: {error}").into())
 }
 
-/// Whether the SDK took the `200` answer of the lookup `GET <lookup>` at a counterparty's
-/// Dispatch before it entered the rail's `pay`, by the order of their stamps in `calls`.
+/// Whether the SDK took the `200` answer of every lookup `GET <lookup>` at a counterparty's
+/// Dispatch in `calls` before it entered the rail's `pay`, by the order of their stamps, and
+/// sent at least one. Every lookup, not only the first: a lookup sent again whose answer
+/// the SDK took only after `pay` fails, as does one answered other than `200`.
 ///
 /// What the record shows: a request runs on a task of its own, but the decorator stamps its
 /// answer in the future the SDK awaits, as that future completes for the SDK, once the
@@ -356,9 +358,9 @@ fn lookup_answer_taken_before_pay(lab: &Lab, seller: &[u8; 32]) -> TestResult {
 /// the SDK then did with the answer it took, whether its destination check acted on it, is
 /// not in the record: showing that would need a hook in the SDK itself.
 fn answer_taken_before_pay(calls: &[Call], lookup: &str) -> Result<(), String> {
-    let request = calls
+    let requests: Vec<_> = calls
         .iter()
-        .find_map(|call| match &call.kind {
+        .filter_map(|call| match &call.kind {
             CallKind::Net(net)
                 if net.callee == Callee::PeerDispatch
                     && net.method == "GET"
@@ -368,26 +370,32 @@ fn answer_taken_before_pay(calls: &[Call], lookup: &str) -> Result<(), String> {
             }
             _ => None,
         })
-        .ok_or_else(|| format!("no lookup GET {lookup} at the payee's Dispatch"))?;
+        .collect();
+    if requests.is_empty() {
+        return Err(format!("no lookup GET {lookup} at the payee's Dispatch"));
+    }
     let pay = calls
         .iter()
         .find(|call| matches!(call.kind, CallKind::Rail { method: "pay", .. }))
         .ok_or("the rail's pay was never entered")?;
-    let answer = request
-        .answer
-        .as_ref()
-        .ok_or("the SDK never took the lookup's answer")?;
-    if answer.outcome != "200" {
-        return Err(format!(
-            "the lookup was answered {}, not 200",
-            answer.outcome
-        ));
-    }
-    if answer.at.seq > pay.at.seq {
-        return Err(format!(
-            "the SDK took the lookup's answer at {} ms, after it entered the rail's pay at {} ms",
-            answer.at.ms, pay.at.ms
-        ));
+    for request in requests {
+        let answer = request
+            .answer
+            .as_ref()
+            .ok_or("the SDK never took the lookup's answer")?;
+        if answer.outcome != "200" {
+            return Err(format!(
+                "the lookup was answered {}, not 200",
+                answer.outcome
+            ));
+        }
+        if answer.at.seq > pay.at.seq {
+            return Err(format!(
+                "the SDK took the lookup's answer at {} ms, after it entered the rail's pay at \
+                 {} ms",
+                answer.at.ms, pay.at.ms
+            ));
+        }
     }
     Ok(())
 }
@@ -707,6 +715,42 @@ mod tests {
         let error = answer_taken_before_pay(&payment(Some(3), "failed"), LOOKUP)
             .expect_err("a failed lookup passed");
         assert!(error.contains("answered failed, not 200"), "{error}");
+    }
+
+    /// [`payment`], with the lookup sent again at seq 2 and its `200` answer taken at seq
+    /// `answered`.
+    fn payment_with_a_second_lookup(answered: u64) -> Vec<Call> {
+        let mut calls = payment(Some(3), "200");
+        let mut again = calls[0].clone();
+        again.at = Stamp { seq: 2, ms: 40 };
+        if let CallKind::Net(net) = &mut again.kind {
+            net.answer = Some(NetAnswer {
+                at: Stamp {
+                    seq: answered,
+                    ms: answered * 40,
+                },
+                outcome: "200".into(),
+                down: 800,
+            });
+        }
+        calls.insert(1, again);
+        calls
+    }
+
+    #[test]
+    fn test_request_counts_lookup_answers_both_taken_before_pay_pass() {
+        assert_eq!(
+            answer_taken_before_pay(&payment_with_a_second_lookup(4), LOOKUP),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_request_counts_lookup_second_answer_taken_after_pay_fails() {
+        // The first lookup's answer was taken before pay, the second's only after it.
+        let error = answer_taken_before_pay(&payment_with_a_second_lookup(7), LOOKUP)
+            .expect_err("a second answer taken after pay passed");
+        assert!(error.contains("after it entered the rail's pay"), "{error}");
     }
 
     #[test]

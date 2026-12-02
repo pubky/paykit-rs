@@ -23,6 +23,7 @@ use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError,
 };
 use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_core::http::header;
 use pubky_dispatch_signer::{Homeserver as SignerHomeserver, SignerEnv};
 
 use crate::calls::{
@@ -189,6 +190,16 @@ pub fn path_identity(path: &str) -> &str {
     }
 }
 
+/// The account a Dispatch request at `path` is for, as the harness routes it: the one the
+/// path names ([`path_identity`]), or, for an enrollment, `POST /v1/enroll`, whose path names
+/// none, the identity it is signed for, in its `dispatch-identity` header (Dispatch wire 7.1).
+fn request_account<'a>(request: &'a Request, path: &'a str) -> &'a str {
+    if path == "/v1/enroll" {
+        return request.header(header::IDENTITY).unwrap_or_default();
+    }
+    path_identity(path)
+}
+
 fn dispatch_outcome(answer: &Result<Response, TransportError>) -> (String, usize) {
     match answer {
         Ok(response) => (response.status.to_string(), response.body.len()),
@@ -212,7 +223,7 @@ impl RecordingTransport {
             .unwrap_or((&request.path_and_query, ""));
         NetCall {
             caller: self.recording.caller.clone(),
-            callee: self.recording.callee(path_identity(path), true),
+            callee: self.recording.callee(request_account(request, path), true),
             method: request.method.clone(),
             path: path.to_owned(),
             query: query.to_owned(),
@@ -756,5 +767,49 @@ mod tests {
         assert_eq!(path_identity("/v1"), "");
         assert_eq!(path_identity("/v2/abc/feed"), "");
         assert_eq!(path_identity("v1/abc"), "");
+    }
+
+    /// The callee the wallet of the identity `payerid` records for a request at `path`
+    /// whose caller is `identity`.
+    fn dispatch_callee(method: &str, path: &str, identity: &str) -> Callee {
+        let recording = Recording {
+            calls: Arc::new(Calls::default()),
+            clock: VirtualClock::new(Arc::new(TestClock::new(0))),
+            caller: "wallet".to_owned(),
+            own_id: "payerid".to_owned(),
+        };
+        let request = Request {
+            method: method.to_owned(),
+            origin: "https://payer.counts.test".to_owned(),
+            path_and_query: path.to_owned(),
+            headers: vec![pubky_dispatch_client::transport::Header::new(
+                header::IDENTITY,
+                identity,
+            )],
+            body: Vec::new(),
+            timeout: TimeoutClass::Ordinary,
+        };
+        recording.callee(request_account(&request, path), true)
+    }
+
+    #[test]
+    fn test_request_counts_callee_of_an_enrollment_is_its_own_dispatch() {
+        // The path names no account: the enrollment is for the identity it is signed for.
+        assert_eq!(
+            dispatch_callee("POST", "/v1/enroll", "payerid"),
+            Callee::OwnDispatch
+        );
+    }
+
+    #[test]
+    fn test_request_counts_callee_follows_the_account_the_path_names() {
+        assert_eq!(
+            dispatch_callee("POST", "/v1/payerid/ops", "payerid"),
+            Callee::OwnDispatch
+        );
+        assert_eq!(
+            dispatch_callee("POST", "/v1/sellerid/inbox", "payerid"),
+            Callee::PeerDispatch
+        );
     }
 }
