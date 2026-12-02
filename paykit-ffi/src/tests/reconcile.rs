@@ -522,6 +522,7 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     {
         let mut paying = Box::pin(wallet.pay_request(request.into(), PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("the payment never reached the method".into()),
         }

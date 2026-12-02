@@ -647,6 +647,7 @@ async fn running_pay(world: &World) -> TestResult {
     {
         let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = w.account.entered.notified() => {},
             _ = &mut paying => return Err("the payment never reached the method".into()),
         }

@@ -12,6 +12,7 @@ use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
     store::MemoryStore,
+    testing::TestIdentity,
 };
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::parties::Asking;
@@ -294,14 +295,9 @@ async fn received_message(wallet: &NativeWallet, expected: &str) -> TestResult<E
     Err("wallet did not finish its pages".into())
 }
 
-async fn payment(
-    world: &World,
-    root: &Path,
-    host: &WalletHost,
-    payer: Arc<NativeWallet>,
-    account: &Arc<Account>,
-    app_id: Vec<u8>,
-) -> TestResult {
+/// The shop's seller app, approved for requests by the shop's signer and joined on `host`'s
+/// rail.
+async fn shop_seller(world: &World, host: &WalletHost) -> TestResult<(TestIdentity, Paykit)> {
     let shop = world.identity("shop")?;
     let mut signer = Box::pin(signer::serving(world, "shop")).await?;
     let scopes = AppScopes::new().request().build()?;
@@ -309,7 +305,7 @@ async fn payment(
     let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
     let review = signer.review(asking.request.signed(), &asking.auth)?;
     let approved = Box::pin(signer.approve(review)).await?;
-    let mut seller = Box::pin(Paykit::join(
+    let seller = Box::pin(Paykit::join(
         world.app_env(Arc::new(MemoryStore::new())),
         Default::default(),
         asking.join_request(shop.public(), &approved)?,
@@ -318,6 +314,18 @@ async fn payment(
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
+    Ok((shop, seller))
+}
+
+async fn payment(
+    world: &World,
+    root: &Path,
+    host: &WalletHost,
+    payer: Arc<NativeWallet>,
+    account: &Arc<Account>,
+    app_id: Vec<u8>,
+) -> TestResult {
+    let (shop, mut seller) = Box::pin(shop_seller(world, host)).await?;
     let buyer = world.identity("buyer")?.public();
     let invitation = payer
         .lend(async |app| -> Result<_, Box<dyn std::error::Error>> {
@@ -415,6 +423,7 @@ async fn payment(
         let mut paying =
             Box::pin(payer.pay_request(views[0].id.clone(), PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the interrupted method".into()),
         }
@@ -674,6 +683,7 @@ async fn later_checkout(
     {
         let mut paying = Box::pin(wallet.pay_request(later, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the parked method".into()),
         }
@@ -768,6 +778,7 @@ async fn lost_answer_checkout(
     {
         let mut paying = Box::pin(wallet.pay_request(lost, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the parked method".into()),
         }
@@ -808,7 +819,8 @@ fn recorded_paid(entry: &PaymentEntry) -> bool {
 
 async fn journey(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    // Every `pay` of this journey is held past the wallet's wait, and so is a proof check.
+    // Every `pay` of this journey is held past the wallet's short held wait. The stalled proof
+    // check in `payment` is not shortened: it runs into the default lookup limit.
     let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let (env, payer, id, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     assert!(matches!(
@@ -918,22 +930,7 @@ async fn slow_method_pay(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (host, payer, _, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
-    let shop = world.identity("shop")?;
-    let mut signer = Box::pin(signer::serving(world, "shop")).await?;
-    let scopes = AppScopes::new().request().build()?;
-    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
-    let review = signer.review(asking.request.signed(), &asking.auth)?;
-    let approved = Box::pin(signer.approve(review)).await?;
-    let mut seller = Box::pin(Paykit::join(
-        world.app_env(Arc::new(MemoryStore::new())),
-        Default::default(),
-        asking.join_request(shop.public(), &approved)?,
-        host.rail.clone(),
-        Arc::new(RuntimeTimer),
-    ))
-    .await?;
-    signer.claim_delivered(&approved.request).await?;
+    let (shop, mut seller) = Box::pin(shop_seller(world, &host)).await?;
     Box::pin(receive(&mut seller)).await?;
     let buyer = world.identity("buyer")?.public();
     seller.app_mut().allow_connect(&buyer).await?;
@@ -959,8 +956,15 @@ async fn slow_method_pay(world: &World) -> TestResult {
     account.park.store(true, Ordering::SeqCst);
     let mut paying = Box::pin(payer.pay_request(request, PaymentOptions::default()));
     tokio::select! {
+        biased;
         _ = account.entered.notified() => {},
-        _ = &mut paying => return Err("the payment never reached the method".into()),
+        early = &mut paying => {
+            let cause = match early.map(|result| result.decision) {
+                Err(error) | Ok(PaymentDecision::Error { error }) => format!("{error:?}"),
+                Ok(PaymentDecision::Outcome { .. }) => "an outcome without a `pay`".into(),
+            };
+            return Err(format!("the payment never reached the method: {cause}").into());
+        }
     }
     // The host's `pay` answers well within the wallet's wait, after a held one has passed.
     tokio::time::sleep(HELD_PAY_LIMIT * 3).await;

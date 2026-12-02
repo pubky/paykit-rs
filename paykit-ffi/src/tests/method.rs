@@ -14,6 +14,10 @@ use tokio::sync::Notify;
 /// bindings runtime's two workers among the tests running in parallel: it only bounds the
 /// wait, and a `pay` that answers sooner never waits it out.
 const PAY_LIMIT: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    PAY_LIMIT.as_secs() >= 5,
+    "a loaded runner needs seconds of headroom in the wallet's wait for `pay`"
+);
 /// How long a wallet waits for `pay` on an account whose test holds `pay` past that wait on
 /// purpose ([`Account::open_held`]), so the test doesn't sit out [`PAY_LIMIT`].
 pub(super) const HELD_PAY_LIMIT: Duration = Duration::from_millis(300);
@@ -35,6 +39,9 @@ pub(super) struct Account {
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
+    /// Notified once `pay` has recorded the payment. A test that races it against the payment
+    /// call lists it first in a `biased` select, so a stored notification wins when both are
+    /// ready, as when the test task gets no time until the wallet's wait has passed.
     pub entered: Notify,
     pub finish: Notify,
     /// Raw JSON members every proof carries after its `payment`, as written, such as
