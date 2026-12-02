@@ -66,6 +66,10 @@ def built_profiles(script):
 
 profiles = tomllib.loads(Path("Cargo.toml").read_text()).get("profile", {})
 errors = []
+# Builds outside `MOBILE_BUILD_SCRIPTS` (such as the React Native one) can select any profile.
+for name, profile in profiles.items():
+    if profile.get("panic", "unwind") != "unwind":
+        errors.append(f"Cargo.toml: profile {name} must unwind, not {profile['panic']}")
 for script in MOBILE_BUILD_SCRIPTS:
     names = built_profiles(script)
     if not names:
