@@ -643,7 +643,6 @@ async fn running_pay(world: &World) -> TestResult {
     let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
     receive(&w.payer).await?;
-    w.account.park.store(true, Ordering::SeqCst);
     // The host's `pay` is entered and keeps running after the wallet stops waiting for it.
     {
         let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));

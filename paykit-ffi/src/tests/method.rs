@@ -17,12 +17,6 @@ const PAY_LIMIT: Duration = Duration::from_secs(10);
 /// How long a wallet waits for `pay` on an account whose test holds `pay` past that wait on
 /// purpose ([`Account::open_held`]), so the test doesn't sit out [`PAY_LIMIT`].
 pub(super) const HELD_PAY_LIMIT: Duration = Duration::from_millis(300);
-/// How long a wallet waits for an account's lookups: a payment, the Allowance history or a
-/// proof check. Generous for the same reason as [`PAY_LIMIT`].
-const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
-/// How long a wallet waits for the lookups of an account whose test stalls a lookup past that
-/// wait on purpose ([`Account::with_held_lookups`]).
-const HELD_LOOKUP_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Account {
     file: PathBuf,
@@ -49,8 +43,6 @@ pub(super) struct Account {
     coverage: std::sync::Mutex<Coverage>,
     /// How long a wallet over this account waits for its `pay` ([`Account::rail`]).
     pay_limit: Duration,
-    /// How long a wallet over this account waits for its lookups ([`Account::rail`]).
-    lookup_limit: Duration,
 }
 #[derive(Clone, Copy)]
 enum Coverage {
@@ -77,7 +69,6 @@ impl Account {
             proof_members: std::sync::Mutex::new(String::new()),
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
-            lookup_limit: LOOKUP_LIMIT,
         }
     }
     /// An account whose `pay` the test holds past the wallet's wait on purpose: its `pay`
@@ -88,15 +79,6 @@ impl Account {
             park: AtomicBool::new(true),
             pay_limit: HELD_PAY_LIMIT,
             ..Self::open(root, clock)
-        }
-    }
-    /// This account, for a test that stalls a lookup past the wallet's wait on purpose
-    /// ([`Account::stall_verify`]): a wallet over it waits only [`HELD_LOOKUP_LIMIT`] for its
-    /// lookups.
-    pub fn with_held_lookups(self) -> Self {
-        Self {
-            lookup_limit: HELD_LOOKUP_LIMIT,
-            ..self
         }
     }
     pub fn count(&self) -> usize {
@@ -124,18 +106,16 @@ impl Account {
             Some(8),
         )]
     }
-    /// A rail over this account, as the host would declare it, waiting the account's limits
-    /// for its `pay` and its lookups.
+    /// A rail over this account, as the host would declare it, waiting the account's limit
+    /// for its `pay`.
     pub fn rail(self: &Arc<Self>) -> HostRail {
         HostRail::new(self.clone(), Self::declaration(true), Self::endpoints())
             .with_pay_limit(self.pay_limit)
-            .with_lookup_limit(self.lookup_limit)
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
         HostRail::new(self.clone(), Self::declaration(false), Self::endpoints())
             .with_pay_limit(self.pay_limit)
-            .with_lookup_limit(self.lookup_limit)
     }
     pub fn paid(&self, id: &str) -> MethodOutcome {
         let members = self.proof_members.lock().unwrap().clone();

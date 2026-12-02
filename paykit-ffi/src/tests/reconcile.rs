@@ -518,7 +518,6 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     receive(&wallet, 0).await?;
 
     // The method charges, then its answer is lost: the entry stays open in the journal.
-    account.park.store(true, Ordering::SeqCst);
     account.throw_after_charge.store(true, Ordering::SeqCst);
     {
         let mut paying = Box::pin(wallet.pay_request(request.into(), PaymentOptions::default()));

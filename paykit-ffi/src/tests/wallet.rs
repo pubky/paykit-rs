@@ -809,8 +809,7 @@ fn recorded_paid(entry: &PaymentEntry) -> bool {
 async fn journey(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     // Every `pay` of this journey is held past the wallet's wait, and so is a proof check.
-    let account =
-        Arc::new(Account::open_held(root.path(), world.clock().clone()).with_held_lookups());
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let (env, payer, id, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     assert!(matches!(
         env.load(vec![13; 16]).await,
