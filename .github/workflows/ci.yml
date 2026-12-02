@@ -64,6 +64,10 @@ jobs:
       PUBKY_DISPATCH_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # On a pull request HEAD is GitHub's merge commit and HEAD^1 the base branch's tip:
+        # the request counts compare the observed files with the base branch's copy.
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
@@ -74,16 +78,33 @@ jobs:
       # build. The step summary gets the table of counts; a count that changed is an error
       # that names the action and each call added or removed, or, where no call changed
       # (a store count, a timer), the first changed line. A failure that no pattern
-      # annotates, or a panic, gets an error that points at this step's log.
+      # annotates, or a panic, gets an error that points at this step's log. On a pull
+      # request, a recorded file that differs from the base branch's copy is listed in the
+      # step summary and gets a warning where the action got more expensive, a notice else.
       - name: Request counts per action (Paykit spec 14)
         id: request_counts
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           log="$RUNNER_TEMP/request_counts.log"
           status=0
+          if [ "$EVENT_NAME" = pull_request ] && git rev-parse -q --verify HEAD^2 > /dev/null; then
+            export PAYKIT_REQUEST_COUNTS_BASE="$RUNNER_TEMP/request_counts_base"
+            export PAYKIT_REQUEST_COUNTS_ANNOTATIONS="$RUNNER_TEMP/request_counts_annotations.txt"
+            mkdir -p "$PAYKIT_REQUEST_COUNTS_BASE"
+            observed=paykit-sdk/tests/request_counts/observed
+            # The base branch may have no observed folder yet: then the copy stays empty.
+            if git cat-file -e "HEAD^1:$observed" 2> /dev/null; then
+              git archive "HEAD^1:$observed" | tar -x -f - -C "$PAYKIT_REQUEST_COUNTS_BASE"
+            fi
+          fi
           PAYKIT_REQUEST_COUNTS_SUMMARY="$GITHUB_STEP_SUMMARY" \
             cargo test --workspace --all-features --test request_counts -- --test-threads=6 \
             2>&1 | tee "$log" || status=$?
+          if [ -f "${PAYKIT_REQUEST_COUNTS_ANNOTATIONS:-}" ]; then
+            cat "$PAYKIT_REQUEST_COUNTS_ANNOTATIONS"
+          fi
           if [ "$status" -ne 0 ]; then
             awk '
               function annotate(title, file, message) {
