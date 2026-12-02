@@ -1,6 +1,11 @@
 // Versions from React Native 0.88.1
 // (node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml).
 buildscript {
+  // Like an app's root build.gradle: the library reads kotlinVersion and
+  // falls back to its gradle.properties only when an app sets none.
+  ext {
+    kotlinVersion = "2.2.0"
+  }
   repositories {
     google()
     mavenCentral()
