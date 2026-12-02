@@ -827,6 +827,16 @@ fn judge(row: &Row, measured: Cost) -> Result<(), String> {
     let tracked = gap
         .tracking
         .map_or_else(String::new, |issue| format!(", tracked in {issue}"));
+    // Within the ceiling the gap closed, even where the cost is above the one recorded: a
+    // recorded cost can sit below the ceiling on one axis.
+    if !measured.above(ceiling) {
+        return Err(format!(
+            "the gap closed or shrank: {action} costs {measured} up to {mark}, within the spec \
+             ceiling of {ceiling} ({cite}), so the gap closed. Remove the known_gap entry, \
+             which records {}{tracked}, in the same pull request.",
+            gap.measured
+        ));
+    }
     if measured.above(gap.measured) {
         return Err(format!(
             "this change makes a known gap worse: {action} costs {measured} up to {mark}, \
@@ -926,6 +936,34 @@ mod tests {
     fn test_request_counts_targets_refuse_a_known_gap_that_closed() {
         let error = judge(&row(cost(3, 2), gap(cost(6, 6))), cost(3, 2)).expect_err("passed");
         assert!(error.starts_with("the gap closed or shrank"), "{error}");
+        assert!(error.contains("Remove the known_gap entry"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_targets_call_a_gap_closed_above_its_recorded_cost() {
+        // The recorded cost sits below the ceiling in requests: 5 against 6.
+        let row = row(cost(6, 2), gap(cost(5, 5)));
+        // One request more than recorded, in the rounds the spec allows: the gap closed.
+        let error = judge(&row, cost(6, 2)).expect_err("a closed gap passed");
+        assert!(error.starts_with("the gap closed or shrank"), "{error}");
+        assert!(
+            error.contains("within the spec ceiling of 6 requests in 2 rounds"),
+            "{error}"
+        );
+        assert!(!error.contains("makes a known gap worse"), "{error}");
+        // Above the ceiling and above the recorded cost is still worse.
+        let error = judge(&row, cost(6, 3)).expect_err("a worse gap passed");
+        assert!(
+            error.starts_with("this change makes a known gap worse"),
+            "{error}"
+        );
+        // Above the ceiling and below the recorded cost is a gap that shrank.
+        let error = judge(&row, cost(5, 4)).expect_err("a smaller gap passed");
+        assert!(error.starts_with("the gap closed or shrank"), "{error}");
+        assert!(
+            error.contains("Update or remove the known_gap entry"),
+            "{error}"
+        );
     }
 
     #[test]

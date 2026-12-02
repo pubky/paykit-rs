@@ -50,7 +50,8 @@
 //! "everything is waiting" has one more condition there: no request is in flight. Each
 //! request goes to a task of its own (`decorators.rs` says which can't), and the clock moves
 //! only once every request sent has its answer, whether or not the caller is polling it; its
-//! 80 ms count from when it was sent. The service's answers then come at the same virtual times as the scripted ones, and
+//! 80 ms count from when it was sent. A request sent is always delivered, even when the app
+//! drops it before its answer, as over a network. The service's answers then come at the same virtual times as the scripted ones, and
 //! the files hold the same rounds and marks for both.
 //!
 //! # Marks
@@ -105,7 +106,10 @@
 //!
 //! and explain the change in the pull request. Never write them again only to make CI pass.
 //! Writing needs the test database: it writes both backends' files, and without the database
-//! it refuses before writing any.
+//! it refuses before writing any. The growth with history refuses too, though it runs on
+//! the scripted backend only, so the rule is the same for every file. A scenario that fails
+//! writes none of its files. One that wrote them and then missed a target still has the
+//! service write its own, so they never stay behind the shared ones.
 //!
 //! # The spec's targets
 //!

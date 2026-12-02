@@ -325,6 +325,7 @@ async fn foreground(lab: &Lab, wallet: &mut Paykit, until: Option<u64>) -> TestR
     }
 }
 
+/// A draft request for `value` bitcoin under `reference`, paid to the Lightning `invoice`.
 pub fn invoice(value: &str, reference: &str, invoice: &str) -> TestResult<RequestDraft> {
     let endpoints = [(
         PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,

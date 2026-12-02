@@ -110,8 +110,10 @@ holds the cost of the same actions at two sizes of wallet history.
 A round is one sequential network round trip: requests sent together, in parallel, share a
 round, and a request that waits for another's answer starts a new one. The scripted Dispatch
 answers at once, so wall time can't show which requests overlapped. Instead every request
-takes a fixed 80 ms on a virtual clock, which moves only when everything is waiting. An
-action's rounds are its virtual time divided by 80 ms. This keeps the counts the same on
+takes a fixed 80 ms on a virtual clock, which moves only when everything is waiting and
+every request sent has its answer. A request sent is always delivered, even when the app
+stops waiting for it, as over a network. An action's rounds are its virtual time divided by
+80 ms. This keeps the counts the same on
 every machine and every run, so they can be compared exactly.
 
 ## When it fails
@@ -127,6 +129,11 @@ gap the action's cost no longer matches.
    PAYKIT_WRITE_REQUEST_COUNTS=1 PUBKY_DISPATCH_TEST_DATABASE_URL=<url> \
        cargo test -p paykit-sdk --test request_counts
    ```
+
+   Without the database it refuses and writes nothing, the growth files included. A
+   scenario that fails writes none of its files. A scenario that writes its files and then
+   misses a target still fails, after both backends wrote their files: when a known gap
+   closed or shrank, update its row in `targets.rs` in the same pull request.
 
    Then add a `Performance impact` entry to the pull request: which action changed, by how
    many requests and rounds, and why.

@@ -142,6 +142,13 @@ impl Recording {
     /// the caller polls the request, as over a network: the SDK keeps the payee's Dispatch
     /// lookup and looks at it only later (Dispatch spec 4.3, "No added latency"), and the
     /// clock waits for the answer, not for that look.
+    ///
+    /// A request is always delivered, even when the caller drops the future this returns:
+    /// the task is detached, not aborted. That is the intended model. The request is recorded
+    /// and its task spawned in the same poll, so a request in the record has been sent, and
+    /// over a network a request sent arrives whether or not its sender still waits. Aborting
+    /// it would let the record hold a request the callee may never see, and the check against
+    /// the harness's own record ([`crate::lab::Lab::measure`]) would then fail at random.
     fn on_own_task<T: Send + 'static>(
         &self,
         answer: impl Future<Output = T> + Send + 'static,
@@ -514,6 +521,7 @@ pub struct RecordingRail {
 }
 
 impl RecordingRail {
+    /// `inner`, its calls recorded in `calls` at the times of `clock`.
     pub fn new(inner: Arc<dyn Rail>, calls: Arc<Calls>, clock: Arc<VirtualClock>) -> Self {
         Self {
             inner,

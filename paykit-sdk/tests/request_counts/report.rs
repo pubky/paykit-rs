@@ -71,6 +71,7 @@ pub struct Routes<'a> {
 }
 
 impl<'a> Routes<'a> {
+    /// Routes that name the IDs `names` knows, with no other ID seen yet.
     pub fn new(names: &'a Names) -> Self {
         Self {
             names,

@@ -47,7 +47,9 @@
 //! entries in more bytes, shows in the file's diff.
 //!
 //! Each action's N and 8N counts are kept in `observed/growth/<action>.txt` and compared
-//! exactly, as the other observed files are, and written again the same way.
+//! exactly, as the other observed files are, and written again the same way: writing needs
+//! the test database here too, though the growth doesn't use it, and a run whose growth
+//! fails a check writes none of the files.
 //!
 //! N is 2: 14 more items show any per-item store call or entry at once, and building the
 //! six histories, the largest 16 paid requests on each of two apps, takes about four
@@ -69,7 +71,7 @@ use paykit_sdk::{AppScopes, MessageDelivery, Paykit};
 
 use crate::cache_states::warm_up;
 use crate::calls::{ActionSpan, Call, CallKind, StoreMethod};
-use crate::lab::{admit_each_other, on_scripted_backend, Lab};
+use crate::lab::{admit_each_other, not_written, on_scripted_backend, Lab};
 use crate::observed;
 use crate::report::{marks, rounds, Action};
 use crate::scenarios::{invoice, paid, request_received};
@@ -395,24 +397,51 @@ async fn growth(lab: &Lab) -> TestResult {
             of_subject.push(pair);
         }
     }
+    // Each subject's file name, its text and its growth failures. Every growth is judged
+    // before any file is written: a run that fails writes no file, as in `Lab::finish`.
+    let judged: Vec<(String, String, Vec<String>)> = SUBJECTS
+        .iter()
+        .zip(&costs)
+        .map(|(subject, pairs)| {
+            let misses = Axis::ALL
+                .into_iter()
+                .zip(pairs)
+                .filter_map(|(axis, pair)| judge(subject, axis, pair, GROWTH_GAPS).err())
+                .collect();
+            (
+                format!("growth/{}", subject.action.name),
+                render(subject, pairs),
+                misses,
+            )
+        })
+        .collect();
+    let files_checked = checks_files(
+        observed::writing(),
+        judged.iter().all(|(_, _, misses)| misses.is_empty()),
+    );
     let mut failures = Vec::new();
-    for (subject, pairs) in SUBJECTS.iter().zip(&costs) {
-        let name = format!("growth/{}", subject.action.name);
-        let text = render(subject, pairs);
-        if let Err(mismatch) = observed::check(lab.world.backend(), &name, &text) {
-            failures.push(format!("{name}: {mismatch}"));
-        }
-        for (axis, pair) in Axis::ALL.into_iter().zip(pairs) {
-            if let Err(failure) = judge(subject, axis, pair, GROWTH_GAPS) {
-                failures.push(failure);
+    for (name, text, misses) in judged {
+        if files_checked {
+            if let Err(mismatch) = observed::check(lab.world.backend(), &name, &text) {
+                failures.push(format!("{name}: {mismatch}"));
             }
         }
+        failures.extend(misses);
+    }
+    if !files_checked {
+        failures.push(not_written());
     }
     if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("\n\n").into())
     }
+}
+
+/// Whether the growth files are compared, or written while `writing`: a run whose growth
+/// failed a judge (`judged_well` false) writes none.
+fn checks_files(writing: bool, judged_well: bool) -> bool {
+    !writing || judged_well
 }
 
 /// On identities of their own, `items` items of `axis` history, the warm-up, and each
@@ -865,6 +894,15 @@ mod tests {
         );
         assert_eq!(per_item(10, 10), "0.0");
         assert_eq!(per_item(10 + 3 * added, 10), "-3.0");
+    }
+
+    #[test]
+    fn test_request_counts_growth_writes_no_file_after_a_failed_judge() {
+        assert!(checks_files(true, true));
+        assert!(!checks_files(true, false));
+        // Comparing, the files are checked whatever the judges say.
+        assert!(checks_files(false, false));
+        assert!(checks_files(false, true));
     }
 
     #[test]

@@ -42,32 +42,34 @@ const SCENARIO_WALL_LIMIT: Duration = Duration::from_secs(120);
 /// service's files are never left behind the scripted ones: without a test database it
 /// refuses before running anything. And the service's run decides whether to keep a file of
 /// its own by comparing its text with the shared file the scripted run just wrote, so while
-/// writing it runs only after the scripted run passed ([`runs_after`]).
+/// writing it runs only after the scripted run wrote its files ([`runs_after`]). A scripted
+/// run that wrote them and then missed a target still lets the service write its own.
 pub async fn on_both_backends<F>(scenario: F) -> TestResult
 where
     F: AsyncFn(&Lab) -> TestResult,
 {
     let writing = observed::writing();
-    if writing && !database_configured()? {
-        return Err(Box::new(Failure(format!(
-            "{} writes the files of both backends, and the service backend needs a test \
-             database: set PUBKY_DISPATCH_TEST_DATABASE_URL",
-            observed::WRITE_REQUEST_COUNTS
-        ))));
-    }
+    refuse_writing_without_database()?;
     let mut failures = Vec::new();
+    let mut shared_written = false;
     for backend in [Backend::Scripted, Backend::Service] {
-        if !runs_after(backend, writing, !failures.is_empty()) {
+        if !runs_after(backend, writing, shared_written) {
             failures.push(format!(
                 "{backend:?}: not run: {} writes the service's files against the shared \
-                 files the scripted run writes, and that run failed",
+                 files the scripted run writes, and that run failed before writing them",
                 observed::WRITE_REQUEST_COUNTS
             ));
             continue;
         }
         match Caught(Box::pin(on_backend(backend, &scenario))).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failures.push(format!("{backend:?}: {error}")),
+            Ok(ran) => {
+                if backend == Backend::Scripted {
+                    shared_written = ran.wrote;
+                }
+                if let Err(error) = ran.result {
+                    failures.push(format!("{backend:?}: {error}"));
+                }
+            }
             Err(panic) => failures.push(format!("{backend:?}: panicked: {panic}")),
         }
     }
@@ -81,21 +83,48 @@ where
 /// Run `scenario` in a fresh [`Lab`] on the scripted backend only, for a scenario that counts
 /// nothing on the service (`growth.rs` says why): no test database is set up for it. Its
 /// failures are named by the backend, as [`on_both_backends`] names them.
+///
+/// Writing the observed files refuses without a test database here too, though this run
+/// doesn't use it: the writer then has one rule, that it needs the database or writes
+/// nothing.
 pub async fn on_scripted_backend<F>(scenario: F) -> TestResult
 where
     F: AsyncFn(&Lab) -> TestResult,
 {
+    refuse_writing_without_database()?;
     Box::pin(on_backend(Backend::Scripted, &scenario))
         .await
+        .result
         .map_err(|error| Box::new(Failure(format!("{:?}: {error}", Backend::Scripted))).into())
 }
 
-/// Whether `backend` runs after the backends before it, `failed` telling whether any of them
-/// failed. While `writing`, the service doesn't run after a failed scripted run: that run may
-/// have stopped before writing the shared files, and the service would then write or remove
-/// its own files against the old ones.
-fn runs_after(backend: Backend, writing: bool, failed: bool) -> bool {
-    !(writing && failed && backend == Backend::Service)
+/// Fail before running anything when this run writes the observed files and no test
+/// database is set: writing writes the files of both backends.
+fn refuse_writing_without_database() -> TestResult {
+    if observed::writing() && !database_configured()? {
+        return Err(Box::new(Failure(format!(
+            "{} writes the files of both backends, and the service backend needs a test \
+             database: set PUBKY_DISPATCH_TEST_DATABASE_URL",
+            observed::WRITE_REQUEST_COUNTS
+        ))));
+    }
+    Ok(())
+}
+
+/// Whether `backend` runs after the backends before it, `shared_written` telling whether the
+/// scripted run wrote the shared files. While `writing`, the service runs only after it did:
+/// a scripted run that failed before writing them leaves the old ones, and the service would
+/// then write or remove its own files against those. A scripted run that wrote them and then
+/// missed a target or disagreed with the harness still lets the service run, so that its
+/// files are not left behind the shared ones.
+fn runs_after(backend: Backend, writing: bool, shared_written: bool) -> bool {
+    !(writing && !shared_written && backend == Backend::Service)
+}
+
+/// What one backend's run gave: its result, and whether it wrote the observed files.
+struct Ran {
+    result: TestResult,
+    wrote: bool,
 }
 
 /// Run `scenario` in a fresh [`Lab`] on `backend`, then check every action it measured
@@ -105,12 +134,24 @@ fn runs_after(backend: Backend, writing: bool, failed: bool) -> bool {
 /// it measured before checked and its world closed, and its own failure comes first. Once
 /// the limit is reached the scenario's future is dropped, so the [`Lab`] is free again and
 /// the same holds; closing then ends the requests still running at the service.
-async fn on_backend<F>(backend: Backend, scenario: &F) -> TestResult
+async fn on_backend<F>(backend: Backend, scenario: &F) -> Ran
 where
     F: AsyncFn(&Lab) -> TestResult,
 {
-    let Some(lab) = Lab::start(backend)? else {
-        return Ok(());
+    let lab = match Lab::start(backend) {
+        Ok(Some(lab)) => lab,
+        Ok(None) => {
+            return Ran {
+                result: Ok(()),
+                wrote: false,
+            }
+        }
+        Err(error) => {
+            return Ran {
+                result: Err(error),
+                wrote: false,
+            }
+        }
     };
     let run = Caught(Box::pin(lab.clock.run(&lab.world, scenario(&lab))));
     let failed = match tokio::time::timeout(SCENARIO_WALL_LIMIT, run).await {
@@ -565,17 +606,16 @@ impl Lab {
     /// The actions checked are those whose call returned: [`Lab::measure`] keeps an action
     /// only then, so an action the scenario's failure cut short is never checked as if it were
     /// whole. A failed scenario writes no file: while writing, its actions are not compared
-    /// either.
-    async fn finish(self, failed: Option<String>) -> TestResult {
+    /// either. A scenario that passed writes its files before its targets are checked, so it
+    /// has written them even when it then fails on a target or a disagreement; the result
+    /// says so.
+    async fn finish(self, failed: Option<String>) -> Ran {
         let mut failures = Vec::new();
         let files_checked = failed.is_none() || !observed::writing();
         if let Some(error) = failed {
             failures.push(format!("the scenario failed: {error}"));
             if !files_checked {
-                failures.push(format!(
-                    "no observed file was written: {} writes only from a scenario that passed",
-                    observed::WRITE_REQUEST_COUNTS
-                ));
+                failures.push(not_written());
             }
         }
         for measured in lock(&self.measured).iter() {
@@ -593,8 +633,19 @@ impl Lab {
                 failures.push(miss);
             }
         }
-        report(failures, self.world.close().await)
+        Ran {
+            result: report(failures, self.world.close().await),
+            wrote: files_checked && observed::writing(),
+        }
     }
+}
+
+/// The failure that says a failed scenario wrote no observed file.
+pub fn not_written() -> String {
+    format!(
+        "no observed file was written: {} writes only from a scenario that passed",
+        observed::WRITE_REQUEST_COUNTS
+    )
 }
 
 /// `failures`, with the world's failure to close, if it failed, after them, as one failure;
@@ -669,12 +720,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_request_counts_writing_runs_the_service_only_after_the_scripted_run_passed() {
+    fn test_request_counts_writing_runs_the_service_only_after_the_scripted_run_wrote() {
         assert!(runs_after(Backend::Scripted, true, false));
-        assert!(runs_after(Backend::Service, true, false));
-        assert!(!runs_after(Backend::Service, true, true));
+        // The scripted run wrote the shared files, whether or not it then missed a target.
+        assert!(runs_after(Backend::Service, true, true));
+        // The scripted run failed before writing them.
+        assert!(!runs_after(Backend::Service, true, false));
         // Comparing, every backend runs and reports its own failures.
-        assert!(runs_after(Backend::Service, false, true));
+        assert!(runs_after(Backend::Service, false, false));
     }
 
     #[tokio::test]
