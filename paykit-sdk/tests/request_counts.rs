@@ -68,9 +68,10 @@
 //! the decorators' Dispatch requests must be the harness's own, one for one and in order;
 //! the files take the service call names (`[append]`, `[get_claim]`) from the harness. The
 //! harness doesn't see Homeserver requests, so those are checked only by the Homeserver's
-//! own count of `identity.json` reads. Both are read only once every request the action
-//! sent on a task of its own has its answer, at no cost in virtual time: a request the
-//! action sent and didn't wait for is still seen within the action.
+//! own count of `identity.json` reads. Both are read at the start of the action and at its
+//! end, each time only once every request sent on a task of its own has its answer, at no
+//! cost in virtual time: a request the action sent and didn't wait for is still seen within
+//! the action, and one a step before it sent is seen before it.
 //!
 //! # The observed files
 //!
@@ -119,8 +120,9 @@
 //! for it, in requests and sequential rounds up to the mark the spec judges (for a payment,
 //! until money can move), or the reason the spec sets none. Every run checks each action
 //! against its row, writing the files included. Where the code costs more than the spec
-//! allows today, the row records the cost as a known gap, and the check fails when that cost
-//! grows, and also when it shrinks or the gap closes, so the row is updated with the change
+//! allows today, the row records the cost as a known gap. The check fails when its requests
+//! or its rounds grow above both the recorded cost and the ceiling, and also when the cost
+//! changes in any other way: the gap closed or shrank, so the row is updated with the change
 //! that closed it.
 //!
 //! # The summary table
@@ -187,6 +189,8 @@ mod growth;
 mod journeys;
 #[path = "request_counts/lab.rs"]
 mod lab;
+#[path = "request_counts/names.rs"]
+mod names;
 #[path = "request_counts/observed.rs"]
 mod observed;
 #[path = "request_counts/report.rs"]

@@ -146,8 +146,11 @@ Never write the files again, or edit a target, only to make CI pass.
 up to the mark it is judged at (for a payment, until money can move), or the reason the spec
 sets none. Each row quotes the spec. Where the code costs more than the ceiling today, the
 row records that cost as a known gap, with the reason and the tracking issue, if there is
-one. The test fails when such a cost grows, and also when it shrinks, so the row is updated
-in the pull request that improved it.
+one. The test fails when the gap gets worse: the requests or the rounds go above both the
+recorded cost and the ceiling. It also fails when the cost changes in any other way, so the
+row is updated in the pull request that improved it. That includes a trade-off within the
+ceiling: with a ceiling of 6 requests in 2 rounds and a gap of 5 in 5, a cost of 6 in 3 is
+a gap that shrank, not one that got worse.
 
 A row changes only when Paykit spec 14 changes, or when a known gap closes or shrinks.
 

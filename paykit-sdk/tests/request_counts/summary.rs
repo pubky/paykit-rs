@@ -127,8 +127,12 @@ mod tests {
                 "{table}"
             );
         }
-        // Every action's file holds its counts.
-        assert!(!table.contains("no observed count"), "{table}");
+        // Every action's file holds its counts. While writing, a new action's file may not be
+        // in place yet: another test writes it.
+        assert!(
+            observed::writing() || !table.contains("no observed count"),
+            "{table}"
+        );
     }
 
     #[test]

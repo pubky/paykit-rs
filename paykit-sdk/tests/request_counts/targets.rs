@@ -12,10 +12,12 @@
 //! cost measured, the extra calls, and the issue that tracks it, when one does. The check
 //! fails both ways:
 //!
-//! - an action above its ceiling with no known gap, or above the cost its known gap
-//!   records: a change made it slower than the spec allows, or slower than it was;
-//! - an action with a known gap that now meets its ceiling, or costs less than recorded:
-//!   the gap closed or shrank, and its entry is updated or removed in the same pull request.
+//! - an action above its ceiling with no known gap, or, on requests or on rounds, above both
+//!   the cost its known gap records and its ceiling: a change made it slower than the spec
+//!   allows, or slower than it was;
+//! - an action with a known gap that now meets its ceiling, or costs less than recorded, or
+//!   less on one axis and more, up to its ceiling, on the other: the gap closed or shrank,
+//!   and its entry is updated or removed in the same pull request.
 //!
 //! So this table changes only when the spec changes or a gap closes, never to let a slower
 //! action pass.
@@ -848,7 +850,13 @@ fn judge(row: &Row, measured: Cost) -> Result<(), String> {
             gap.measured
         ));
     }
-    if measured.above(gap.measured) {
+    // Worse only on an axis above both its recorded cost and its ceiling: an axis may grow up
+    // to its ceiling while the other improves, as when a read moves beside another request.
+    let bound = Cost {
+        requests: gap.measured.requests.max(ceiling.requests),
+        rounds: gap.measured.rounds.max(ceiling.rounds),
+    };
+    if measured.above(bound) {
         return Err(format!(
             "this change makes a known gap worse: {action} costs {measured} up to {mark}, \
              above the {} its known_gap records ({}{tracked}) and the spec ceiling of \
@@ -856,6 +864,7 @@ fn judge(row: &Row, measured: Cost) -> Result<(), String> {
             gap.measured, gap.reason
         ));
     }
+    // Any other cost than the one recorded: less on an axis, or more, up to the ceiling.
     if measured != gap.measured {
         return Err(format!(
             "the gap closed or shrank: {action} costs {measured} up to {mark}, against the {} \
@@ -962,12 +971,14 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("makes a known gap worse"), "{error}");
-        // Above the ceiling and above the recorded cost is still worse.
-        let error = judge(&row, cost(6, 3)).expect_err("a worse gap passed");
-        assert!(
-            error.starts_with("this change makes a known gap worse"),
-            "{error}"
-        );
+        // An axis above both its recorded cost and its ceiling is still worse.
+        for measured in [cost(5, 6), cost(7, 5)] {
+            let error = judge(&row, measured).expect_err("a worse gap passed");
+            assert!(
+                error.starts_with("this change makes a known gap worse"),
+                "{error}"
+            );
+        }
         // Above the ceiling and below the recorded cost is a gap that shrank.
         let error = judge(&row, cost(5, 4)).expect_err("a smaller gap passed");
         assert!(error.starts_with("the gap closed or shrank"), "{error}");
@@ -975,6 +986,22 @@ mod tests {
             error.contains("Update or remove the known_gap entry"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn test_request_counts_targets_take_a_trade_off_within_the_ceiling_as_a_shrink() {
+        // send_request_first_contact's row: a ceiling of 6 in 2, a gap of 5 in 5.
+        let row = row(cost(6, 2), gap(cost(5, 5)));
+        assert_eq!(judge(&row, cost(5, 5)), Ok(()));
+        // The directory read moves beside the reply grant: one request more, still within
+        // the ceiling, and two rounds fewer. The gap shrank.
+        let error = judge(&row, cost(6, 3)).expect_err("a smaller gap passed");
+        assert!(error.starts_with("the gap closed or shrank"), "{error}");
+        assert!(
+            error.contains("Update or remove the known_gap entry"),
+            "{error}"
+        );
+        assert!(!error.contains("makes a known gap worse"), "{error}");
     }
 
     #[test]
@@ -1009,8 +1036,10 @@ mod tests {
                 "{} has two rows",
                 row.action
             );
+            // While writing, a new action's file may not be in place yet: another test
+            // writes it.
             assert!(
-                crate::observed::shared_path(row.action).is_file(),
+                crate::observed::writing() || crate::observed::shared_path(row.action).is_file(),
                 "{} has no observed file",
                 row.action
             );

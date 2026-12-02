@@ -149,9 +149,11 @@ impl Recording {
     /// over a network a request sent arrives whether or not its sender still waits. Aborting
     /// it would let the record hold a request the callee may never see, and the check against
     /// the harness's own record ([`crate::lab::Lab::measure`]) would then fail at random.
-    /// The task runs only once the caller yields, so that check first waits for every such
-    /// request's answer ([`VirtualClock::detached_answered`]): a caller that returns without
-    /// waiting for its request still has it reach the callee within its action.
+    /// The task runs only once the caller yields, so each action waits for every such
+    /// request's answer ([`VirtualClock::detached_answered`]) before it starts and before
+    /// that check: a caller that returns without waiting for its request still has it reach
+    /// the callee within its action, and a step before an action has its request reach the
+    /// callee before that action starts.
     fn on_own_task<T: Send + 'static>(
         &self,
         answer: impl Future<Output = T> + Send + 'static,

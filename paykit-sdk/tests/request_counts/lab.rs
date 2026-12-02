@@ -530,8 +530,11 @@ impl Lab {
     }
 
     /// Record everything the apps do while `call` runs, and check the Dispatch requests
-    /// against the harness's own record of them. Returns what `call` returned, the action
-    /// measured, and its span and calls.
+    /// against the harness's own record of them. Before the action starts and after it
+    /// returns, it waits for every request sent on a task of its own to be answered, at no
+    /// cost in virtual time: each such request then reaches the harness within the action
+    /// that sent it. Returns what `call` returned, the action measured, and its span and
+    /// calls.
     async fn record<T>(
         &self,
         action: &Action,
@@ -545,6 +548,11 @@ impl Lab {
             )
             .into());
         }
+        // A step before this action may have sent a request on a task of its own and not
+        // waited for it. Wait for its answer before taking the starting positions, so that
+        // the harness and the Homeserver see it before this action, not inside it. The wait
+        // takes no virtual time.
+        self.clock.detached_answered().await;
         let trace_from = self.world.trace().lines.len();
         let reads_from = self.identity_reads();
         let index = self.calls.start_action(self.clock.now_ms());
@@ -831,6 +839,43 @@ mod tests {
                 );
             }
             // The request reached the harness within its own action, not in the next one.
+            let (_, next, _) = Box::pin(lab.record(&UNFILED, async { Ok(()) })).await?;
+            assert_eq!(next.disagreement, None);
+            assert!(next.text.contains("  requests: 0\n"), "{}", next.text);
+            // Waiting for the answer moved no virtual time.
+            assert_eq!(lab.clock.now_ms(), before);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_record_waits_for_a_request_sent_before_the_action() -> TestResult {
+        on_both_backends(async |lab: &Lab| {
+            let owner = Box::pin(lab.enroll("payer")).await?;
+            let transport = lab
+                .env(&owner, "wallet", Arc::new(MemoryStore::new()))?
+                .transport;
+            let payer = lab.world.identity("payer")?.key().id();
+            let request = Request {
+                method: "GET".to_owned(),
+                origin: "https://payer.counts.test".to_owned(),
+                path_and_query: format!("/v1/{payer}/allow"),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout: TimeoutClass::Ordinary,
+            };
+            let before = lab.clock.now_ms();
+            // A step no action measures sends the request and moves on without its answer.
+            // The first poll records the request and starts its task, which hasn't run yet.
+            let mut send = transport.send(request);
+            let first = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await;
+            assert!(
+                first.is_pending(),
+                "the request was answered in its first poll"
+            );
+            drop(send);
+            // The next action sends nothing, and the request reaches the harness before it.
             let (_, next, _) = Box::pin(lab.record(&UNFILED, async { Ok(()) })).await?;
             assert_eq!(next.disagreement, None);
             assert!(next.text.contains("  requests: 0\n"), "{}", next.text);

@@ -42,13 +42,14 @@ pub fn service_path(action: &str) -> PathBuf {
 }
 
 /// The names of the files committed in the observed folder `sub` (`""` for the folder
-/// itself, `service` or `growth`), sorted. Hidden files are left out.
+/// itself, `service` or `growth`), sorted. Hidden files are left out before their type is
+/// read: a writer on another thread may rename its temporary file away at any time.
 pub fn committed(sub: &str) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(folder().join(sub))? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type()?.is_file() && !name.starts_with('.') {
+        if !name.starts_with('.') && entry.file_type()?.is_file() {
             names.push(name);
         }
     }
@@ -79,6 +80,8 @@ static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// other threads, and they then see the old text or the new, never a part of it. The
 /// temporary file's name holds the process ID and a number of its own, so no two writers
 /// share one, and starts with `.`, so [`committed`] leaves it out. A failed write removes it.
+/// A run stopped between the write and the rename leaves it behind; `.gitignore` ignores
+/// such files, so they are never committed.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
     let folder = path.parent().unwrap_or(path);
     std::fs::create_dir_all(folder)?;

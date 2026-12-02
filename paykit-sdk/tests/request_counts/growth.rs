@@ -928,8 +928,11 @@ mod tests {
                 "{}",
                 gap.action
             );
+            // While writing, a new growth file may not be in place yet: another test writes
+            // it.
             assert!(
-                observed::shared_path(&format!("growth/{}", gap.action)).is_file(),
+                observed::writing()
+                    || observed::shared_path(&format!("growth/{}", gap.action)).is_file(),
                 "{} has no growth file",
                 gap.action
             );
