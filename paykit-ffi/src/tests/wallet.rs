@@ -38,8 +38,9 @@ impl WalletHomeserver for Home {
             .map_err(|_| HomeserverError::Unavailable)
     }
 }
-/// How long the test wallets wait for the host's `pay`, and for a payment lookup.
-const PAY_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long the test wallets wait for a host lookup: a payment, the Allowance history or a
+/// proof check. The journey below holds a proof check past it on purpose, so it stays short.
+/// The wait for `pay` is the account's ([`Account::rail`]).
 const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A wallet host on `root`, paying through `account`, on `world`'s service.
@@ -66,11 +67,7 @@ fn configured_host(
     )
     .unwrap();
     let mut host = Arc::into_inner(host).unwrap();
-    let rail = account
-        .rail()
-        .with_pay_limit(PAY_LIMIT)
-        .with_lookup_limit(LOOKUP_LIMIT);
-    host.rail = Arc::new(rail);
+    host.rail = Arc::new(account.rail().with_lookup_limit(LOOKUP_LIMIT));
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
     host.transport = env.transport;
@@ -648,7 +645,6 @@ async fn later_checkout(
         rail: Arc::new(
             account
                 .rail_without_history()
-                .with_pay_limit(PAY_LIMIT)
                 .with_lookup_limit(LOOKUP_LIMIT),
         ),
         timer: host.timer.clone(),
@@ -817,7 +813,8 @@ fn recorded_paid(entry: &PaymentEntry) -> bool {
 
 async fn journey(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    // Every `pay` of this journey is held past the wallet's wait.
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let (env, payer, id, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     assert!(matches!(
         env.load(vec![13; 16]).await,

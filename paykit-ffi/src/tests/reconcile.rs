@@ -483,7 +483,8 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
     use std::sync::atomic::Ordering;
     let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    // Its `pay` is held past the wallet's wait.
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
         pay: true,
         recovery: true,

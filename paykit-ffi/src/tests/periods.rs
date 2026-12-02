@@ -1,7 +1,7 @@
 //! Recurring requests, period pricing and Allowance funding (Paykit spec 8.2, 8.3).
 
 use super::{
-    method::Account,
+    method::{Account, HELD_PAY_LIMIT},
     refusal::categorized,
     signer,
     wallet::{enrolled_payer, enrolled_wallet, run},
@@ -88,10 +88,21 @@ struct Wallets {
     schedule: Recurrence,
 }
 
+type OpenAccount = fn(&std::path::Path, Arc<dyn pubky_dispatch_client::clock::Clock>) -> Account;
+
 impl Wallets {
     async fn open(world: &World, allowance: bool) -> TestResult<Self> {
+        Box::pin(Self::open_with(world, allowance, Account::open)).await
+    }
+
+    /// The wallets, paying through the account `open_account` opens.
+    async fn open_with(
+        world: &World,
+        allowance: bool,
+        open_account: OpenAccount,
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
-        let account = Arc::new(Account::open(directory.path(), world.clock().clone()));
+        let account = Arc::new(open_account(directory.path(), world.clock().clone()));
         account.park.store(false, Ordering::SeqCst);
         let (_, payer, _, _) = Box::pin(enrolled_wallet(
             world,
@@ -630,7 +641,7 @@ fn test_period_payments_validate_bounds_and_require_lookup() {
 }
 
 async fn running_pay(world: &World) -> TestResult {
-    let w = Box::pin(Wallets::open(world, false)).await?;
+    let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
     receive(&w.payer).await?;
     w.account.park.store(true, Ordering::SeqCst);
@@ -695,4 +706,31 @@ async fn running_pay(world: &World) -> TestResult {
 fn test_payments_resume_reports_a_pay_still_running() {
     run(Backend::Scripted, running_pay);
     run(Backend::Service, running_pay);
+}
+
+/// A `pay` slower than a held wait, as on a loaded runner, is still waited for: the payment is
+/// paid, not left open.
+async fn slow_pay(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", false).await?;
+    receive(&w.payer).await?;
+    w.account.park.store(true, Ordering::SeqCst);
+    let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));
+    tokio::select! {
+        _ = w.account.entered.notified() => {},
+        _ = &mut paying => return Err("the payment never reached the method".into()),
+    }
+    // The host's `pay` answers well within the wallet's wait, after a held one has passed.
+    tokio::time::sleep(HELD_PAY_LIMIT * 3).await;
+    w.account.park.store(false, Ordering::SeqCst);
+    w.account.finish.notify_one();
+    paid(paying.await?)?;
+    assert_eq!(w.account.calls.load(Ordering::SeqCst), 1);
+    w.close().await
+}
+
+#[test]
+fn test_payment_slow_pay_within_the_wallet_wait_is_paid() {
+    run(Backend::Scripted, slow_pay);
+    run(Backend::Service, slow_pay);
 }

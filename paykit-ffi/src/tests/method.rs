@@ -6,8 +6,17 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 use tokio::sync::Notify;
+
+/// How long a wallet waits for an account's `pay`. Generous, as a loaded runner shares the
+/// bindings runtime's two workers among the tests running in parallel: it only bounds the
+/// wait, and a `pay` that answers sooner never waits it out.
+const PAY_LIMIT: Duration = Duration::from_secs(10);
+/// How long a wallet waits for `pay` on an account whose test holds `pay` past that wait on
+/// purpose ([`Account::open_held`]), so the test doesn't sit out [`PAY_LIMIT`].
+pub(super) const HELD_PAY_LIMIT: Duration = Duration::from_millis(300);
 
 pub(super) struct Account {
     file: PathBuf,
@@ -30,6 +39,8 @@ pub(super) struct Account {
     /// `,"fee":1.50`.
     pub proof_members: std::sync::Mutex<String>,
     coverage: std::sync::Mutex<Coverage>,
+    /// How long a wallet over this account waits for its `pay` ([`Account::rail`]).
+    pay_limit: Duration,
 }
 #[derive(Clone, Copy)]
 enum Coverage {
@@ -55,6 +66,16 @@ impl Account {
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
             coverage: std::sync::Mutex::new(Coverage::Complete),
+            pay_limit: PAY_LIMIT,
+        }
+    }
+    /// An account whose `pay` the test holds past the wallet's wait on purpose: a wallet over
+    /// it waits only [`HELD_PAY_LIMIT`]. Its rails are built with that wait, so the test opens
+    /// it before building any host.
+    pub fn open_held(root: &Path, clock: Arc<dyn pubky_dispatch_client::clock::Clock>) -> Self {
+        Self {
+            pay_limit: HELD_PAY_LIMIT,
+            ..Self::open(root, clock)
         }
     }
     pub fn count(&self) -> usize {
@@ -82,13 +103,16 @@ impl Account {
             Some(8),
         )]
     }
-    /// A rail over this account, as the host would declare it.
+    /// A rail over this account, as the host would declare it, waiting the account's limit
+    /// for its `pay`.
     pub fn rail(self: &Arc<Self>) -> HostRail {
         HostRail::new(self.clone(), Self::declaration(true), Self::endpoints())
+            .with_pay_limit(self.pay_limit)
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
         HostRail::new(self.clone(), Self::declaration(false), Self::endpoints())
+            .with_pay_limit(self.pay_limit)
     }
     pub fn paid(&self, id: &str) -> MethodOutcome {
         let members = self.proof_members.lock().unwrap().clone();
