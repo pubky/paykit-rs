@@ -4,6 +4,9 @@
     <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
         <!-- Customize your theme here. -->
         <item name="android:editTextBackground">@drawable/rn_edit_text_material</item>
+        <!-- Matches LIGHT.background in src/App.tsx. Android 15+ draws edge-to-edge and ignores it. -->
+        <item name="android:statusBarColor">#EDF1F0</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 
 </resources>
