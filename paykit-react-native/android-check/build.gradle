@@ -11,6 +11,9 @@ buildscript {
     mavenCentral()
   }
   dependencies {
+    // AGP 9.2.1 depends on kotlin-gradle-plugin 2.2.10, so Gradle resolves
+    // the plugin to 2.2.10, as in a React Native 0.88 app. kotlinVersion
+    // stays at React Native 0.88's 2.2.0.
     classpath("com.android.tools.build:gradle:9.2.1")
     classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.0")
     classpath("com.facebook.react:react-native-gradle-plugin")
