@@ -134,6 +134,12 @@
 //! `PAYKIT_REQUEST_COUNTS_SUMMARY` set to a file's path appends the table to that file; CI
 //! points it at the step summary of its run.
 //!
+//! On a pull request, CI also copies the base branch's `observed/` folder out and names it in
+//! `PAYKIT_REQUEST_COUNTS_BASE`: `request_counts/base.rs` then adds a section to the table
+//! that lists each file that differs from that copy, and writes GitHub annotations to the
+//! file `PAYKIT_REQUEST_COUNTS_ANNOTATIONS` names, a warning where an action got more
+//! expensive or a record is gone, a notice for any other change.
+//!
 //! # Cache states
 //!
 //! What an action costs depends on what the app holds and on how much time has passed (Paykit
@@ -177,6 +183,8 @@
 //!   service fails at once if any other action sends such a read.
 #![recursion_limit = "256"]
 
+#[path = "request_counts/base.rs"]
+mod base;
 #[path = "request_counts/cache_states.rs"]
 mod cache_states;
 #[path = "request_counts/calls.rs"]

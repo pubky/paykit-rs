@@ -140,6 +140,42 @@ gap the action's cost no longer matches.
 
 Never write the files again, or edit a target, only to make CI pass.
 
+## What a pull request shows
+
+A pull request that writes the files again passes, so CI also compares them with the base
+branch's copy. On a pull request the Tests job copies the base branch's `observed/` folder
+out of the merge commit's first parent and sets two variables for the run:
+
+- `PAYKIT_REQUEST_COUNTS_BASE` names that copy, in the same layout as `observed/`. A file it
+  lacks is one the base branch has no record of.
+- `PAYKIT_REQUEST_COUNTS_ANNOTATIONS` names a file the run writes GitHub annotations to, one
+  workflow command per line, which the step then prints.
+
+Each file that differs is listed under "Changed against the base branch" in the job summary,
+after the table of counts. For an action, the list gives its requests and rounds on the base
+branch and on the pull request, up to the mark it is judged at and until its background work
+is done. The annotations are:
+
+- a warning where any of those counts rose, or where one of the two files lacks a count;
+- a warning where a file the base branch has is gone, or where a growth file changed: read
+  its diff;
+- a notice where the counts fell or stayed the same, or where only the service's own file
+  changed;
+- one notice that counts the files recorded for the first time.
+
+GitHub shows 10 annotations of each level per step, so the run writes at most 9 of each and
+then one more that says how many are left out; the job summary lists them all. None of this
+fails the job. Without `PAYKIT_REQUEST_COUNTS_BASE` the run writes the table alone, as
+before. To see it locally, point the variable at a copy of another branch's folder:
+
+```text
+mkdir -p /tmp/base
+git archive origin/v0.2:paykit-sdk/tests/request_counts/observed | tar -x -f - -C /tmp/base
+PAYKIT_REQUEST_COUNTS_BASE=/tmp/base PAYKIT_REQUEST_COUNTS_SUMMARY=/tmp/request-counts.md \
+    PAYKIT_REQUEST_COUNTS_ANNOTATIONS=/tmp/annotations.txt \
+    cargo test -p paykit-sdk --test request_counts summary
+```
+
 ## The targets table and known gaps
 
 `targets.rs` has one row per action: the ceiling spec 14 sets for it, in requests and rounds

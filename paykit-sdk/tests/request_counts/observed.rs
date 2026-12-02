@@ -27,7 +27,7 @@ pub fn writing() -> bool {
 }
 
 /// The folder of the observed files.
-fn folder() -> PathBuf {
+pub fn folder() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/request_counts/observed")
 }
 
@@ -42,11 +42,16 @@ pub fn service_path(action: &str) -> PathBuf {
 }
 
 /// The names of the files committed in the observed folder `sub` (`""` for the folder
-/// itself, `service` or `growth`), sorted. Hidden files are left out before their type is
-/// read: a writer on another thread may rename its temporary file away at any time.
+/// itself, `service` or `growth`), sorted ([`files_in`]).
 pub fn committed(sub: &str) -> std::io::Result<Vec<String>> {
+    files_in(&folder().join(sub))
+}
+
+/// The names of the files in `folder`, sorted. Hidden files are left out before their type
+/// is read: a writer on another thread may rename its temporary file away at any time.
+pub fn files_in(folder: &Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(folder().join(sub))? {
+    for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with('.') && entry.file_type()?.is_file() {
@@ -58,7 +63,7 @@ pub fn committed(sub: &str) -> std::io::Result<Vec<String>> {
 }
 
 /// The file's path as a reader of the repository finds it.
-fn shown(path: &Path) -> String {
+pub fn shown(path: &Path) -> String {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let relative = path.strip_prefix(&root).unwrap_or(path);
     format!("paykit-sdk/{}", relative.display())

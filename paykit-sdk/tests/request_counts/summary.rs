@@ -2,13 +2,16 @@
 //! and rounds up to the mark it is judged at, or, for an action that counts background work,
 //! until that work is done, as its observed file holds them, its Paykit spec 14 ceiling, and
 //! its known gap, if it has one. CI shows it on the run's page: a run
-//! with [`SUMMARY`] set appends the table to the file it names.
+//! with [`SUMMARY`] set appends the table to the file it names. With [`base::BASE`] set too,
+//! the table is followed by the section that lists the files that differ from the base
+//! branch's copy (`base.rs`).
 //!
 //! The table reads the committed files, not this run's counts. A run that passes counted
 //! exactly what the files hold; a run that fails says what changed in its own output.
 
 use std::io::Write as _;
 
+use crate::base::{self, Report};
 use crate::observed;
 use crate::targets::{counts_at, Row, Target, TARGETS};
 use crate::TestResult;
@@ -48,30 +51,49 @@ fn table() -> String {
     table
 }
 
+/// The marks `row`'s counts are shown at, in order: the first its file has is used. An
+/// action with a ceiling is shown at the mark it is judged at.
+fn marks(row: &Row) -> Vec<&'static str> {
+    match row.target {
+        Target::Ceiling { upto, .. } => vec![upto.mark()],
+        Target::None { .. } if BACKGROUND_ACTIONS.contains(&row.action) => vec!["background_done"],
+        Target::None { .. } => UNJUDGED_MARKS.to_vec(),
+    }
+}
+
+/// The mark `row` is shown at in `text`, its observed file, and the requests and rounds up
+/// to it, or none when the text has none of [`marks`].
+pub fn judged(row: &Row, text: &str) -> Option<(&'static str, (u64, Option<u64>))> {
+    marks(row)
+        .into_iter()
+        .find_map(|mark| counts_at(text, mark).map(|counts| (mark, counts)))
+}
+
+/// The spec ceiling of `row` as the table shows it, `<requests> / <rounds>`, or none when
+/// the spec sets none.
+pub fn ceiling(row: &Row) -> Option<String> {
+    match row.target {
+        Target::Ceiling { ceiling, .. } => {
+            Some(format!("{} / {}", ceiling.requests, ceiling.rounds))
+        }
+        Target::None { .. } => None,
+    }
+}
+
 /// The table's line of `row`, its counts read from `text`, its observed file.
 fn line(row: &Row, text: &str) -> String {
-    let (marks, ceiling, gap) = match row.target {
+    let gap = match row.target {
         Target::Ceiling {
-            upto,
-            ceiling,
-            known_gap,
-        } => (
-            vec![upto.mark()],
-            format!("{} / {}", ceiling.requests, ceiling.rounds),
-            known_gap.map(|gap| match gap.tracking {
-                Some(issue) => format!("known gap, {issue}"),
-                None => "known gap".to_owned(),
-            }),
-        ),
-        Target::None { .. } if BACKGROUND_ACTIONS.contains(&row.action) => {
-            (vec!["background_done"], "none set".to_owned(), None)
-        }
-        Target::None { .. } => (UNJUDGED_MARKS.to_vec(), "none set".to_owned(), None),
+            known_gap: Some(gap),
+            ..
+        } => match gap.tracking {
+            Some(issue) => format!("known gap, {issue}"),
+            None => "known gap".to_owned(),
+        },
+        _ => String::new(),
     };
-    let counted = marks
-        .iter()
-        .find_map(|mark| counts_at(text, mark).map(|counts| (mark, counts)));
-    let (mark, requests, rounds) = match counted {
+    let ceiling = ceiling(row).unwrap_or_else(|| "none set".to_owned());
+    let (mark, requests, rounds) = match judged(row, text) {
         Some((mark, (requests, rounds))) => (
             format!("`{mark}`"),
             requests.to_string(),
@@ -84,23 +106,44 @@ fn line(row: &Row, text: &str) -> String {
         ),
     };
     format!(
-        "| `{}` | {mark} | {requests} | {rounds} | {ceiling} | {} |\n",
-        row.action,
-        gap.unwrap_or_default()
+        "| `{}` | {mark} | {requests} | {rounds} | {ceiling} | {gap} |\n",
+        row.action
     )
 }
 
-/// Append the table to the file [`SUMMARY`] names, when it names one.
+/// What a run writes: the summary, the table followed by the section of `report`, the files
+/// against the base branch's copy, and the annotations of `report`; with no report, the table
+/// alone and no annotations.
+fn outputs(report: Option<&Report>) -> (String, Option<String>) {
+    let mut summary = table();
+    let annotations = report.map(|report| {
+        summary.push_str(&report.section());
+        report.annotations()
+    });
+    (summary, annotations)
+}
+
+/// Append the summary to the file [`SUMMARY`] names, when it names one, and write the
+/// annotations to the file [`base::ANNOTATIONS`] names, when [`base::BASE`] is set too.
 #[test]
 fn test_request_counts_summary_is_written_when_asked() -> TestResult {
-    let Some(path) = std::env::var_os(SUMMARY) else {
+    let summary_path = std::env::var_os(SUMMARY);
+    let annotations_path = std::env::var_os(base::ANNOTATIONS);
+    if summary_path.is_none() && annotations_path.is_none() {
         return Ok(());
-    };
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(table().as_bytes())?;
+    }
+    let report = Report::from_env()?;
+    let (summary, annotations) = outputs(report.as_ref());
+    if let Some(path) = summary_path {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(summary.as_bytes())?;
+    }
+    if let (Some(path), Some(annotations)) = (annotations_path, annotations) {
+        std::fs::write(path, annotations)?;
+    }
     Ok(())
 }
 
@@ -112,6 +155,21 @@ mod tests {
     const MARKS: &str = "marks\n  start: 0 ms, rounds 0, requests 0\n  \
                          money_can_move: 480 ms, rounds 6, requests 7\n  \
                          user_sees_result: 560 ms, rounds 7, requests 8\n";
+
+    #[test]
+    fn test_request_counts_summary_without_a_base_is_the_table_alone() {
+        // While writing, another test may replace a file between two reads of the table.
+        if observed::writing() {
+            return;
+        }
+        assert_eq!(outputs(None), (table(), None));
+        let (summary, annotations) = outputs(Some(&Report::default()));
+        assert_eq!(
+            summary,
+            format!("{}{}", table(), Report::default().section())
+        );
+        assert_eq!(annotations, Some(String::new()));
+    }
 
     #[test]
     fn test_request_counts_summary_has_a_line_per_target() {
