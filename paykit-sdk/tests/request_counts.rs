@@ -68,7 +68,9 @@
 //! the decorators' Dispatch requests must be the harness's own, one for one and in order;
 //! the files take the service call names (`[append]`, `[get_claim]`) from the harness. The
 //! harness doesn't see Homeserver requests, so those are checked only by the Homeserver's
-//! own count of `identity.json` reads.
+//! own count of `identity.json` reads. Both are read only once every request the action
+//! sent on a task of its own has its answer, at no cost in virtual time: a request the
+//! action sent and didn't wait for is still seen within the action.
 //!
 //! # The observed files
 //!

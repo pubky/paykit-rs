@@ -158,4 +158,6 @@ A row changes only when Paykit spec 14 changes, or when a known gap closes or sh
 - Compute and wall time: a count says how many requests and rounds an action needs, not how
   long its code runs.
 - Idling on the Dispatch service: `idle_foreground_10_minutes` runs on the scripted backend
-  only, because the service holds each feed read on a real timer.
+  only, because the service holds each feed read on a real timer. `SCRIPTED_ONLY` in
+  `targets.rs` lists such actions, and the scenarios read it to skip the service. None of
+  them has a file under `observed/service/`.

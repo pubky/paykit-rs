@@ -149,11 +149,14 @@ impl Recording {
     /// over a network a request sent arrives whether or not its sender still waits. Aborting
     /// it would let the record hold a request the callee may never see, and the check against
     /// the harness's own record ([`crate::lab::Lab::measure`]) would then fail at random.
+    /// The task runs only once the caller yields, so that check first waits for every such
+    /// request's answer ([`VirtualClock::detached_answered`]): a caller that returns without
+    /// waiting for its request still has it reach the callee within its action.
     fn on_own_task<T: Send + 'static>(
         &self,
         answer: impl Future<Output = T> + Send + 'static,
     ) -> BoxFuture<'static, T> {
-        let task = tokio::spawn(answered(self.clock.in_flight(false), answer));
+        let task = tokio::spawn(answered(self.clock.in_flight_detached(), answer));
         Box::pin(async move {
             task.await
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))

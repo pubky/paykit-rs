@@ -756,6 +756,17 @@ pub const TARGETS: &[Row] = &[
     JOIN_APP,
 ];
 
+/// The actions of [`TARGETS`] counted on the scripted backend only: the service never
+/// measures them, so none has a file under `observed/service/`. A scenario skips such an
+/// action on the service through [`crate::lab::Lab::counts`], which reads this list, and
+/// measuring one there fails.
+pub const SCRIPTED_ONLY: &[&str] = &[IDLE_FOREGROUND_10_MINUTES.action];
+
+/// Whether `action` is counted on the scripted backend only ([`SCRIPTED_ONLY`]).
+pub fn scripted_only(action: &str) -> bool {
+    SCRIPTED_ONLY.contains(&action)
+}
+
 /// Check `text`, an action's observed text as this run measured it, against the row of
 /// `action`.
 pub fn check(action: &str, text: &str) -> Result<(), String> {
@@ -1032,6 +1043,29 @@ mod tests {
                 );
             }
         }
+        // The service never measures these, so their service file would be compared by no
+        // run either.
+        for name in crate::observed::committed("service")? {
+            assert!(
+                !SCRIPTED_ONLY
+                    .iter()
+                    .any(|action| name == format!("{action}.txt")),
+                "observed/service/{name} is the file of an action counted on the scripted \
+                 backend only: remove it"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn test_request_counts_targets_scripted_only_actions_have_rows() {
+        for action in SCRIPTED_ONLY {
+            assert!(
+                TARGETS.iter().any(|row| row.action == *action),
+                "{action} has no row"
+            );
+        }
+        assert!(scripted_only("idle_foreground_10_minutes"));
+        assert!(!scripted_only("send_request_warm"));
     }
 }

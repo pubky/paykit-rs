@@ -59,19 +59,30 @@ pub struct VirtualClock {
     answering: AtomicUsize,
     /// The feed reads sent that asked the Dispatch to hold them, not answered yet.
     held: AtomicUsize,
+    /// The requests sent on tasks of their own, not answered yet: a part of `answering`.
+    detached: AtomicUsize,
     /// The run waiting for a request's answer before it moves the clock.
     idle: Mutex<Option<Waker>>,
+    /// The futures waiting for every request on a task of its own to be answered.
+    settling: Mutex<Vec<Waker>>,
 }
 
 /// A request in flight ([`VirtualClock::in_flight`]), until it is dropped.
 pub struct InFlight {
     clock: Arc<VirtualClock>,
     held: bool,
+    detached: bool,
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
         self.clock.counter(self.held).fetch_sub(1, Ordering::SeqCst);
+        if self.detached {
+            self.clock.detached.fetch_sub(1, Ordering::SeqCst);
+            for waiting in std::mem::take(&mut *lock(&self.clock.settling)) {
+                waiting.wake();
+            }
+        }
         if let Some(run) = lock(&self.clock.idle).take() {
             run.wake();
         }
@@ -97,7 +108,9 @@ impl VirtualClock {
             timers: Mutex::new(Timers::default()),
             answering: AtomicUsize::new(0),
             held: AtomicUsize::new(0),
+            detached: AtomicUsize::new(0),
             idle: Mutex::new(None),
+            settling: Mutex::new(Vec::new()),
         })
     }
 
@@ -114,7 +127,39 @@ impl VirtualClock {
         InFlight {
             clock: self.clone(),
             held,
+            detached: false,
         }
+    }
+
+    /// Note a request sent on a task of its own, as [`VirtualClock::in_flight`] notes one
+    /// that isn't held. Its task runs to the answer whether or not the caller still waits,
+    /// so [`VirtualClock::detached_answered`] can wait for it.
+    pub fn in_flight_detached(self: &Arc<Self>) -> InFlight {
+        self.detached.fetch_add(1, Ordering::SeqCst);
+        let mut in_flight = self.in_flight(false);
+        in_flight.detached = true;
+        in_flight
+    }
+
+    /// A future that resolves once every request sent on a task of its own has its answer,
+    /// and so has reached its callee. Such a request needs no one to poll it, so the wait
+    /// ends. It takes no virtual time: while such a request is being answered, the clock
+    /// doesn't move ([`VirtualClock::run`]). Held feed reads and requests on their caller's
+    /// task are not waited for: a held read may stay open on purpose, and a request on its
+    /// caller's task moves only while the caller polls it.
+    pub fn detached_answered(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(move |cx| {
+            if self.detached.load(Ordering::SeqCst) == 0 {
+                return Poll::Ready(());
+            }
+            lock(&self.settling).push(cx.waker().clone());
+            // Look again: an answer may have come before the waker was kept.
+            if self.detached.load(Ordering::SeqCst) == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
     }
 
     fn counter(&self, held: bool) -> &AtomicUsize {

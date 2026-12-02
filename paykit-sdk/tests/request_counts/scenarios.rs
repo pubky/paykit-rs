@@ -13,7 +13,6 @@ use paykit_sdk::{
     MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, RequestRef, SentRequest,
 };
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
-use pubky_dispatch_harness::Backend;
 
 use crate::lab::{on_both_backends, Lab};
 use crate::report::Action;
@@ -209,7 +208,7 @@ async fn loading_and_idling(lab: &Lab) -> TestResult {
     // a real timer the virtual clock can't move, up to 25 s each (Dispatch wire 7.4.4): the
     // idle window would take 10 minutes of wall time there, so it is counted on the scripted
     // backend only (see virtual_time.rs, "Requests in flight").
-    if lab.world.backend() == Backend::Service {
+    if !lab.counts(&IDLE_FOREGROUND_10_MINUTES) {
         return Ok(());
     }
     // The loop settles first: a loaded app reads at once and catches up.

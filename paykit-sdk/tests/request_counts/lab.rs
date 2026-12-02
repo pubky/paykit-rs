@@ -121,6 +121,11 @@ fn runs_after(backend: Backend, writing: bool, shared_written: bool) -> bool {
     !(writing && !shared_written && backend == Backend::Service)
 }
 
+/// Whether `backend` counts the action `action` ([`Lab::counts`]).
+fn counted_on(backend: Backend, action: &str) -> bool {
+    backend == Backend::Scripted || !targets::scripted_only(action)
+}
+
 /// What one backend's run gave: its result, and whether it wrote the observed files.
 struct Ran {
     result: TestResult,
@@ -480,6 +485,13 @@ impl Lab {
         })
     }
 
+    /// Whether this lab's backend counts `action`: the scripted backend counts every action,
+    /// the service every one but those [`targets::SCRIPTED_ONLY`] lists. A scenario skips
+    /// an action this refuses, and measuring it fails.
+    pub fn counts(&self, action: &Action) -> bool {
+        counted_on(self.world.backend(), action.name)
+    }
+
     /// How many times the Homeserver served an `identity.json`, of any identity.
     fn identity_reads(&self) -> u64 {
         lock(&self.identities)
@@ -525,16 +537,30 @@ impl Lab {
         action: &Action,
         call: impl Future<Output = TestResult<T>>,
     ) -> TestResult<(T, Measured, (ActionSpan, Vec<Call>))> {
+        if !self.counts(action) {
+            return Err(format!(
+                "{}: counted on the scripted backend only (SCRIPTED_ONLY in targets.rs): skip \
+                 it here with Lab::counts",
+                action.name
+            )
+            .into());
+        }
         let trace_from = self.world.trace().lines.len();
         let reads_from = self.identity_reads();
         let index = self.calls.start_action(self.clock.now_ms());
         let output = call.await;
         self.calls.end_action(self.clock.now_ms());
+        // The action's calls as they stood when it returned: a request it left open stays
+        // open in its record.
+        let recorded = self.calls.of_action(index);
+        // A request the action sent on a task of its own and didn't wait for may not have
+        // reached its callee yet, as the task runs only once this one yields. Wait for its
+        // answer, so that the harness and the Homeserver have seen it before they are read
+        // and it isn't counted in the next action. The wait takes no virtual time.
+        self.clock.detached_answered().await;
         let output = output.map_err(|error| format!("{}: {error}", action.name))?;
-        let (span, calls) = self
-            .calls
-            .of_action(index)
-            .ok_or_else(|| format!("{}: the action was not recorded", action.name))?;
+        let (span, calls) =
+            recorded.ok_or_else(|| format!("{}: the action was not recorded", action.name))?;
 
         // The harness's lines of this action: its Dispatch requests, with the caller cut
         // from each label, as `METHOD path`.
@@ -618,6 +644,7 @@ impl Lab {
                 failures.push(not_written());
             }
         }
+        let mut every_check_passed = true;
         for measured in lock(&self.measured).iter() {
             if let Some(disagreement) = &measured.disagreement {
                 failures.push(format!("{}: {disagreement}", measured.action.name));
@@ -626,6 +653,7 @@ impl Lab {
                 if let Err(mismatch) =
                     observed::check(self.world.backend(), measured.action.name, &measured.text)
                 {
+                    every_check_passed = false;
                     failures.push(format!("{}: {mismatch}", measured.action.name));
                 }
             }
@@ -635,9 +663,17 @@ impl Lab {
         }
         Ran {
             result: report(failures, self.world.close().await),
-            wrote: files_checked && observed::writing(),
+            wrote: wrote_files(observed::writing(), files_checked, every_check_passed),
         }
     }
+}
+
+/// Whether a run wrote its observed files: it was `writing`, its files were checked, which
+/// writes them, and every write succeeded. Only then does the service run write its own
+/// files against the shared ones ([`runs_after`]): after a failed write, the shared file
+/// is the old one.
+fn wrote_files(writing: bool, files_checked: bool, every_check_passed: bool) -> bool {
+    writing && files_checked && every_check_passed
 }
 
 /// The failure that says a failed scenario wrote no observed file.
@@ -717,6 +753,8 @@ pub async fn admit_each_other(a: &mut Paykit, b: &mut Paykit) -> TestResult {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use pubky_dispatch_client::transport::{Request, TimeoutClass};
+
     use super::*;
 
     #[test]
@@ -728,6 +766,79 @@ mod tests {
         assert!(!runs_after(Backend::Service, true, false));
         // Comparing, every backend runs and reports its own failures.
         assert!(runs_after(Backend::Service, false, false));
+    }
+
+    #[test]
+    fn test_request_counts_writing_counts_as_written_only_when_every_write_succeeded() {
+        assert!(wrote_files(true, true, true));
+        // A write or a rename failed: the shared file may be the old one.
+        assert!(!wrote_files(true, true, false));
+        assert!(!runs_after(
+            Backend::Service,
+            true,
+            wrote_files(true, true, false)
+        ));
+        // The scenario failed, so no file was written.
+        assert!(!wrote_files(true, false, true));
+        // Comparing writes nothing.
+        assert!(!wrote_files(false, true, true));
+    }
+
+    #[test]
+    fn test_request_counts_service_skips_the_actions_counted_on_the_scripted_backend_only() {
+        assert!(counted_on(Backend::Scripted, "idle_foreground_10_minutes"));
+        assert!(!counted_on(Backend::Service, "idle_foreground_10_minutes"));
+        assert!(counted_on(Backend::Service, "send_request_warm"));
+    }
+
+    #[tokio::test]
+    async fn test_request_counts_record_waits_for_a_request_the_action_did_not_await() -> TestResult
+    {
+        on_both_backends(async |lab: &Lab| {
+            let owner = Box::pin(lab.enroll("payer")).await?;
+            let transport = lab
+                .env(&owner, "wallet", Arc::new(MemoryStore::new()))?
+                .transport;
+            let payer = lab.world.identity("payer")?.key().id();
+            let request = Request {
+                method: "GET".to_owned(),
+                origin: "https://payer.counts.test".to_owned(),
+                path_and_query: format!("/v1/{payer}/allow"),
+                headers: Vec::new(),
+                body: Vec::new(),
+                timeout: TimeoutClass::Ordinary,
+            };
+            let before = lab.clock.now_ms();
+            let (pending, sent, _) = Box::pin(lab.record(&UNFILED, async move {
+                let mut send = transport.send(request);
+                // The first poll records the request and starts its task; the action then
+                // returns without waiting for the answer.
+                let first = std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)));
+                Ok(first.await.is_pending())
+            }))
+            .await?;
+            assert!(pending, "the request was answered in its first poll");
+            assert_eq!(sent.disagreement, None);
+            for expected in [
+                "  requests: 1\n",
+                "  requests still open at the end: 1\n",
+                "wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> open at the end",
+            ] {
+                assert!(
+                    sent.text.contains(expected),
+                    "missing {expected:?} in:\n{}",
+                    sent.text
+                );
+            }
+            // The request reached the harness within its own action, not in the next one.
+            let (_, next, _) = Box::pin(lab.record(&UNFILED, async { Ok(()) })).await?;
+            assert_eq!(next.disagreement, None);
+            assert!(next.text.contains("  requests: 0\n"), "{}", next.text);
+            // Waiting for the answer moved no virtual time.
+            assert_eq!(lab.clock.now_ms(), before);
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
