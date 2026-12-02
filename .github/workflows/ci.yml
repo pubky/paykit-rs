@@ -143,7 +143,11 @@ jobs:
                 if (!found || unmatched) print "::error title=Request counts::The request counts failed: see this step'\''s log."
               }
             ' "$log"
-            printf '\n**This run failed.** The table shows the counts the observed files hold; the errors of this step name each call that changed.\n' >> "$GITHUB_STEP_SUMMARY"
+            if grep -sqxF '### Request counts per action (Paykit spec 14)' "$GITHUB_STEP_SUMMARY"; then
+              printf '\n**This run failed.** The table shows the counts the observed files hold; the errors of this step name each call that changed.\n' >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '\n**This run failed** without writing the table of counts, as when the target does not build; the log of this step says why.\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
           fi
           exit "$status"
       # The request counts ran in the step above; every test of that target starts with
