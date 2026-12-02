@@ -27,10 +27,7 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::{json::check_uuid_v4, message::MessagePlaintext, sig::SignedDoc};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use std::{
-    error::Error,
-    sync::{atomic::Ordering, Arc},
-};
+use std::{error::Error, sync::Arc};
 
 const ENDPOINT: &str = "btc-lightning-bolt11";
 
@@ -373,7 +370,6 @@ async fn receive(app: &mut Paykit) -> TestResult {
 async fn requests_and_receipts(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    account.park.store(false, Ordering::SeqCst);
     let label = "orders";
     let (_, wallet, _, mut owner) = Box::pin(enrolled_wallet(
         world,
@@ -586,7 +582,6 @@ fn test_payee_request_proof_and_retained_receipt() {
 async fn cancellations(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    account.park.store(false, Ordering::SeqCst);
     let (_, wallet, _, _) = Box::pin(enrolled_wallet(
         world,
         root.path(),

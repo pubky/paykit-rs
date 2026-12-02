@@ -114,7 +114,6 @@ impl Parties {
     async fn open(world: &World) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let account = Arc::new(Account::open(directory.path(), world.clock().clone()));
-        account.park.store(false, Ordering::SeqCst);
         let (host, payer, _, signer) = Box::pin(enrolled_wallet(
             world,
             directory.path(),

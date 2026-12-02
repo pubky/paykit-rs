@@ -1,4 +1,8 @@
-use super::{method::Account, signer, storage::DeviceStore};
+use super::{
+    method::{Account, HELD_PAY_LIMIT},
+    signer,
+    storage::DeviceStore,
+};
 use crate::*;
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -38,11 +42,6 @@ impl WalletHomeserver for Home {
             .map_err(|_| HomeserverError::Unavailable)
     }
 }
-/// How long the test wallets wait for a host lookup: a payment, the Allowance history or a
-/// proof check. The journey below holds a proof check past it on purpose, so it stays short.
-/// The wait for `pay` is the account's ([`Account::rail`]).
-const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// A wallet host on `root`, paying through `account`, on `world`'s service.
 pub(super) fn host(world: &World, root: &Path, account: Arc<Account>) -> Arc<WalletHost> {
     configured_host(world, root, account, None)
@@ -67,7 +66,7 @@ fn configured_host(
     )
     .unwrap();
     let mut host = Arc::into_inner(host).unwrap();
-    host.rail = Arc::new(account.rail().with_lookup_limit(LOOKUP_LIMIT));
+    host.rail = Arc::new(account.rail());
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
     host.transport = env.transport;
@@ -642,11 +641,7 @@ async fn later_checkout(
         home: host.home.clone(),
         writer: host.writer.clone(),
         store: host.store.clone(),
-        rail: Arc::new(
-            account
-                .rail_without_history()
-                .with_lookup_limit(LOOKUP_LIMIT),
-        ),
+        rail: Arc::new(account.rail_without_history()),
         timer: host.timer.clone(),
     };
     wallet.shutdown().await?;
@@ -813,8 +808,9 @@ fn recorded_paid(entry: &PaymentEntry) -> bool {
 
 async fn journey(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    // Every `pay` of this journey is held past the wallet's wait.
-    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    // Every `pay` of this journey is held past the wallet's wait, and so is a proof check.
+    let account =
+        Arc::new(Account::open_held(root.path(), world.clock().clone()).with_held_lookups());
     let (env, payer, id, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     assert!(matches!(
         env.load(vec![13; 16]).await,
@@ -914,6 +910,82 @@ fn test_installed_payer_reopens_the_original_approved_wallet_on_scripted() {
 #[test]
 fn test_installed_payer_reopens_the_original_approved_wallet_on_postgresql() {
     run(Backend::Service, journey);
+}
+
+/// Guards the test wallets' wait for the method's `pay` ([`Account::open`]): a `pay` that
+/// answers after a held wait ([`HELD_PAY_LIMIT`]) has passed, as on a loaded runner, is still
+/// waited for, and the payment is paid, not left open.
+async fn slow_method_pay(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, payer, _, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let shop = world.identity("shop")?;
+    let mut signer = Box::pin(signer::serving(world, "shop")).await?;
+    let scopes = AppScopes::new().request().build()?;
+    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    let approved = Box::pin(signer.approve(review)).await?;
+    let mut seller = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        Default::default(),
+        asking.join_request(shop.public(), &approved)?,
+        host.rail.clone(),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    signer.claim_delivered(&approved.request).await?;
+    Box::pin(receive(&mut seller)).await?;
+    let buyer = world.identity("buyer")?.public();
+    seller.app_mut().allow_connect(&buyer).await?;
+    while Box::pin(payer.receive()).await?.more {}
+    payer.allow_connect(shop.public().into()).await?;
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("7")?,
+        },
+        PaymentReference::new("slow-pay")?,
+        RequestDestination::Endpoints(BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new("lnbc1slow")?,
+        )])),
+    );
+    let request: RequestId = Box::pin(seller.send_request(buyer, draft))
+        .await?
+        .request
+        .ok_or("missing slow-pay checkout")?
+        .into();
+    while Box::pin(payer.receive()).await?.more {}
+    account.park.store(true, Ordering::SeqCst);
+    let mut paying = Box::pin(payer.pay_request(request, PaymentOptions::default()));
+    tokio::select! {
+        _ = account.entered.notified() => {},
+        _ = &mut paying => return Err("the payment never reached the method".into()),
+    }
+    // The host's `pay` answers well within the wallet's wait, after a held one has passed.
+    tokio::time::sleep(HELD_PAY_LIMIT * 3).await;
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    let result = paying.await?;
+    assert!(
+        matches!(
+            result.decision,
+            PaymentDecision::Outcome {
+                outcome: PaymentOutcome::Paid { .. }
+            }
+        ),
+        "a slow `pay` within the wallet's wait was not recorded paid"
+    );
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_wallet_slow_method_pay_within_the_wait_is_paid() {
+    run(Backend::Scripted, slow_method_pay);
+    run(Backend::Service, slow_method_pay);
 }
 
 async fn prepare_scopes(
