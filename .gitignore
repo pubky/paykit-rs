@@ -9,3 +9,4 @@
 /paykit-ffi/bindings/android/lib/build/
 /paykit-ffi/bindings/android/lib/src/main/generated/
 /paykit-ffi/bindings/android/lib/src/main/jniLibs/
+/paykit-sdk/tests/request_counts/observed/**/.*.tmp

@@ -151,9 +151,10 @@ jobs:
           fi
           exit "$status"
       # The request counts ran in the step above; every test of that target starts with
-      # test_request_counts_, and no other test does. This step runs when the counts failed
-      # too, so one run shows every failing test, but not when a setup step failed (the
-      # counts step was then skipped) or the run was cancelled.
+      # test_request_counts_, and no other test does (request_counts/names.rs checks both,
+      # in the step above). This step runs when the counts failed too, so one run shows
+      # every failing test, but not when a setup step failed (the counts step was then
+      # skipped) or the run was cancelled.
       - if: ${{ !cancelled() && (success() || steps.request_counts.conclusion == 'failure') }}
         run: cargo test --workspace --all-features -- --test-threads=6 --skip test_request_counts_
 
