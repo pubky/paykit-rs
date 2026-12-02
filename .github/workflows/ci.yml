@@ -90,7 +90,7 @@ jobs:
                 sub(/^(Error: )?((Scripted|Service): )?/, "", message)
                 gsub(/%/, "%25", message)
                 hit = 1
-                if (seen[message]++) return
+                if (seen[file SUBSEP message]++) return
                 print "::error " (file == "" ? "" : "file=" file ",") "title=" title "::" message
                 found = 1
               }
