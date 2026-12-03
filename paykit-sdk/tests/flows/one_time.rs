@@ -2865,3 +2865,286 @@ async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.all_executions().len(), 1);
 }
+
+#[tokio::test]
+async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_shows_free() {
+    // Paykit spec 7.2 (Kept proofs): a service showing FREE for an obligation this app holds
+    // a SETTLED proof for must never pay again:
+    // - Past the kept tombstone's deletion bound (e.g., another app without the evidence
+    //   attempted on the recreated claim and failed): refused as AlreadyPaid with no alarm.
+    // - Before the deletion bound (e.g., a rolled-back service showing an earlier FREE view):
+    //   raises a rollback alarm and stops the app.
+    use std::sync::Arc;
+
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{PaymentEndpointPayload, PaymentReference};
+    use paykit_sdk::{Paykit, PaykitConfig, PaykitError, RequestDraft};
+    use pubky_dispatch_client::app::{Alarm, AppError, ClaimOp, ObligationDeadline, OpBatch};
+    use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+
+    struct ReplayClaimTransport {
+        inner: Arc<pubky_dispatch_client::testing::Router>,
+        recorded: std::sync::Mutex<Option<Response>>,
+        replay_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl Transport for ReplayClaimTransport {
+        fn send(
+            &self,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Response, pubky_dispatch_client::error::TransportError>> {
+            let is_claim_get =
+                request.method == "GET" && request.path_and_query.contains("/claims/");
+            if is_claim_get
+                && self
+                    .replay_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let saved = self.recorded.lock().unwrap().clone().expect("saved claim");
+                return Box::pin(async move { Ok(saved) });
+            }
+            Box::pin(async move {
+                let answer = self.inner.send(request).await;
+                if is_claim_get {
+                    if let Ok(ref resp) = answer {
+                        let mut slot = self.recorded.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(resp.clone());
+                        }
+                    }
+                }
+                answer
+            })
+        }
+    }
+
+    let w = World::new();
+    let store = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let long_deadline = now + 90 * 24 * HOUR_MS;
+    let make_draft = |reference: &str| {
+        let mut endpoints = std::collections::BTreeMap::new();
+        endpoints.insert(
+            crate::common::endpoint("btc-lightning-bolt11"),
+            PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+        );
+        RequestDraft::new(
+            crate::common::btc("1"),
+            PaymentReference::new(reference).unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(long_deadline)
+    };
+    let expired_req = request_from(&mut shop, w.alice_id(), make_draft("order-free-expired")).await;
+    let rolled_req = request_from(&mut shop, w.alice_id(), make_draft("order-free-rollback")).await;
+    wallet.receive(None).await.unwrap();
+
+    // Case 1: Past the deletion bound, another own app attempts on the recreated claim and
+    // fails (claim is FREE), while `wallet` still holds SETTLED evidence -> AlreadyPaid.
+    let expired_obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&expired_req.payee),
+        &wallet.app().blind(&expired_req.request_hash),
+        0,
+    );
+    let earlier_pin = now + HOUR_MS;
+    let attempt1 = [11u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                expired_obligation,
+                0,
+                attempt1,
+                300,
+                Some(earlier_pin),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::done(
+                expired_obligation,
+                1,
+                attempt1,
+                Basis::Owner,
+                Some([4; 32]),
+            )
+            .unwrap()
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .set_obligation_deadline(&expired_obligation, ObligationDeadline::At(long_deadline))
+        .await
+        .unwrap();
+    w.clock.set_ms(earlier_pin + RECONCILIATION_MS + 1_000);
+    // Reading past the deletion bound lets the service sweep the expired tombstone.
+    assert!(wallet
+        .app_mut()
+        .read_claim(&expired_obligation)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Another own app creates a new attempt on the recreated claim and fails it -> FREE.
+    let attempt2 = [12u8; 16];
+    phone
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                expired_obligation,
+                0,
+                attempt2,
+                300,
+                Some(long_deadline),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    phone
+        .app_mut()
+        .submit_batch(OpBatch::new().op(ClaimOp::failed(expired_obligation, 1, attempt2).kind()))
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet
+            .app_mut()
+            .read_claim(&expired_obligation)
+            .await
+            .unwrap()
+            .expect("recreated FREE claim")
+            .view
+            .status,
+        ClaimStatus::Free
+    );
+    let refused = wallet
+        .pay_request(&expired_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert!(
+        wallet.app().alarm().is_none(),
+        "no rollback alarm past bound"
+    );
+    assert!(w.rail.all_executions().is_empty());
+
+    // Case 2: Before the deletion bound, a rolled-back service returns a signed FREE view
+    // while `wallet` keeps a SETTLED proof -> raises ProtocolRollback and never pays.
+    let app_id = wallet.app().app_id();
+    drop(wallet);
+    let replay = Arc::new(ReplayClaimTransport {
+        inner: Arc::clone(&w.router),
+        recorded: std::sync::Mutex::new(None),
+        replay_next: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut env = w.env(&w.alice, Arc::clone(&store));
+    env.transport = Arc::clone(&replay) as Arc<dyn Transport>;
+    let mut wallet = Paykit::load(
+        env,
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let rolled_obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&rolled_req.payee),
+        &wallet.app().blind(&rolled_req.request_hash),
+        0,
+    );
+    let failed_attempt = [21u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                rolled_obligation,
+                0,
+                failed_attempt,
+                300,
+                Some(long_deadline),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::failed(rolled_obligation, 1, failed_attempt).kind()),
+        )
+        .await
+        .unwrap();
+    // Record the genuine signed FREE answer at step 2.
+    assert_eq!(
+        wallet
+            .app_mut()
+            .read_claim(&rolled_obligation)
+            .await
+            .unwrap()
+            .unwrap()
+            .view
+            .status,
+        ClaimStatus::Free
+    );
+    // Now settle the claim at step 4.
+    let paid_attempt = [22u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(
+            ClaimOp::attempt(rolled_obligation, 2, paid_attempt, 300, Some(long_deadline)).kind(),
+        ))
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::done(
+                rolled_obligation,
+                3,
+                paid_attempt,
+                Basis::Owner,
+                Some([5; 32]),
+            )
+            .unwrap()
+            .kind()),
+        )
+        .await
+        .unwrap();
+    // Replay the earlier signed FREE answer while still well before `long_deadline + 30d`.
+    replay
+        .replay_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = wallet
+        .pay_request(&rolled_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PaykitError::Client(AppError::Alarm(Alarm::ProtocolRollback { .. }))
+        ),
+        "{err:?}"
+    );
+    assert!(matches!(
+        wallet.app().alarm(),
+        Some(Alarm::ProtocolRollback { .. })
+    ));
+    assert!(w.rail.all_executions().is_empty());
+}
