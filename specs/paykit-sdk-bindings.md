@@ -350,11 +350,15 @@ For installed v0.2 wallet bindings ([Installed wallet bindings](v0.2/spec.md#ins
   Outcomes computed during `pay`, `resume_payments`, `reconcile`, or a
   background settle stay readable via the wallet's pending payment outcome list
   and subsequent resume or reconcile calls across cancelled host calls,
-  restarts, and restores until acknowledged. Once acknowledged, no later call
-  reports that same outcome again; a newer, more conclusive outcome for the same
-  attempt (such as `Paid` after an earlier `Pending` or `Failed`) becomes
-  unacknowledged and is delivered once, and acknowledging a stale outcome never
-  hides a newer one.
+  background settles, restarts, and in-place restores until acknowledged. Once
+  acknowledged, no later call reports that same outcome again on that
+  installation (including across restarts and in-place restores); a newer, more
+  conclusive outcome for the same attempt (such as `Paid` after an earlier
+  `Pending` or `Failed`) becomes unacknowledged and is delivered once, and
+  acknowledging a stale outcome never hides a newer one. After a restore into a
+  fresh store, only state as of the backup is restored, so hosts must
+  deduplicate by attempt ID and only outcomes re-derivable from the restored
+  journal or `reconcile` reappear.
 - **Event families:** generated receive event enums are grouped by domain family
   (inbox, delivery, record, key, account, recovery) under a small top-level
   discriminated union (`WalletEventData`), with an unknown-case fallback at both
