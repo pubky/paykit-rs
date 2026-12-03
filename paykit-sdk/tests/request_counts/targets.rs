@@ -12,12 +12,13 @@
 //! cost measured, the extra calls, and the issue that tracks it, when one does. The check
 //! fails both ways:
 //!
-//! - an action above its ceiling with no known gap, or, on requests or on rounds, above both
-//!   the cost its known gap records and its ceiling: a change made it slower than the spec
-//!   allows, or slower than it was;
-//! - an action with a known gap that now meets its ceiling, or costs less than recorded, or
-//!   less on one axis and more, up to its ceiling, on the other: the gap closed or shrank,
-//!   and its entry is updated or removed in the same pull request.
+//! - an action above its ceiling with no known gap; or one with a known gap that costs more
+//!   than recorded and less on neither requests nor rounds; or, on requests or on rounds,
+//!   above both the cost its known gap records and its ceiling: a change made it slower than
+//!   the spec allows, or slower than it was;
+//! - an action with a known gap that now meets its ceiling, or costs less than recorded on
+//!   at least one axis, with an axis that grew staying within its ceiling: the gap closed or
+//!   shrank, and its entry is updated or removed in the same pull request.
 //!
 //! So this table changes only when the spec changes or a gap closes, never to let a slower
 //! action pass.
@@ -850,8 +851,9 @@ fn judge(row: &Row, measured: Cost) -> Result<(), String> {
             gap.measured
         ));
     }
-    // Worse only on an axis above both its recorded cost and its ceiling: an axis may grow up
-    // to its ceiling while the other improves, as when a read moves beside another request.
+    // An axis may grow up to its ceiling only while the other improves, as when a read moves
+    // beside another request. So an axis above both its recorded cost and its ceiling is
+    // worse, whatever the other does.
     let bound = Cost {
         requests: gap.measured.requests.max(ceiling.requests),
         rounds: gap.measured.rounds.max(ceiling.rounds),
@@ -864,7 +866,21 @@ fn judge(row: &Row, measured: Cost) -> Result<(), String> {
             gap.measured, gap.reason
         ));
     }
-    // Any other cost than the one recorded: less on an axis, or more, up to the ceiling.
+    // And a cost that grew on one axis while the other did not improve is worse, even within
+    // the ceiling on the axis that grew.
+    let improved =
+        measured.requests < gap.measured.requests || measured.rounds < gap.measured.rounds;
+    if measured != gap.measured && !improved {
+        return Err(format!(
+            "this change makes a known gap worse: {action} costs {measured} up to {mark}, \
+             above the {} its known_gap records ({}{tracked}) and lower on neither requests \
+             nor rounds; the spec ceiling is {ceiling} ({cite}). Fix the code that added the \
+             cost.",
+            gap.measured, gap.reason
+        ));
+    }
+    // Any other cost than the one recorded: less on an axis, and on the other at most the
+    // recorded cost or the ceiling, whichever is higher.
     if measured != gap.measured {
         return Err(format!(
             "the gap closed or shrank: {action} costs {measured} up to {mark}, against the {} \
@@ -1002,6 +1018,41 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("makes a known gap worse"), "{error}");
+    }
+
+    #[test]
+    fn test_request_counts_targets_refuse_a_gap_that_grew_where_nothing_improved() {
+        // send_request_first_contact's row: a ceiling of 6 in 2, a gap of 5 in 5.
+        let row = row(cost(6, 2), gap(cost(5, 5)));
+        // One request more, within the ceiling's requests, and no round fewer: worse.
+        let error = judge(&row, cost(6, 5)).expect_err("a worse gap passed");
+        assert!(
+            error.starts_with("this change makes a known gap worse"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "above the 5 requests in 5 rounds its known_gap records (an extra read) and \
+                 lower on neither requests nor rounds; the spec ceiling is 6 requests in 2 \
+                 rounds"
+            ),
+            "{error}"
+        );
+        // One round more, and no request fewer: worse.
+        let error = judge(&row, cost(5, 6)).expect_err("a worse gap passed");
+        assert!(
+            error.starts_with("this change makes a known gap worse"),
+            "{error}"
+        );
+        // The same on one axis and lower on the other: the gap shrank.
+        for measured in [cost(5, 4), cost(4, 5)] {
+            let error = judge(&row, measured).expect_err("a smaller gap passed");
+            assert!(error.starts_with("the gap closed or shrank"), "{error}");
+            assert!(
+                error.contains("Update or remove the known_gap entry"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

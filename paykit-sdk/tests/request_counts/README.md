@@ -183,10 +183,12 @@ up to the mark it is judged at (for a payment, until money can move), or the rea
 sets none. Each row quotes the spec. Where the code costs more than the ceiling today, the
 row records that cost as a known gap, with the reason and the tracking issue, if there is
 one. The test fails when the gap gets worse: the requests or the rounds go above both the
-recorded cost and the ceiling. It also fails when the cost changes in any other way, so the
+recorded cost and the ceiling, or the cost rises above the recorded one with neither the
+requests nor the rounds lower. It also fails when the cost changes in any other way, so the
 row is updated in the pull request that improved it. That includes a trade-off within the
-ceiling: with a ceiling of 6 requests in 2 rounds and a gap of 5 in 5, a cost of 6 in 3 is
-a gap that shrank, not one that got worse.
+ceiling, as an axis may grow up to its ceiling while the other improves: with a ceiling of
+6 requests in 2 rounds and a gap of 5 in 5, a cost of 6 in 3 is a gap that shrank, while 6
+in 5 is one that got worse.
 
 A row changes only when Paykit spec 14 changes, or when a known gap closes or shrinks.
 
