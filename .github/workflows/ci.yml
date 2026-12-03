@@ -64,11 +64,120 @@ jobs:
       PUBKY_DISPATCH_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # On a pull request HEAD is GitHub's merge commit and HEAD^1 the base branch's tip:
+        # the request counts compare the observed files with the base branch's copy.
+        with:
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo test --workspace --all-features -- --test-threads=6
+      # What each user action costs in requests and rounds, against the observed files and
+      # the Paykit spec 14 targets (paykit-sdk/tests/request_counts/README.md). Built with
+      # the workspace's features, as the next step builds them, so that step reuses the
+      # build. The step summary gets the table of counts; a count that changed is an error
+      # that names the action and each call added or removed, or, where no call changed
+      # (a store count, a timer), the first changed line. A failure that no pattern
+      # annotates, or a panic, gets an error that points at this step's log. On a pull
+      # request, a recorded file that differs from the base branch's copy is listed in the
+      # step summary and gets a warning where the action got more expensive, a notice else.
+      - name: Request counts per action (Paykit spec 14)
+        id: request_counts
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          log="$RUNNER_TEMP/request_counts.log"
+          status=0
+          if [ "$EVENT_NAME" = pull_request ] && git rev-parse -q --verify HEAD^2 > /dev/null; then
+            export PAYKIT_REQUEST_COUNTS_BASE="$RUNNER_TEMP/request_counts_base"
+            export PAYKIT_REQUEST_COUNTS_ANNOTATIONS="$RUNNER_TEMP/request_counts_annotations.txt"
+            mkdir -p "$PAYKIT_REQUEST_COUNTS_BASE"
+            observed=paykit-sdk/tests/request_counts/observed
+            # The base branch may have no observed folder yet: then the copy stays empty.
+            if git cat-file -e "HEAD^1:$observed" 2> /dev/null; then
+              git archive "HEAD^1:$observed" | tar -x -f - -C "$PAYKIT_REQUEST_COUNTS_BASE"
+            fi
+          fi
+          PAYKIT_REQUEST_COUNTS_SUMMARY="$GITHUB_STEP_SUMMARY" \
+            cargo test --workspace --all-features --test request_counts -- --test-threads=6 \
+            2>&1 | tee "$log" || status=$?
+          if [ -f "${PAYKIT_REQUEST_COUNTS_ANNOTATIONS:-}" ]; then
+            cat "$PAYKIT_REQUEST_COUNTS_ANNOTATIONS"
+          fi
+          if [ "$status" -ne 0 ]; then
+            awk '
+              function annotate(title, file, message) {
+                sub(/^(Error: )?((Scripted|Service): )?/, "", message)
+                gsub(/%/, "%25", message)
+                hit = 1
+                if (seen[file SUBSEP message]++) return
+                print "::error " (file == "" ? "" : "file=" file ",") "title=" title "::" message
+                found = 1
+              }
+              function close_failure() {
+                close_block()
+                if (open && !hit) unmatched = 1
+                open = 0
+              }
+              function close_block() {
+                if (block && !called) {
+                  if (first == "") annotate("Request counts of " action " changed", file, action ": request counts differ from " file)
+                  else annotate("Request counts of " action " changed", file, action ": first changed line (- observed file, + this run): " first)
+                }
+                block = 0
+              }
+              /^---- .* stdout ----$/ || /^failures:$/ { close_failure(); failing = 0; next }
+              /^Error: / { close_failure(); failing = 1; open = 1; hit = 0 }
+              failing && /^$/ { close_failure(); next }
+              failing && !open { open = 1; hit = 0 }
+              /^thread .* panicked at / { unmatched = 1 }
+              match($0, /[a-z0-9_\/]+: request counts differ from [^ ]+:$/) {
+                close_block()
+                split(substr($0, RSTART, RLENGTH - 1), part, ": request counts differ from ")
+                action = part[1]
+                file = part[2]
+                block = 1
+                called = 0
+                first = ""
+                next
+              }
+              action != "" && /^  (added|removed) call: / {
+                annotate("Request counts of " action " changed", file, action ": " substr($0, 3))
+                called = 1
+              }
+              block && first == "" && /^  [-+] / {
+                first = substr($0, 3)
+                gsub(/  +/, " ", first)
+              }
+              /makes a known gap worse|above the spec ceiling|the gap closed or shrank/ {
+                annotate("Request counts against Paykit spec 14", "", $0)
+              }
+              /, axis [a-z]+: (the requests or rounds grow with history|an action on a single record does more store work|the growth stopped|the growth changed)/ {
+                annotate("Request counts growth with history", "", $0)
+              }
+              /: no such file\. A new action has no observed file yet/ {
+                annotate("Request counts without an observed file", "", $0)
+              }
+              END {
+                close_failure()
+                if (!found || unmatched) print "::error title=Request counts::The request counts failed: see this step'\''s log."
+              }
+            ' "$log"
+            if grep -sqxF '### Request counts per action (Paykit spec 14)' "$GITHUB_STEP_SUMMARY"; then
+              printf '\n**This run failed.** The table shows the counts the observed files hold; the errors of this step name each call that changed.\n' >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '\n**This run failed** without writing the table of counts, as when the target does not build; the log of this step says why.\n' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          exit "$status"
+      # The request counts ran in the step above; every test of that target starts with
+      # test_request_counts_, and no other test does (request_counts/names.rs checks both,
+      # in the step above). This step runs when the counts failed too, so one run shows
+      # every failing test, but not when a setup step failed (the counts step was then
+      # skipped) or the run was cancelled.
+      - if: ${{ !cancelled() && (success() || steps.request_counts.conclusion == 'failure') }}
+        run: cargo test --workspace --all-features -- --test-threads=6 --skip test_request_counts_
 
   doc:
     name: Docs

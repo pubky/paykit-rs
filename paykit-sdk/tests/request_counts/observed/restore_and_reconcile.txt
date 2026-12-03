@@ -1,0 +1,110 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: restore_and_reconcile
+what: the wallet, backed up holding an open request, is restored from that backup on a new handle and store (Paykit::restore), reads its feed, reconciles and ends reconciling
+latency: 80 ms per request
+
+totals
+  requests: 16
+  requests by callee: own-dispatch 15, peer-dispatch 0, own-homeserver 1, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 1280 ms
+  rounds: 16
+  wire bytes: up 0, down 34840
+  store calls: get 244, scan 205, commit 38, commit_if 0, acquire 0
+  store bytes: read 108525, scanned 79975, written 176689
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 1280 ms, rounds 16, requests 16
+  background_done: 1280 ms, rounds 16, requests 16
+
+store bytes scanned by key family
+  chain/: 0
+  claim/: 0
+  clcert/: 0
+  clread/: 0
+  duty/: 580
+  kbt/: 0
+  ocert/: 2559
+  opq/: 0
+  opqm/: 0
+  out/: 0
+  outgone/: 0
+  outheld/: 0
+  outhold/: 0
+  owed/: 0
+  p/paykit/ac/: 0
+  p/paykit/ae/: 0
+  p/paykit/ans/: 0
+  p/paykit/ao/: 0
+  p/paykit/ap/: 0
+  p/paykit/aq/: 0
+  p/paykit/ask/: 0
+  p/paykit/bd/: 0
+  p/paykit/bk/: 0
+  p/paykit/bl/: 0
+  p/paykit/bw/: 0
+  p/paykit/dt/: 0
+  p/paykit/dv/: 0
+  p/paykit/dw/: 0
+  p/paykit/en/: 0
+  p/paykit/end/: 0
+  p/paykit/eo/: 0
+  p/paykit/ex/: 0
+  p/paykit/fo/: 0
+  p/paykit/ha/: 0
+  p/paykit/hw/: 0
+  p/paykit/ir/: 0
+  p/paykit/j/: 0
+  p/paykit/kc/: 0
+  p/paykit/kw/: 0
+  p/paykit/lh/: 0
+  p/paykit/lv/: 0
+  p/paykit/mi/: 0
+  p/paykit/missed/: 0
+  p/paykit/nt/: 0
+  p/paykit/pd/: 0
+  p/paykit/pr/: 0
+  p/paykit/qs/: 0
+  p/paykit/ra/: 0
+  p/paykit/ri/: 0
+  p/paykit/rsc/: 0
+  p/paykit/se/: 0
+  p/paykit/ud/: 0
+  p/paykit/xr/: 0
+  parked/: 0
+  proct/: 132
+  rcread/: 0
+  rec/: 76704
+  recp/: 0
+  sent/: 0
+  sentt/: 0
+  sretry/: 0
+  told/: 0
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
+  round 3, 160 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
+  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6773
+  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3302
+  round 6, 400 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 8, 560 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
+  round 9, 640 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 6361
+  round 10, 720 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6773
+  round 11, 800 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 12, 880 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 13, 960 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 6773
+  round 14, 1040 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 15, 1120 ms | wallet -> own-dispatch GET /v1/{payer}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 16, 1200 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 41
+  1280 ms | mark user_sees_result
+  1280 ms | mark background_done

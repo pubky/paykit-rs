@@ -1,0 +1,312 @@
+# Growth with history of one action (request_counts/growth.rs): written by
+# `cargo test -p paykit-sdk --test request_counts`. Update it only for an intended
+# change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the change in the pull
+# request.
+
+action: receive_warm
+what: the wallet receives a request from a seller it heard from before
+counted up to: user_sees_result
+history: N = 2, 8N = 16 items
+
+axis: records
+  history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 44 at N, 72 at 8N
+  store bytes scanned: 63586 at N, 226724 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clstub: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 222 at N, 222 at 8N
+    dgap: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    feed_at: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 946 at N, 950 at 8N
+    lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
+    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    owed/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ac/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ans/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ap/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/aq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ask/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bl/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/dl: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/dt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/en/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/end/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/eo/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
+    p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ir/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 4968 at N, 4968 at 8N
+    p/paykit/ld: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lh/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lr: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 100 at N, 100 at 8N
+    p/paykit/lrec/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lt: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 39 at N, 39 at 8N
+    p/paykit/lv/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mc: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mi/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/missed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ml: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mu: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/se/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
+    rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 67551 at N, 228841 at 8N
+    reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
+    rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 6129 at N, 6129 at 8N
+  verdict: known gap: the store work grows with unrelated history, in proct/, rec/
+
+axis: messages
+  history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 50 at N, 120 at 8N
+  store bytes scanned: 76804 at N, 332420 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clstub: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 222 at N, 222 at 8N
+    dgap: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    feed_at: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 950 at N, 954 at 8N
+    lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
+    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    owed/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ac/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ans/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ap/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/aq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ask/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bl/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/dl: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/dt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/en/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/end/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/eo/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
+    p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ir/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 4968 at N, 4968 at 8N
+    p/paykit/ld: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lh/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lr: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 100 at N, 100 at 8N
+    p/paykit/lrec/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lt: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 39 at N, 39 at 8N
+    p/paykit/lv/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mc: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mi/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/missed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ml: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mu: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/se/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
+    rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 75495 at N, 292345 at 8N
+    reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
+    rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 3 at N, 3 at 8N; 12 at N, 54 at 8N; 11403 at N, 48321 at 8N
+  verdict: known gap: the store work grows with unrelated history, in proct/, rec/, sent/
+
+axis: journal
+  history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 56 at N, 168 at 8N
+  store bytes scanned: 95894 at N, 485160 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clstub: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 222 at N, 226 at 8N
+    dgap: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    feed_at: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 946 at N, 950 at 8N
+    lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
+    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    opqm/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    owed/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ac/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ans/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ap/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/aq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ask/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bl/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/dl: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/dt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/en/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/end/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/eo/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
+    p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/hw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ir/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 4968 at N, 4968 at 8N
+    p/paykit/ld: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lh/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lr: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 100 at N, 100 at 8N
+    p/paykit/lrec/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lt: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 39 at N, 39 at 8N
+    p/paykit/lv/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mc: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mi/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/missed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ml: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/mu: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/se/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
+    rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 87601 at N, 389221 at 8N
+    reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
+    rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 3 at N, 3 at 8N; 18 at N, 102 at 8N; 18387 at N, 104193 at 8N
+  verdict: known gap: the store work grows with unrelated history, in proct/, rec/, sent/
