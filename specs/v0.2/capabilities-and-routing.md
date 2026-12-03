@@ -358,8 +358,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
   2. **Persist swap state before sending `swap.commit`:** write the owner's ordinary `swaps` Shared
      record (pruned 30 days after final, with a Dispatch claim keyed by the blinded `quote_id`)
      containing `{quote, commit, owner_ref, paykit: {attempt_id}}`, where `owner_ref` encodes the
-     32-byte seed derivation index (`bitkit-swap-v4:<58-char base64url>`). Record `{swap_id,
-     provider}` in Paykit's local payment journal for the Attempt.
+     32-byte seed derivation index (`bitkit-swap-v4:<43-char base64url>`, 58 characters total).
+     Record `{swap_id, provider}` in Paykit's local payment journal for the Attempt.
   3. **Funding is not completion:** paying the hold invoice or confirming the on-chain lockup keeps
      the Paykit Attempt open (`ATTEMPTING`) so no other own app can double-pay the Request.
   4. **Completion evidence:** reverse swaps complete only when the claim transaction paying the
