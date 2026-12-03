@@ -1077,3 +1077,140 @@ async fn test_stale_failed_ack_does_not_suppress_later_paid_outcome() {
     assert!(wallet.payment_outcomes().await.unwrap().is_empty());
     assert!(wallet.resume_payments().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_resolved_outcome_survives_wallet_wide_stop_on_later_entry_in_resume() {
+    // Another own app resolves the first attempt on its claim after its orphan window:
+    // a request payment takes `finish_owed_acceptance`; an unrequested payment takes
+    // `finish_resolved` directly.
+    for unrequested in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut other = w.wallet("other").await;
+        let [first, second] = if unrequested {
+            let mut shop = w.shop().await;
+            shop.set_list_endpoints(
+                [(
+                    crate::common::endpoint("btc-lightning-bolt12"),
+                    paykit_lib::PaymentEndpointPayload::new("lno1test").unwrap(),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .await
+            .unwrap();
+            shop.publish_list_to(w.alice_id()).await.unwrap();
+            wallet.receive(None).await.unwrap();
+            for amount in ["0.001", "0.002"] {
+                w.rail.next(Behaviour::Hang);
+                let paid = wallet
+                    .pay_without_request(paykit_sdk::UnrequestedPayment::new(
+                        w.bob_id(),
+                        crate::common::btc(amount),
+                    ))
+                    .await
+                    .outcome
+                    .unwrap();
+                assert!(matches!(paid, PayOutcome::Pending { .. }), "{paid:?}");
+            }
+            let order: Vec<AttemptId> = wallet
+                .payments()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.attempt_id)
+                .collect();
+            [order[0], order[1]]
+        } else {
+            two_in_flight(&w, &mut wallet).await
+        };
+        // Acknowledge both initial Pending outcomes so only a newly recorded Resolved can appear.
+        for pending in wallet.payment_outcomes().await.unwrap() {
+            wallet.acknowledge_payment_outcome(&pending).await.unwrap();
+        }
+        assert!(wallet.payment_outcomes().await.unwrap().is_empty());
+
+        let payments = wallet.payments().await.unwrap();
+        let first_obligation = payments
+            .iter()
+            .find(|p| p.attempt_id == first)
+            .unwrap()
+            .obligation;
+        let second_obligation = payments
+            .iter()
+            .find(|p| p.attempt_id == second)
+            .unwrap()
+            .obligation;
+
+        // Advance past the attempt's orphan window so another own app may resolve it.
+        w.clock.advance_ms(4_300_000);
+
+        // Another own app reads the shared state and resolves the first attempt on its claim.
+        other.receive(None).await.unwrap();
+        other
+            .resolve_attempt(
+                &first_obligation,
+                first,
+                paykit_sdk::Resolution::Done,
+                paykit_sdk::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        // Sync wallet's shared records so `finish_owed_acceptance` writes on the current version.
+        wallet.receive(None).await.unwrap();
+
+        // With no method history, `resolve_handed_off` reads each attempt's claim:
+        // `first` sees the resolution and runs `finish_resolved`; `second` hits the stop.
+        w.rail.set_declaration(
+            paykit_sdk::RailDeclaration::new(60_000, 30_000)
+                .with_idempotent(true)
+                .with_history(false),
+        );
+        w.rail.forget_history(&first);
+        w.rail.forget_history(&second);
+
+        // The second entry's claim read hits a wallet-wide stop inside the same resume call.
+        let second_claim_path = format!(
+            "/claims/{}",
+            pubky_dispatch_core::enc::b64(&second_obligation)
+        );
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: second_claim_path,
+            code: pubky_dispatch_core::http::ErrorCode::CertExpired,
+            current: serde_json::Value::Null,
+        });
+
+        let err = wallet.resume_payments().await.unwrap_err();
+        assert!(
+            err.code() == Some(pubky_dispatch_core::http::ErrorCode::CertExpired),
+            "unrequested={unrequested}: {err:?}"
+        );
+        assert_eq!(
+            stage(&wallet, &first).await,
+            Stage::Finished,
+            "unrequested={unrequested}"
+        );
+
+        // Even though `resume_payments` stopped early with `Err`, the first entry's `Resolved`
+        // outcome was committed atomically with its `Stage::Finished` write (Paykit spec 7.2).
+        let expected = PayOutcome::resolved(first);
+        let outcomes = wallet.payment_outcomes().await.unwrap();
+        assert_eq!(
+            outcomes,
+            vec![expected.clone()],
+            "unrequested={unrequested}: {outcomes:?}"
+        );
+
+        // A later resume still surfaces `Resolved` until acknowledged, and never drops it.
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            resumed.contains(&expected),
+            "unrequested={unrequested}: {resumed:?}"
+        );
+        wallet.acknowledge_payment_outcome(&expected).await.unwrap();
+        assert!(
+            !wallet.payment_outcomes().await.unwrap().contains(&expected),
+            "unrequested={unrequested}"
+        );
+    }
+}

@@ -4402,11 +4402,22 @@ impl Paykit {
         };
         let mut finished = entry.clone();
         finished.stage = Stage::Finished;
+        let outcome_write = if finished.rail_proof.is_none() {
+            self.outcome_write_for(&PayOutcome::Resolved {
+                attempt_id: finished.attempt()?,
+            })
+            .await?
+        } else {
+            None
+        };
         match write {
             Some(write) => {
-                let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+                let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
                     .entry(write)
                     .local(self.journal_write(&finished)?);
+                if let Some(outcome) = outcome_write {
+                    batch = batch.local(outcome);
+                }
                 match self.submit(batch).await {
                     Ok(_) => {}
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => {
@@ -4416,7 +4427,15 @@ impl Paykit {
                     Err(error) => return Err(error.into()),
                 }
             }
-            None => self.save(&finished).await?,
+            None => {
+                let mut writes = vec![self.journal_write(&finished)?];
+                if let Some(outcome) = outcome_write {
+                    writes.push(outcome);
+                }
+                self.app
+                    .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                    .await?;
+            }
         }
         *entry = finished;
         Ok(())
@@ -4900,7 +4919,9 @@ impl Paykit {
                     reason: NO_PAYMENT_STARTED.into(),
                 })
             } else {
-                None
+                Some(PayOutcome::Resolved {
+                    attempt_id: finished.attempt()?,
+                })
             };
             let outcome_write = match written_outcome.as_ref() {
                 Some(outcome) => self.outcome_write_for(outcome).await?,
@@ -5736,7 +5757,19 @@ impl Paykit {
             }
             return Ok(());
         }
-        self.set_stage(entry, Stage::Finished).await
+        let resolved = PayOutcome::Resolved {
+            attempt_id: entry.attempt()?,
+        };
+        entry.end_before_the_call();
+        entry.stage = Stage::Finished;
+        let mut writes = vec![self.journal_write(entry)?];
+        if let Some(write) = self.outcome_write_for(&resolved).await? {
+            writes.push(write);
+        }
+        self.app
+            .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+            .await?;
+        Ok(())
     }
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
