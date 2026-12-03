@@ -149,7 +149,6 @@ export default function App(props: LaunchProps): React.JSX.Element {
     <SafeAreaView style={styles.screen}>
       <StatusBar
         barStyle={colors === DARK ? 'light-content' : 'dark-content'}
-        backgroundColor={colors.background}
       />
       <ScrollView contentContainerStyle={styles.content}>
         <Text style={styles.title} accessibilityRole="header">

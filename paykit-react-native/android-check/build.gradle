@@ -1,13 +1,21 @@
-// Versions from React Native 0.78.2
+// Versions from React Native 0.88.1
 // (node_modules/@react-native/gradle-plugin/gradle/libs.versions.toml).
 buildscript {
+  // Like an app's root build.gradle: the library reads kotlinVersion and
+  // falls back to its gradle.properties only when an app sets none.
+  ext {
+    kotlinVersion = "2.2.0"
+  }
   repositories {
     google()
     mavenCentral()
   }
   dependencies {
-    classpath("com.android.tools.build:gradle:8.8.0")
-    classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21")
+    // AGP 9.2.1 depends on kotlin-gradle-plugin 2.2.10, so Gradle resolves
+    // the plugin to 2.2.10, as in a React Native 0.88 app. kotlinVersion
+    // stays at React Native 0.88's 2.2.0.
+    classpath("com.android.tools.build:gradle:9.2.1")
+    classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.0")
     classpath("com.facebook.react:react-native-gradle-plugin")
   }
 }

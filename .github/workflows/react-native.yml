@@ -147,6 +147,11 @@ jobs:
       - name: Assemble and check the Android library
         run: npm run android:assemble
 
+      # Also build the kotlin-android fallback, which apps that opt out of
+      # built-in Kotlin use. It reuses the outputs of the step above.
+      - name: Assemble with built-in Kotlin off
+        run: npm run android:assemble -- -Pandroid.builtInKotlin=false -Pandroid.newDsl=false
+
   ios:
     name: iOS native build
     permissions:
@@ -234,10 +239,9 @@ jobs:
           cache-all-crates: true
           key: ${{ hashFiles('Cargo.lock') }}
 
-      # This job and the `android` job share one Gradle cache key but use
-      # different Gradle and Android Gradle plugin versions, so one entry
-      # cannot serve both. The `android` job writes it because it is the one
-      # pull requests run, and this job only reads it.
+      # This job and the `android` job share one Gradle cache key. The
+      # `android` job writes it because it is the one pull requests run, and
+      # this job only reads it.
       # The setup runs before the local stack starts because its Gradle step
       # scans the workspace and must not race the stack's build under target/.
       - uses: ./.github/actions/rn-android-setup
