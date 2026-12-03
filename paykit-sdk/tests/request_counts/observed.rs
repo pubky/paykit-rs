@@ -105,10 +105,16 @@ fn replace(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The lines that open the service's own file, before its text.
-const SERVICE_HEADER: &str = "\
+pub const SERVICE_HEADER: &str = "\
 # The Dispatch service's own file of this action: the service's text differs from the file\n\
 # of the same name one folder up, which the scripted backend matches. Diff the two files to\n\
 # see where.\n";
+
+/// The text the service's run produced, from the text of its own file: the file without the
+/// lines that open it ([`SERVICE_HEADER`]).
+pub fn service_text(file: &str) -> &str {
+    file.strip_prefix(SERVICE_HEADER).unwrap_or(file)
+}
 
 /// What writing the files does with one backend's text of an action.
 #[derive(Debug, PartialEq, Eq)]

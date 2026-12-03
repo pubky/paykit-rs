@@ -9,6 +9,12 @@
 //! to the mark the summary table shows it at, and until its background work is done
 //! (`background_done`). A count that one of the two files lacks can't be shown to be no
 //! higher, so it counts as one that rose.
+//!
+//! An action's service file is kept only while the Dispatch service's text differs from the
+//! shared file (`observed.rs`). So the service's text on a branch is its service file's, or,
+//! where it has none, its shared file's, and the service side is compared on those texts: a
+//! service file that appears or goes away is a change only where that text changed. A change
+//! that repeats the shared file's is left out.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -63,8 +69,11 @@ struct Change {
     level: Level,
     /// The file, relative to the observed folder, such as `service/pay_request_warm.txt`.
     file: String,
-    /// The line of this branch's file the annotation points at, none when this branch has no
-    /// such file.
+    /// The file of this branch the annotation points at, relative to the observed folder:
+    /// `file`, or the shared file where the service's file of this branch is gone.
+    annotated: String,
+    /// The line of `annotated` the annotation points at, none when this branch has no such
+    /// file.
     line: Option<usize>,
     /// The annotation's title.
     title: &'static str,
@@ -81,9 +90,10 @@ struct Change {
 /// One observed file against the base branch's copy.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// The two texts are the same.
+    /// The two texts are the same, or the change is one another file's change says.
     Same,
-    /// The base branch has no such file: it is recorded for the first time.
+    /// The base branch has no such file, or, for a service file, no file of its action: it
+    /// is recorded for the first time.
     First,
     /// The file differs, or this branch has no such file.
     Changed(Change),
@@ -100,6 +110,7 @@ fn compare(file: &str, base: Option<&str>, head: Option<&str>) -> Outcome {
             return Outcome::Changed(Change {
                 level: Level::Warning,
                 file: file.to_owned(),
+                annotated: file.to_owned(),
                 line: None,
                 title: "Request count record removed",
                 message: format!(
@@ -116,20 +127,13 @@ fn compare(file: &str, base: Option<&str>, head: Option<&str>) -> Outcome {
         .strip_suffix(".txt")
         .and_then(|action| TARGETS.iter().find(|row| row.action == action));
     let change = match row {
-        Some(row) => counts_changed(file, row, base, head),
+        Some(row) => counts_changed(file, row, base, head, false),
         None if file.starts_with("growth/") => plain(
             Level::Warning,
             file,
             "Growth with history record changed",
             "the growth with history record changed: read the diff",
             "growth record changed, read the diff",
-        ),
-        None if file.starts_with("service/") => plain(
-            Level::Notice,
-            file,
-            "Service record changed",
-            "the service's own record changed and its shared file did not",
-            "service record changed",
         ),
         None => plain(
             Level::Notice,
@@ -142,12 +146,87 @@ fn compare(file: &str, base: Option<&str>, head: Option<&str>) -> Outcome {
     Outcome::Changed(change)
 }
 
+/// The folder of the service's own files, as a prefix of a file relative to the observed
+/// folder.
+const SERVICE: &str = "service/";
+
+/// One branch's files of an action, none where the branch has no such file.
+#[derive(Clone, Copy, Debug, Default)]
+struct Files<'a> {
+    /// The text of the shared file, `<action>.txt`.
+    shared: Option<&'a str>,
+    /// The text of the service's own file, `service/<action>.txt`.
+    service: Option<&'a str>,
+}
+
+impl<'a> Files<'a> {
+    /// The file that holds the service's text: its own file, or the shared file where its
+    /// text matched that one.
+    fn service_file(self) -> Option<&'a str> {
+        self.service.or(self.shared)
+    }
+
+    /// The text the service produced: [`Files::service_file`] without the lines that open
+    /// the service's own file.
+    fn service_text(self) -> Option<&'a str> {
+        self.service.map(observed::service_text).or(self.shared)
+    }
+}
+
+/// Compare the service side of an action, `file` its service file relative to the observed
+/// folder, with the base branch's: `base` and `head` are the two branches' files of the
+/// action. The service's text is compared, not its file: [`Outcome::Same`] where it is the
+/// same, also when a service file appeared or went away, and where the change says nothing
+/// the shared file's change does not.
+fn compare_service(file: &str, base: Files, head: Files) -> Outcome {
+    if base.service_text() == head.service_text() {
+        return Outcome::Same;
+    }
+    let shared = file.strip_prefix(SERVICE).unwrap_or(file);
+    let (old, new) = match (base.service_file(), head.service_file()) {
+        // A new action: the base branch has neither file.
+        (None, _) if head.service.is_some() => return Outcome::First,
+        // An action gone altogether: the shared file's removal says it.
+        (Some(_), None) if base.shared.is_some() => return Outcome::Same,
+        (Some(old), Some(new)) => (old, new),
+        _ => return compare(file, base.service, head.service),
+    };
+    let row = shared
+        .strip_suffix(".txt")
+        .and_then(|action| TARGETS.iter().find(|row| row.action == action));
+    let mut change = match row {
+        Some(row) => counts_changed(file, row, old, new, true),
+        None => plain(
+            Level::Notice,
+            file,
+            "Service record changed",
+            "the Dispatch service's text of this action changed",
+            "service record changed",
+        ),
+    };
+    if head.service.is_none() {
+        change.annotated = shared.to_owned();
+    }
+    // The shared file changed too, at the same level and with the same counts: its change
+    // says it.
+    match compare(shared, base.shared, head.shared) {
+        Outcome::Changed(alike)
+            if (alike.level, &alike.base, &alike.head)
+                == (change.level, &change.base, &change.head) =>
+        {
+            Outcome::Same
+        }
+        _ => Outcome::Changed(change),
+    }
+}
+
 /// A change of a file without counts to compare, pointing at its first line: `message`
 /// follows the file's name, `what` is the summary's.
 fn plain(level: Level, file: &str, title: &'static str, message: &str, what: &str) -> Change {
     Change {
         level,
         file: file.to_owned(),
+        annotated: file.to_owned(),
         line: Some(1),
         title,
         message: format!("{file}: {message}"),
@@ -182,8 +261,9 @@ fn counts(counts: Option<(u64, Option<u64>)>) -> String {
 }
 
 /// The change of the observed file of `row`'s action, from `base` to `head`: its requests and
-/// rounds up to the mark it is judged at and until its background work is done.
-fn counts_changed(file: &str, row: &Row, base: &str, head: &str) -> Change {
+/// rounds up to the mark it is judged at and until its background work is done. With
+/// `service`, the texts are the Dispatch service's, and the message and the summary say so.
+fn counts_changed(file: &str, row: &Row, base: &str, head: &str, service: bool) -> Change {
     let judged = summary::judged(row, head)
         .or_else(|| summary::judged(row, base))
         .map(|(mark, _)| mark);
@@ -238,21 +318,27 @@ fn counts_changed(file: &str, row: &Row, base: &str, head: &str) -> Change {
             )
         }
     };
-    let message = if moved.is_empty() {
-        format!(
-            "{}: the recorded file changed, requests and rounds are unchanged",
-            row.action
+    let (action, on) = if service {
+        (
+            format!("{} on the Dispatch service", row.action),
+            "on the Dispatch service, ",
         )
     } else {
-        format!("{}: {}{ceiling}", row.action, moved.join("; "))
+        (row.action.to_owned(), "")
+    };
+    let message = if moved.is_empty() {
+        format!("{action}: the recorded file changed, requests and rounds are unchanged")
+    } else {
+        format!("{action}: {}{ceiling}", moved.join("; "))
     };
     Change {
         level,
         file: file.to_owned(),
+        annotated: file.to_owned(),
         line: Some(line),
         title,
         message,
-        what: format!("{what}{ceiling}"),
+        what: format!("{on}{what}{ceiling}"),
         base: was.join("; "),
         head: is.join("; "),
     }
@@ -363,23 +449,37 @@ impl Report {
     /// The report of `files`: each file relative to the observed folder, with the base
     /// branch's text and this branch's, none where there is no such file.
     fn of(files: &[(String, Option<String>, Option<String>)]) -> Report {
-        let differs = |file: &str| {
+        // The two texts of the file `file`, none where neither branch has it.
+        let texts = |file: &str| {
             files
                 .iter()
-                .any(|(name, base, head)| name == file && base != head)
+                .find(|(name, _, _)| name == file)
+                .map_or((None, None), |(_, base, head)| {
+                    (base.as_deref(), head.as_deref())
+                })
         };
         let mut ordered: Vec<_> = files.iter().collect();
         ordered.sort_by(|a, b| order(&a.0).cmp(&order(&b.0)));
         let mut report = Report::default();
         for (file, base, head) in ordered {
-            // A service file that changed with its shared file: the shared file's change
-            // says it.
-            if let Some(shared) = file.strip_prefix("service/") {
-                if base.is_some() && head.is_some() && differs(shared) {
-                    continue;
+            let outcome = match file.strip_prefix(SERVICE) {
+                Some(shared) => {
+                    let (shared_base, shared_head) = texts(shared);
+                    compare_service(
+                        file,
+                        Files {
+                            shared: shared_base,
+                            service: base.as_deref(),
+                        },
+                        Files {
+                            shared: shared_head,
+                            service: head.as_deref(),
+                        },
+                    )
                 }
-            }
-            match compare(file, base.as_deref(), head.as_deref()) {
+                None => compare(file, base.as_deref(), head.as_deref()),
+            };
+            match outcome {
                 Outcome::Same => {}
                 Outcome::First => report.first.push(file.clone()),
                 Outcome::Changed(change) => report.changes.push(change),
@@ -444,7 +544,7 @@ impl Report {
                 ));
             }
             for change in self.changes.iter().filter(|change| change.level == level) {
-                let shown = observed::shown(&observed::folder().join(&change.file));
+                let shown = observed::shown(&observed::folder().join(&change.annotated));
                 let at = change.line.map(|line| (shown.as_str(), line));
                 lines.push(command(level, at, change.title, &change.message));
             }
@@ -681,11 +781,215 @@ mod tests {
         let alone = Report::of(&[service.clone(), shared("same", "same")]);
         assert_eq!(alone.changes.len(), 1);
         assert_eq!(alone.changes[0].level, Level::Notice);
-        assert_eq!(alone.changes[0].title, "Service record changed");
+        assert_eq!(alone.changes[0].title, "Recorded request counts changed");
+        assert!(alone.changes[0]
+            .message
+            .starts_with("pay_request_warm on the Dispatch service: "));
         // Its shared file changed too: that change says it.
         let both = Report::of(&[service, shared("a\n", "b\n")]);
         assert_eq!(both.changes.len(), 1);
         assert_eq!(both.changes[0].file, "pay_request_warm.txt");
+    }
+
+    /// `text` with one more call line: a changed text with the same counts.
+    fn and_call(text: &str, call: &str) -> String {
+        format!("{text}  round 1 | {call}\n")
+    }
+
+    /// The report of a warm payment's two files: the shared file's texts and the service
+    /// file's, each the base branch's first, none where there is no such file. A service
+    /// text is written with the lines that open the service's own file.
+    fn payment(shared: [Option<&str>; 2], service: [Option<&str>; 2]) -> Report {
+        let owned = |text: Option<&str>| text.map(str::to_owned);
+        let own =
+            |text: Option<&str>| text.map(|text| format!("{}{text}", observed::SERVICE_HEADER));
+        Report::of(&[
+            (
+                "pay_request_warm.txt".to_owned(),
+                owned(shared[0]),
+                owned(shared[1]),
+            ),
+            (
+                "service/pay_request_warm.txt".to_owned(),
+                own(service[0]),
+                own(service[1]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn test_request_counts_base_ignores_a_service_file_gone_with_the_same_text() {
+        let (old, new) = (
+            pay((6, 6), (9, 9)),
+            and_call(&pay((6, 6), (9, 9)), "a call"),
+        );
+        // The service's text is the shared file's of this branch: nothing to report for it.
+        let report = payment([Some(&old), Some(&new)], [Some(&new), None]);
+        assert_eq!(report.changes.len(), 1, "{report:?}");
+        assert_eq!(report.changes[0].file, "pay_request_warm.txt");
+        assert!(report.first.is_empty());
+        // Its shared file unchanged too: nothing at all.
+        assert_eq!(
+            payment([Some(&old), Some(&old)], [Some(&old), None]),
+            Report::default()
+        );
+    }
+
+    #[test]
+    fn test_request_counts_base_notes_a_service_text_changed_as_its_file_went() {
+        let (old, new) = (
+            pay((6, 6), (9, 9)),
+            and_call(&pay((6, 6), (9, 9)), "a call"),
+        );
+        // The service's text was its own file's and is now the shared file's.
+        let report = payment([Some(&old), Some(&old)], [Some(&new), None]);
+        assert_eq!(report.changes.len(), 1, "{report:?}");
+        let change = &report.changes[0];
+        assert_eq!(change.level, Level::Notice);
+        assert_eq!(change.title, "Recorded request counts changed");
+        assert_eq!(
+            change.message,
+            "pay_request_warm on the Dispatch service: the recorded file changed, requests and \
+             rounds are unchanged"
+        );
+        assert_eq!(change.file, "service/pay_request_warm.txt");
+        // This branch has no service file: the annotation points at the shared file.
+        assert_eq!(change.annotated, "pay_request_warm.txt");
+        assert_eq!(change.line, Some(5));
+        assert!(!report.annotations().contains("record removed"));
+    }
+
+    #[test]
+    fn test_request_counts_base_compares_a_new_service_file_with_the_shared_text() {
+        let (old, new) = (
+            pay((6, 6), (9, 9)),
+            and_call(&pay((6, 6), (9, 9)), "a call"),
+        );
+        let report = payment([Some(&old), Some(&old)], [None, Some(&new)]);
+        assert!(report.first.is_empty(), "{report:?}");
+        assert_eq!(report.changes.len(), 1, "{report:?}");
+        let change = &report.changes[0];
+        assert_eq!(change.level, Level::Notice);
+        assert_eq!(
+            change.what,
+            "on the Dispatch service, file changed, requests and rounds unchanged (spec ceiling \
+             3 / 2)"
+        );
+        // The judged mark's line in this branch's service file, after its opening lines.
+        assert_eq!(change.annotated, "service/pay_request_warm.txt");
+        assert_eq!(change.line, Some(8));
+        // A service file whose text is the base branch's shared one: nothing to report.
+        assert_eq!(
+            payment([Some(&old), Some(&old)], [None, Some(&old)]),
+            Report::default()
+        );
+    }
+
+    #[test]
+    fn test_request_counts_base_warns_when_the_service_alone_rises() {
+        let shared = pay((6, 6), (9, 9));
+        let (old, new) = (and_call(&shared, "a call"), pay((7, 6), (10, 9)));
+        // With a service file on both branches, and with one on this branch alone.
+        for base in [Some(old.as_str()), None] {
+            let report = payment([Some(&shared), Some(&shared)], [base, Some(&new)]);
+            assert_eq!(report.changes.len(), 1, "{report:?}");
+            let change = &report.changes[0];
+            assert_eq!(change.level, Level::Warning);
+            assert_eq!(change.title, "Request count rose");
+            assert_eq!(
+                change.message,
+                "pay_request_warm on the Dispatch service: up to money_can_move requests 6 -> 7; \
+                 up to background_done requests 9 -> 10 (spec ceiling 3 / 2)"
+            );
+            assert_eq!(
+                change.what,
+                "on the Dispatch service, rose (spec ceiling 3 / 2)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_request_counts_base_counts_a_new_action_service_file_as_first() {
+        let (shared, service) = (
+            pay((6, 6), (9, 9)),
+            and_call(&pay((6, 6), (9, 9)), "a call"),
+        );
+        let report = payment([None, Some(&shared)], [None, Some(&service)]);
+        assert!(report.changes.is_empty(), "{report:?}");
+        assert_eq!(
+            report.first,
+            ["pay_request_warm.txt", "service/pay_request_warm.txt"]
+        );
+    }
+
+    #[test]
+    fn test_request_counts_base_warns_once_about_a_removed_action() {
+        let (shared, service) = (
+            pay((6, 6), (9, 9)),
+            and_call(&pay((6, 6), (9, 9)), "a call"),
+        );
+        let report = payment([Some(&shared), None], [Some(&service), None]);
+        assert_eq!(report.changes.len(), 1, "{report:?}");
+        assert_eq!(report.changes[0].file, "pay_request_warm.txt");
+        assert_eq!(report.changes[0].title, "Request count record removed");
+        assert_eq!(report.annotations().lines().count(), 1);
+    }
+
+    #[test]
+    fn test_request_counts_base_reports_a_service_change_once_unless_it_differs() {
+        let (old, new) = (pay((6, 6), (9, 9)), pay((7, 7), (10, 9)));
+        let (old_service, new_service) = (and_call(&old, "a call"), and_call(&new, "a call"));
+        // Both rose alike: the shared file's change says it.
+        let alike = payment(
+            [Some(&old), Some(&new)],
+            [Some(&old_service), Some(&new_service)],
+        );
+        assert_eq!(alike.changes.len(), 1, "{alike:?}");
+        assert_eq!(alike.changes[0].file, "pay_request_warm.txt");
+        // The shared file's counts rose and the service's stayed: two entries.
+        let unlike = payment(
+            [Some(&old), Some(&new)],
+            [Some(&old_service), Some(&and_call(&old, "another call"))],
+        );
+        assert_eq!(unlike.changes.len(), 2, "{unlike:?}");
+        assert_eq!(unlike.changes[0].level, Level::Warning);
+        assert_eq!(unlike.changes[1].file, "service/pay_request_warm.txt");
+        assert_eq!(unlike.changes[1].level, Level::Notice);
+        assert!(unlike.changes[1]
+            .message
+            .starts_with("pay_request_warm on the Dispatch service: "));
+        // The same level with other counts: two entries as well.
+        let other = payment(
+            [Some(&old), Some(&new)],
+            [Some(&old_service), Some(&pay((8, 7), (10, 9)))],
+        );
+        assert_eq!(other.changes.len(), 2, "{other:?}");
+    }
+
+    #[test]
+    fn test_request_counts_base_compares_the_service_text_not_its_file() {
+        let text = pay((6, 6), (9, 9));
+        let own = format!("{}{text}", observed::SERVICE_HEADER);
+        let shared = Files {
+            shared: Some(&text),
+            service: None,
+        };
+        let service = Files {
+            shared: Some(&text),
+            service: Some(&own),
+        };
+        assert_eq!(
+            compare_service("service/pay_request_warm.txt", shared, service),
+            Outcome::Same
+        );
+        assert_eq!(
+            compare_service(
+                "service/pay_request_warm.txt",
+                Files::default(),
+                Files::default()
+            ),
+            Outcome::Same
+        );
     }
 
     #[test]

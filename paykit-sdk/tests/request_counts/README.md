@@ -159,9 +159,14 @@ is done. The annotations are:
 - a warning where any of those counts rose, or where one of the two files lacks a count;
 - a warning where a file the base branch has is gone, or where a growth file changed: read
   its diff;
-- a notice where the counts fell or stayed the same, or where only the service's own file
-  changed;
+- a notice where the counts fell or stayed the same;
 - one notice that counts the files recorded for the first time.
+
+The Dispatch service's text of an action is its file under `observed/service/`, or, where
+there is none, the shared file. That text is compared the same way, and its annotation says
+"on the Dispatch service". A service file that appears or goes away is a change only where
+that text changed. A service change is left out where the shared file changed in the same
+way, and an action removed altogether gets one warning, for its shared file.
 
 GitHub shows 10 annotations of each level per step, so the run writes at most 9 of each and
 then one more that says how many are left out; the job summary lists them all. None of this
