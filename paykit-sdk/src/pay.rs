@@ -46,9 +46,10 @@ use paykit_lib::{
     Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimOp, DispatchCopy, Initiator, KeptBatch,
-    KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, DispatchCopy, Initiator,
+    KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
+    RecordContent, Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed,
+    REVALIDATION_MS,
 };
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{
@@ -2899,15 +2900,16 @@ impl Paykit {
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
-    /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows no
-    /// claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8); another open
-    /// attempt is another wallet's; a pinned deadline other than this app's may already be
-    /// paid, with no confirmation passing it. Otherwise the doubt, `restored` with the claim's
-    /// and a provider loss's for `request`, or its Billing Period named by `period`, read now:
-    /// a doubtful one is refused with it ([`PaymentDoubt`]) unless the user confirmed exactly
-    /// it, and one a provider loss leaves in doubt is refused an automatic payment `by`
-    /// whatever was confirmed. A Billing Period with unresolved pre-loss history also holds a
-    /// manual payment.
+    /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
+    /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
+    /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
+    /// bound; another open attempt is another wallet's; a pinned deadline other than this
+    /// app's may already be paid, with no confirmation passing it. Otherwise the doubt,
+    /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
+    /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
+    /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
+    /// refused an automatic payment `by` whatever was confirmed. A Billing Period with
+    /// unresolved pre-loss history also holds a manual payment.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn payable_claim(
         &mut self,
@@ -2919,9 +2921,31 @@ impl Paykit {
         options: &PayOptions,
         by: Initiator,
     ) -> Result<Option<ClaimView>> {
+        const SETTLED_CLAIM_ROLLBACK: &str =
+            "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
         let view = self.app.read_claim(obligation).await?.map(|read| read.view);
         if let Some(view) = &view {
             self.refuse_claim(view)?;
+        }
+        if let Some(evidence) = self.app.claim_evidence(obligation).await? {
+            if evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some() {
+                if view.is_some()
+                    && !Self::settled_evidence_deletable(&evidence, self.service_time())
+                {
+                    let alarm = self
+                        .app
+                        .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
+                        .await?;
+                    return Err(AppError::Alarm(alarm).into());
+                }
+                // Past the claim's deletion time the service may show no claim or a later FREE
+                // claim while this app still keeps its SETTLED view or proof and treats the
+                // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
+                // wire 6.8).
+                return Err(Refusal::AlreadyPaid.into());
+            }
+        }
+        if let Some(view) = &view {
             if !view.attempts.is_empty() && view.deadline != deadline {
                 return Err(Refusal::MayBePaid {
                     reason: "Paykit spec 7.1: the claim's pinned deadline isn't this app's".into(),
@@ -2929,18 +2953,6 @@ impl Paykit {
                 }
                 .into());
             }
-        } else if self
-            .app
-            .claim_evidence(obligation)
-            .await?
-            .is_some_and(|evidence| {
-                evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some()
-            })
-        {
-            // Past the claim's deletion time the service may show no claim while this app
-            // still keeps its SETTLED view or proof and treats the obligation as paid
-            // (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
-            return Err(Refusal::AlreadyPaid.into());
         }
         let kept = self.app.claim_doubt(obligation).await?.unwrap_or_default();
         let ids = |ids: Vec<[u8; 16]>| {
@@ -3036,6 +3048,37 @@ impl Paykit {
         pending.sort();
         pending.dedup();
         Ok(pending)
+    }
+
+    /// Whether the service may already have deleted the SETTLED tombstone carried by
+    /// `evidence` at verified service time `now` (Paykit spec 7.2, Kept proofs; Dispatch
+    /// wire 6.8). Returns `true` when `now` is at or past the deletion bound, or when a
+    /// pin-to-"none" tombstone was read without a proof timestamp so rollback cannot be
+    /// proved from it.
+    fn settled_evidence_deletable(evidence: &ClaimEvidence, now: Option<u64>) -> bool {
+        let proof_state = evidence
+            .settled_proof
+            .as_ref()
+            .and_then(|signed| TransitionProof::peek(signed).ok())
+            .and_then(|proof| {
+                let state = ClaimView::from_value(&proof.body().state).ok()?;
+                Some((state, proof.envelope().server_time))
+            });
+        let deletable_from = match &proof_state {
+            Some((settled_view, proof_time)) => match settled_view.deadline {
+                Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
+                None => Some(proof_time.saturating_add(MAX_CLAIM_AGE_MS)),
+            },
+            None => evidence
+                .view
+                .deadline
+                .map(|pinned| pinned.saturating_add(RECONCILIATION_MS)),
+        };
+        match (deletable_from, now) {
+            (Some(from), Some(now)) => now >= from,
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
     }
 
     /// Refused when the app the destination of `request` must come from can't give one
