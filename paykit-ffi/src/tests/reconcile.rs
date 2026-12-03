@@ -483,7 +483,8 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
     use std::sync::atomic::Ordering;
     let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    // Its `pay` is held past the wallet's wait.
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
         pay: true,
         recovery: true,
@@ -517,11 +518,11 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     receive(&wallet, 0).await?;
 
     // The method charges, then its answer is lost: the entry stays open in the journal.
-    account.park.store(true, Ordering::SeqCst);
     account.throw_after_charge.store(true, Ordering::SeqCst);
     {
         let mut paying = Box::pin(wallet.pay_request(request.into(), PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("the payment never reached the method".into()),
         }

@@ -359,13 +359,6 @@ impl HostRail {
         self
     }
 
-    /// Wait for the host's lookups at most `limit` instead.
-    #[cfg(test)]
-    pub(crate) fn with_lookup_limit(mut self, limit: std::time::Duration) -> Self {
-        self.lookup_limit = limit;
-        self
-    }
-
     /// Keep a record of payments in flight of its own, as another device would.
     #[cfg(any(test, feature = "test-wallet"))]
     pub(crate) fn with_own_flights(mut self) -> Self {
