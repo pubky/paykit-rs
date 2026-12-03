@@ -56,9 +56,11 @@ solving, swap negotiation engines, bridge APIs, and chain or L2 settlement logic
    - Extension kinds carry no Paykit payment semantics, name no destination, and may be evicted from
      the bounded unread pool under best-effort recovery (Paykit spec 3.3). Swap commitments and
      contracts carry invoices and HTLC lockup terms and require durable recovery records.
-   - Following `#302`, hash- and point-locked swaps run as their own `swap` Protocol on Pubky
-     Dispatch (`swap` and `swap_provide` scopes, `protocols.swap` App record member, `swap.*`
-     message kinds, and an owner-scoped ordinary `swaps` Collection), while Paykit defines only how
+   - Following `#302` and `pubky-swap#142`, hash-locked swaps run as their own `swap` Protocol on
+     Pubky Dispatch (`swap` and `swap_provide` scopes, `protocols.swap` App record member, `swap.*`
+     message kinds, and an owner-scoped ordinary `swaps` Collection, where commits carry a
+     `payment_hash` and edges are `atomicity: hash`; point-locked swaps are left for a future
+     protocol extension with their own commit and contract fields), while Paykit defines only how
      a Paykit Attempt links to and settles through a swap (Section 4.2).
 3. **Shared Route Solver (`paykit-solver` in `pubky/paykit-rs`) and Wallet Route Adapters:**
    - **Shared solver crate (`paykit-solver`):** a fourth crate in the `pubky/paykit-rs` workspace
@@ -126,12 +128,13 @@ spec 4):
      records published without `public_endpoints` use `expires_at: null` and remain bounded by
      `identity.json`'s `record_max_age` (Paykit wire 3.2).
 2. **Public swap provider offers (`protocols.swap`):**
-   - Published on the provider's App record and Homeserver under `protocols.swap`: network, direct
-     quote channel (HTTPS baseline, optional `iroh` for home-node providers, framed as
-     `{message, sig, cert}` under `swap/frame/v1`), indicative `edges` (`from` and `to` as exact
-     Payment Endpoint Identifiers, `min`, `max`, optional indicative `fee` `{base, ppm, onchain}`,
-     `fund_within_secs`, `lock_profiles`, `atomicity`), `htlc_timeout_blocks`,
-     `required_confirmations`, and supported features such as `swap-list-v1`.
+   - Published on the provider's App record and Homeserver under `protocols.swap` (`pubky-swap#142`
+     Section 3): network, direct `quote` endpoint member naming `https`, `iroh`, or both (framed as
+     `{message, sig, cert}` under `swap/frame/v1`), indicative `edges` (`offer_id`, `from` and `to`
+     as exact Payment Endpoint Identifiers, `min`, `max`, optional `indicative` fee formula,
+     `lock_profiles`, `atomicity: hash`), and supported features such as `swap-list-v1`. Timing and
+     settlement parameters (`fund_within_secs`, `htlc_timeout_blocks`, `required_confirmations`)
+     are carried in the signed `swap.quote`, not in `protocols.swap`.
    - **Contacts-only swap providers:** omit public fees or omit Homeserver publication altogether;
      admitted Contacts receive the App record through the Dispatch Directory and obtain
      contact-scoped quotes directly.
@@ -266,11 +269,15 @@ at least 5 s ahead, `debit + max_fee <= spendable_balance`), and selects one win
 **Frozen selection and refused-commit invariant.** `plan` never writes an `attempt` or commits with
 a provider. `execute` always writes Paykit's `attempt` first (Section 4.2 step 1; Paykit spec 7.2)
 before sending `swap.commit` or any provider commit, and execution and Reconciliation never silently
-re-route to another leg or provider (Paykit spec 7.2, "No second execution"). If a provider refuses
-the commit (`liquidity_unavailable`, `rate_limited`, `access_denied`, `busy`), nothing has been
-funded: `execute` closes that `attempt` as `failed` and returns to review with a new `plan`, which
-may reuse the solve's other still-valid quotes. `execute` never commits a different quote under the
-same `attempt`, since the user confirmed one provider and one price.
+re-route to another leg or provider (Paykit spec 7.2, "No second execution"). If a provider
+explicitly refuses the commit with an error proving no swap exists (`liquidity_unavailable`,
+`rate_limited`, `access_denied`, `busy`), nothing has been funded: `execute` closes that `attempt`
+as `failed` and returns to review with a new `plan`, which may reuse the solve's other still-valid
+quotes. `execute` never commits a different quote under the same `attempt`, since the user confirmed
+one provider and one price. By contrast, `pending`, `internal_error`, and a lost answer do not prove
+no swap exists (`pubky-swap#142` Section 9.1): the `attempt` stays open (`ATTEMPTING`), the wallet
+queries with `swap.status_request` (closing as `failed` only on `not_found`) or resends the
+identical `swap.commit`, and takes no other quote meanwhile.
 
 ---
 
@@ -324,18 +331,24 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
   2. For a cross-asset payment, `paykit-solver` negotiates an RFQ and signed quote with `P` during
      `plan` over `paykit_ext:paykit-cap` (`profile: "allowance-route/1"`), bounded by wallet policy
      `max_cost_bps`. After user confirmation, `execute` writes the Payee's Paykit `attempt`,
-     records an open local flow entry `{flow_id, contract_hash, quoted_debit, provider: P}`, and
-     commits with `P`.
+     records an open flow entry `{flow_id, contract_hash, quoted_debit, provider: P}`, and commits
+     with `P`. Because only the app holding the Allowance's Executor grant pays `P` automatically
+     (Paykit spec 8.3), either `execute` for `allowance-route/1` runs on the Executor app (a
+     non-Executor app hands the confirmed flow to it) or the open flow entry is stored where the
+     Executor can read it (an owner-scoped Shared record or own-app message; a Shared record also
+     survives a restore into a fresh store, Paykit spec 7.2).
   3. `P` sends a standard `paykit.payment_request` in `btc` carrying `{"paykit_cap": {"flow_id",
      "contract_hash"}}` in its open `metadata` member.
   4. **Flow-bound funding payment:** the `allowance-route/1` adapter and Executor pay a `btc`
      request from `P` automatically only when its `metadata.paykit_cap` matches an open flow
      written during `execute` for `P`, at the exact `quoted_debit`, at most once per `flow_id`,
-     while still satisfying every Section 8.3 Allowance check; any non-matching request from `P`
-     (missing `paykit_cap`, mismatched amount, or reused `flow_id`) is not paid automatically.
-     (Because Paykit wire 4.5 treats `metadata` as opaque to a plain Section 8.3 Executor, any
-     deployment without this flow-binding check is bounded only by the Allowance's own limits and
-     must size the Allowance accordingly.)
+     while still satisfying every Section 8.3 Allowance check. Any non-matching request from `P`
+     (missing `paykit_cap`, mismatched amount, reused `flow_id`, or no matching open flow, for
+     example after a restore into a fresh store that dropped a local-only flow entry) is never paid
+     automatically; a `paykit_cap` request with no matching open flow is offered to the user for
+     manual payment instead of being silently dropped. (Because Paykit wire 4.5 treats `metadata`
+     as opaque to a plain Section 8.3 Executor, any deployment without this flow-binding check is
+     bounded only by the Allowance's own limits and must size the Allowance accordingly.)
   5. `P` delivers the target Asset to the Payee and returns a `routed-fill-v1` proof (`contract_hash`,
      delivered-leg settlement ID from its delivery reference per `#733`, provider signature, payer
      signature) which the payer sends in `paykit.payment_proof`. A Payee accepts `routed-fill-v1`
@@ -350,45 +363,51 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
 `coreyphillips/pubky-swap#142`).
 
 - **Contact vs. public providers:**
-  - **Contacts Pubky swaps:** a Contact running a `pubky-swap` provider (`swap_provide`) is
-    discovered through the Contact's App record (`protocols.swap`). Because the owner wallet
-    authenticates on Pubky Dispatch with its real Pubky Identity (`swap` scope under its wallet App
-    ID, replacing `bitkit-core#182`'s unlinked seed-derived iroh key), Contact providers can
-    restrict service to their Dispatch Allowlist, omit public pricing, and return contact-specific
-    fees in `swap.quote`.
+  - **Contacts Pubky swaps:** a provider identity in the user's Contacts (`swap_provide`,
+    `pubky-swap#142` Section 1) is discovered through that provider's App record (`protocols.swap`).
+    Because the owner wallet authenticates on Pubky Dispatch with its real Pubky Identity (`swap`
+    scope under its wallet App ID, replacing `bitkit-core#182`'s unlinked seed-derived iroh key),
+    Contact providers can restrict service to their Dispatch Allowlist, omit public pricing, and
+    return contact-specific fees in `swap.quote`.
   - **Public swap providers:** discovered via Homeserver App records (`protocols.swap`). `swap.rfq`
     and `swap.quote` run over the provider's low-latency direct channel (HTTPS baseline, optional
-    `iroh` for home-node providers), and `swap.quote` returns a short-lived, single-use Dispatch
-    `Invite code` (`Dispatch-Invite-Code`) so only quoted owners can append `swap.commit` to the
-    provider's Inbox (`Pubky Dispatch spec 7`).
+    `iroh` for home-node providers). On first contact, when the provider does not already admit the
+    owner (`pubky-swap#142` Section 4, step 3), `swap.quote` returns a short-lived, single-use
+    Dispatch `Invite code` (`Dispatch-Invite-Code`) so only quoted owners can append `swap.commit`
+    to the provider's Inbox (`Pubky Dispatch spec 7`).
 - **Directions and Atomicity (`hash`):**
   - **Reverse swap (`btc-lightning-bolt11` -> `btc-{network}-{p2tr|p2wpkh|p2sh|p2pkh}`):** owner
     pays the provider's Lightning hold invoice; provider locks on-chain HTLC (`taproot_boltz` or
     `p2wsh`) within `fund_within_secs`; at `required_confirmations`, provider sends `swap.status`
     (`claimable: true`, `notify: true`); owner wakes and broadcasts the preimage claim paying the
     Payee's exact on-chain output. While the Lightning payment is unsettled, claims stop at
-    `CLAIM_ABORT_MARGIN` (6 blocks before timeout); once settled on the owner's node, claims keep
-    bumping until either the claim or a provider refund confirms, bounded within the reverse
-    swap's `orphan_after` claim-bumping horizon (step 1 below).
+    `CLAIM_ABORT_MARGIN` (6 blocks before timeout); once settled on the owner's node, claims MUST
+    keep bumping until either the claim or a provider refund confirms (`pubky-swap#142` Section
+    7.1), with `orphan_after` sized past the timeout to cover the bumping window (step 1 below).
   - **Submarine swap (`btc-{network}-*` -> `btc-lightning-bolt11`):** owner funds on-chain HTLC
     lockup naming the Payee's BOLT11 invoice hash in `swap.commit`; after `required_confirmations`,
     provider pays the Payee's BOLT11 invoice and claims the lockup, revealing the preimage.
 - **Paying order and recovery link (`Paykit spec 7.2, 7.3`; `pubky-swap#142` Section 10):**
   1. **Write `attempt` before `swap.commit`:** `execute` writes Paykit's `attempt` first, with
      `orphan_after` covering the longest time the swap can still complete or fail (Paykit spec
-     7.2, "Handoff window"): for a reverse swap, the on-chain HTLC timeout plus a bounded
-     claim-bumping and handoff margin (sizing the HTLC timeout inside the ~216-block hold-invoice
-     window with room for that margin, or sizing `orphan_after` past the timeout to cover the
-     bounded bumping window; the adapter MUST stop bumping before `orphan_after` or keep the
-     Attempt open until the claim or refund confirms); for a submarine swap,
-     `timeout_block_height` plus claim and handoff margin. If the provider refuses `swap.commit`,
-     nothing is funded, the `attempt` closes as `failed`, and control returns to review for a new
-     `plan` (Section 3.3).
+     7.2, "Handoff window"): for a reverse swap, size `orphan_after` past the on-chain HTLC timeout
+     to cover the claim-bumping and handoff window, and keep the Attempt open while bumping
+     continues until either the claim or the provider's refund confirms (once the hold invoice has
+     settled, the adapter MUST NOT stop bumping before one of those confirms, `pubky-swap#142`
+     Section 7.1); for a submarine swap, `timeout_block_height` plus claim and handoff margin. If
+     the provider explicitly refuses `swap.commit` with an error proving no swap exists
+     (`liquidity_unavailable`, `rate_limited`, `access_denied`, `busy`), nothing is funded, the
+     `attempt` closes as `failed`, and control returns to review for a new `plan`; on `pending`,
+     `internal_error`, or a lost answer, the `attempt` stays open as in Section 3.3.
   2. **Persist swap state before sending `swap.commit`:** write the owner's ordinary `swaps` Shared
      record (pruned 30 days after final, with a Dispatch claim keyed by the blinded `quote_id`)
      containing `{quote, commit, owner_ref, paykit: {attempt_id}}`, where `owner_ref` encodes the
      32-byte seed derivation index (`bitkit-swap-v4:<43-char base64url>`, 58 characters total).
-     Record `{swap_id, provider}` in Paykit's local payment journal for the Attempt.
+     Record `{quote_id, provider}` in Paykit's local payment journal for the Attempt (the provider
+     assigns `swap_id` only in the later contract, whereas `quote_id` names the swap before
+     `swap.commit` and is the commit's idempotency key, `pubky-swap#142` Sections 6 and 10). Since
+     the payment journal is per app, another own app or a restored wallet links from the swap back
+     to the Attempt through the `swaps` record's `paykit.attempt_id`.
   3. **Funding is not completion:** paying the hold invoice or confirming the on-chain lockup keeps
      the Paykit Attempt open (`ATTEMPTING`) so no other own app can double-pay the Request.
   4. **Completion evidence:** reverse swaps complete only when the claim transaction paying the
@@ -398,15 +417,18 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      verification logic.
   5. **Definitive failure (`#302` / `pubky-swap#142` Section 10):** mark the Attempt `failed`
      automatically only when the wallet never funded its leg (never broadcast a submarine lockup or
-     paid a reverse hold invoice, including a refused `swap.commit`), or on a reverse swap once the
-     owner's own Lightning node confirms the hold invoice failed back with no claim broadcast, or
-     the provider's refund confirmed so nothing can pay the Payee. On a submarine swap once the
-     lockup is broadcast, neither a provider's failure status nor a confirmed refund without a
-     preimage proves the Payee's invoice went unpaid, so the Attempt stays open (blocking automatic
-     retries) until a Payee receipt or explicit user confirmation resolves it.
-  6. **Seed restore:** a restored wallet reads its `swaps` Collection (falling back to
-     `swap.list_request` for uncommitted records), re-derives per-commit keys and preimages from
-     `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`.
+     never started paying a reverse hold invoice, Paykit spec 7.2, "Starting to pay", including an
+     explicitly refused `swap.commit`), or on a reverse swap once the owner's own Lightning node
+     confirms the hold invoice failed back with no claim broadcast, or the provider's refund has 6
+     confirmations so nothing can pay the Payee. On a submarine swap once the lockup is broadcast,
+     neither a provider's failure status nor a confirmed refund without a preimage proves the
+     Payee's invoice went unpaid, so the Attempt stays open (blocking automatic retries) until a
+     Payee receipt or explicit user confirmation resolves it.
+  6. **Seed restore:** a restored wallet reads its `swaps` Collection, re-derives per-commit keys
+     and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`. For a
+     swap whose `swaps` write never committed, the `swap.list_request` listing fallback rebuilds
+     reverse swaps only, since a submarine refund requires the invoice that only the `swaps` record
+     holds (`pubky-swap#142` Sections 9.2 and 9.3).
 
 ### 4.3 Orchestra Swaps
 
@@ -504,8 +526,8 @@ These sketched profiles from the settled `#229` design review are carried forwar
 | **Direct On-Chain** (Bitcoin / Arbitrum USDT0) | BTC / USDT0 -> `btc-*` / `usdt-arbitrum-*` | `direct` | 10-60 min (BTC) / seconds (Arb) | Medium-High (highest with `payjoin/1` or single-use address) | Confirmed txid + output proof | Mempool / confirmation horizon |
 | **Contacts Allowance** (`paykit_allowance_execute`) | Allowed payer rail -> Allowee Request endpoint | Underlying rail's class | Background automatic (0 user prompts) | High (same Counterparty, no third party) | Underlying rail's `payment_proof` | Underlying rail's `orphan_after` |
 | **Allowance-Routed Provider** (`allowance-route/1`) | Payer Allowance Asset -> Provider -> Payee Asset | `provider_trusted` | Seconds to minutes (user-confirmed Payee execution; Allowance funds `P`) | Medium (provider learns Payee delivery) | `routed-fill-v1` (bound to delivered leg ID) in `payment_proof` | Provider quote + delivery SLA |
-| **Contacts Pubky Swap** (`swap` Protocol, Contact provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~20-30 min (+ wake) | Medium-High (trusted Contact, no public RFQ fan-out) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
-| **Public Pubky Swap** (`swap` Protocol, Public provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~20-30 min (+ wake) | Medium (RFQ reveals amount/timing to queried providers) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
+| **Contacts Pubky Swap** (`swap` Protocol, Contact provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~30 min (+ wake) | Medium-High (trusted Contact, no public RFQ fan-out) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
+| **Public Pubky Swap** (`swap` Protocol, Public provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~30 min (+ wake) | Medium (RFQ reveals amount/timing to queried providers) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
 | **Orchestra Swap** (`cross-asset/1` / Provider leg) | Multi-chain USDT / BTC / LN -> target endpoint | `provider_trusted` | Seconds to minutes (chain-dependent) | Low-Medium (companion gateway + cross-chain footprint) | Verified destination transfer proof / `routed-fill-v1` | Provider fill + source refund SLA |
 | **Arkade Offboard** (`arkade_offboard_exact`) | Arkade VTXO -> `btc-{net}-*` | `operator` | Next Ark batch round (seconds to minutes) | Medium (operator co-signs batch) | Confirmed Ark batch txid + Payee output | Batch round timeout + margin |
 | **Arkade VHTLC Swap** (Intents / `swap` over Arkade) | Arkade VTXO <-> `btc-lightning-bolt11` | `hash` / `point` | Seconds (send) to minutes | Medium (provider sees invoice) | BOLT11 preimage (send) / claimed VTXO | Send: `refund_locktime` (~7d) + margin (invoice expiry is pre-funding / receive only) |
@@ -544,6 +566,10 @@ implementation proceeds in five PR-sized slices:
      `swaps` Collection, Invite-code first contact, exact-output reverse claim fee budgeting) and
      migrate `bitkit-core/src/modules/pubky_swaps` onto the wallet's real Pubky Identity for
      Contacts and public providers, including "phone disappeared" kill/restore tests.
+   - **Transition (`pubky-swap#142` Section 12):** swaps already funded on today's `direct/1` wire
+     finish there, `bitkit-core` keeps that client for its open swaps, and Bitkit moves to the
+     Pubky Dispatch `swap` protocol once `bitkit-core` can use `pubky-dispatch-client` and Bitkit's
+     signer knows the `swap` scopes.
 5. **Slice 5 -- `paykit-solver` Crate in `paykit-rs` (`cheapest`, `fastest`, `most_private`) + Wallet Adapters:**
    - Add the `paykit-solver` crate to the `pubky/paykit-rs` workspace (migrating
      `bitkit-core/src/modules/paykit_route`, exposing `plan` / `execute` alongside `paykit-ffi` and
