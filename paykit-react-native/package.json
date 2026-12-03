@@ -125,7 +125,7 @@
     "uniffi-bindgen-react-native": "0.29.3-1"
   },
   "devDependencies": {
-    "@eslint/js": "9.39.5",
+    "@eslint/js": "10.0.1",
     "@react-native/babel-preset": "0.88.1",
     "@types/jest": "30.0.0",
     "@types/react": "19.3.2",
