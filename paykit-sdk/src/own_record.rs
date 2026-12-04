@@ -175,8 +175,8 @@ impl Paykit {
     /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
     /// load reads the feed first (module docs): that read's error, with nothing saved or
     /// signed; a read stopped for good, such as by the app's removal, as the client's
-    /// refusal; or the client's `Refusal::NotNow` when its reads don't reach the end of the
-    /// feed; the host receives, then edits again.
+    /// refusal; or [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end
+    /// of the feed; the host receives, then edits again.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
@@ -209,8 +209,9 @@ impl Paykit {
     ///
     /// A read's error; a stopped read's own cause, as the edit meets it without the read: a
     /// certificate Paykit refuses, then the client's refusal of an app stopped, left or gone;
-    /// the client's `Refusal::NotNow` for any other stop, or when the reads don't reach the
-    /// end of the feed; [`Refusal::HeldForUser`] when a read left the record held unknown.
+    /// [`crate::NotNowReason::RecordReadOwed`] for any other stop, or when the reads don't
+    /// reach the end of the feed; [`Refusal::HeldForUser`] when a read left the record held
+    /// unknown.
     async fn read_before_record_edit(&mut self) -> Result<()> {
         for _ in 0..READS_BEFORE_RECORD_EDIT {
             if !self.own_record_read_owed {
@@ -231,13 +232,7 @@ impl Paykit {
             }
         }
         if self.own_record_read_owed {
-            return Err(AppError::Refused(ClientRefusal::NotNow(
-                "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's \
-                 record after a load waits for a read to the end of the feed (Paykit spec 4); \
-                 receive, then edit again"
-                    .into(),
-            ))
-            .into());
+            return Err(Refusal::NotNow(crate::NotNowReason::RecordReadOwed).into());
         }
         self.own_record_known()
     }

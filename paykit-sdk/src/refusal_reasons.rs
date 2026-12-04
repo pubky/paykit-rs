@@ -53,6 +53,15 @@ pub enum NotNowReason {
          to the host before the app record is signed again"
     )]
     EndpointChangeUntold,
+    /// The first edit of the app's record after a load waits for a read to the end of the
+    /// feed: another device of the app may have signed a newer record meanwhile, and the
+    /// Dispatch keeps the later `updated_at`. A receive whose read reaches the end of the feed
+    /// clears this, and the edit is made again then (Dispatch spec 4.2, Paykit spec 4).
+    #[error(
+        "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's record \
+         after a load waits for a read to the end of the feed (Paykit spec 4)"
+    )]
+    RecordReadOwed,
     /// A raise of the block floor left unwritten waits before it is tried again; the same
     /// call once the wait has passed clears this (Paykit wire 5.6).
     #[error("Paykit wire 5.6: a block floor raise left unwritten waits before it is tried again")]

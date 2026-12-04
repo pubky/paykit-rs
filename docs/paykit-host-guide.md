@@ -143,9 +143,9 @@ of the feed. Another device of the app may have signed a newer record meanwhile,
 and the Dispatch keeps the later `updated_at`, so the edit builds on that record,
 not on the one this wallet held (Dispatch spec 4.2, Paykit spec 4). If that read
 fails, the call returns the read's error and nothing is saved. Until a read
-reaches the end of the feed, the call is refused with `Refusal::NotNow`: call
-`receive`, then edit again. The read's events and effects arrive in the summary
-of the next `receive`.
+reaches the end of the feed, the call is refused with
+`NotNowReason::RecordReadOwed`: call `receive`, then edit again. The read's
+events and effects arrive in the summary of the next `receive`.
 
 A reload or a restore before that holds the saved edit aside, and the wallet
 never signs it, a withdrawal included (Paykit spec 4, "Changes saved and not yet
@@ -917,6 +917,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure or an alarm, which come as themselves. Nothing of the app record is signed until it is; the next `receive`, or the next call that signs, tries again with no one acting. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). Call `receive` until its read no longer reports more, then edit again. |
 | `floor_record_unreadable` | `HeldForUserReason::FloorRecordUnreadable` | `NeedsUser` | The block floor record doesn't read, and no later read clears it. This version has no call that repairs it: it reads again only once another of the user's wallets that holds a readable floor writes it. Until then an unblock is refused and the counterparty stays blocked, a block still takes effect, and one-time requests are paid by hand. Show that. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |

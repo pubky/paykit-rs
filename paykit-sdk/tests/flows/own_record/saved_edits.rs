@@ -735,7 +735,9 @@ fn receive_first(error: &paykit_sdk::PaykitError) {
     assert!(
         matches!(
             error,
-            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::NotNow(_)))
+            paykit_sdk::PaykitError::Refused(paykit_sdk::Refusal::NotNow(
+                paykit_sdk::NotNowReason::RecordReadOwed
+            ))
         ),
         "{error:?}"
     );
