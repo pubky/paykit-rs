@@ -1450,6 +1450,129 @@ async fn test_own_record_renewal_after_publishing_stops_signs_no_endpoint() {
 }
 
 #[tokio::test]
+async fn test_own_record_renewal_while_untold_on_two_installations_waits_for_the_telling() {
+    // A is withdrawn during an outage on the first installation, which closes; the second
+    // changes B, and the certificate is renewed and listed. Loaded while the withdrawal can't
+    // be told, the first reads nothing, sends nothing and takes no certificate. Once told, its
+    // read takes the second's newer record before the renewal signs it: B stays the newer
+    // one, and the B the first held is never sent (Dispatch spec 3.2, 4.2; Paykit spec 4).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let (mut first, mut second) = shop_on_two_devices(&w, false, Arc::clone(&kept)).await;
+    offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
+    let app_id = first.app_id();
+    let old = first.app().cert().clone();
+    drop(first);
+    second
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    drop(second);
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut first, recorded) = load_untold(&w, &faulty, app_id).await;
+    receive_untold(&mut first, &recorded).await;
+    assert_eq!(recorded.requests(), 0);
+    assert_eq!(first.app().cert().hash(), old.hash());
+    told_then_renewed(&w, &faulty, &mut first, &renewed).await;
+    let notice = told(&first).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    let want = vec![
+        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(&first), want);
+    let published = PaykitMember::read(&super::on_homeserver(&w, &first).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qnew")
+    );
+    assert!(!recorded.sent("bc1qold"));
+}
+
+#[tokio::test]
+async fn test_own_record_receive_while_untold_leaves_an_entry_unread() {
+    // While a held change can't be told, a receive ends on the store's failure before its
+    // read: the inbox entry waiting stays before the cursor and nothing is sent. Once the
+    // notice can be written, the next receive tells the change and reads the entry.
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    w.join(
+        &w.alice,
+        "wallet",
+        AppScopes::new().request().build().unwrap(),
+    )
+    .await;
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[app_id],
+        "chat.item",
+        Vec::new(),
+        Default::default(),
+    );
+    let cursor = shop.app().cursor();
+    receive_untold(&mut shop, &recorded).await;
+    assert_eq!(recorded.requests(), 0);
+    assert_eq!(
+        (shop.app().cursor().generation, shop.app().cursor().seq),
+        (cursor.generation, cursor.seq)
+    );
+    faulty.refuse_puts_as_too_large(None);
+    shop.receive(None).await.unwrap();
+    assert!(shop.app().cursor().seq > cursor.seq);
+    let notice = told(&shop).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    assert!(!still_held(&mut shop).await);
+}
+
+#[tokio::test]
+async fn test_own_record_receive_of_an_app_that_leaves_while_untold_returns_the_clients_refusal() {
+    // An app that left can't tell a held change: the client refuses its local calls. Its
+    // receive goes on to the client's read, which refuses the same way and takes no
+    // certificate, so the host gets the client's refusal, never a wait for the telling.
+    use pubky_dispatch_client::app::{LeaveMode, UserConfirmed};
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    shop.app_mut()
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Left))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_own_record_two_withdrawals_to_the_same_endpoints_are_two_notices() {
     // Withdrawing A to no endpoint is told and left unacknowledged. B is offered alone, and
     // withdrawing it to no endpoint is saved and held in turn: a second notice, naming B,
