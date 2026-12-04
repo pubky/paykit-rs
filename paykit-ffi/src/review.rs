@@ -507,7 +507,9 @@ pub enum NotNowKind {
     /// of the app record is signed until it is. A receive tries again.
     EndpointChangeUntold,
     /// The first edit of the app record after a load waits for a read to the end of the
-    /// feed; a receive that reads to the end clears this, and the edit is made again then.
+    /// feed. The edit makes the reads itself: receive and make the edit again later. This
+    /// lasts while the feed has entries not read yet, a read stops, or a listing of the app's
+    /// shared records is still owed or waits for a scope key.
     RecordReadOwed,
     /// A raise of the block floor left unwritten waits before it is tried again.
     FloorRaiseWaiting,

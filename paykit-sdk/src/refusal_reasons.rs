@@ -55,8 +55,10 @@ pub enum NotNowReason {
     EndpointChangeUntold,
     /// The first edit of the app's record after a load waits for a read to the end of the
     /// feed: another device of the app may have signed a newer record meanwhile, and the
-    /// Dispatch keeps the later `updated_at`. A receive whose read reaches the end of the feed
-    /// clears this, and the edit is made again then (Dispatch spec 4.2, Paykit spec 4).
+    /// Dispatch keeps the later `updated_at` (Dispatch spec 4.2, Paykit spec 4). The edit
+    /// makes the reads itself: the host receives and makes the edit again later. This lasts
+    /// while the feed has entries not read yet, a read stops, or a listing of the app's
+    /// shared records is still owed or waits for a scope key.
     #[error(
         "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's record \
          after a load waits for a read to the end of the feed (Paykit spec 4)"

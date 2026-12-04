@@ -172,13 +172,17 @@ impl Paykit {
     /// Other protocols can ask for an earlier deadline for the signed record.
     ///
     /// After a load, the first edit reads the feed to its end before it signs (module docs),
-    /// a withdrawal included, since a removal signs the whole record too: while that read is
-    /// owed, the host receives until its read no longer reports `more`, then edits again.
-    /// While every read stops, a withdrawal can't go through this handle. The reads an edit
-    /// makes hand their events to the host only with the next [`Paykit::receive`], so the
-    /// host receives after an edit of the record before it drops this handle. At an app that
-    /// doesn't publish its record, the read's upkeep can withdraw every endpoint before an
-    /// edit that still offers one is refused: the host reads
+    /// a withdrawal included, since a removal signs the whole record too. The edit makes
+    /// these reads itself: while the read is owed, the host calls [`Paykit::receive`] and
+    /// makes the edit again later. The refusal lasts while the feed has entries not read yet,
+    /// a read stops, or a listing of the app's shared records is still owed or waits for a
+    /// scope key. While every read stops, a withdrawal can't go through this handle. The
+    /// reads an edit makes hand their events to the host only with the next
+    /// [`Paykit::receive`], so the host receives after an edit of the record before it drops
+    /// this handle. At an app that doesn't publish its record, or whose certificate lacks
+    /// `paykit_request`, the read's upkeep can withdraw every endpoint before an edit that
+    /// still offers one is refused, with [`Refusal::ScopeMissing`] when the certificate
+    /// lacks `paykit_request`, otherwise with [`Refusal::Usage`]: the host reads
     /// [`Paykit::own_public_endpoints`] to see the result.
     ///
     /// # Errors
@@ -190,7 +194,7 @@ impl Paykit {
     /// load reads the feed first (module docs): that read's error, with the edit not saved,
     /// though reads made before it may have done what a receive does; a read stopped for good, such as by the app's removal, as the client's
     /// refusal; or [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end
-    /// of the feed; the host receives, then edits again.
+    /// of the feed; the host receives, then edits again later.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
