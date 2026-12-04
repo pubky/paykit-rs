@@ -788,6 +788,12 @@ impl Paykit {
         if compaction.is_some() {
             signers.retain(&ledger);
         }
+        // Only a read accepted here marks what this installation keeps of a dropped attempt.
+        // Where none is accepted again (the grant changes, a handoff or end intervenes, a
+        // successor can't be verified, or two writes land between reads) a sighting in those
+        // facts stays after the journal entry is pruned, or for good where there is none.
+        // That costs only storage: a sighting counts only for an attempt the ledger lists
+        // (`sighted_of`), so it never counts or releases anything (Paykit spec 7.2, 8.3).
         let listed: std::collections::HashSet<_> = ledger_attempts(&ledger)
             .into_iter()
             .map(|(id, _)| id)

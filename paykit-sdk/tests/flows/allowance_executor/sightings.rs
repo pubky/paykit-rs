@@ -133,13 +133,12 @@ async fn test_attempt_facts_keep_what_grew_after_a_dropping_write_was_staged() {
         let [grown, answered, read] = Box::pin(facts_once_the_ledger_drops_the_attempt(true)).await;
         // The kept batch carries none of them: what grew while it was kept stays, and the
         // accepted read that no longer lists the attempt marks the facts, keeping all they
-        // held, so they go with the journal entry. The read that answers the batch may
-        // accept the ledger already.
+        // held, so they go with the journal entry. The read that answers the batch accepts
+        // the ledger already.
         let mut expected = grown.unwrap();
+        assert_eq!(expected["d"]["ledger_dropped"], json!(false));
         expected["d"]["ledger_dropped"] = json!(true);
-        let mut answered = answered.unwrap();
-        answered["d"]["ledger_dropped"] = json!(true);
-        assert_eq!(answered, expected);
+        assert_eq!(answered, Some(expected.clone()));
         assert_eq!(read, Some(expected));
     })
     .await;
@@ -153,6 +152,89 @@ async fn test_attempt_facts_of_an_unjournaled_sighting_go_once_the_ledger_drops_
         // With no journal entry beside them, the facts go at the accepted read that no
         // longer lists the attempt, whichever installation's write dropped it.
         assert_eq!(read, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_attempt_facts_are_marked_once_another_installation_drops_the_attempt() {
+    paykit_sdk::with_early_ledger_compaction(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+        let identity = payer.identity();
+        world.rail.set_history_payer(identity);
+        let first = Box::pin(request_from(
+            &mut shop,
+            identity,
+            draft("7", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        let paid = Box::pin(payer.pay_under_allowance(&first, &key))
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+        let attempt = paid.attempt_id();
+        let facts_key = format!("jf/{}", attempt.to_text());
+
+        // A copy of this wallet restored on a new device takes up the same Allowance, and
+        // its next reservation compacts the finished payment into the ledger's totals.
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        let mut other = Box::pin(super::restored_on_a_new_device(&world, &backup)).await;
+        assert_eq!(other.app_id(), payer.app_id());
+        Box::pin(other.resume_allowance_executor(&key))
+            .await
+            .unwrap();
+        let hold = other.allowance(&key).await.unwrap().hold;
+        Box::pin(
+            other.confirm_allowance_executor(
+                &hold,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        // This installation reads the ledger as the copy left it, which still lists the
+        // attempt.
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("the ledger reads");
+        let before = held(&payer, &facts_key).await.unwrap();
+        assert_eq!(before["d"]["ledger_dropped"], json!(false));
+        assert!(before["d"]["paid_seen"].is_object(), "{before}");
+        world.clock.advance_ms(60_001);
+        let next = Box::pin(request_from(
+            &mut shop,
+            identity,
+            draft("1", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(other.receive(None)).await.unwrap();
+        // Its payment stays pending, so the reservation is the only ledger write between
+        // this installation's reads: a read accepts only the direct successor.
+        world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let pending = Box::pin(other.pay_under_allowance(&next, &key))
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(pending, PayOutcome::Pending { .. }), "{pending:?}");
+        let (ledger, _) = only_ledger(&other).await;
+        assert!(
+            ledger.entries.iter().all(|e| e.attempt_id != attempt),
+            "{ledger:?}"
+        );
+        assert_eq!(held(&payer, &facts_key).await, Some(before.clone()));
+
+        // This installation's next accepted read no longer lists the attempt: its facts are
+        // marked, keeping all they held, so they go with the journal entry.
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("the ledger reads");
+        let mut expected = before;
+        expected["d"]["ledger_dropped"] = json!(true);
+        assert_eq!(held(&payer, &facts_key).await, Some(expected));
     })
     .await;
 }
