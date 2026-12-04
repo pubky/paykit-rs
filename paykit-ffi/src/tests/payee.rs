@@ -56,7 +56,7 @@ fn draft() -> RequestDraft {
     }
 }
 
-fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestResult {
+pub(super) fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestResult {
     let (actual, failure) = result
         .err()
         .and_then(categorized)
@@ -66,7 +66,7 @@ fn refused<T>(result: Result<T, WalletError>, case: &str, code: &str) -> TestRes
     Ok(())
 }
 
-fn invalid<T>(result: Result<T, WalletError>, expected: &str) {
+pub(super) fn invalid<T>(result: Result<T, WalletError>, expected: &str) {
     assert!(matches!(result, Err(WalletError::InvalidInput { field }) if field == expected));
 }
 

@@ -3,7 +3,7 @@ use crate::{fixed, runtime, WalletError, WalletHost};
 use paykit_sdk::Stage;
 use paykit_sdk::{AppEnv, Paykit, PaykitError};
 use pubky_dispatch_client::store::StoreHandle;
-use pubky_dispatch_client::transport::BoxFuture;
+use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -36,12 +36,15 @@ pub struct NativeWallet {
     commands: mpsc::UnboundedSender<Command>,
     rail: Arc<crate::HostRail>,
     pub(crate) pace: Arc<Mutex<pubky_dispatch_client::app::WaitPace>>,
+    /// The transport of the host this wallet was opened with.
+    pub(crate) transport: Arc<dyn Transport>,
 }
 
 impl NativeWallet {
     pub(crate) fn opened(
         app: Paykit,
         rail: Arc<crate::HostRail>,
+        transport: Arc<dyn Transport>,
         ownership: Option<Arc<crate::LeaseOwner>>,
     ) -> Result<Arc<Self>, WalletError> {
         let (commands, queue) = mpsc::unbounded_channel();
@@ -51,6 +54,7 @@ impl NativeWallet {
             commands,
             rail,
             pace: Arc::default(),
+            transport,
         }))
     }
 
@@ -275,7 +279,9 @@ impl WalletHost {
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let (env, owner) = self.session_env(id).await?;
         match open(env).await {
-            Ok(app) => NativeWallet::opened(app, self.rail.clone(), Some(owner)),
+            Ok(app) => {
+                NativeWallet::opened(app, self.rail.clone(), self.transport.clone(), Some(owner))
+            }
             Err(error) => {
                 // The failed SDK open has dropped its store. Wait for the physical
                 // writer to release before a host can act on the failure and retry.

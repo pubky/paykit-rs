@@ -6,7 +6,7 @@ private let relayUrl = "https://push.example/v1/hook"
 /// The device registers for pushes through the reference relay, which the test service answers
 /// itself (Dispatch spec 9; Dispatch wire 8.1, 8.3).
 func checkPush(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
-    let relay = try WalletPushRelay(host: fixture.host(), origin: "https://push.example", platform: .apns(env: .sandbox))
+    let relay = try wallet.pushRelay(origin: "https://push.example", platform: .apns(env: .sandbox))
     func refused(_ token: String, _ code: String) async throws {
         do {
             _ = try await wallet.registerPush(relay: relay, relayUrl: relayUrl, deviceToken: token)
