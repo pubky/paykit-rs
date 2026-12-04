@@ -3148,3 +3148,331 @@ async fn test_one_time_kept_settled_claim_evidence_refuses_payment_when_service_
     ));
     assert!(w.rail.all_executions().is_empty());
 }
+
+#[tokio::test]
+async fn test_one_time_proofless_settled_tombstone_view_refuses_payment_when_recreated_free_at_same_step(
+) {
+    // Paykit spec 7.2 (Kept proofs): another own app that only read the SETTLED tombstone
+    // holds a proofless SETTLED view (`settled_proof: None`) at step 2. When the tombstone is
+    // later swept and recreated as FREE at step 2, `payable_claim` must check the pre-read
+    // `claim_evidence` snapshot before `read_claim` can overwrite the kept SETTLED view:
+    // - Past the deletion bound: refused as `AlreadyPaid` with no alarm.
+    // - Before the deletion bound (rolled-back service replaying FREE at step 2): raises
+    //   `ProtocolRollback` and never pays.
+    use std::sync::Arc;
+
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{PaymentEndpointPayload, PaymentReference};
+    use paykit_sdk::{Paykit, PaykitConfig, PaykitError, RequestDraft};
+    use pubky_dispatch_client::app::{Alarm, AppError, ClaimOp, OpBatch};
+    use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+
+    struct ReplayClaimTransport {
+        inner: Arc<pubky_dispatch_client::testing::Router>,
+        recorded: std::sync::Mutex<Option<Response>>,
+        replay_next: std::sync::atomic::AtomicBool,
+    }
+
+    impl Transport for ReplayClaimTransport {
+        fn send(
+            &self,
+            request: Request,
+        ) -> BoxFuture<'_, Result<Response, pubky_dispatch_client::error::TransportError>> {
+            let is_claim_get =
+                request.method == "GET" && request.path_and_query.contains("/claims/");
+            if is_claim_get
+                && self
+                    .replay_next
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let saved = self.recorded.lock().unwrap().clone().expect("saved claim");
+                return Box::pin(async move { Ok(saved) });
+            }
+            Box::pin(async move {
+                let answer = self.inner.send(request).await;
+                if is_claim_get {
+                    if let Ok(ref resp) = answer {
+                        let mut slot = self.recorded.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(resp.clone());
+                        }
+                    }
+                }
+                answer
+            })
+        }
+    }
+
+    let w = World::new();
+    let phone_store = crate::common::store();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet_on("phone", Arc::clone(&phone_store)).await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let long_deadline = now + 90 * 24 * HOUR_MS;
+    let make_draft = |reference: &str| {
+        let mut endpoints = std::collections::BTreeMap::new();
+        endpoints.insert(
+            crate::common::endpoint("btc-lightning-bolt11"),
+            PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+        );
+        RequestDraft::new(
+            crate::common::btc("1"),
+            PaymentReference::new(reference).unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(long_deadline)
+    };
+    let expired_req = request_from(
+        &mut shop,
+        w.alice_id(),
+        make_draft("order-tombstone-expired"),
+    )
+    .await;
+    let rolled_req = request_from(
+        &mut shop,
+        w.alice_id(),
+        make_draft("order-tombstone-rollback"),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+
+    // Case 1: Wallet settles at step 2 with an earlier pin; phone only reads the tombstone
+    // (proofless SETTLED view at step 2). After the tombstone expires, wallet creates a failed
+    // attempt -> FREE at step 2. Phone must still refuse as AlreadyPaid without paying.
+    let expired_obligation = paykit_lib::derive::request_obligation_blinded(
+        &phone.app().blind(&expired_req.payee),
+        &phone.app().blind(&expired_req.request_hash),
+        0,
+    );
+    let earlier_pin = now + HOUR_MS;
+    let attempt1 = [31u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                expired_obligation,
+                0,
+                attempt1,
+                300,
+                Some(earlier_pin),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::done(
+                expired_obligation,
+                1,
+                attempt1,
+                Basis::Owner,
+                Some([7; 32]),
+            )
+            .unwrap()
+            .kind()),
+        )
+        .await
+        .unwrap();
+
+    // Phone reads the tombstone via pay_request -> refused AlreadyPaid, keeping a proofless
+    // SETTLED view at step 2.
+    let first_refusal = phone
+        .pay_request(&expired_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        first_refusal.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{first_refusal:?}"
+    );
+    let kept = phone
+        .app()
+        .claim_evidence(&expired_obligation)
+        .await
+        .unwrap()
+        .expect("kept tombstone view");
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
+    assert_eq!(kept.view.step, 2);
+    assert!(kept.settled_proof.is_none());
+
+    // Advance past the tombstone deletion bound so the service sweeps it, then recreate FREE
+    // at step 2 via wallet.
+    w.clock.set_ms(earlier_pin + RECONCILIATION_MS + 1_000);
+    assert!(wallet
+        .app_mut()
+        .read_claim(&expired_obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let attempt2 = [32u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                expired_obligation,
+                0,
+                attempt2,
+                300,
+                Some(long_deadline),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(ClaimOp::failed(expired_obligation, 1, attempt2).kind()))
+        .await
+        .unwrap();
+
+    // Phone attempts to pay: `read_claim` returns FREE at step 2 (which would overwrite its
+    // proofless SETTLED view at step 2), but the pre-read snapshot catches it and refuses.
+    let refused = phone
+        .pay_request(&expired_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert!(
+        phone.app().alarm().is_none(),
+        "no rollback alarm past bound"
+    );
+    assert!(w.rail.all_executions().is_empty());
+
+    // Case 2: Before the deletion bound, phone holds a proofless SETTLED tombstone view at
+    // step 2 and a rolled-back service replays a signed FREE view at step 2 -> raises
+    // ProtocolRollback and never pays.
+    let phone_id = phone.app().app_id();
+    drop(phone);
+    let replay = Arc::new(ReplayClaimTransport {
+        inner: Arc::clone(&w.router),
+        recorded: std::sync::Mutex::new(None),
+        replay_next: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut env = w.env(&w.alice, Arc::clone(&phone_store));
+    env.transport = Arc::clone(&replay) as Arc<dyn Transport>;
+    let mut phone = Paykit::load(
+        env,
+        PaykitConfig::default(),
+        phone_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let rolled_obligation = paykit_lib::derive::request_obligation_blinded(
+        &phone.app().blind(&rolled_req.payee),
+        &phone.app().blind(&rolled_req.request_hash),
+        0,
+    );
+    // Wallet writes a failed attempt -> FREE at step 2; phone reads it so ReplayClaimTransport
+    // records that signed FREE response at step 2.
+    let failed_attempt = [41u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(
+                rolled_obligation,
+                0,
+                failed_attempt,
+                300,
+                Some(long_deadline),
+            )
+            .kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::failed(rolled_obligation, 1, failed_attempt).kind()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        phone
+            .app_mut()
+            .read_claim(&rolled_obligation)
+            .await
+            .unwrap()
+            .unwrap()
+            .view
+            .status,
+        ClaimStatus::Free
+    );
+    // Wallet settles at step 4; phone reads the tombstone (proofless SETTLED view at step 4).
+    let paid_attempt = [42u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(
+            ClaimOp::attempt(rolled_obligation, 2, paid_attempt, 300, Some(long_deadline)).kind(),
+        ))
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::done(
+                rolled_obligation,
+                3,
+                paid_attempt,
+                Basis::Owner,
+                Some([8; 32]),
+            )
+            .unwrap()
+            .kind()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        phone
+            .app_mut()
+            .read_claim(&rolled_obligation)
+            .await
+            .unwrap()
+            .unwrap()
+            .view
+            .status,
+        ClaimStatus::Settled
+    );
+    let kept_rolled = phone
+        .app()
+        .claim_evidence(&rolled_obligation)
+        .await
+        .unwrap()
+        .expect("kept rolled tombstone view");
+    assert_eq!(kept_rolled.view.status, ClaimStatus::Settled);
+    assert!(kept_rolled.settled_proof.is_none());
+
+    // Replay the earlier signed FREE answer while still well before `long_deadline + 30d`.
+    replay
+        .replay_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = phone
+        .pay_request(&rolled_req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PaykitError::Client(AppError::Alarm(Alarm::ProtocolRollback { .. }))
+        ),
+        "{err:?}"
+    );
+    assert!(matches!(
+        phone.app().alarm(),
+        Some(Alarm::ProtocolRollback { .. })
+    ));
+    assert!(w.rail.all_executions().is_empty());
+}
