@@ -1173,7 +1173,9 @@ impl Paykit {
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
         // and told before the read, whatever it finds (Paykit spec 7.2, Dispatch spec 12.4). A
-        // stop of the wallet is left for the read, which returns it typed.
+        // stop of the wallet is left for the read, which returns it typed. The giving up is
+        // local; the step's flushes can reach the own Dispatch, and wait for a held change to
+        // be told (`Paykit::give_up_expired_held`).
         if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
             if !crate::pay::stops_resume(&error) {
                 return Err(error);

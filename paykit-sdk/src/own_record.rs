@@ -538,7 +538,8 @@ impl Paykit {
 
     /// The gate before a receive reaches the own Dispatch ([`Paykit::receive`]), and before
     /// each listing of the records (`Paykit::list_records`, and the discovery of the Private
-    /// Payment List records): a held change is told first, as before a signing
+    /// Payment List records) and each flush of a held message (`Paykit::give_up_expired_held`):
+    /// a held change is told first, as before a signing
     /// ([`Paykit::held_change_settled`]). A read can take a renewed certificate, and the
     /// client then signs Paykit's member inside that call and can't decline it (Dispatch
     /// spec 3.2, 4.2; `PaykitProtocol::member_for`), so a change held aside would be written
@@ -1434,11 +1435,13 @@ mod gate_tests {
         // certificate (`PaykitProtocol::member_for`), so a receive tells a held change before
         // its first step that reaches the own Dispatch, and a listing of the records before
         // it lists (`Paykit::held_change_settled_before_read`). Each such read in a file
-        // outside `UNGATED` has the telling earlier in its function. The identity refreshes
-        // in `UNGATED` are not gated and are counted, with the rest, so a new read fails this
-        // test until it is placed.
+        // outside `UNGATED` has the telling earlier in its function, and so has the flush of
+        // a held message, which can write its record job at the own Dispatch
+        // (`Paykit::give_up_expired_held`). The identity refreshes and the send's flush in
+        // `UNGATED` are not gated and are counted, with the rest, so a new read or flush
+        // fails this test until it is placed.
         const GATE: &str = "self.held_change_settled_before_read()";
-        const UNGATED: [&str; 2] = ["pay.rs", "reports.rs"];
+        const UNGATED: [&str; 3] = ["outbound.rs", "pay.rs", "reports.rs"];
         const REACHES_DISPATCH: [&str; 4] = [
             ".refresh_identity(",
             "self.align_accepts()",
@@ -1452,6 +1455,7 @@ mod gate_tests {
             ".refresh_identity(",
             ".list_collection(",
             ".list_collections(",
+            ".flush_message(",
         ]) {
             *counts.entry(file.clone()).or_insert(0) += 1;
             if UNGATED.contains(&file.as_str()) {
@@ -1475,10 +1479,12 @@ mod gate_tests {
         assert_eq!(after_gate.len(), REACHES_DISPATCH.len());
         let expected = std::collections::BTreeMap::from([
             ("hold.rs".to_owned(), 1),
+            ("outbound.rs".to_owned(), 1),
             ("paykit.rs".to_owned(), 2),
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 1),
+            ("restore_held.rs".to_owned(), 1),
         ]);
         assert_eq!(counts, expected);
     }

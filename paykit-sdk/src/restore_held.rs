@@ -302,6 +302,17 @@ impl Paykit {
         if let Err(error) = listed {
             crate::pay::unless_stop(error)?;
         }
+        // The client's flush of a held message can write its record job at the own Dispatch,
+        // and an answer there can take a renewed certificate, under which the client signs
+        // the app record (Dispatch spec 3.2, 4.2). So a change of it held aside is told first
+        // (`Paykit::held_change_settled_before_read`), and while it can't be, no held message
+        // is flushed in this pass: those past their window are still withdrawn, which is
+        // local, and the others are flushed by the pass after the telling (Paykit spec 4,
+        // "Changes saved and not yet signed"). The telling's error isn't returned here: the
+        // gate before a receive's read returns it, and an outbox flush's own result stays.
+        let told = Box::pin(self.held_change_settled_before_read())
+            .await
+            .is_ok();
         for q in queued.iter().filter(|q| q.held && paykit_kind(&q.kind)) {
             // A held acceptance only ever ends withdrawn or given up, never released: its
             // payment is marked first, here, before every pass and flush that can end it,
@@ -322,8 +333,10 @@ impl Paykit {
                     .withdraw_message(BACKUP_NAME, &q.msg_id)
                     .await
                     .map(drop)
-            } else {
+            } else if told {
                 self.app.flush_message(&q.msg_id).await.map(drop)
+            } else {
+                Ok(())
             };
             if let Err(error) = given_up {
                 crate::pay::unless_stop(error)?;
