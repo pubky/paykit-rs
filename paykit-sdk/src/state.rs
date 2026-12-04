@@ -1430,7 +1430,7 @@ impl StoredEntry {
 
     /// The entry through what the method said of its attempt
     /// ([`JournalEntry::with_facts`]).
-    pub(crate) fn with_facts(self, facts: Option<&StoredFacts>) -> JournalEntry {
+    pub(crate) fn with_facts(self, facts: Option<&StoredFacts>) -> Result<JournalEntry> {
         self.0.with_facts(facts.map(StoredFacts::facts))
     }
 }
