@@ -187,8 +187,10 @@ pub(crate) struct ReadResult {
     keys_held_before: bool,
     blocks_after_read: bool,
     /// Whether the record's `accepts` wasn't brought up to date before this read, since the
-    /// read before the first edit of the record was still owed (`crate::own_record`).
+    /// first edit of the record made it while its read was still owed (`crate::own_record`).
     accepts_deferred: bool,
+    /// Whether the first edit of the record made this read (`Paykit::read_for_record_edit`).
+    for_record_edit: bool,
 }
 
 impl std::fmt::Debug for PaykitBackup {
@@ -426,12 +428,22 @@ pub struct Paykit {
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
-    /// (`crate::own_record`; Dispatch spec 4.2, Paykit spec 4), and no receive signs the
-    /// record meanwhile. Set at every load, [`Paykit::attach`] included, which after
-    /// [`App::join`] costs one read the join didn't need; cleared by a read that reaches the
-    /// end of the feed (`Paykit::read_to_feed_end`). A join or a restore through Paykit owes
-    /// none.
+    /// (`crate::own_record`; Dispatch spec 4.2, Paykit spec 4): the edit reads first, and the
+    /// reads it makes sign no record meanwhile. A host's receive runs the record's upkeep
+    /// whatever this holds. Set at every load, [`Paykit::attach`] included: after
+    /// [`App::join`], the first edit waits until a read reaches the end of the feed, which
+    /// after a fresh join includes the listing of the collections finishing, over as many
+    /// reads as it takes. Cleared by a read that reaches the end of the feed
+    /// (`Paykit::read_to_feed_end`). A join or a restore through Paykit owes none.
     pub(crate) own_record_read_owed: bool,
+    /// Set by `Paykit::read_before_record_edit` just before each of its receives and taken at
+    /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the
+    /// edit's own reads, however they end.
+    pub(crate) read_for_record_edit: bool,
+    /// Whether every read kept in `first_read_summary` was made by
+    /// `Paykit::read_before_record_edit`: those receives decided the held messages already,
+    /// so a flush makes no extra receive for them ([`Paykit::flush`]).
+    pub(crate) kept_reads_for_record_edit_only: bool,
     /// Whether a write of the app's own record ended with the store unable to tell whether
     /// it was applied: the record this handle holds may not be the stored one, so no
     /// public endpoint edit builds on it until the app is loaded again
@@ -536,6 +548,8 @@ impl Paykit {
             first_read_done: false,
             first_read_summary: None,
             own_record_read_owed: false,
+            read_for_record_edit: false,
+            kept_reads_for_record_edit_only: false,
             own_record_unknown: false,
             held_change_untold: true,
             capability_snapshot: None,
@@ -1143,6 +1157,8 @@ impl Paykit {
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
     pub(crate) async fn read_before_effects(&mut self, wait: Option<u32>) -> Result<ReadResult> {
+        // Taken first, in the poll that set it, so no other read carries it.
+        let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
         // and told before the read, whatever it finds (Paykit spec 7.2, Dispatch spec 12.4). A
         // stop of the wallet is left for the read, which returns it typed.
@@ -1181,10 +1197,12 @@ impl Paykit {
             on_heap(|| self.drop_unblocks_not_kept()).await?;
         }
         // The record accepts the kinds this app handles now, extension kinds included
-        // (`crate::extensions`), before the feed is read; while the read before the first
-        // edit of the record is owed, after the read that reaches the end of the feed, so no
-        // record is signed from the copy held (`crate::own_record`, Dispatch spec 4.2).
-        let accepts_deferred = self.certificate_refused().is_none() && self.own_record_read_owed;
+        // (`crate::extensions`), before the feed is read; in a read the first edit of the
+        // record makes while its read is owed, after the read that reaches the end of the
+        // feed, so that read signs no record from the copy held (`crate::own_record`,
+        // Dispatch spec 4.2).
+        let accepts_deferred =
+            self.certificate_refused().is_none() && for_record_edit && self.own_record_read_owed;
         if self.certificate_refused().is_none() && !accepts_deferred {
             on_heap(|| self.align_accepts()).await?;
         }
@@ -1236,6 +1254,7 @@ impl Paykit {
             keys_held_before,
             blocks_after_read: first_read,
             accepts_deferred,
+            for_record_edit,
         })
     }
 
@@ -1264,6 +1283,7 @@ impl Paykit {
     }
 
     pub(crate) fn remember_read(&mut self, summary: ReceiveSummary) {
+        self.kept_reads_for_record_edit_only = false;
         self.first_read_summary = Some(Box::new(match self.first_read_summary.take() {
             Some(earlier) => summary.after(*earlier),
             None => summary,
@@ -1284,6 +1304,7 @@ impl Paykit {
             keys_held_before,
             blocks_after_read,
             accepts_deferred,
+            for_record_edit,
         } = read;
         // The data epochs the entries the client stores for a key wait for, as its report
         // names them at every read while any waits.
@@ -1371,10 +1392,11 @@ impl Paykit {
         // A restore's listing may need several reads. Clear its mark only when the client
         // finishes the listing with the required scope keys.
         let mut app_record_owed = None;
-        // No record is signed from the copy held before a read has reached the end of the
-        // feed after a load: the upkeep waits for the receive whose read gets there, as it
-        // waits for a completed read after a restore (`crate::own_record`, Dispatch spec 4.2).
-        let upkeep_tried = !report.stopped && !self.own_record_read_owed;
+        // A read the first edit of the record makes after a load signs no record from the
+        // copy held before a read has reached the end of the feed: its upkeep waits for the
+        // edit's read that gets there (`crate::own_record`, Dispatch spec 4.2). A host's
+        // receive runs it whenever its read didn't stop.
+        let upkeep_tried = !report.stopped && !(for_record_edit && self.own_record_read_owed);
         if !report.stopped {
             on_heap(|| self.records_listed(keys_held_before)).await?;
             // A `missed` item whose end isn't known holds every open request until a read
@@ -1539,8 +1561,6 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
         self.refresh_own()?;
-        // Whether this flush makes the restore's first read, which decides no held message.
-        let restore_read = self.first_read_pending();
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         on_heap(|| self.refresh_lists_when_due()).await?;
@@ -1548,9 +1568,11 @@ impl Paykit {
         // A flush whose first read leaves held messages makes one more receive, so they are
         // decided as every receive decides them: through the one gate, after the read's
         // stops are placed (Paykit spec 7.2). Its summary is kept for the next receive. A
-        // summary kept from another call's read, such as the read before an edit of the
-        // record, came from a receive that decided them already.
-        if restore_read && self.first_read_summary.is_some() && self.still_held().await? != Some(0)
+        // summary kept only from the reads before an edit of the record came from receives
+        // that decided them already.
+        if self.first_read_summary.is_some()
+            && !self.kept_reads_for_record_edit_only
+            && self.still_held().await? != Some(0)
         {
             let summary = on_heap(|| self.receive(None)).await?;
             self.remember_read(summary);

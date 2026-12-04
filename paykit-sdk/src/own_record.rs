@@ -8,11 +8,12 @@
 //! another device of the app may have signed a newer record while this one was closed, and
 //! the Dispatch keeps the later `updated_at`, so a record built on the one this handle held
 //! would replace it (Dispatch spec 4.2, Paykit spec 4). The read's events reach the host in
-//! its next receive summary. Until a read has reached the end of the feed, no receive runs
-//! the record's upkeep either, which would sign from the copy held: the upkeep, `accepts`
-//! included, waits for the receive whose read gets there. Only the first edit after a load
-//! is covered: a handle that stays open without receiving builds its next edit on the record
-//! it holds, and another device's newer record signed meanwhile is replaced the same way.
+//! its next receive summary. Until one of the edit's reads has reached the end of the feed,
+//! those reads run none of the record's upkeep, which would sign from the copy held: their
+//! upkeep, `accepts` included, waits for the read that gets there. A host's receive runs
+//! the upkeep as at any other time. Only the first edit after a load is covered: a handle
+//! that stays open without receiving builds its next edit on the record it holds, and
+//! another device's newer record signed meanwhile is replaced the same way.
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -215,8 +216,9 @@ impl Paykit {
     /// Read the feed to its end before the first edit of the record after a load (module
     /// docs): the edit then builds on the newest record of the app's, not on the one this
     /// handle held (Dispatch spec 4.2, Paykit spec 4). The reads' summaries go to the host's
-    /// next receive. Nothing is signed here beyond what a receive does, and a receive signs
-    /// no record while this read is owed.
+    /// next receive. Nothing is signed here beyond what a receive does, and these reads sign
+    /// no record while the read is owed: their upkeep and `accepts` wait for the one that
+    /// reaches the end of the feed (`Paykit::read_for_record_edit`).
     ///
     /// # Errors
     ///
@@ -230,9 +232,18 @@ impl Paykit {
             if !self.own_record_read_owed {
                 break;
             }
-            let summary = Box::pin(self.receive(None)).await?;
+            let only_edit_reads =
+                self.first_read_summary.is_none() || self.kept_reads_for_record_edit_only;
+            self.read_for_record_edit = true;
+            let read = Box::pin(self.receive(None)).await;
+            // The read takes the mark at its start; a read that returned before that leaves it
+            // to no other.
+            self.read_for_record_edit = false;
+            let summary = read?;
             let stopped = summary.report.stopped;
+            let more = summary.report.more;
             self.remember_read(summary);
+            self.kept_reads_for_record_edit_only = only_edit_reads;
             if stopped {
                 // The edit's own checks of the app's standing, in its order: Paykit's of the
                 // certificate, then the client's. A stop for good, such as the app's removal,
@@ -241,6 +252,11 @@ impl Paykit {
                 let read = self.app.protocol_record(PROTOCOL_NAME).await;
                 self.note_own_record_write(&read);
                 read?;
+                break;
+            }
+            // A read that leaves nothing more for the next one gets no further when made
+            // again in this call.
+            if !more {
                 break;
             }
         }
@@ -252,9 +268,14 @@ impl Paykit {
 
     /// Whether the client's read `report` took the feed to its end, as far as the client's
     /// public report and its listing mark show: it neither stopped nor left more for the next
-    /// read, it read at least one feed page, and no listing of the collections still waits,
-    /// for a scope key or for a protocol behind the item that owes it, since such a read
-    /// reads no feed, or ends its page walk at that item (Dispatch spec 8.2, 8.3).
+    /// read, it read at least one feed page, and no listing of the collections is still owed
+    /// (Dispatch spec 8.2, 8.3). A listing that waits for a scope key keeps the read from
+    /// reading the feed, or ends its page walk at the item that owes it. When one protocol's
+    /// listing waits while the others can go on, the read walks the feed on for them, Paykit
+    /// included, yet reports the same `AppEvent::ListingWaitsForKey` and leaves the listing
+    /// owed: the client's report names neither the protocol that waits nor where the walk
+    /// ended, so no such read counts. While another protocol of the app waits for a key, the
+    /// first edit of the record waits for it too.
     ///
     /// It can't see the client's own proof that a read reached the feed's head under a clean
     /// held cursor (Dispatch spec 8.3), which the client doesn't make public. So a read whose

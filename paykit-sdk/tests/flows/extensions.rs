@@ -904,9 +904,8 @@ async fn test_extensions_unverifiable_mailbox_entry_refused_on_read_and_restore(
 
 #[tokio::test]
 async fn test_extensions_registration_undone_before_it_is_signed_is_never_accepted() {
-    // A registration change waits, after a load, for a read that reaches the end of the feed
-    // (Dispatch spec 4.2): while the feed can't be read it is neither saved nor signed.
-    // Undone before the app reads again, it is never advertised (Dispatch spec 3.4).
+    // A registration change the client saves while it can't read the service time stays
+    // unsigned. Undone before the app reads again, it is never advertised (Dispatch spec 3.4).
     let w = World::new();
     let kept = store();
     let shop = shop_on(&w, PaykitConfig::default(), Arc::clone(&kept)).await;
@@ -922,12 +921,14 @@ async fn test_extensions_registration_undone_before_it_is_signed_is_never_accept
         )
         .await;
     w.clock.advance_ms(11 * 60 * 1000);
-    w.bob
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: "/feed".into(),
-            after: 0,
-        });
+    for _ in 0..2 {
+        w.bob
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/feed".into(),
+                after: 0,
+            });
+    }
     assert!(shop.receive(None).await.is_err());
     assert!(!accepts(&shop, w.bob_id()).contains(&"paykit-cap.offer".to_owned()));
     drop(shop);

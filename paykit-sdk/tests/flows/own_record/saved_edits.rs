@@ -785,15 +785,17 @@ fn upkeep_due(w: &World) -> Vec<paykit_lib::PaymentEndpointIdentifier> {
     identifiers
 }
 
-/// `first`, having read to the end of the feed, signed and published the other device's
-/// newer B with the `identifiers` its method pays: the upkeep left owed is done.
+/// `first`, having read to the end of the feed, signed and published A as `a_payload` and
+/// the other device's newer B with the `identifiers` its method pays: the upkeep left owed
+/// is done.
 fn upkeep_done_over_the_newer_b(
     w: &World,
     first: &Paykit,
+    a_payload: &str,
     identifiers: &[paykit_lib::PaymentEndpointIdentifier],
 ) {
     let want = vec![
-        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (a().as_str().to_owned(), a_payload.to_owned()),
         (b().as_str().to_owned(), "bc1qnew".to_owned()),
     ];
     assert_eq!(signed_endpoints(first), want);
@@ -806,42 +808,25 @@ fn upkeep_done_over_the_newer_b(
 }
 
 #[tokio::test]
-async fn test_own_record_receive_after_a_reload_signs_no_upkeep_before_the_end_of_the_feed() {
-    // The upkeep would sign a record: the payment method pays one more identifier. The
-    // host's receives after the reload don't reach the other device's newer record yet, and
-    // sign nothing from the copy held, so the old B is never sent. The receive whose read
-    // reaches the end of the feed signs the upkeep over the newer B (Dispatch spec 4.2,
-    // Paykit spec 4).
-    let w = World::new();
-    let (mut first, recorded) = reloaded_behind_unread_entries(&w).await;
-    let identifiers = upkeep_due(&w);
-    let summary = first.receive(None).await.unwrap();
-    assert!(summary.report.more, "{summary:?}");
-    assert!(!recorded.sent("bc1qold"));
-    read_to_the_end(&mut first).await;
-    assert!(!recorded.sent("bc1qold"));
-    upkeep_done_over_the_newer_b(&w, &first, &identifiers);
-}
-
-#[tokio::test]
 async fn test_own_record_edit_after_a_reload_signs_no_upkeep_in_its_read() {
-    // As above, for the reads the first edit after the reload makes: they don't reach the
-    // end of the feed, so their upkeep signs nothing, the old B is never sent, and the edit
-    // is refused for now. The upkeep is done once the host's receive reaches the end, and
-    // the edit then keeps the newer B (Dispatch spec 4.2, Paykit spec 4).
+    // The upkeep would sign a record: the payment method pays one more identifier. The reads
+    // the first edit after the reload makes don't reach the other device's newer record yet,
+    // so their upkeep signs nothing, the old B is never sent, and the edit is refused for
+    // now. Made again, the edit reads on, and once its read reaches the end of the feed the
+    // upkeep and the edit sign over the newer B (Dispatch spec 4.2, Paykit spec 4).
     let w = World::new();
     let (mut first, recorded) = reloaded_behind_unread_entries(&w).await;
     let identifiers = upkeep_due(&w);
-    let error = first
-        .set_public_endpoint(a(), payload("lno1new"))
-        .await
-        .unwrap_err();
-    receive_first(&error);
-    assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
-    read_to_the_end(&mut first).await;
+    let mut refused = 0;
+    while let Err(error) = first.set_public_endpoint(a(), payload("lno1new")).await {
+        receive_first(&error);
+        assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+        refused += 1;
+        assert!(refused < 8, "the feed has an end");
+    }
+    assert!(refused > 0, "the first edit waits for the rest of the feed");
     assert!(!recorded.sent("bc1qold"));
-    upkeep_done_over_the_newer_b(&w, &first, &identifiers);
-    offers_a_over_the_newer_b(&mut first, &recorded).await;
+    upkeep_done_over_the_newer_b(&w, &first, "lno1new", &identifiers);
 }
 
 #[tokio::test]
@@ -1819,16 +1804,19 @@ async fn test_own_record_restore_refuses_an_endpoint_notice_under_another_tellin
     assert!(restore(moved).await.is_err());
 }
 
-#[tokio::test]
-async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_key() {
-    // The shop took a certificate renewed to read `paykit_pay`'s records too, whose scope
-    // keys no bundle brings, so its listing waits for them. Reloaded, the first edit's read
-    // reads no feed while the listing waits, and neither stops nor says there is more: the
-    // edit is refused for now and signs nothing. Once the keys come, the same edit goes
-    // (Dispatch spec 4.2, 8.2; Paykit spec 4).
-    let w = World::new();
+/// Bob's shop reloaded, with what it sends, after it took a certificate renewed to read
+/// `paykit_pay`'s records too, whose scope keys no bundle brings, so its listing waits for
+/// them. Returns the shop, its app ID and the renewed certificate.
+async fn reloaded_while_a_listing_waits_for_a_key(
+    w: &World,
+) -> (
+    Paykit,
+    Arc<Recorded>,
+    [u8; 16],
+    pubky_dispatch_core::records::AppCert,
+) {
     let kept = store();
-    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    let mut shop = shop_on(w, false, Arc::clone(&kept)).await;
     shop.receive(None).await.unwrap();
     shop.set_public_endpoint(a(), payload("lno1tips"))
         .await
@@ -1836,7 +1824,7 @@ async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_k
     let app_id = shop.app_id();
     let old = shop.app().cert().clone();
     let wider = crate::certificate::renew_for(
-        &w,
+        w,
         &w.bob,
         "shop",
         app_id,
@@ -1851,7 +1839,18 @@ async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_k
     assert_eq!(shop.app().cert().hash(), wider.hash());
     drop(shop);
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
-    let mut shop = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    let shop = load_recorded(w, kept, app_id, publishing(), &recorded).await;
+    (shop, recorded, app_id, wider)
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_key() {
+    // Reloaded while its listing waits for scope keys, the first edit's read reads no feed,
+    // and neither stops nor says there is more: the edit is refused for now and signs
+    // nothing. Once the keys come, the same edit goes (Dispatch spec 4.2, 8.2; Paykit
+    // spec 4).
+    let w = World::new();
+    let (mut shop, recorded, app_id, wider) = reloaded_while_a_listing_waits_for_a_key(&w).await;
     let error = shop
         .set_public_endpoint(a(), payload("lno1new"))
         .await
@@ -1875,6 +1874,27 @@ async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_k
         .await
         .unwrap();
     assert!(recorded.sent("lno1new"));
+}
+
+#[tokio::test]
+async fn test_own_record_receive_after_a_reload_runs_the_upkeep_while_a_listing_waits_for_a_key() {
+    // The listing that waits for scope keys keeps the read before the first edit owed, and
+    // the edit is refused for now. The host's receive doesn't wait on that read: its upkeep
+    // signs and publishes the identifiers the payment method now pays, as before any load
+    // (Paykit spec 4).
+    let w = World::new();
+    let (mut shop, _, _, _) = reloaded_while_a_listing_waits_for_a_key(&w).await;
+    let identifiers = upkeep_due(&w);
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.scope_keys_awaited, "{summary:?}");
+    let published = PaykitMember::read(&super::on_homeserver(&w, &shop).unwrap()).unwrap();
+    assert_eq!(published.endpoint_identifiers, identifiers);
+    receive_first(
+        &shop
+            .set_public_endpoint(a(), payload("lno1new"))
+            .await
+            .unwrap_err(),
+    );
 }
 
 #[tokio::test]
