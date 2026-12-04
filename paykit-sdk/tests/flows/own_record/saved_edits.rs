@@ -1600,6 +1600,71 @@ async fn test_own_record_receive_of_an_app_that_leaves_while_untold_returns_the_
 }
 
 #[tokio::test]
+async fn test_own_record_receive_of_an_app_stopped_on_an_alarm_while_untold_returns_the_clients_refusal(
+) {
+    // An app stopped on an alarm can't tell a held change: the client refuses its local
+    // calls as stopped. Its receive goes on to the client's read, which refuses the same
+    // way, so the host gets the client's refusal, never a wait for the telling.
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    shop.app_mut()
+        .raise_rollback("paykit", "test rollback")
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Stopped))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_receive_of_a_removed_app_while_untold_reports_it_stopped() {
+    // The shop is removed from bob's identity while it is closed with a held change, and
+    // the client learns it through a read the host makes on the client itself. A removed
+    // app can't tell the change: the client refuses its local calls as gone. Its receive
+    // goes on to the client's read, which reports the app stopped without asking the
+    // service, never a wait for the telling the host would retry (Dispatch spec 12.2).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let now = pubky_dispatch_client::clock::Clock::now_ms(&*w.clock);
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    assert!(shop.app_mut().receive(None).await.unwrap().stopped);
+    // The client now refuses the telling's local calls as gone.
+    assert!(matches!(
+        shop.app_mut().held_record_edit("paykit").await,
+        Err(AppError::Refused(Refusal::Gone))
+    ));
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.report.stopped, "{summary:?}");
+}
+
+#[tokio::test]
 async fn test_own_record_two_withdrawals_to_the_same_endpoints_are_two_notices() {
     // Withdrawing A to no endpoint is told and left unacknowledged. B is offered alone, and
     // withdrawing it to no endpoint is saved and held in turn: a second notice, naming B,
