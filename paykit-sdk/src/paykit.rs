@@ -422,11 +422,9 @@ pub struct Paykit {
     pub(crate) first_read_done: bool,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
-    /// Whether this load still owes a read to the end of the feed before the first edit of
-    /// the app's own record: another device of the app may have signed a newer record, and
-    /// the Dispatch keeps the later `updated_at` (Dispatch spec 4.2, Paykit spec 4). Set at a
-    /// load, cleared by a read that reaches the end of the feed; a join or a restore owes
-    /// none (`crate::own_record`).
+    /// Whether this load still owes the read before the first edit of the app's own record
+    /// (`crate::own_record`; Dispatch spec 4.2, Paykit spec 4). Set at a load, cleared by a
+    /// read that reaches the end of the feed; a join or a restore owes none.
     pub(crate) own_record_read_owed: bool,
     /// Whether a write of the app's own record ended with the store unable to tell whether
     /// it was applied: the record this handle holds may not be the stored one, so no
@@ -826,8 +824,7 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
-        // The record this handle holds may be older than another device's: the first edit
-        // of it reads the feed first (`crate::own_record`).
+        // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
         // were taken: look at each held record once (`divergent.rs`).
