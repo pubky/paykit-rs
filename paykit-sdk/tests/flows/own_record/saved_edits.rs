@@ -1343,7 +1343,7 @@ async fn told_then_renewed(
 }
 
 #[tokio::test]
-async fn test_own_record_renewal_while_a_withdrawal_is_untold_signs_the_signed_member() {
+async fn test_own_record_renewal_waits_for_an_untold_withdrawal_then_signs_the_signed_member() {
     // The client signs Paykit's member when it takes a renewal or adopts a certificate
     // (`PaykitProtocol::member_for`), so a receive tells a held change before it reads: while
     // the held withdrawal can't be told, no receive reads, and neither is taken. Once it is
@@ -1377,7 +1377,7 @@ async fn test_own_record_renewal_while_a_withdrawal_is_untold_signs_the_signed_m
 }
 
 #[tokio::test]
-async fn test_own_record_renewal_while_an_offer_is_untold_signs_the_signed_member() {
+async fn test_own_record_renewal_waits_for_an_untold_offer_then_signs_the_signed_member() {
     // As above for a held offer: nothing is read or taken while it can't be told, then the
     // renewal signs the member as signed, the offered endpoint still absent from it.
     use pubky_dispatch_client::store::{Fault, FaultStore};

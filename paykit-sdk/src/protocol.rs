@@ -2253,10 +2253,12 @@ impl Protocol for PaykitProtocol {
     /// Security: the one path that signs Paykit's member outside the gate that tells a held
     /// change first (`Paykit::held_change_settled`). The client calls it to take a renewal or
     /// adopt a certificate, which it must take (Dispatch spec 3.2), and the trait gives it no
-    /// way to refuse: it is pure and synchronous. So Paykit tells a held change before each
-    /// read of its own that can take a renewal (`Paykit::held_change_settled_before_read`),
-    /// and the record isn't signed over a change the host wasn't told of (Paykit spec 4,
-    /// "Changes saved and not yet signed"). The callback still signs the member this device
+    /// way to refuse: it is pure and synchronous. So Paykit tells a held change before a
+    /// receive's reads and before its listings of the records
+    /// (`Paykit::held_change_settled_before_read`), and those don't sign the record over a
+    /// change the host wasn't told of (Paykit spec 4, "Changes saved and not yet signed").
+    /// Not every read is gated: the reads that can still take a certificate while a change is
+    /// untold are listed on that gate. The callback still signs the member this device
     /// holds as signed, with this run's own changes, and never a change held aside (Dispatch
     /// spec 4.2): a held change, a withdrawal included, has no effect on what it signs. It
     /// reads nothing else, so nothing of a held change can reach it.

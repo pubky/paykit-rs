@@ -1871,7 +1871,11 @@ impl Paykit {
     /// the copy of the lists isn't known after a read tried now; [`PaykitError::Lib`] with `Validation` for terms
     /// that break Paykit wire 4.15, with nothing sent; the client's errors. A failure that leaves
     /// the batch kept (the network, `429`, `503`) is no error: the proposal is reported sent,
-    /// [`MessageDelivery::Kept`], and goes with the app's next write or read.
+    /// [`MessageDelivery::Kept`], and goes with the app's next write or read. The call reads
+    /// first, and that read tells a change of the public endpoints saved earlier and not
+    /// signed before it reaches the Dispatch: while it can't, the call ends with the store's
+    /// failure, or with [`Refusal::NotNow`] ([`crate::NotNowReason::EndpointChangeUntold`]),
+    /// before the proposal is signed (Paykit spec 4, "Changes saved and not yet signed").
     pub async fn propose_allowance(
         &mut self,
         to: [u8; 32],
@@ -1888,7 +1892,9 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// As [`Self::propose_allowance`]. The payer must also hold execution authority.
+    /// As [`Self::propose_allowance`], the call's read included, which can end it while a
+    /// change of the public endpoints saved earlier can't be told. The payer must also hold
+    /// execution authority.
     pub async fn propose_executable_allowance(
         &mut self,
         to: [u8; 32],
