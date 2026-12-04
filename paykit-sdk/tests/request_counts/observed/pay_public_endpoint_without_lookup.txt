@@ -1,0 +1,57 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: pay_public_endpoint_without_lookup
+what: as pay_public_endpoint, but the shop's Dispatch can't be reached for the lookup of its identity.json, and the user confirms the Homeserver's copy alone (PayOptions::with_unconfirmed_identity_confirmed); clock: 11 minutes after pay_public_endpoint
+latency: 80 ms per request
+
+totals
+  requests: 9
+  requests by callee: own-dispatch 4, peer-dispatch 2, own-homeserver 1, peer-homeserver 2
+  requests still open at the end: 0
+  virtual time: 640 ms
+  rounds: 8
+  wire bytes: up 10362, down 9218
+  store calls: get 163, scan 63, commit 23, commit_if 0, acquire 0
+  store bytes: read 80257, scanned 78861, written 126137
+  timers armed: 2000 ms (not fired)
+  rail calls: select_endpoints, transfer, transfer, transfer, pay
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  money_can_move: 480 ms, rounds 6, requests 7
+  user_sees_result: 480 ms, rounds 6, requests 7
+  background_done: 640 ms, rounds 8, requests 9
+
+store bytes scanned by key family
+  chain/: 0
+  ocert/: 1706
+  opq/: 50318
+  out/: 7202
+  p/paykit/bk/: 0
+  p/paykit/bw/: 0
+  p/paykit/dw/: 0
+  sent/: 19635
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 214
+  round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
+  160 ms | timer 2000 ms armed
+  round 3, 160 ms | wallet -> peer-dispatch GET /v1/{seller}/identity [get_identity] -> failed, up 0, down 0
+  round 3, 160 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> found, up 0, down 1912
+  240 ms | rail select_endpoints
+  240 ms | rail transfer
+  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 41
+  round 5, 320 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 6, 400 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 2511, down 2685
+  480 ms | rail transfer
+  480 ms | rail transfer
+  480 ms | mark money_can_move
+  480 ms | rail pay
+  480 ms | mark user_sees_result
+  round 7, 480 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 6827, down 2637
+  round 8, 560 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
+  640 ms | mark background_done

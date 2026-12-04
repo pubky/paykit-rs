@@ -114,9 +114,11 @@ const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 
 /// Resume this wallet's payments after a host `pay` answered late: the resume takes each
 /// answer kept for this wallet through the method's lookup and asks the host about the rest.
-/// A kept answer is let go only once the journal no longer shows its attempt paying; a resume
-/// that stops early, on a lookup or a store write, leaves it kept and is retried, with or
-/// without kept answers. Returns whether the settle is done.
+/// Any outcome this settle computes stays durably recorded in Paykit's local state until the
+/// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
+/// spec 7.2). A kept answer is let go only once the journal no longer shows its attempt
+/// paying; a resume that stops early, on a lookup or a store write, leaves it kept and is
+/// retried, with or without kept answers. Returns whether the settle is done.
 async fn settle(app: &mut Paykit, flights: &Flights, id: &AppId) -> bool {
     let kept = flights.late_of(id);
     if app.resume_payments().await.is_err() {

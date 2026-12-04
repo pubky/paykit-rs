@@ -1,4 +1,8 @@
-use super::{method::Account, signer, storage::DeviceStore};
+use super::{
+    method::{Account, HELD_PAY_LIMIT},
+    signer,
+    storage::DeviceStore,
+};
 use crate::*;
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -8,6 +12,7 @@ use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
     store::MemoryStore,
+    testing::TestIdentity,
 };
 use pubky_dispatch_core::records::AuthRequest;
 use pubky_dispatch_harness::parties::Asking;
@@ -38,10 +43,6 @@ impl WalletHomeserver for Home {
             .map_err(|_| HomeserverError::Unavailable)
     }
 }
-/// How long the test wallets wait for the host's `pay`, and for a payment lookup.
-const PAY_LIMIT: std::time::Duration = std::time::Duration::from_millis(300);
-const LOOKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// A wallet host on `root`, paying through `account`, on `world`'s service.
 pub(super) fn host(world: &World, root: &Path, account: Arc<Account>) -> Arc<WalletHost> {
     configured_host(world, root, account, None)
@@ -66,11 +67,7 @@ fn configured_host(
     )
     .unwrap();
     let mut host = Arc::into_inner(host).unwrap();
-    let rail = account
-        .rail()
-        .with_pay_limit(PAY_LIMIT)
-        .with_lookup_limit(LOOKUP_LIMIT);
-    host.rail = Arc::new(rail);
+    host.rail = Arc::new(account.rail());
     let env = world.app_env(Arc::new(MemoryStore::new()));
     host.clock = env.clock;
     host.transport = env.transport;
@@ -280,10 +277,13 @@ async fn received_message(wallet: &NativeWallet, expected: &str) -> TestResult<E
     for _ in 0..8 {
         let report = Box::pin(wallet.receive()).await?;
         for event in report.events {
-            if let WalletEventData::MessageReceived {
-                msg_id,
-                receipt: seen,
-                ..
+            if let WalletEventData::Inbox {
+                event:
+                    InboxEvent::MessageReceived {
+                        msg_id,
+                        receipt: seen,
+                        ..
+                    },
             } = event.data
             {
                 if msg_id == expected {
@@ -298,14 +298,9 @@ async fn received_message(wallet: &NativeWallet, expected: &str) -> TestResult<E
     Err("wallet did not finish its pages".into())
 }
 
-async fn payment(
-    world: &World,
-    root: &Path,
-    host: &WalletHost,
-    payer: Arc<NativeWallet>,
-    account: &Arc<Account>,
-    app_id: Vec<u8>,
-) -> TestResult {
+/// The shop's seller app, approved for requests by the shop's signer and joined on `host`'s
+/// rail.
+async fn shop_seller(world: &World, host: &WalletHost) -> TestResult<(TestIdentity, Paykit)> {
     let shop = world.identity("shop")?;
     let mut signer = Box::pin(signer::serving(world, "shop")).await?;
     let scopes = AppScopes::new().request().build()?;
@@ -313,7 +308,7 @@ async fn payment(
     let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
     let review = signer.review(asking.request.signed(), &asking.auth)?;
     let approved = Box::pin(signer.approve(review)).await?;
-    let mut seller = Box::pin(Paykit::join(
+    let seller = Box::pin(Paykit::join(
         world.app_env(Arc::new(MemoryStore::new())),
         Default::default(),
         asking.join_request(shop.public(), &approved)?,
@@ -322,6 +317,18 @@ async fn payment(
     ))
     .await?;
     signer.claim_delivered(&approved.request).await?;
+    Ok((shop, seller))
+}
+
+async fn payment(
+    world: &World,
+    root: &Path,
+    host: &WalletHost,
+    payer: Arc<NativeWallet>,
+    account: &Arc<Account>,
+    app_id: Vec<u8>,
+) -> TestResult {
+    let (shop, mut seller) = Box::pin(shop_seller(world, host)).await?;
     let buyer = world.identity("buyer")?.public();
     let invitation = payer
         .lend(async |app| -> Result<_, Box<dyn std::error::Error>> {
@@ -419,6 +426,7 @@ async fn payment(
         let mut paying =
             Box::pin(payer.pay_request(views[0].id.clone(), PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the interrupted method".into()),
         }
@@ -462,8 +470,21 @@ async fn payment(
     assert_eq!(account.lookups.load(Ordering::SeqCst), 0);
     payer.shutdown().await?;
     let restored = host.load(app_id.clone()).await?;
+    // The outcome finished by background settle survives restart and reaches the host until
+    // acknowledged (Paykit spec 7.2).
+    let pending_outcomes = restored.payment_outcomes().await?;
+    let paid_outcome = pending_outcomes
+        .into_iter()
+        .find(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == attempt))
+        .ok_or("the background settle outcome did not reach the host after reopen")?;
     let finished = Box::pin(restored.resume_payments()).await?;
-    assert!(!finished
+    assert!(finished
+        .iter()
+        .any(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == attempt)));
+    restored.acknowledge_payment_outcome(paid_outcome).await?;
+    assert!(restored.payment_outcomes().await?.is_empty());
+    let after_ack = Box::pin(restored.resume_payments()).await?;
+    assert!(!after_ack
         .iter()
         .any(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == attempt)));
     assert!(restored
@@ -645,12 +666,7 @@ async fn later_checkout(
         home: host.home.clone(),
         writer: host.writer.clone(),
         store: host.store.clone(),
-        rail: Arc::new(
-            account
-                .rail_without_history()
-                .with_pay_limit(PAY_LIMIT)
-                .with_lookup_limit(LOOKUP_LIMIT),
-        ),
+        rail: Arc::new(account.rail_without_history()),
         timer: host.timer.clone(),
     };
     wallet.shutdown().await?;
@@ -683,6 +699,7 @@ async fn later_checkout(
     {
         let mut paying = Box::pin(wallet.pay_request(later, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the parked method".into()),
         }
@@ -780,6 +797,7 @@ async fn lost_answer_checkout(
     {
         let mut paying = Box::pin(wallet.pay_request(lost, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = account.entered.notified() => {},
             _ = &mut paying => return Err("payment did not reach the parked method".into()),
         }
@@ -820,7 +838,9 @@ fn recorded_paid(entry: &PaymentEntry) -> bool {
 
 async fn journey(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    // Every `pay` of this journey is held past the wallet's short held wait. The stalled proof
+    // check in `payment` is not shortened: it runs into the default lookup limit.
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
     let (env, payer, id, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
     assert!(matches!(
         env.load(vec![13; 16]).await,
@@ -920,6 +940,74 @@ fn test_installed_payer_reopens_the_original_approved_wallet_on_scripted() {
 #[test]
 fn test_installed_payer_reopens_the_original_approved_wallet_on_postgresql() {
     run(Backend::Service, journey);
+}
+
+/// Guards the test wallets' wait for the method's `pay` ([`Account::open`]): a `pay` that
+/// answers after a held wait ([`HELD_PAY_LIMIT`]) has passed, as on a loaded runner, is still
+/// waited for, and the payment is paid, not left open.
+async fn slow_method_pay(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, payer, _, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let (shop, mut seller) = Box::pin(shop_seller(world, &host)).await?;
+    Box::pin(receive(&mut seller)).await?;
+    let buyer = world.identity("buyer")?.public();
+    seller.app_mut().allow_connect(&buyer).await?;
+    while Box::pin(payer.receive()).await?.more {}
+    payer.allow_connect(shop.public().into()).await?;
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("7")?,
+        },
+        PaymentReference::new("slow-pay")?,
+        RequestDestination::Endpoints(BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new("lnbc1slow")?,
+        )])),
+    );
+    let request: RequestId = Box::pin(seller.send_request(buyer, draft))
+        .await?
+        .request
+        .ok_or("missing slow-pay checkout")?
+        .into();
+    while Box::pin(payer.receive()).await?.more {}
+    account.park.store(true, Ordering::SeqCst);
+    let mut paying = Box::pin(payer.pay_request(request, PaymentOptions::default()));
+    tokio::select! {
+        biased;
+        _ = account.entered.notified() => {},
+        early = &mut paying => {
+            let cause = match early.map(|result| result.decision) {
+                Err(error) | Ok(PaymentDecision::Error { error }) => format!("{error:?}"),
+                Ok(PaymentDecision::Outcome { .. }) => "an outcome without a `pay`".into(),
+            };
+            return Err(format!("the payment never reached the method: {cause}").into());
+        }
+    }
+    // The host's `pay` answers well within the wallet's wait, after a held one has passed.
+    tokio::time::sleep(HELD_PAY_LIMIT * 3).await;
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    let result = paying.await?;
+    assert!(
+        matches!(
+            result.decision,
+            PaymentDecision::Outcome {
+                outcome: PaymentOutcome::Paid { .. }
+            }
+        ),
+        "a slow `pay` within the wallet's wait was not recorded paid"
+    );
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_wallet_slow_method_pay_within_the_wait_is_paid() {
+    run(Backend::Scripted, slow_method_pay);
+    run(Backend::Service, slow_method_pay);
 }
 
 async fn prepare_scopes(
@@ -1208,4 +1296,166 @@ async fn wallet_config(world: &World) -> TestResult {
 fn test_wallet_config_applies_sdk_defaults_and_host_choices() {
     run(Backend::Scripted, wallet_config);
     run(Backend::Service, wallet_config);
+}
+
+/// Payment outcomes reach the host exactly once across background settles, cancelled host
+/// calls, restarts, `resume_payments`, and `reconcile` (Paykit spec 7.2).
+async fn outcome_delivery(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, payer, app_id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let shop = world.identity("shop")?;
+    let mut shop_signer = Box::pin(signer::serving(world, "shop")).await?;
+    let scopes = AppScopes::new().request().build()?;
+    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&shop, "wallet")?, &names)?;
+    let review = shop_signer.review(asking.request.signed(), &asking.auth)?;
+    let approved = Box::pin(shop_signer.approve(review)).await?;
+    let mut seller = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        Default::default(),
+        asking.join_request(shop.public(), &approved)?,
+        host.rail.clone(),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    shop_signer.claim_delivered(&approved.request).await?;
+    let buyer = world.identity("buyer")?.public();
+    for _ in 0..8 {
+        if !Box::pin(payer.receive()).await?.more {
+            break;
+        }
+    }
+    Box::pin(receive(&mut seller)).await?;
+    payer.allow_connect(shop.public().into()).await?;
+    seller.app_mut().allow_connect(&buyer).await?;
+
+    let send_one =
+        async |seller: &mut Paykit, reference: &str, invoice: &str| -> TestResult<RequestId> {
+            let draft = RequestDraft::new(
+                PaymentAmount {
+                    asset: Asset::new("btc")?,
+                    value: Decimal::new("4")?,
+                },
+                PaymentReference::new(reference)?,
+                RequestDestination::Endpoints(BTreeMap::from([(
+                    PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+                    PaymentEndpointPayload::new(invoice)?,
+                )])),
+            );
+            let req = Box::pin(seller.send_request(buyer, draft))
+                .await?
+                .request
+                .ok_or("missing sent request")?;
+            Ok(req.into())
+        };
+
+    // 1. Cancelled host call: the host stops waiting while `pay_request` runs to completion
+    // synchronously inside `with_wallet`, dropping its return value. The outcome must still
+    // reach the host later, survive a restart before acknowledgement, and not repeat after
+    // acknowledgement across `resume_payments` or `reconcile`.
+    let first_req = send_one(&mut seller, "cancelled-call", "lnbc1cancelled").await?;
+    for _ in 0..8 {
+        if !Box::pin(payer.receive()).await?.more {
+            break;
+        }
+    }
+    account.park.store(true, Ordering::SeqCst);
+    {
+        let mut paying = Box::pin(payer.pay_request(first_req, PaymentOptions::default()));
+        tokio::select! {
+            _ = account.entered.notified() => {},
+            _ = &mut paying => return Err("cancelled call did not reach the payment method".into()),
+        }
+        // Drop `paying` to cancel the host's wait, then immediately release the method before
+        // `PAY_LIMIT` so `pay_request` itself completes on the worker and drops its answer.
+    }
+    // Release while `park` still holds: the method may not have read `park` yet, and if it
+    // read `false` it would skip its wait and leave this permit for the next parked `pay`.
+    account.finish.notify_one();
+    let mut first_attempt = None;
+    for _ in 0..500 {
+        let outcomes = payer.payment_outcomes().await?;
+        if let Some(PaymentOutcome::Paid { attempt_id, .. }) = outcomes.first() {
+            first_attempt = Some(attempt_id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let first_attempt = first_attempt.ok_or("cancelled call outcome did not reach the host")?;
+    account.park.store(false, Ordering::SeqCst);
+
+    // Restart before the host acknowledges: the outcome survives reopen.
+    payer.shutdown().await?;
+    let reopened = host.load(app_id.clone()).await?;
+    let after_restart = reopened.payment_outcomes().await?;
+    let first_paid = after_restart
+        .into_iter()
+        .find(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == &first_attempt))
+        .ok_or("unacknowledged outcome did not survive restart")?;
+    let resumed = Box::pin(reopened.resume_payments()).await?;
+    assert!(resumed.iter().any(|o| matches!(
+        o,
+        PaymentOutcome::Paid { attempt_id, .. } if attempt_id == &first_attempt
+    )));
+    reopened.acknowledge_payment_outcome(first_paid).await?;
+    assert!(reopened.payment_outcomes().await?.is_empty());
+    assert!(Box::pin(reopened.resume_payments()).await?.is_empty());
+    assert!(Box::pin(reopened.reconcile()).await?.resolved.is_empty());
+
+    // 2. Background settle: `pay_request` returns `Pending` at `PAY_LIMIT`, the host
+    // acknowledges `Pending`, and the late method answer settles in the background. The host
+    // receives the `Paid` outcome once, and after acknowledging it, `reconcile` does not
+    // report it again.
+    let second_req = send_one(&mut seller, "background-settle", "lnbc1settle").await?;
+    for _ in 0..8 {
+        if !Box::pin(reopened.receive()).await?.more {
+            break;
+        }
+    }
+    account.park.store(true, Ordering::SeqCst);
+    let pending_result =
+        Box::pin(reopened.pay_request(second_req, PaymentOptions::default())).await?;
+    let PaymentDecision::Outcome {
+        outcome: pending @ PaymentOutcome::Pending { .. },
+    } = pending_result.decision
+    else {
+        return Err("expected Pending when payment exceeds PAY_LIMIT".into());
+    };
+    let second_attempt = match &pending {
+        PaymentOutcome::Pending { attempt_id } => attempt_id.clone(),
+        _ => unreachable!(),
+    };
+    reopened.acknowledge_payment_outcome(pending).await?;
+    assert!(reopened.payment_outcomes().await?.is_empty());
+
+    // Release the late method answer so background `settle` finishes the payment.
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    let mut settled_paid = None;
+    for _ in 0..500 {
+        let outcomes = reopened.payment_outcomes().await?;
+        if let Some(paid) = outcomes
+            .into_iter()
+            .find(|o| matches!(o, PaymentOutcome::Paid { attempt_id, .. } if attempt_id == &second_attempt))
+        {
+            settled_paid = Some(paid);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled_paid = settled_paid.ok_or("background settle outcome did not reach the host")?;
+    reopened.acknowledge_payment_outcome(settled_paid).await?;
+    assert!(reopened.payment_outcomes().await?.is_empty());
+    assert!(Box::pin(reopened.resume_payments()).await?.is_empty());
+    assert!(Box::pin(reopened.reconcile()).await?.resolved.is_empty());
+    reopened.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payment_outcomes_survive_background_settle_cancelled_call_and_restart() {
+    run(Backend::Scripted, outcome_delivery);
+    run(Backend::Service, outcome_delivery);
 }

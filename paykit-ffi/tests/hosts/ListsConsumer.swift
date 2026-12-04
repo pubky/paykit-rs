@@ -52,7 +52,7 @@ func checkLists(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     for _ in 0..<8 {
         let report = try await wallet.receive()
         for event in report.events {
-            if case let .messageReceived(_, _, kind, id, sender) = event.data,
+            if case let .inbox(.messageReceived(_, _, kind, id, sender)) = event.data,
                kind == "paykit.private_payment_list", sender == recipient {
                 received.append(id)
             }

@@ -1,0 +1,44 @@
+# The Dispatch service's own file of this action: the service's text differs from the file
+# of the same name one folder up, which the scripted backend matches. Diff the two files to
+# see where.
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: send_request_after_key_rotation
+what: the shop sends a request to a payer it sent to before, whose wallet rotated its receive key since (App::rotate): the shop's copy of the payer's directory predates the rotation; clock: right after the warm-up and the rotation
+latency: 80 ms per request
+
+totals
+  requests: 3
+  requests by callee: own-dispatch 1, peer-dispatch 2, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 240 ms
+  rounds: 3
+  wire bytes: up 6664, down 1980
+  store calls: get 117, scan 38, commit 12, commit_if 0, acquire 0
+  store bytes: read 23803, scanned 36238, written 53926
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 240 ms, rounds 3, requests 3
+  background_done: 240 ms, rounds 3, requests 3
+
+store bytes scanned by key family
+  chain/: 0
+  ocert/: 848
+  opq/: 16590
+  out/: 6732
+  p/paykit/bw/: 0
+  sent/: 12068
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4616, down 1215
+  round 2, 80 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 409, up 1024, down 647
+  round 3, 160 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
+  240 ms | mark user_sees_result
+  240 ms | mark background_done

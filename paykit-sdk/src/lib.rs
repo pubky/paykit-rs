@@ -71,6 +71,7 @@ mod loss;
 mod marks;
 mod notices;
 mod outbound;
+mod outcomes;
 pub mod own_record;
 mod pay;
 mod paykit;

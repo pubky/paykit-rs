@@ -377,7 +377,13 @@ private func acknowledgeRecovery(_ issuer: String, cleared: Bool) async throws {
         precondition(Mirror(reflecting: value).children.isEmpty)
     }
     let current = try await wallet.recoveryRequired()
-    switch matching[0].data {
+    guard case let .recovery(recovery) = matching[0].data else {
+        preconditionFailure("unexpected recovery duty family")
+    }
+    precondition(String(describing: recovery) == "RecoveryEvent(<redacted>)")
+    precondition(String(reflecting: recovery) == "RecoveryEvent(<redacted>)")
+    precondition(Mirror(reflecting: recovery).children.isEmpty)
+    switch recovery {
     case let .recoveryNoticeCleared(original):
         precondition(cleared && current == nil && original == generation)
     case let .recoveryRequired(notice):

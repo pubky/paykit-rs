@@ -289,7 +289,9 @@ fn test_dispatch_refusals_name_the_backup_and_deny_list_rules() {
 
 #[test]
 fn test_dispatch_events_carry_the_lists_and_backup_evidence() {
-    use crate::{BackupRefusal, ListsLeftOut, WalletEventData};
+    use crate::{
+        AccountEvent, BackupRefusal, ListsLeftOut, RecordEvent, RecoveryEvent, WalletEventData,
+    };
     use pubky_dispatch_client::app::{self as app, AppEvent};
     let id = app::EventId::from_bytes(&[1; app::EVENT_ID_LEN]).unwrap();
     let event = WalletEventData::from(AppEvent::ListsUnverified {
@@ -301,11 +303,13 @@ fn test_dispatch_events_carry_the_lists_and_backup_evidence() {
     });
     assert!(matches!(
         event,
-        WalletEventData::ListsUnverified {
-            kept: 2,
-            replies: 1,
-            contributed: true,
-            left_out: ListsLeftOut::KeptAndReplies,
+        WalletEventData::Account {
+            event: AccountEvent::ListsUnverified {
+                kept: 2,
+                replies: 1,
+                contributed: true,
+                left_out: ListsLeftOut::KeptAndReplies,
+            }
         }
     ));
     assert!(matches!(
@@ -313,9 +317,11 @@ fn test_dispatch_events_carry_the_lists_and_backup_evidence() {
             generation: 3,
             over: 4
         }),
-        WalletEventData::RecoveryDenyListFull {
-            generation: 3,
-            over: 4
+        WalletEventData::Recovery {
+            event: RecoveryEvent::RecoveryDenyListFull {
+                generation: 3,
+                over: 4
+            }
         }
     ));
     // A restore's incomplete marks reach the host as their own notice, not as `Other`.
@@ -323,7 +329,9 @@ fn test_dispatch_events_carry_the_lists_and_backup_evidence() {
         WalletEventData::from(AppEvent::SeenMarksIncomplete {
             protocol: "paykit".into()
         }),
-        WalletEventData::SeenMarksIncomplete { protocol } if protocol == "paykit"
+        WalletEventData::Record {
+            event: RecordEvent::SeenMarksIncomplete { protocol }
+        } if protocol == "paykit"
     ));
     assert!(matches!(
         BackupRefusal::from(app::BackupRefusal::DutiesTooLarge { duty_events: 5 }),

@@ -343,6 +343,10 @@ async fn test_recovery_attempt_resolved_on_the_claim_not_handed_off_again() {
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::Finished);
+    wallet
+        .acknowledge_payment_outcome(&outcomes[0])
+        .await
+        .unwrap();
     assert!(wallet.resume_payments().await.unwrap().is_empty());
 }
 
@@ -636,7 +640,11 @@ async fn test_recovery_failure_that_completed_after_all_sends_its_proof() {
         wallet.request(&request).await.unwrap().status,
         paykit_sdk::RequestStatus::Paid
     );
-    // Asked once: it isn't reported twice.
+    // Asked once: once acknowledged, it isn't reported twice.
+    wallet
+        .acknowledge_payment_outcome(&resumed[0])
+        .await
+        .unwrap();
     assert!(wallet.resume_payments().await.unwrap().is_empty());
     // The payee verifies it and its receipt settles the claim.
     shop.receive(None).await.unwrap();
@@ -685,6 +693,7 @@ async fn test_recovery_failure_past_the_history_window_not_asked_again() {
     let PayOutcome::Failed { attempt_id, .. } = outcome else {
         panic!("{outcome:?}");
     };
+    wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
     // Past the day the history keeps a handoff, it is no evidence either way.
     w.clock.advance_ms(2 * DAY_MS);
     w.rail.complete_after_failure(&attempt_id);
@@ -891,6 +900,7 @@ async fn test_recovery_failure_asked_about_only_before_the_history_retention_end
         let PayOutcome::Failed { attempt_id, .. } = outcome else {
             panic!("{outcome:?}");
         };
+        wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
         drop(wallet);
         w.rail.complete_after_failure(&attempt_id);
         let mut wallet = w
@@ -998,6 +1008,10 @@ async fn test_recovery_repeat_of_a_request_cancelled_since_withheld_and_paid_onc
         .view;
     assert_eq!(claim.status, ClaimStatus::Settled);
     assert_eq!(proofs_received(&mut shop).await, 1);
+    wallet
+        .acknowledge_payment_outcome(&resumed[0])
+        .await
+        .unwrap();
     assert!(wallet.resume_payments().await.unwrap().is_empty());
     assert_eq!(proofs_received(&mut shop).await, 0);
 }

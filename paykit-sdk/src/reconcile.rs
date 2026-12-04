@@ -314,8 +314,9 @@ impl Paykit {
         on_heap(|| self.queue_restore_asks()).await?;
         let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
+        let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
-            resolved: self.resume_payments().await?,
+            resolved: Vec::new(),
             doubtful: Vec::new(),
             payer_skipped: !payer_pass,
         };
@@ -341,7 +342,7 @@ impl Paykit {
                 .as_ref()
                 .map(|read| read.view.attempts.clone())
                 .unwrap_or_default();
-            let resolved_before = report.resolved.len();
+            let mut resolved_here = false;
             let mut doubtful = Vec::new();
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
@@ -364,7 +365,9 @@ impl Paykit {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-                                report.resolved.push(self.report(&mut entry).await?);
+                                let outcome = self.report(&mut entry).await?;
+                                self.record_payment_outcome(&outcome).await?;
+                                resolved_here = true;
                                 continue;
                             }
                         }
@@ -379,7 +382,9 @@ impl Paykit {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_failed(&mut entry, true).await?;
-                                report.resolved.push(self.report(&mut entry).await?);
+                                let outcome = self.report(&mut entry).await?;
+                                self.record_payment_outcome(&outcome).await?;
+                                resolved_here = true;
                                 continue;
                             }
                         }
@@ -390,7 +395,7 @@ impl Paykit {
             }
             // An outcome written here may have settled the claim: it is read again for the
             // doubt a provider loss leaves.
-            if report.resolved.len() > resolved_before {
+            if resolved_here {
                 read = self.app.read_claim(&obligation.claim_key).await?;
             }
             let settled = read
@@ -445,6 +450,7 @@ impl Paykit {
         if payer_pass {
             self.payer_pass_ran().await?;
         }
+        report.resolved = self.payment_outcomes().await?;
         Ok(report)
     }
 
@@ -862,9 +868,11 @@ impl Paykit {
             if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
                 entry.user_resolved = Some(resolved);
                 self.set_stage(entry, Stage::Finished).await?;
+                self.mark_user_resolved_outcome(attempt, resolved).await?;
             }
             return Ok(());
         }
+        let finished_here = entry.as_ref().is_some_and(|e| e.open());
         if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
@@ -874,6 +882,9 @@ impl Paykit {
             batch = batch.local(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
+        if finished_here {
+            self.mark_user_resolved_outcome(attempt, resolved).await?;
+        }
         if let Some(own) = entry
             .as_ref()
             .filter(|_| on_claim && basis == Basis::Owner && resolution != Resolution::Unknown)

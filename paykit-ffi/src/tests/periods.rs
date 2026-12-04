@@ -88,11 +88,21 @@ struct Wallets {
     schedule: Recurrence,
 }
 
+type OpenAccount = fn(&std::path::Path, Arc<dyn pubky_dispatch_client::clock::Clock>) -> Account;
+
 impl Wallets {
     async fn open(world: &World, allowance: bool) -> TestResult<Self> {
+        Box::pin(Self::open_with(world, allowance, Account::open)).await
+    }
+
+    /// The wallets, paying through the account `open_account` opens.
+    async fn open_with(
+        world: &World,
+        allowance: bool,
+        open_account: OpenAccount,
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
-        let account = Arc::new(Account::open(directory.path(), world.clock().clone()));
-        account.park.store(false, Ordering::SeqCst);
+        let account = Arc::new(open_account(directory.path(), world.clock().clone()));
         let (_, payer, _, _) = Box::pin(enrolled_wallet(
             world,
             directory.path(),
@@ -630,14 +640,14 @@ fn test_period_payments_validate_bounds_and_require_lookup() {
 }
 
 async fn running_pay(world: &World) -> TestResult {
-    let w = Box::pin(Wallets::open(world, false)).await?;
+    let w = Box::pin(Wallets::open_with(world, false, Account::open_held)).await?;
     let id = w.send_request("btc", false).await?;
     receive(&w.payer).await?;
-    w.account.park.store(true, Ordering::SeqCst);
     // The host's `pay` is entered and keeps running after the wallet stops waiting for it.
     {
         let mut paying = Box::pin(w.payer.pay_request(id, PaymentOptions::default()));
         tokio::select! {
+            biased;
             _ = w.account.entered.notified() => {},
             _ = &mut paying => return Err("the payment never reached the method".into()),
         }

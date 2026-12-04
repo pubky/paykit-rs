@@ -16,6 +16,15 @@ own PR first. Reference THESAURUS.md for domain terms.
 Write "None" if this PR has no protocol impact.
 -->
 
+## Performance impact
+
+<!--
+Did any file under paykit-sdk/tests/request_counts/observed/ or the targets
+table in paykit-sdk/tests/request_counts/targets.rs change? For each action,
+say by how many requests and rounds it changed, and why.
+Write "None" if no observed count or target changed.
+-->
+
 ## Downstream bindings
 
 <!--
@@ -33,5 +42,6 @@ Write "None" if not applicable.
 - [ ] Added tests for new behaviour (at least one positive and one failure-path test for new protocol features)
 - [ ] Public API changes include `///` docs and use THESAURUS.md vocabulary
 - [ ] All Paykit vector tests in `specs/v0.2/vectors/` still pass
+- [ ] `cargo test -p paykit-sdk --test request_counts` passes, and any changed count is explained under Performance impact
 - [ ] No internal review IDs, process words or private reference code (see AGENTS.md)
 - [ ] I reviewed this PR myself and asked an LLM to review it and check whether it can be simplified

@@ -567,646 +567,768 @@ impl From<app::RecoveryNotice> for WalletRecoveryNotice {
     }
 }
 
-project_events! {
-/// One thing that happened, for the host to show or act on.
-WalletEventData from app::AppEvent {
-    /// Dispatch has verified that the installation needs recovery.
-    RecoveryRequired {
-        /// The complete notice that produced this duty.
-        notice: WalletRecoveryNotice => notice.into(),
-    },
-    /// Dispatch verified that the notice cleared, including when a later generation was followed.
-    RecoveryNoticeCleared {
-        /// Generation of the notice that cleared.
-        generation: u64,
-    },
-    /// A verified alarm stopped the app.
-    Alarm {
-        /// The original alarm that stopped the app.
-        value: DispatchAlarm => value.into(),
-    } as (Source::Alarm(value)),
-    /// The message and its effects were committed.
-    MessageReceived {
-        /// The original verified feed observation, including any redeemed invitation.
-        receipt: EntryReceipt => receipt.into(),
-        /// The entry's `seq`.
-        seq: u64,
-        /// The message kind.
-        kind: String,
-        /// The message ID.
-        msg_id: String,
-        /// The sender identity.
-        sender: Vec<u8> => sender.into(),
-    },
-    /// A message failed an incoming check.
-    MessageDropped {
-        /// The entry's `seq`.
-        seq: u64,
-        /// The check of Dispatch wire 5.1 that failed, 1 to 10.
-        check: u8,
-        /// The rule, without content.
-        reason: String,
-    },
-    /// The sender repeated an existing message ID.
-    Duplicate {
-        /// The entry's `seq`.
-        seq: u64,
-        /// Whether the bytes differ from the message processed before.
-        conflicting: bool,
-    },
-    /// The sender could not yet be verified.
-    Held {
-        /// The entry's `seq`.
-        seq: u64,
-    },
-    /// The owning protocol needs more data to process the input.
-    ProtocolDeferred {
-        /// The entry's original feed position.
-        seq: u64,
-        /// Its local ID if this attempt was made from stored custody.
-        stored_id: Option<u64>,
-        /// The registered protocol that owns the message kind.
-        protocol: String,
-        /// The protocol's content-free reason for waiting on this attempt.
-        reason: String => reason.into(),
-    },
-    /// Repeated storage failures have held this entry.
-    StoreFailing {
-        /// The entry's `seq`, the one it was read at for an entry stored locally.
-        seq: u64,
-        /// The entry's local ID when it is stored locally.
-        stored_id: Option<u64>,
-        /// The reads in a row that ended in a retry at the entry, this one included.
-        reads: u32,
-        /// When the first of them was, device time in Unix milliseconds.
-        since_ms: u64,
-        /// The store's failure on this read.
-        failure: EventStoreFailure => failure.into(),
-    },
-    /// The app cannot produce a backup.
-    BackupRefused {
-        /// Why.
-        reason: BackupRefusal => reason.into(),
-    },
-    /// An entry remains in local custody.
-    Parked {
-        /// The `seq` the entry was read at.
-        seq: u64,
-        /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
-        /// changes, across provider changes too.
-        stored_id: u64,
-        /// Why.
-        reason: ParkReason => reason.into(),
-    },
-    /// The service refused the entry's proposed effect.
-    EffectRefused {
-        /// The `seq` the entry was read at.
-        seq: u64,
-        /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
-        /// changes, across provider changes too.
-        stored_id: u64,
-        /// The sender identity.
-        sender: Vec<u8> => sender.into(),
-        /// The message ID.
-        msg_id: String,
-        /// The message kind.
-        kind: String,
-        /// The error code of the refusal; `None` for an effect the app refused itself, over one batch
-        /// or carrying an operation the app layer builds (`ParkReason` says which).
-        code: Option<String>,
-    },
-    /// The outcome of the entry's effect is uncertain.
-    EffectUncertain {
-        /// The `seq` the entry was read at.
-        seq: u64,
-        /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
-        /// changes, across provider changes too.
-        stored_id: u64,
-        /// The sender identity.
-        sender: Vec<u8> => sender.into(),
-        /// The message ID.
-        msg_id: String,
-        /// The message kind.
-        kind: String,
-        /// The effect's own `attempt`s: whether each was applied can't be known.
-        attempts: Vec<ClaimAttempt> => attempts.into_iter().map(Into::into).collect(),
-    },
-    /// A duplicate was released from local custody.
-    ReleasedDuplicate {
-        /// The `seq` the entry was read at.
-        seq: u64,
-        /// The entry's local ID while it was stored.
-        stored_id: u64,
-        /// The sender identity.
-        sender: Vec<u8> => sender.into(),
-        /// The message ID.
-        msg_id: String,
-        /// Whether the bytes differ from the message processed before.
-        conflicting: bool,
-    },
-    /// A stored entry was removed before processing.
-    StoredEntryDropped {
-        /// The entry's local ID while it was stored.
-        stored_id: u64,
-        /// The `seq` the entry was read at, in `generation`.
-        seq: u64,
-        /// The generation it was read at.
-        generation: u64,
-        /// The sender identity, the one its certificate names.
-        sender: Vec<u8> => sender.into(),
-        /// When its inbox accepted it, service time in Unix milliseconds: the time a re-send request
-        /// asks from.
-        accepted_at_ms: u64,
-        /// Which bound it was past, or which recipient check it failed.
-        reason: DropReason => reason.into(),
-        /// What the input waited for when it was selected.
-        waiting: WaitingReason => waiting.into(),
-        /// The identity established for this signed input.
-        message: StoredMessageIdentity => message.into(),
-        /// Whether the sender's standing was checked before this input was stored.
-        sender_verified: bool,
-        /// The original verified response observation, not a portable signed proof.
-        receipt: EntryReceipt => receipt.into(),
-        /// The immutable identity of this notice across restore. `id` names its current delivery;
-        /// this identity names the same obligation when delivery IDs change.
-        notice_id: Vec<u8> => notice_id.to_bytes().to_vec(),
-    },
-    /// A locally held entry became eligible for processing.
-    Unparked {
-        /// The `seq` the entry was read at.
-        seq: u64,
-        /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
-        /// changes, across provider changes too.
-        stored_id: u64,
-    },
-    /// An envelope could not be opened.
-    Unopenable {
-        /// The entry's `seq`.
-        seq: u64,
-        /// Whether a re-send was asked; never for a time before the cursor's, less the clock
-        /// tolerance, and not when the protocol's call failed: it is owed then, and asked by a later
-        /// read (`App::owed_protocol_calls`).
-        resend_asked: bool,
-    },
-    /// An opened message could not be read.
-    Unreadable {
-        /// The item's `seq`.
-        seq: u64,
-        /// Whether a re-send was asked: only for an entry accepted at or before a departure the app
-        /// verified in its chain, and not when the protocol's call failed: it is owed then, and asked
-        /// by a later read.
-        resend_asked: bool,
-    },
-    /// A protocol callback still awaits completion.
-    OwedCallHeld {
-        /// The reads in a row that stopped there, this one included.
-        reads: u32,
-    },
-    /// A protocol could not apply a deny-list change.
-    DenyListChangeRefused {
-        /// The generation of the feed item.
-        generation: u64,
-        /// Its `seq`.
-        seq: u64,
-        /// The rule it broke.
-        reason: String,
-    },
-    /// The service's cursor is ahead of the installed checkpoint.
-    HeldCursorAhead {
-        /// The `seq` the service reports.
-        held: u64,
-        /// The `seq` of the furthest position the app committed or sent.
-        position: u64,
-    },
-    /// The app verified that feed entries were missed.
-    Missed {
-        /// The item's `seq`.
-        seq: u64,
-        /// How many.
-        entries: u64,
-    },
-    /// A new receive key was registered.
-    Rotated {
-        /// Its `n`.
-        n: u64,
-    },
-    /// A receive-key rotation did not survive.
-    RotationLost {
-        /// The other device's key's `n`.
-        n: u64,
-    },
-    /// Retired keys were deleted.
-    KeysDeleted {
-        /// How many.
-        count: u64,
-    },
-    /// The app awaits protected key synchronization.
-    AwaitingDeviceSync {
-        /// The registration's `n`.
-        n: u64,
-    },
-    /// The restore needs a host decision.
-    RestoreQuestion {
-        /// The registrations' numbers.
-        n: Vec<u64>,
-    },
-    /// Shared data keys for the named epochs are missing.
-    AwaitingKeys {
-        /// The data epochs waited for, each once, lowest first.
-        epochs: Vec<u64>,
-        /// How many entries wait.
-        entries: u64,
-    },
-    /// Protected records still need to be reopened.
-    ReopeningOwed {
-        /// Why, without content.
-        error: String,
-    },
-    /// Shared data keys are available through this epoch.
-    KeysThrough {
-        /// The epoch.
-        epoch: u64,
-    },
-    /// Part of a key bundle could not be used.
-    BundlePartSkipped {
-        /// The range it names.
-        range: EpochRange => range.into(),
-        /// Why, without content.
-        reason: String,
-        /// Whether the user is alerted: another naming key than the identity's.
-        alert: bool,
-    },
-    /// The app requested a complete key bundle.
-    FullBundleRequested,
-    /// The app observed a signed identity update.
-    IdentityUpdated {
-        /// Its version.
-        version: u64,
-    },
-    /// The identity selected another provider.
-    ProviderChanged {
-        /// The new generation.
-        generation: u64,
-    },
-    /// The app learned of a certificate renewal.
-    RenewalSeen,
-    /// The app installed its renewed certificate.
-    CertificateTaken {
-        /// The new certificate's `issued_at`.
-        issued_at: u64,
-    },
-    /// An app-record protocol member was removed.
-    MemberDropped {
-        /// The renewed certificate's `issued_at`.
-        issued_at: u64,
-        /// The protocol's name.
-        protocol: String,
-    },
-    /// An app-record protocol member changed.
-    MemberChanged {
-        /// The protocol's name.
-        protocol: String,
-    },
-    /// The app could not accept a certificate.
-    CertificateRefused {
-        /// The refused certificate's `issued_at`.
-        issued_at: u64,
-        /// Why it was refused.
-        refusal: CertificateRefusal => refusal.into(),
-    },
-    /// The app could not publish its signed record.
-    RecordPublishFailed {
-        /// Why the write failed.
-        error: String,
-    },
-    /// Listing awaits a required shared data key.
-    ListingWaitsForKey,
-    /// This app was removed from the identity.
-    Removed,
-    /// The app lacks verified continuity for the reported interval.
-    ContinuityUnverified {
-        /// The last `seq` the app had verified.
-        verified_seq: u64,
-        /// The checkpoint's `seq`.
-        checkpoint_seq: u64,
-    },
-    /// The app observed the provider move.
-    Moved,
-    /// The device and service clocks differ.
-    ClockSkew {
-        /// The difference or known forward lower bound, in milliseconds.
-        skew_ms: u64,
-    },
-    /// Two verified peer identity records conflict.
-    PeerEquivocation {
-        /// The identity.
-        identity: Vec<u8> => identity.into(),
-        /// The version.
-        version: u64,
-    },
-    /// The app left its account.
-    Left,
-    /// The app destroyed its local keys.
-    KeysDestroyed,
-    /// Retained evidence was uploaded.
-    EvidenceUploaded {
-        /// The heads the service counted.
-        heads: u64,
-        /// The proofs the service kept or checked.
-        proofs: u64,
-    },
-    /// The provider refused uploaded evidence.
-    EvidenceRefused {
-        /// The error code of the refusal.
-        code: String,
-    },
-    /// The provider move was cancelled.
-    MoveCancelled,
-    /// The app followed the identity's provider change.
-    ProviderFollowed {
-        /// The generation followed.
-        generation: u64,
-    },
-    /// The service shows a prior receive key.
-    ReceiveKeyRolledBack {
-        /// The `n` the service shows.
-        shown: u64,
-        /// The `n` of the app's current key.
-        current: u64,
-    },
-    /// A restore, or a provider loss whose upload contributed them, left kept peers or reply
-    /// grants unverified, or the restored backup left part of its lists out (Dispatch spec 7,
-    /// 12.4, 12.6): they don't admit until a list read or a change to that peer confirms
-    /// them. Show the user, who may look over the kept peers, then acknowledge it.
-    ListsUnverified {
-        /// The kept peers not yet verified.
-        kept: u64,
-        /// The reply grants not yet verified.
-        replies: u64,
-        /// Whether a provider loss's upload contributed the `kept` peers.
-        contributed: bool,
-        /// What the restored backup left out of its lists.
-        left_out: ListsLeftOut => left_out.into(),
-    },
-    /// The verified service and identity inventories differ.
-    ListsDiffer {
-        /// Kept peers and deny list entries added back.
-        added: u64,
-        /// Kept peers the service holds that the app never saw added; shown, not removed.
-        unverified_kept_peers: u64,
-        /// Invite codes withdrawn.
-        withdrawn_codes: u64,
-    },
-    /// The identity declared a provider loss.
-    ProviderLost {
-        /// The generation lost.
-        lost_generation: u64,
-        /// The generation recovered at.
-        generation: u64,
-    },
-    /// The app followed the declared recovery.
-    ProviderRecovered {
-        /// The generation recovered at.
-        generation: u64,
-    },
-    /// After a provider loss, `over` of the app's deny entries don't fit the replacement's
-    /// deny list and nothing of the list was merged: the user unblocks that many peers, and
-    /// the recovery is followed again (Dispatch docs/app-host-guide.md).
-    RecoveryDenyListFull {
-        /// The generation being recovered.
-        generation: u64,
-        /// How many of the app's new deny entries don't fit.
-        over: u64,
-    },
-    /// A newer provider change superseded this one.
-    ProviderChangeSuperseded {
-        /// The generation the change being followed went to.
-        generation: u64,
-        /// The generation the newest own `identity.json` names.
-        newer: u64,
-    },
-    /// A retained operation batch was applied.
-    KeptBatchApplied {
-        /// The batch ID it was kept under.
-        batch_id: Vec<u8> => batch_id.into(),
-    },
-    /// A retained operation batch was signed again.
-    KeptBatchSignedAgain {
-        /// The batch ID it is kept under, which doesn't change.
-        batch_id: Vec<u8> => batch_id.into(),
-        /// The batch ID its signed bytes carry now, on the wire (Dispatch wire 6.4).
-        wire_batch_id: Vec<u8> => wire_batch_id.into(),
-    },
-    /// Retained batches still await an outcome.
-    KeptBatchesWaiting {
-        /// How many batches are kept now.
-        kept: u64,
-        /// The Dispatch's error code; `None` for the network or an answer that didn't verify.
-        code: Option<String>,
-    },
-    /// A retained batch was dropped.
-    KeptBatchDropped {
-        /// The batch ID it was kept under, whatever ID its bytes carried once signed again.
-        batch_id: Vec<u8> => batch_id.into(),
-    },
-    /// A retained claim attempt was dropped.
-    AttemptDropped {
-        /// The claim key.
-        claim_key: Vec<u8> => claim_key.into(),
-        /// The attempt.
-        attempt_id: Vec<u8> => attempt_id.into(),
-    },
-    /// A restored installation cannot use some retained work.
-    RestoreLeftBehind {
-        /// The duty events left behind.
-        duty_events: u64,
-        /// The owed protocol calls left behind.
-        owed_calls: u64,
-        /// The held record changes left behind.
-        record_edits: u64,
-    },
-    /// A restore holds messages until their protocol releases or withdraws each.
-    MessagesHeldAtRestore {
-        /// How many it holds.
-        held: u64,
-    },
-    /// Unsigned record changes held aside for their protocols; Paykit decides its own.
-    RecordEditsHeld {
-        /// The protocols whose change is held.
-        protocols: Vec<String>,
-        /// Whether accepted kinds are held.
-        accepts_changed: bool,
-    },
-    /// The authenticated account is unavailable.
-    AccountGone as (Source::AccountGone { .. }),
-    /// The account became available again.
-    AccountBack,
-    /// The service registered the push handle.
-    PushRegistered {
-        /// The handles the service keeps.
-        handles: u64,
-    },
-    /// The service removed the push handle.
-    PushRemoved,
-    /// The receiver's service accepted the message.
-    MessageAccepted {
-        /// The message ID.
-        msg_id: String,
-        /// The acceptance time, the recipient's service time.
-        accepted_at_ms: u64,
-    },
-    /// The message did not reach the receiver.
-    MessageUndelivered {
-        /// The message ID.
-        msg_id: String,
-        /// Whether this app had the message accepted before, and only a re-send of it was given up.
-        resend: bool,
-    },
-    /// The app cannot determine whether the message arrived.
-    DeliveryUnknown {
-        /// The message ID.
-        msg_id: String,
-    },
-    /// A pending record operation was dropped.
-    RecordJobDropped {
-        /// The message ID.
-        msg_id: String,
-        /// The batch the job's latest try left kept, if one did.
-        batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
-    },
-    /// The app stopped retrying a record operation.
-    RecordJobStopped {
-        /// The message ID.
-        msg_id: String,
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The delete's generation.
-        generation: u64,
-        /// The delete's version.
-        version: u64,
-        /// The item hash of the signed delete operation (Dispatch wire 6.3).
-        item_hash: Vec<u8> => item_hash.into(),
-        /// The batch an earlier try left kept that may have applied, if one did.
-        batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
-    },
-    /// Record recovery awaits a verified condition.
-    PutBackWaits {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The generation of the signed delete.
-        generation: u64,
-        /// The version of the signed delete.
-        version: u64,
-        /// The item hash of the signed delete.
-        item_hash: Vec<u8> => item_hash.into(),
-    },
-    /// The service refused the proposed recovery write.
-    PutBackRefused {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The generation of the signed delete.
-        generation: u64,
-        /// The version of the signed delete.
-        version: u64,
-        /// The item hash of the signed delete.
-        item_hash: Vec<u8> => item_hash.into(),
-        /// Why the replacement could not be written.
-        reason: String,
-        /// The replacement already sent, if it was, whose outcome may not be known yet: the
-        /// kept batch tells what became of it.
-        batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
-    },
-    /// The app could not apply locally retained writes.
-    LocalWritesRefused {
-        /// The call whose writes were refused.
-        call: RefusedCall => call.into(),
-    },
-    /// The receiver's app could not be reached.
-    UnreachableApp {
-        /// The counterparty.
-        identity: Vec<u8> => identity.into(),
-        /// The app.
-        app_id: Vec<u8> => app_id.into(),
-    },
-    /// A message may need resending after a provider loss.
-    ResendAfterLoss {
-        /// The counterparty.
-        identity: Vec<u8> => identity.into(),
-        /// How many messages.
-        messages: u64,
-    },
-    /// The app observed a shared record change.
-    RecordChanged {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-    },
-    /// The service did not take a submitted write.
-    WriteNotTaken {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-    },
-    /// The service showed an older record revision.
-    RecordShownOlder {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The write shown.
-        write: ShownWrite => write.into(),
-    },
-    /// A record write needs host attention.
-    WriteFlagged {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The app the write names.
-        writer: Vec<u8> => writer.into(),
-        /// The rule, without content.
-        reason: String,
-    },
-    /// The app cannot verify the shared record.
-    RecordUncheckable {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-        /// The app the write names.
-        writer: Vec<u8> => writer.into(),
-        /// The write's generation and `seq`.
-        version: Version => version.into(),
-        /// The size of the mark that wasn't kept.
-        mark_bytes: u64,
-    },
-    /// A restore's seen marks were incomplete (Dispatch spec 12.4 "Seen marks"): from then on
-    /// a record without a mark is checked as new. Raised once, at that restore, for each
-    /// registered protocol; not kept, and nothing to acknowledge. A notice: show it, or log it.
-    SeenMarksIncomplete {
-        /// The protocol told.
-        protocol: String,
-    },
-    /// The app observed divergent shared record histories.
-    RecordDivergent {
-        /// The record key.
-        key: Vec<u8> => key.into(),
-    },
-    /// The app observed a different claim revision.
-    ClaimChanged {
-        /// The claim key.
-        claim_key: Vec<u8> => claim_key.into(),
-    },
-    /// The claim differs from its retained pin.
-    ClaimPinDiffers {
-        /// The claim key.
-        claim_key: Vec<u8> => claim_key.into(),
-    },
-    /// The service refused the operation batch.
-    BatchRefused {
-        /// The batch ID it was kept under, whatever ID its bytes carried once signed again.
-        batch_id: Vec<u8> => batch_id.into(),
-        /// The error code of the refusal.
-        code: String,
-    },
-    /// The service does not hold the claim attempt.
-    AttemptNotHeld {
-        /// The claim key.
-        claim_key: Vec<u8> => claim_key.into(),
-        /// The attempt.
-        attempt_id: Vec<u8> => attempt_id.into(),
-    },
+macro_rules! project_event_families {
+    (
+        $(
+            $(#[$family_doc:meta])*
+            $wrapper:ident => $family:ident {
+                $(
+                    $(#[$variant_doc:meta])*
+                    $variant:ident
+                        $( { $( $(#[$field_doc:meta])* $field:ident: $ty:ty $(=> $map:expr)? ),* $(,)? } )?
+                        $(as ($pattern:pat))?,
+                )*
+            }
+        )*
+    ) => {
+        /// One thing that happened, grouped into event families, for the host to show or act on.
+        #[derive(uniffi::Enum)]
+        pub enum WalletEventData {
+            $(
+                $(#[$family_doc])*
+                $wrapper {
+                    /// The event in this family.
+                    event: $family,
+                },
+            )*
+            /// A case introduced by a newer Dispatch client.
+            Other,
+        }
+        $(
+            $(#[$family_doc])*
+            #[derive(uniffi::Enum)]
+            pub enum $family {
+                $( $(#[$variant_doc])* $variant $( { $( $(#[$field_doc])* $field: $ty ),* } )?, )*
+                /// A case introduced by a newer Dispatch client.
+                Other,
+            }
+        )*
+        impl From<app::AppEvent> for WalletEventData {
+            fn from(value: app::AppEvent) -> Self {
+                use app::AppEvent as Source;
+                match value {
+                    $(
+                        $(
+                            project_events!(@pattern $variant $(as ($pattern))? $({ $($field),* })?) =>
+                                Self::$wrapper {
+                                    event: $family::$variant $( { $( $field: project_events!(@field $field $(=> $map)?) ),* } )?,
+                                },
+                        )*
+                    )*
+                    _ => Self::Other,
+                }
+            }
+        }
+    };
 }
+
+project_event_families! {
+    /// Incoming feed entries, local custody, and cursor or feed continuity events.
+    Inbox => InboxEvent {
+        /// The message and its effects were committed.
+        MessageReceived {
+            /// The original verified feed observation, including any redeemed invitation.
+            receipt: EntryReceipt => receipt.into(),
+            /// The entry's `seq`.
+            seq: u64,
+            /// The message kind.
+            kind: String,
+            /// The message ID.
+            msg_id: String,
+            /// The sender identity.
+            sender: Vec<u8> => sender.into(),
+        },
+        /// A message failed an incoming check.
+        MessageDropped {
+            /// The entry's `seq`.
+            seq: u64,
+            /// The check of Dispatch wire 5.1 that failed, 1 to 10.
+            check: u8,
+            /// The rule, without content.
+            reason: String,
+        },
+        /// The sender repeated an existing message ID.
+        Duplicate {
+            /// The entry's `seq`.
+            seq: u64,
+            /// Whether the bytes differ from the message processed before.
+            conflicting: bool,
+        },
+        /// The sender could not yet be verified.
+        Held {
+            /// The entry's `seq`.
+            seq: u64,
+        },
+        /// The owning protocol needs more data to process the input.
+        ProtocolDeferred {
+            /// The entry's original feed position.
+            seq: u64,
+            /// Its local ID if this attempt was made from stored custody.
+            stored_id: Option<u64>,
+            /// The registered protocol that owns the message kind.
+            protocol: String,
+            /// The protocol's content-free reason for waiting on this attempt.
+            reason: String => reason.into(),
+        },
+        /// Repeated storage failures have held this entry.
+        StoreFailing {
+            /// The entry's `seq`, the one it was read at for an entry stored locally.
+            seq: u64,
+            /// The entry's local ID when it is stored locally.
+            stored_id: Option<u64>,
+            /// The reads in a row that ended in a retry at the entry, this one included.
+            reads: u32,
+            /// When the first of them was, device time in Unix milliseconds.
+            since_ms: u64,
+            /// The store's failure on this read.
+            failure: EventStoreFailure => failure.into(),
+        },
+        /// An entry remains in local custody.
+        Parked {
+            /// The `seq` the entry was read at.
+            seq: u64,
+            /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
+            /// changes, across provider changes too.
+            stored_id: u64,
+            /// Why.
+            reason: ParkReason => reason.into(),
+        },
+        /// The service refused the entry's proposed effect.
+        EffectRefused {
+            /// The `seq` the entry was read at.
+            seq: u64,
+            /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
+            /// changes, across provider changes too.
+            stored_id: u64,
+            /// The sender identity.
+            sender: Vec<u8> => sender.into(),
+            /// The message ID.
+            msg_id: String,
+            /// The message kind.
+            kind: String,
+            /// The error code of the refusal; `None` for an effect the app refused itself, over one batch
+            /// or carrying an operation the app layer builds (`ParkReason` says which).
+            code: Option<String>,
+        },
+        /// The outcome of the entry's effect is uncertain.
+        EffectUncertain {
+            /// The `seq` the entry was read at.
+            seq: u64,
+            /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
+            /// changes, across provider changes too.
+            stored_id: u64,
+            /// The sender identity.
+            sender: Vec<u8> => sender.into(),
+            /// The message ID.
+            msg_id: String,
+            /// The message kind.
+            kind: String,
+            /// The effect's own `attempt`s: whether each was applied can't be known.
+            attempts: Vec<ClaimAttempt> => attempts.into_iter().map(Into::into).collect(),
+        },
+        /// A duplicate was released from local custody.
+        ReleasedDuplicate {
+            /// The `seq` the entry was read at.
+            seq: u64,
+            /// The entry's local ID while it was stored.
+            stored_id: u64,
+            /// The sender identity.
+            sender: Vec<u8> => sender.into(),
+            /// The message ID.
+            msg_id: String,
+            /// Whether the bytes differ from the message processed before.
+            conflicting: bool,
+        },
+        /// A stored entry was removed before processing.
+        StoredEntryDropped {
+            /// The entry's local ID while it was stored.
+            stored_id: u64,
+            /// The `seq` the entry was read at, in `generation`.
+            seq: u64,
+            /// The generation it was read at.
+            generation: u64,
+            /// The sender identity, the one its certificate names.
+            sender: Vec<u8> => sender.into(),
+            /// When its inbox accepted it, service time in Unix milliseconds: the time a re-send request
+            /// asks from.
+            accepted_at_ms: u64,
+            /// Which bound it was past, or which recipient check it failed.
+            reason: DropReason => reason.into(),
+            /// What the input waited for when it was selected.
+            waiting: WaitingReason => waiting.into(),
+            /// The identity established for this signed input.
+            message: StoredMessageIdentity => message.into(),
+            /// Whether the sender's standing was checked before this input was stored.
+            sender_verified: bool,
+            /// The original verified response observation, not a portable signed proof.
+            receipt: EntryReceipt => receipt.into(),
+            /// The immutable identity of this notice across restore. `id` names its current delivery;
+            /// this identity names the same obligation when delivery IDs change.
+            notice_id: Vec<u8> => notice_id.to_bytes().to_vec(),
+        },
+        /// A locally held entry became eligible for processing.
+        Unparked {
+            /// The `seq` the entry was read at.
+            seq: u64,
+            /// The entry's local ID while it is stored (`App` keys stored entries by it): it never
+            /// changes, across provider changes too.
+            stored_id: u64,
+        },
+        /// An envelope could not be opened.
+        Unopenable {
+            /// The entry's `seq`.
+            seq: u64,
+            /// Whether a re-send was asked; never for a time before the cursor's, less the clock
+            /// tolerance, and not when the protocol's call failed: it is owed then, and asked by a later
+            /// read (`App::owed_protocol_calls`).
+            resend_asked: bool,
+        },
+        /// An opened message could not be read.
+        Unreadable {
+            /// The item's `seq`.
+            seq: u64,
+            /// Whether a re-send was asked: only for an entry accepted at or before a departure the app
+            /// verified in its chain, and not when the protocol's call failed: it is owed then, and asked
+            /// by a later read.
+            resend_asked: bool,
+        },
+        /// A protocol callback still awaits completion.
+        OwedCallHeld {
+            /// The reads in a row that stopped there, this one included.
+            reads: u32,
+        },
+        /// The service's cursor is ahead of the installed checkpoint.
+        HeldCursorAhead {
+            /// The `seq` the service reports.
+            held: u64,
+            /// The `seq` of the furthest position the app committed or sent.
+            position: u64,
+        },
+        /// The app verified that feed entries were missed.
+        Missed {
+            /// The item's `seq`.
+            seq: u64,
+            /// How many.
+            entries: u64,
+        },
+        /// The app lacks verified continuity for the reported interval.
+        ContinuityUnverified {
+            /// The last `seq` the app had verified.
+            verified_seq: u64,
+            /// The checkpoint's `seq`.
+            checkpoint_seq: u64,
+        },
+    }
+
+    /// Outgoing message deliveries, kept operation batches, local protocol writes, and push handles.
+    Delivery => DeliveryEvent {
+        /// The receiver's service accepted the message.
+        MessageAccepted {
+            /// The message ID.
+            msg_id: String,
+            /// The acceptance time, the recipient's service time.
+            accepted_at_ms: u64,
+        },
+        /// The message did not reach the receiver.
+        MessageUndelivered {
+            /// The message ID.
+            msg_id: String,
+            /// Whether this app had the message accepted before, and only a re-send of it was given up.
+            resend: bool,
+        },
+        /// The app cannot determine whether the message arrived.
+        DeliveryUnknown {
+            /// The message ID.
+            msg_id: String,
+        },
+        /// The receiver's app could not be reached.
+        UnreachableApp {
+            /// The counterparty.
+            identity: Vec<u8> => identity.into(),
+            /// The app.
+            app_id: Vec<u8> => app_id.into(),
+        },
+        /// A message may need resending after a provider loss.
+        ResendAfterLoss {
+            /// The counterparty.
+            identity: Vec<u8> => identity.into(),
+            /// How many messages.
+            messages: u64,
+        },
+        /// A retained operation batch was applied.
+        KeptBatchApplied {
+            /// The batch ID it was kept under.
+            batch_id: Vec<u8> => batch_id.into(),
+        },
+        /// A retained operation batch was signed again.
+        KeptBatchSignedAgain {
+            /// The batch ID it is kept under, which doesn't change.
+            batch_id: Vec<u8> => batch_id.into(),
+            /// The batch ID its signed bytes carry now, on the wire (Dispatch wire 6.4).
+            wire_batch_id: Vec<u8> => wire_batch_id.into(),
+        },
+        /// Retained batches still await an outcome.
+        KeptBatchesWaiting {
+            /// How many batches are kept now.
+            kept: u64,
+            /// The Dispatch's error code; `None` for the network or an answer that didn't verify.
+            code: Option<String>,
+        },
+        /// A retained batch was dropped.
+        KeptBatchDropped {
+            /// The batch ID it was kept under, whatever ID its bytes carried once signed again.
+            batch_id: Vec<u8> => batch_id.into(),
+        },
+        /// The service refused the operation batch.
+        BatchRefused {
+            /// The batch ID it was kept under, whatever ID its bytes carried once signed again.
+            batch_id: Vec<u8> => batch_id.into(),
+            /// The error code of the refusal.
+            code: String,
+        },
+        /// The app could not apply locally retained writes.
+        LocalWritesRefused {
+            /// The call whose writes were refused.
+            call: RefusedCall => call.into(),
+        },
+        /// The service registered the push handle.
+        PushRegistered {
+            /// The handles the service keeps.
+            handles: u64,
+        },
+        /// The service removed the push handle.
+        PushRemoved,
+    }
+
+    /// Shared records, claims, record recovery jobs, and seen-mark state.
+    Record => RecordEvent {
+        /// The app observed a shared record change.
+        RecordChanged {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+        },
+        /// The service did not take a submitted write.
+        WriteNotTaken {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+        },
+        /// The service showed an older record revision.
+        RecordShownOlder {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The write shown.
+            write: ShownWrite => write.into(),
+        },
+        /// A record write needs host attention.
+        WriteFlagged {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The app the write names.
+            writer: Vec<u8> => writer.into(),
+            /// The rule, without content.
+            reason: String,
+        },
+        /// The app cannot verify the shared record.
+        RecordUncheckable {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The app the write names.
+            writer: Vec<u8> => writer.into(),
+            /// The write's generation and `seq`.
+            version: Version => version.into(),
+            /// The size of the mark that wasn't kept.
+            mark_bytes: u64,
+        },
+        /// A restore's seen marks were incomplete (Dispatch spec 12.4 "Seen marks"): from then on
+        /// a record without a mark is checked as new. Raised once, at that restore, for each
+        /// registered protocol; not kept, and nothing to acknowledge. A notice: show it, or log it.
+        SeenMarksIncomplete {
+            /// The protocol told.
+            protocol: String,
+        },
+        /// The app observed divergent shared record histories.
+        RecordDivergent {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+        },
+        /// A pending record operation was dropped.
+        RecordJobDropped {
+            /// The message ID.
+            msg_id: String,
+            /// The batch the job's latest try left kept, if one did.
+            batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
+        },
+        /// The app stopped retrying a record operation.
+        RecordJobStopped {
+            /// The message ID.
+            msg_id: String,
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The delete's generation.
+            generation: u64,
+            /// The delete's version.
+            version: u64,
+            /// The item hash of the signed delete operation (Dispatch wire 6.3).
+            item_hash: Vec<u8> => item_hash.into(),
+            /// The batch an earlier try left kept that may have applied, if one did.
+            batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
+        },
+        /// Record recovery awaits a verified condition.
+        PutBackWaits {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The generation of the signed delete.
+            generation: u64,
+            /// The version of the signed delete.
+            version: u64,
+            /// The item hash of the signed delete.
+            item_hash: Vec<u8> => item_hash.into(),
+        },
+        /// The service refused the proposed recovery write.
+        PutBackRefused {
+            /// The record key.
+            key: Vec<u8> => key.into(),
+            /// The generation of the signed delete.
+            generation: u64,
+            /// The version of the signed delete.
+            version: u64,
+            /// The item hash of the signed delete.
+            item_hash: Vec<u8> => item_hash.into(),
+            /// Why the replacement could not be written.
+            reason: String,
+            /// The replacement already sent, if it was, whose outcome may not be known yet: the
+            /// kept batch tells what became of it.
+            batch_id: Option<Vec<u8>> => batch_id.map(Vec::from),
+        },
+        /// The app observed a different claim revision.
+        ClaimChanged {
+            /// The claim key.
+            claim_key: Vec<u8> => claim_key.into(),
+        },
+        /// The claim differs from its retained pin.
+        ClaimPinDiffers {
+            /// The claim key.
+            claim_key: Vec<u8> => claim_key.into(),
+        },
+        /// A retained claim attempt was dropped.
+        AttemptDropped {
+            /// The claim key.
+            claim_key: Vec<u8> => claim_key.into(),
+            /// The attempt.
+            attempt_id: Vec<u8> => attempt_id.into(),
+        },
+        /// The service does not hold the claim attempt.
+        AttemptNotHeld {
+            /// The claim key.
+            claim_key: Vec<u8> => claim_key.into(),
+            /// The attempt.
+            attempt_id: Vec<u8> => attempt_id.into(),
+        },
+    }
+
+    /// Receive keys, shared data keys, key bundles, and device sync.
+    Key => KeyEvent {
+        /// A new receive key was registered.
+        Rotated {
+            /// Its `n`.
+            n: u64,
+        },
+        /// A receive-key rotation did not survive.
+        RotationLost {
+            /// The other device's key's `n`.
+            n: u64,
+        },
+        /// Retired keys were deleted.
+        KeysDeleted {
+            /// How many.
+            count: u64,
+        },
+        /// The app awaits protected key synchronization.
+        AwaitingDeviceSync {
+            /// The registration's `n`.
+            n: u64,
+        },
+        /// Shared data keys for the named epochs are missing.
+        AwaitingKeys {
+            /// The data epochs waited for, each once, lowest first.
+            epochs: Vec<u64>,
+            /// How many entries wait.
+            entries: u64,
+        },
+        /// Protected records still need to be reopened.
+        ReopeningOwed {
+            /// Why, without content.
+            error: String,
+        },
+        /// Shared data keys are available through this epoch.
+        KeysThrough {
+            /// The epoch.
+            epoch: u64,
+        },
+        /// Part of a key bundle could not be used.
+        BundlePartSkipped {
+            /// The range it names.
+            range: EpochRange => range.into(),
+            /// Why, without content.
+            reason: String,
+            /// Whether the user is alerted: another naming key than the identity's.
+            alert: bool,
+        },
+        /// The app requested a complete key bundle.
+        FullBundleRequested,
+        /// Listing awaits a required shared data key.
+        ListingWaitsForKey,
+        /// The service shows a prior receive key.
+        ReceiveKeyRolledBack {
+            /// The `n` the service shows.
+            shown: u64,
+            /// The `n` of the app's current key.
+            current: u64,
+        },
+        /// The app destroyed its local keys.
+        KeysDestroyed,
+    }
+
+    /// Identity, certificates, app records, admission lists, account state, and alarms.
+    Account => AccountEvent {
+        /// A verified alarm stopped the app.
+        Alarm {
+            /// The original alarm that stopped the app.
+            value: DispatchAlarm => value.into(),
+        } as (Source::Alarm(value)),
+        /// The app observed a signed identity update.
+        IdentityUpdated {
+            /// Its version.
+            version: u64,
+        },
+        /// The app learned of a certificate renewal.
+        RenewalSeen,
+        /// The app installed its renewed certificate.
+        CertificateTaken {
+            /// The new certificate's `issued_at`.
+            issued_at: u64,
+        },
+        /// An app-record protocol member was removed.
+        MemberDropped {
+            /// The renewed certificate's `issued_at`.
+            issued_at: u64,
+            /// The protocol's name.
+            protocol: String,
+        },
+        /// An app-record protocol member changed.
+        MemberChanged {
+            /// The protocol's name.
+            protocol: String,
+        },
+        /// The app could not accept a certificate.
+        CertificateRefused {
+            /// The refused certificate's `issued_at`.
+            issued_at: u64,
+            /// Why it was refused.
+            refusal: CertificateRefusal => refusal.into(),
+        },
+        /// The app could not publish its signed record.
+        RecordPublishFailed {
+            /// Why the write failed.
+            error: String,
+        },
+        /// Unsigned record changes held aside for their protocols; Paykit decides its own.
+        RecordEditsHeld {
+            /// The protocols whose change is held.
+            protocols: Vec<String>,
+            /// Whether accepted kinds are held.
+            accepts_changed: bool,
+        },
+        /// This app was removed from the identity.
+        Removed,
+        /// The app left its account.
+        Left,
+        /// The authenticated account is unavailable.
+        AccountGone as (Source::AccountGone { .. }),
+        /// The account became available again.
+        AccountBack,
+        /// The device and service clocks differ.
+        ClockSkew {
+            /// The difference or known forward lower bound, in milliseconds.
+            skew_ms: u64,
+        },
+        /// Two verified peer identity records conflict.
+        PeerEquivocation {
+            /// The identity.
+            identity: Vec<u8> => identity.into(),
+            /// The version.
+            version: u64,
+        },
+        /// A protocol could not apply a deny-list change.
+        DenyListChangeRefused {
+            /// The generation of the feed item.
+            generation: u64,
+            /// Its `seq`.
+            seq: u64,
+            /// The rule it broke.
+            reason: String,
+        },
+        /// A restore, or a provider loss whose upload contributed them, left kept peers or reply
+        /// grants unverified, or the restored backup left part of its lists out (Dispatch spec 7,
+        /// 12.4, 12.6): they don't admit until a list read or a change to that peer confirms
+        /// them. Show the user, who may look over the kept peers, then acknowledge it.
+        ListsUnverified {
+            /// The kept peers not yet verified.
+            kept: u64,
+            /// The reply grants not yet verified.
+            replies: u64,
+            /// Whether a provider loss's upload contributed the `kept` peers.
+            contributed: bool,
+            /// What the restored backup left out of its lists.
+            left_out: ListsLeftOut => left_out.into(),
+        },
+        /// The verified service and identity inventories differ.
+        ListsDiffer {
+            /// Kept peers and deny list entries added back.
+            added: u64,
+            /// Kept peers the service holds that the app never saw added; shown, not removed.
+            unverified_kept_peers: u64,
+            /// Invite codes withdrawn.
+            withdrawn_codes: u64,
+        },
+    }
+
+    /// Backup, restore, provider changes, provider loss, and recovery notices.
+    Recovery => RecoveryEvent {
+        /// Dispatch has verified that the installation needs recovery.
+        RecoveryRequired {
+            /// The complete notice that produced this duty.
+            notice: WalletRecoveryNotice => notice.into(),
+        },
+        /// Dispatch verified that the notice cleared, including when a later generation was followed.
+        RecoveryNoticeCleared {
+            /// Generation of the notice that cleared.
+            generation: u64,
+        },
+        /// The app cannot produce a backup.
+        BackupRefused {
+            /// Why.
+            reason: BackupRefusal => reason.into(),
+        },
+        /// The restore needs a host decision.
+        RestoreQuestion {
+            /// The registrations' numbers.
+            n: Vec<u64>,
+        },
+        /// A restored installation cannot use some retained work.
+        RestoreLeftBehind {
+            /// The duty events left behind.
+            duty_events: u64,
+            /// The owed protocol calls left behind.
+            owed_calls: u64,
+            /// The held record changes left behind.
+            record_edits: u64,
+        },
+        /// A restore holds messages until their protocol releases or withdraws each.
+        MessagesHeldAtRestore {
+            /// How many it holds.
+            held: u64,
+        },
+        /// The identity selected another provider.
+        ProviderChanged {
+            /// The new generation.
+            generation: u64,
+        },
+        /// The app followed the identity's provider change.
+        ProviderFollowed {
+            /// The generation followed.
+            generation: u64,
+        },
+        /// A newer provider change superseded this one.
+        ProviderChangeSuperseded {
+            /// The generation the change being followed went to.
+            generation: u64,
+            /// The generation the newest own `identity.json` names.
+            newer: u64,
+        },
+        /// The app observed the provider move.
+        Moved,
+        /// The provider move was cancelled.
+        MoveCancelled,
+        /// The identity declared a provider loss.
+        ProviderLost {
+            /// The generation lost.
+            lost_generation: u64,
+            /// The generation recovered at.
+            generation: u64,
+        },
+        /// The app followed the declared recovery.
+        ProviderRecovered {
+            /// The generation recovered at.
+            generation: u64,
+        },
+        /// After a provider loss, `over` of the app's deny entries don't fit the replacement's
+        /// deny list and nothing of the list was merged: the user unblocks that many peers, and
+        /// the recovery is followed again (Dispatch docs/app-host-guide.md).
+        RecoveryDenyListFull {
+            /// The generation being recovered.
+            generation: u64,
+            /// How many of the app's new deny entries don't fit.
+            over: u64,
+        },
+        /// Retained evidence was uploaded.
+        EvidenceUploaded {
+            /// The heads the service counted.
+            heads: u64,
+            /// The proofs the service kept or checked.
+            proofs: u64,
+        },
+        /// The provider refused uploaded evidence.
+        EvidenceRefused {
+            /// The error code of the refusal.
+            code: String,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_event_families_map_every_family() {
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::Held { seq: 1 }),
+            WalletEventData::Inbox {
+                event: InboxEvent::Held { seq: 1 }
+            }
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::PushRemoved),
+            WalletEventData::Delivery {
+                event: DeliveryEvent::PushRemoved
+            }
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::SeenMarksIncomplete {
+                protocol: "paykit".into()
+            }),
+            WalletEventData::Record {
+                event: RecordEvent::SeenMarksIncomplete { protocol }
+            } if protocol == "paykit"
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::FullBundleRequested),
+            WalletEventData::Key {
+                event: KeyEvent::FullBundleRequested
+            }
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::RenewalSeen),
+            WalletEventData::Account {
+                event: AccountEvent::RenewalSeen
+            }
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::MoveCancelled),
+            WalletEventData::Recovery {
+                event: RecoveryEvent::MoveCancelled
+            }
+        ));
+    }
 }
