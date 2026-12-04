@@ -1486,6 +1486,48 @@ async fn test_own_record_renewal_while_untold_on_two_installations_waits_for_the
 }
 
 #[tokio::test]
+async fn test_own_record_reconcile_while_untold_lists_nothing_and_takes_no_renewal() {
+    // A listing of the records reads the own directory, which can adopt a kept renewal the
+    // new `identity.json` lists, and the client then signs Paykit's member (Dispatch spec
+    // 3.2, 4.2). The shop keeps the renewal, saves a withdrawal it can't sign and closes;
+    // the renewal is listed. Loaded while the withdrawal can't be told, its reconcile ends
+    // on the store's failure before it lists: nothing is sent and the certificate stays the
+    // earlier one. Once told, the renewal is taken (Paykit spec 4, "Changes saved and not
+    // yet signed").
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    let old = shop.app().cert().clone();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", shop.app_id(), &scopes, 1_000);
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), old.hash());
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
+    let record = shop.app().record().clone();
+    let error = shop.reconcile().await.unwrap_err();
+    assert_eq!(shop.app().cert().hash(), old.hash());
+    assert_eq!(shop.app().record(), &record);
+    assert_eq!(recorded.requests(), 0);
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Store(
+                pubky_dispatch_client::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    assert!(still_held(&mut shop).await);
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
+}
+
+#[tokio::test]
 async fn test_own_record_receive_while_untold_leaves_an_entry_unread() {
     // While a held change can't be told, a receive ends on the store's failure before its
     // read: the inbox entry waiting stays before the cursor and nothing is sent. Once the

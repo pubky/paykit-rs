@@ -21,8 +21,8 @@
 //!
 //! A change of Paykit's member the client holds aside is told to the host before anything
 //! of the record is signed (`Paykit::held_change_settled`), and before a receive reaches
-//! the own Dispatch, where a read can take a renewed certificate and sign the record with
-//! it (`Paykit::held_change_settled_before_read`).
+//! the own Dispatch or a listing of the records starts, where a read can take a renewed
+//! certificate and sign the record with it (`Paykit::held_change_settled_before_read`).
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -523,8 +523,9 @@ impl Paykit {
     /// later call that would sign tries it again, and is refused with
     /// [`crate::NotNowReason::EndpointChangeUntold`] while it fails, so the change is never
     /// signed and what the user asked of it is never written over before it is told
-    /// (Paykit spec 4, "Changes saved and not yet signed"). A receive tries it before its
-    /// reads too, since a read can sign the record ([`Paykit::held_change_settled_before_read`]).
+    /// (Paykit spec 4, "Changes saved and not yet signed"). A receive and a listing of the
+    /// records try it before they read too, since a read can sign the record
+    /// ([`Paykit::held_change_settled_before_read`]).
     ///
     /// # Errors
     ///
@@ -535,22 +536,26 @@ impl Paykit {
         self.tell_held_change().await.map_err(untold_refusal)
     }
 
-    /// The gate before a receive reaches the own Dispatch ([`Paykit::receive`]): a held
-    /// change is told first, as before a signing ([`Paykit::held_change_settled`]). A read
-    /// can take a renewed certificate, and the client then signs Paykit's member inside that
-    /// call and can't decline it (Dispatch spec 3.2, 4.2; `PaykitProtocol::member_for`), so
-    /// a change held aside would be written over before it is told (Paykit spec 4, "Changes
-    /// saved and not yet signed"). The telling is local and needs no read, so a restore's
-    /// first read waits for it too.
+    /// The gate before a receive reaches the own Dispatch ([`Paykit::receive`]), and before
+    /// each listing of the records (`Paykit::list_records`, and the discovery of the Private
+    /// Payment List records): a held change is told first, as before a signing
+    /// ([`Paykit::held_change_settled`]). A read can take a renewed certificate, and the
+    /// client then signs Paykit's member inside that call and can't decline it (Dispatch
+    /// spec 3.2, 4.2; `PaykitProtocol::member_for`), so a change held aside would be written
+    /// over before it is told (Paykit spec 4, "Changes saved and not yet signed"). The
+    /// telling is local and needs no read, so a restore's first read waits for it too.
     ///
     /// Security: when the client refuses the app as stopped on an alarm, left or gone, the
     /// read goes on with the change untold. This rests on the pinned client refusing the
-    /// telling's local calls for as long as the handle is open, and on its read and identity
-    /// refresh refusing an app stopped or left, and reporting a gone one as stopped, without
-    /// asking the service, so no certificate is taken. The reads Paykit doesn't gate can
-    /// still take a certificate while a change is untold: the identity refresh before a
-    /// payment and the one for a loss report, reads of the own directory during sends, and
-    /// any call a host makes through [`Paykit::app_mut`].
+    /// telling's local calls for as long as the handle is open, on its read and identity
+    /// refresh refusing an app stopped or left, and reporting a gone one as stopped, and on
+    /// its listings refusing all three, without asking the service, so no certificate is
+    /// taken. The reads Paykit doesn't gate can still take a certificate while a change is
+    /// untold: the identity refresh before a payment and the one for a loss report, reads of
+    /// the own directory during sends, and any call a host makes through [`Paykit::app_mut`].
+    /// A call that makes a receive's read or a listing on its way, such as
+    /// [`Paykit::reconcile`], [`Paykit::propose_allowance`] or a block that makes a restore's
+    /// first read, tries the telling first and can end on it.
     ///
     /// # Errors
     ///
@@ -1427,10 +1432,13 @@ mod gate_tests {
     fn test_own_record_every_read_that_can_take_a_certificate_tells_a_held_change_first() {
         // The client signs Paykit's member when a read takes a renewal or adopts a
         // certificate (`PaykitProtocol::member_for`), so a receive tells a held change before
-        // its first step that reaches the own Dispatch
-        // (`Paykit::held_change_settled_before_read`). The reads outside a receive are not
-        // gated and are counted here, so a new read fails this test until it is placed.
+        // its first step that reaches the own Dispatch, and a listing of the records before
+        // it lists (`Paykit::held_change_settled_before_read`). Each such read in a file
+        // outside `UNGATED` has the telling earlier in its function. The identity refreshes
+        // in `UNGATED` are not gated and are counted, with the rest, so a new read fails this
+        // test until it is placed.
         const GATE: &str = "self.held_change_settled_before_read()";
+        const UNGATED: [&str; 2] = ["pay.rs", "reports.rs"];
         const REACHES_DISPATCH: [&str; 4] = [
             ".refresh_identity(",
             "self.align_accepts()",
@@ -1439,23 +1447,25 @@ mod gate_tests {
         ];
         let mut counts = std::collections::BTreeMap::new();
         let mut after_gate = std::collections::BTreeSet::new();
-        for (file, before) in calls_of(&["self.app.receive(", ".refresh_identity("]) {
+        for (file, before) in calls_of(&[
+            "self.app.receive(",
+            ".refresh_identity(",
+            ".list_collection(",
+            ".list_collections(",
+        ]) {
             *counts.entry(file.clone()).or_insert(0) += 1;
-            if file != "paykit.rs" {
+            if UNGATED.contains(&file.as_str()) {
                 continue;
             }
             let code: String = before.chars().filter(|c| !c.is_whitespace()).collect();
             let function = code.rfind("asyncfn").map_or("", |at| &code[at..]);
             let gate = function.find(GATE);
-            assert!(
-                gate.is_some(),
-                "paykit.rs: a read with no telling before it"
-            );
+            assert!(gate.is_some(), "{file}: a read with no telling before it");
             for step in REACHES_DISPATCH {
                 if let Some(at) = function.find(step) {
                     assert!(
                         Some(at) > gate,
-                        "paykit.rs: `{step}` reaches the Dispatch before the held change is told"
+                        "{file}: `{step}` reaches the Dispatch before the held change is told"
                     );
                     after_gate.insert(step);
                 }
@@ -1464,8 +1474,10 @@ mod gate_tests {
         // The receive's read comes after every one of those steps, each still by its name.
         assert_eq!(after_gate.len(), REACHES_DISPATCH.len());
         let expected = std::collections::BTreeMap::from([
+            ("hold.rs".to_owned(), 1),
             ("paykit.rs".to_owned(), 2),
             ("pay.rs".to_owned(), 1),
+            ("publish.rs".to_owned(), 1),
             ("reports.rs".to_owned(), 1),
         ]);
         assert_eq!(counts, expected);
