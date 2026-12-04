@@ -34,7 +34,7 @@ async fn approval(world: &World) -> TestResult {
     let host = open();
     let reference = vec![1; 16];
     let first = host.begin_enrollment(reference.clone()).await?;
-    let auth = AuthRequest {
+    let mut auth = AuthRequest {
         client_id: "wallet.example".into(),
         client_key: [8; 32],
         caps: format!("{}:rw", first.app_record_path),
@@ -66,7 +66,6 @@ async fn approval(world: &World) -> TestResult {
     ));
     let backup =
         pubky_dispatch_core::records::app_backup_path(&first.app_id.clone().try_into().unwrap());
-    let mut auth = auth;
     auth.caps = format!("{backup}:rw,{}", auth.caps);
     let original = prepare(&host, reference.clone(), &auth).await?;
     let mut reordered = auth.clone();

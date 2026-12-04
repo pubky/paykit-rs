@@ -474,7 +474,7 @@ async fn test_restore_held_payer_rejection_waits_while_payee_blocked() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && q.waits() && !q.restore_held));
+        .any(|q| q.msg_id == stop && q.waits() && !q.held && !q.restore_held));
 }
 
 #[tokio::test]
@@ -515,7 +515,7 @@ async fn test_restore_held_permanent_allowance_end_reaches_counterparty() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && !q.restore_held));
+        .any(|q| q.msg_id == stop && !q.held && !q.restore_held));
     contacts.app_mut().undeny(&w.alice_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     shop.receive(None).await.unwrap();
@@ -3146,7 +3146,7 @@ async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush(
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == original && !q.restore_held));
+        .any(|q| q.msg_id == original && !q.held && !q.restore_held));
     let recipient = format!("lrec/{}", pubky_dispatch_core::enc::b64(&to));
     assert!(shop
         .app()
