@@ -1201,6 +1201,27 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
+        // Keep a durable Paykit-side mark for any obligation whose claim was just observed
+        // SETTLED in the feed or claim reread so a later recreated FREE claim cannot erase it
+        // (Paykit spec 7.2, Kept proofs).
+        for event in &report.events {
+            if let AppEvent::ClaimChanged { claim_key } = event {
+                if let Some(evidence) = self.app.claim_evidence(claim_key).await? {
+                    if let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) {
+                        let slot = crate::state::key::settled_obligation(claim_key);
+                        let existing = self
+                            .local_get::<crate::state::SettledObligation>(&slot)
+                            .await?;
+                        let merged =
+                            crate::state::SettledObligation::merge_opt(existing, Some(seen))
+                                .unwrap_or(seen);
+                        if existing != Some(merged) {
+                            self.local_put(&slot, &merged).await?;
+                        }
+                    }
+                }
+            }
+        }
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
         // A successful call can stop while keys or a listing wait, before any page.

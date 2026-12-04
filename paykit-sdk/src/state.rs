@@ -941,6 +941,106 @@ impl Stored for crate::hold::HoldEpoch {
     }
 }
 
+/// Durable Paykit-side record of a SETTLED obligation seen via a claim read, kept evidence,
+/// or feed update (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+/// Preserves the SETTLED refusal and rollback bound even if an underlying client's claim view
+/// is later overwritten by a non-SETTLED view on a recreated claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SettledObligation {
+    /// Earliest verified service time at which the service may honestly have deleted the
+    /// SETTLED tombstone (`None` for a proofless pin-to-"none" tombstone view).
+    #[serde(default)]
+    pub(crate) deletable_from_ms: Option<u64>,
+}
+
+impl SettledObligation {
+    /// Record a SETTLED claim view returned directly by the service.
+    pub(crate) fn from_view(view: &pubky_dispatch_core::claims::ClaimView) -> Option<Self> {
+        if view.status != pubky_dispatch_core::claims::ClaimStatus::Settled {
+            return None;
+        }
+        Some(Self {
+            deletable_from_ms: view.deadline.map(|pinned| {
+                pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
+            }),
+        })
+    }
+
+    /// Record kept claim evidence when it shows a SETTLED view or carries a SETTLED proof.
+    pub(crate) fn from_evidence(
+        evidence: &pubky_dispatch_client::app::ClaimEvidence,
+    ) -> Option<Self> {
+        if evidence.view.status != pubky_dispatch_core::claims::ClaimStatus::Settled
+            && evidence.settled_proof.is_none()
+        {
+            return None;
+        }
+        let proof_state = evidence
+            .settled_proof
+            .as_ref()
+            .and_then(|signed| pubky_dispatch_core::chain::TransitionProof::peek(signed).ok())
+            .and_then(|proof| {
+                let state =
+                    pubky_dispatch_core::claims::ClaimView::from_value(&proof.body().state).ok()?;
+                Some((state, proof.envelope().server_time))
+            });
+        let deletable_from_ms = match &proof_state {
+            Some((settled_view, proof_time)) => match settled_view.deadline {
+                Some(pinned) => {
+                    Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
+                }
+                None => {
+                    Some(proof_time.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS))
+                }
+            },
+            None => evidence.view.deadline.map(|pinned| {
+                pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS)
+            }),
+        };
+        Some(Self { deletable_from_ms })
+    }
+
+    /// Merge two records of the same settled obligation, keeping the stricter bound.
+    pub(crate) fn merge(self, other: Self) -> Self {
+        let deletable_from_ms = match (self.deletable_from_ms, other.deletable_from_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Self { deletable_from_ms }
+    }
+
+    /// Merge two optional records of the same settled obligation.
+    pub(crate) fn merge_opt(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a.merge(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the service may already have deleted the SETTLED tombstone at verified service
+    /// time `now` (Paykit spec 7.2, Kept proofs; Dispatch wire 6.8).
+    pub(crate) fn deletable(&self, now: Option<u64>) -> bool {
+        match (self.deletable_from_ms, now) {
+            (Some(from), Some(now)) => now >= from,
+            (None, _) => true,
+            (Some(_), None) => false,
+        }
+    }
+}
+
+impl sealed::Sealed for SettledObligation {}
+
+impl Stored for SettledObligation {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::SettledObligation(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for RestoreHold {}
 
 impl Stored for RestoreHold {
@@ -2081,6 +2181,7 @@ pub(crate) mod key {
     /// not be signed yet (`crate::own_record::EndpointChange`).
     pub(crate) const ENDPOINT_CHANGE: &str = "ec";
     pub(crate) const NOT_PAID_BEFORE_LOSS: &str = "pn/";
+    pub(crate) const SETTLED_OBLIGATION: &str = "so/";
     /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_missed_hold`).
     pub(crate) const MISSED_END_UNKNOWN: &str = "mu";
     pub(crate) const HOLD_CONFIRMED: &str = "hc/";
@@ -2601,6 +2702,10 @@ pub(crate) mod key {
         format!("{NOT_PAID_BEFORE_LOSS}{}", b64(obligation))
     }
 
+    pub(crate) fn settled_obligation(obligation: &[u8; 32]) -> String {
+        format!("{SETTLED_OBLIGATION}{}", b64(obligation))
+    }
+
     pub(crate) fn resent(requester: &[u8; 32], msg_id: &str) -> String {
         format!("rs/{}/{msg_id}", b64(requester))
     }
@@ -2695,6 +2800,7 @@ pub(crate) enum StateKey {
     LossBoundary,
     /// `pn/<obligation>`: not paid before the kept loss.
     NotPaidBeforeLoss([u8; 32]),
+    SettledObligation([u8; 32]),
     /// `rh`: the hold a restore set.
     RestoreHold,
     /// `he`: the identity of the latest restore or missed hold.
@@ -3138,6 +3244,7 @@ impl StateKey {
                         }
                     }
                     "pn" => Self::NotPaidBeforeLoss(b64_32(rest)?),
+                    "so" => Self::SettledObligation(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
                     "lgone" => Self::ListRecordLost(b64_32(rest)?),
@@ -4325,6 +4432,10 @@ mod tests {
             (
                 key::not_paid_before_loss(&pubky),
                 StateKey::NotPaidBeforeLoss(pubky),
+            ),
+            (
+                key::settled_obligation(&pubky),
+                StateKey::SettledObligation(pubky),
             ),
             (key::MISSED_END_UNKNOWN.into(), StateKey::MissedEndUnknown),
             (key::RECORDS_UNLISTED.into(), StateKey::RecordsUnlisted),

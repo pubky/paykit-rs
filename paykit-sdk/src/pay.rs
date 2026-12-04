@@ -46,10 +46,9 @@ use paykit_lib::{
     Rate,
 };
 use pubky_dispatch_client::app::{
-    claim_conflict, AppError, ClaimAttempt, ClaimEvidence, ClaimOp, DispatchCopy, Initiator,
-    KeptBatch, KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity,
-    RecordContent, Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed,
-    REVALIDATION_MS,
+    claim_conflict, AppError, ClaimAttempt, ClaimOp, DispatchCopy, Initiator, KeptBatch,
+    KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
+    Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{
@@ -2644,23 +2643,53 @@ impl Paykit {
     ) -> Result<Option<ClaimView>> {
         const SETTLED_CLAIM_ROLLBACK: &str =
             "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
-        // Snapshot kept claim evidence before `read_claim` so a recreated FREE claim at step >=
-        // a kept proofless SETTLED tombstone view cannot overwrite that view before we check it
-        // (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
+        // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
+        // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
+        // proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        let kept_settled = self
+            .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
+            .await?;
         let before_evidence = self.app.claim_evidence(obligation).await?;
         let view = self.app.read_claim(obligation).await?.map(|read| read.view);
         if let Some(view) = &view {
-            self.refuse_claim(view)?;
+            if view.status == ClaimStatus::Settled {
+                let fresh_evidence = self.app.claim_evidence(obligation).await?;
+                let settled = crate::state::SettledObligation::merge_opt(
+                    kept_settled,
+                    crate::state::SettledObligation::merge_opt(
+                        before_evidence
+                            .as_ref()
+                            .and_then(crate::state::SettledObligation::from_evidence),
+                        crate::state::SettledObligation::merge_opt(
+                            fresh_evidence
+                                .as_ref()
+                                .and_then(crate::state::SettledObligation::from_evidence),
+                            crate::state::SettledObligation::from_view(view),
+                        ),
+                    ),
+                );
+                if let Some(settled) = settled {
+                    if kept_settled != Some(settled) {
+                        self.local_put(&key::settled_obligation(obligation), &settled)
+                            .await?;
+                    }
+                }
+                return Err(Refusal::AlreadyPaid.into());
+            }
         }
-        let after_evidence = self.app.claim_evidence(obligation).await?;
-        let settled_evidence = [before_evidence, after_evidence]
-            .into_iter()
-            .flatten()
-            .find(|evidence| {
-                evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some()
-            });
-        if let Some(evidence) = settled_evidence {
-            if view.is_some() && !Self::settled_evidence_deletable(&evidence, self.service_time()) {
+        let settled = crate::state::SettledObligation::merge_opt(
+            kept_settled,
+            before_evidence
+                .as_ref()
+                .and_then(crate::state::SettledObligation::from_evidence),
+        );
+        if let Some(settled) = settled {
+            if kept_settled != Some(settled) {
+                self.local_put(&key::settled_obligation(obligation), &settled)
+                    .await?;
+            }
+            if view.is_some() && !settled.deletable(self.service_time()) {
                 let alarm = self
                     .app
                     .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
@@ -2672,6 +2701,9 @@ impl Paykit {
             // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
             // wire 6.8).
             return Err(Refusal::AlreadyPaid.into());
+        }
+        if let Some(view) = &view {
+            self.refuse_claim(view)?;
         }
         if let Some(view) = &view {
             if !view.attempts.is_empty() && view.deadline != deadline {
@@ -2736,37 +2768,6 @@ impl Paykit {
             .into());
         }
         Ok(view)
-    }
-
-    /// Whether the service may already have deleted the SETTLED tombstone carried by
-    /// `evidence` at verified service time `now` (Paykit spec 7.2, Kept proofs; Dispatch
-    /// wire 6.8). Returns `true` when `now` is at or past the deletion bound, or when a
-    /// pin-to-"none" tombstone was read without a proof timestamp so rollback cannot be
-    /// proved from it.
-    fn settled_evidence_deletable(evidence: &ClaimEvidence, now: Option<u64>) -> bool {
-        let proof_state = evidence
-            .settled_proof
-            .as_ref()
-            .and_then(|signed| TransitionProof::peek(signed).ok())
-            .and_then(|proof| {
-                let state = ClaimView::from_value(&proof.body().state).ok()?;
-                Some((state, proof.envelope().server_time))
-            });
-        let deletable_from = match &proof_state {
-            Some((settled_view, proof_time)) => match settled_view.deadline {
-                Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
-                None => Some(proof_time.saturating_add(MAX_CLAIM_AGE_MS)),
-            },
-            None => evidence
-                .view
-                .deadline
-                .map(|pinned| pinned.saturating_add(RECONCILIATION_MS)),
-        };
-        match (deletable_from, now) {
-            (Some(from), Some(now)) => now >= from,
-            (None, _) => true,
-            (Some(_), None) => false,
-        }
     }
 
     /// Refused when the app the destination of `request` must come from can't give one
