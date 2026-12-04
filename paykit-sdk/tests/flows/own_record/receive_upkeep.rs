@@ -352,7 +352,11 @@ async fn test_own_record_listed_renewal_the_app_refused_leaves_the_receive_work_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     let summary = wallet.receive(None).await.unwrap();
     assert_eq!(wallet.app().cert().hash(), old.hash());
-    assert!(summary.app_record_owed.is_some(), "{summary:?}");
+    let owed = summary.app_record_owed.unwrap();
+    assert!(
+        owed.contains("refused the app record's update for now"),
+        "{owed}"
+    );
     assert_eq!(
         wallet.request(&request).await.unwrap().status,
         RequestStatus::Open
@@ -379,7 +383,7 @@ async fn test_own_record_listed_renewal_the_app_refused_leaves_the_receive_work_
         &paykit_sdk::AppScopes::new().pay().build().unwrap(),
         2_000,
     );
-    let _ = wallet.receive(None).await;
+    wallet.receive(None).await.unwrap();
     crate::certificate::list(&w, me, &refused, &fixed);
     let mut owed = Some(String::new());
     for _ in 0..3 {

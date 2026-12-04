@@ -157,7 +157,8 @@ host must:
   the user again: the user already asked. The read first brings the record other
   devices had signed since, so the call removes under the current record and
   doesn't sign this device's older copy of the other endpoints over theirs. After
-  a restore, the call is refused (`Refusal::NotNow`) until that read. If another
+  a restore, the call makes that read itself first, and is refused with the
+  Dispatch client's `NotNow` only when the read can't finish. If another
   device offered that endpoint again since, the user offers it again;
 - show the user `endpoints_offered`, `endpoints_changed` and the current
   `own_public_endpoints`, and make those offers and payload changes again only
@@ -172,9 +173,15 @@ the record that holds it.
 
 After restoring a backup, drive the wallet's first receive: until it has read
 the record the Dispatch holds for the app, the record isn't changed or
-published (Dispatch spec 4.2, 12.4). A change asked before then is refused with
-the Dispatch client's `NotNow` (code `client_not_now` in the bindings), and the
-client's own publication reports `Publication::AwaitingRead`.
+published (Dispatch spec 4.2, 12.4). An endpoint edit asked before then
+(`set_public_endpoint`, `remove_public_endpoint`, `set_public_endpoints`), and
+`update_own_record`, make that read themselves first. They are refused with the
+Dispatch client's `NotNow` (code `client_not_now` in the bindings) only when the
+read can't finish, or while the refusal the next paragraph describes holds; a
+read that fails returns its own error. Until the read, the client's own
+publication reports `Publication::AwaitingRead`. A quote asked with
+`pay_period_automatically` and `PeriodPrice::QuoteFor` doesn't read first: it is
+refused with `client_not_now` until a `receive` has made that read.
 
 The refusal can last past the first receive. It stays while the Dispatch client
 reports the record base unread (`AppEvent::RecordBaseUnread`): the read

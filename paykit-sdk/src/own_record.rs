@@ -1145,9 +1145,10 @@ pub(crate) fn own_record_left_owed(error: &PaykitError) -> Option<&'static str> 
              again at the next receive",
         ),
         AppError::Refused(ClientRefusal::NotNow(_)) => Some(
-            "the dispatch client holds the app record's update for now, as while a read after \
-             a restore leaves the record the dispatch holds unread or the own identity.json \
-             lists a renewal the app refused; it is tried again at the next receive",
+            "the dispatch client refused the app record's update for now, for instance while \
+             a read after a restore leaves the record the dispatch holds unread or the own \
+             identity.json lists a renewal the app refused; it is tried again at the next \
+             receive",
         ),
         _ if crate::pay::dispatch_unavailable(client) => Some(
             "the own dispatch didn't answer for the app record's update; it is tried again at \
