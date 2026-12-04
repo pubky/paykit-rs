@@ -3331,22 +3331,38 @@ async fn test_one_time_proofless_settled_tombstone_view_refuses_payment_when_rec
         .await
         .unwrap();
 
-    // Phone attempts to pay: `read_claim` returns FREE at step 2 (which would overwrite its
-    // proofless SETTLED view at step 2), but the pre-read snapshot catches it and refuses.
-    let refused = phone
+    // Phone attempts to pay: `read_claim` returns FREE at step 2 (which overwrites Dispatch's
+    // proofless SETTLED view at step 2), but Paykit's durable mark catches it and refuses on
+    // both the first and a repeated `pay_request`, and after a routine `receive()`.
+    for _ in 0..2 {
+        let refused = phone
+            .pay_request(&expired_req, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(
+            refused.refusal(),
+            Some(&Refusal::AlreadyPaid),
+            "{refused:?}"
+        );
+        assert!(
+            phone.app().alarm().is_none(),
+            "no rollback alarm past bound"
+        );
+        assert!(w.rail.all_executions().is_empty());
+    }
+    phone.receive(None).await.unwrap();
+    let refused_after_receive = phone
         .pay_request(&expired_req, PayOptions::default())
         .await
         .outcome
         .unwrap_err();
     assert_eq!(
-        refused.refusal(),
+        refused_after_receive.refusal(),
         Some(&Refusal::AlreadyPaid),
-        "{refused:?}"
+        "{refused_after_receive:?}"
     );
-    assert!(
-        phone.app().alarm().is_none(),
-        "no rollback alarm past bound"
-    );
+    assert!(phone.app().alarm().is_none());
     assert!(w.rail.all_executions().is_empty());
 
     // Case 2: Before the deletion bound, phone holds a proofless SETTLED tombstone view at
@@ -3475,4 +3491,137 @@ async fn test_one_time_proofless_settled_tombstone_view_refuses_payment_when_rec
         Some(Alarm::ProtocolRollback { .. })
     ));
     assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_one_time_proofless_settled_no_deadline_tombstone_survives_receive_and_repeat_pay() {
+    // Paykit spec 7.2 (Kept proofs): for a one-time request with NO deadline, a second app
+    // that only saw the SETTLED tombstone (proofless view at step 2) must keep refusing as
+    // `AlreadyPaid` even after the tombstone is dropped, recreated as FREE at step 2 by
+    // another app, seen in a routine `receive()` before paying, and attempted repeatedly.
+    use paykit_lib::bodies::RequestDestination;
+    use paykit_lib::{PaymentEndpointPayload, PaymentReference};
+    use paykit_sdk::{AppScopes, RequestDraft};
+    use pubky_dispatch_client::app::{ClaimOp, OpBatch};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, MAX_CLAIM_AGE_MS};
+
+    let w = World::new();
+    let start = w.clock.now_ms();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt11"),
+        PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+    );
+    let draft = RequestDraft::new(
+        crate::common::btc("1"),
+        PaymentReference::new("order-no-deadline-tombstone").unwrap(),
+        RequestDestination::Endpoints(endpoints),
+    );
+    let req = request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &phone.app().blind(&req.payee),
+        &phone.app().blind(&req.request_hash),
+        0,
+    );
+    let attempt1 = [51u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(obligation, 0, attempt1, 300, None).kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(
+                ClaimOp::done(obligation, 1, attempt1, Basis::Owner, Some([11; 32]))
+                    .unwrap()
+                    .kind(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Phone's first pay sees the SETTLED tombstone (proofless view at step 2) and refuses.
+    let first = phone
+        .pay_request(&req, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(first.refusal(), Some(&Refusal::AlreadyPaid), "{first:?}");
+    let kept = phone
+        .app()
+        .claim_evidence(&obligation)
+        .await
+        .unwrap()
+        .expect("kept tombstone view");
+    assert_eq!(kept.view.status, ClaimStatus::Settled);
+    assert_eq!(kept.view.step, 2);
+    assert!(kept.settled_proof.is_none());
+
+    // Renew certificates at day 200 so all apps stay current past the 400-day tombstone sweep.
+    w.clock.set_ms(start + 200 * 24 * HOUR_MS);
+    let payer_scopes = AppScopes::new().pay().build().unwrap();
+    let shop_scopes = AppScopes::new().request().build().unwrap();
+    for (signer, name, app, scopes) in [
+        (&w.alice, "wallet", &mut wallet, &payer_scopes),
+        (&w.alice, "phone", &mut phone, &payer_scopes),
+        (&w.bob, "shop", &mut shop, &shop_scopes),
+    ] {
+        let old = app.app().cert().clone();
+        let renewed = crate::certificate::renew_for(&w, signer, name, app.app_id(), scopes, 1_000);
+        app.receive(None).await.unwrap();
+        crate::certificate::list_for(signer, app.app_id(), &old, &renewed);
+        app.receive(None).await.unwrap();
+        assert_eq!(app.app().cert().hash(), renewed.hash());
+    }
+
+    // Advance past 400 days so the service sweeps the pin-to-"none" tombstone honestly, then
+    // wallet recreates the claim with a failed attempt -> FREE at step 2.
+    w.clock.set_ms(start + MAX_CLAIM_AGE_MS + HOUR_MS);
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let attempt2 = [52u8; 16];
+    wallet
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(obligation, 0, attempt2, 300, None).kind()),
+        )
+        .await
+        .unwrap();
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(ClaimOp::failed(obligation, 1, attempt2).kind()))
+        .await
+        .unwrap();
+
+    // Routine receive runs BEFORE pay_request, walking wallet's recreated FREE claim entries.
+    phone.receive(None).await.unwrap();
+
+    // Repeated pay_request calls both refuse as AlreadyPaid with no alarm and no rail calls.
+    for _ in 0..2 {
+        let refused = phone
+            .pay_request(&req, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(
+            refused.refusal(),
+            Some(&Refusal::AlreadyPaid),
+            "{refused:?}"
+        );
+        assert!(phone.app().alarm().is_none());
+        assert!(w.rail.all_executions().is_empty());
+    }
 }
