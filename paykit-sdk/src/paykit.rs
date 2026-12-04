@@ -429,12 +429,14 @@ pub struct Paykit {
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
     /// (`crate::own_record`; Dispatch spec 4.2, Paykit spec 4): the edit reads first, and the
-    /// reads it makes sign no record meanwhile. A host's receive runs the record's upkeep
-    /// whatever this holds. Set at every load, [`Paykit::attach`] included: after
-    /// [`App::join`], the first edit waits until a read reaches the end of the feed, which
-    /// after a fresh join includes the listing of the collections finishing, over as many
-    /// reads as it takes. Cleared by a read that reaches the end of the feed
-    /// (`Paykit::read_to_feed_end`). A join or a restore through Paykit owes none.
+    /// reads `Paykit::read_before_record_edit` makes sign no record meanwhile. A restore's
+    /// first read that a load resumes follows the restore's rule (Dispatch spec 12.4), and a
+    /// host's receive runs the record's upkeep, whatever this holds. Set at every load,
+    /// [`Paykit::attach`] included: after [`App::join`], the first edit waits until a read
+    /// reaches the end of the feed, which after a fresh join includes the listing of the
+    /// collections finishing, over as many reads as it takes. Cleared by a read that reaches
+    /// the end of the feed (`Paykit::read_to_feed_end`). A join or a restore through Paykit
+    /// owes none.
     pub(crate) own_record_read_owed: bool,
     /// Set by `Paykit::read_before_record_edit` just before each of its receives and taken at
     /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the

@@ -8,10 +8,14 @@
 //! another device of the app may have signed a newer record while this one was closed, and
 //! the Dispatch keeps the later `updated_at`, so a record built on the one this handle held
 //! would replace it (Dispatch spec 4.2, Paykit spec 4). The read's events reach the host in
-//! its next receive summary. Until one of the edit's reads has reached the end of the feed,
-//! those reads run none of the record's upkeep, which would sign from the copy held: their
-//! upkeep, `accepts` included, waits for the read that gets there. A host's receive runs
-//! the upkeep as at any other time. Only the first edit after a load is covered: a handle
+//! its next receive summary. Until one of the reads `Paykit::read_before_record_edit` makes
+//! has reached the end of the feed, those reads run none of the record's upkeep, which would
+//! sign from the copy held: their upkeep, `accepts` included, waits for the read that gets
+//! there. A load of a store still in reconciliation resumes the restore's first read, and the
+//! reads `Paykit::first_read_before_writing` makes for it before the edit's own follow the
+//! restore's rule: `accepts` aligned before the read, and the upkeep after the completed first
+//! read, even one that didn't reach the end of the feed (Dispatch spec 12.4). A host's receive
+//! runs the upkeep as at any other time. Only the first edit after a load is covered: a handle
 //! that stays open without receiving builds its next edit on the record it holds, and
 //! another device's newer record signed meanwhile is replaced the same way.
 //!
@@ -192,9 +196,13 @@ impl Paykit {
     /// client error. A valid edit waiting for a sibling to renew its record is
     /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
     /// load reads the feed first (module docs): that read's error, with the edit not saved,
-    /// though reads made before it may have done what a receive does; a read stopped for good, such as by the app's removal, as the client's
-    /// refusal; or [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end
-    /// of the feed; the host receives, then edits again later.
+    /// though reads made before it may have done what a receive does; a read stopped for
+    /// good, such as by the app's removal, as the client's refusal; or
+    /// [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end of the
+    /// feed; the host receives, then edits again later. The host treats a read's error
+    /// returned here as a receive error: it takes the duty events from
+    /// [`pubky_dispatch_client::app::App::unacknowledged_events`] and acknowledges them only
+    /// as [`Paykit::receive`] says for an error.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
@@ -222,7 +230,10 @@ impl Paykit {
     /// handle held (Dispatch spec 4.2, Paykit spec 4). The reads' summaries go to the host's
     /// next receive. Nothing is signed here beyond what a receive does, and these reads sign
     /// no record while the read is owed: their upkeep and `accepts` wait for the one that
-    /// reaches the end of the feed (`Paykit::read_for_record_edit`).
+    /// reaches the end of the feed (`Paykit::read_for_record_edit`). Only these reads hold it
+    /// back: the reads `Paykit::first_read_before_writing` makes before them, for a store
+    /// still in reconciliation, follow the restore's rule, with `accepts` aligned before the
+    /// read and the upkeep after the completed first read (Dispatch spec 12.4).
     ///
     /// # Errors
     ///
@@ -368,7 +379,8 @@ impl Paykit {
     /// next read or update. The first update after a load reads the feed first, as
     /// [`Paykit::set_public_endpoints`] says; those reads hand their events to the host only
     /// with the next [`Paykit::receive`], so the host receives after the update before it
-    /// drops this handle.
+    /// drops this handle. A read's error returned here is a receive error to the host, as
+    /// [`Paykit::set_public_endpoints`] says.
     pub async fn update_own_record(&mut self) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();

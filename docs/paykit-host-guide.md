@@ -144,10 +144,13 @@ and the Dispatch keeps the later `updated_at`, so the edit builds on that record
 not on the one this wallet held (Dispatch spec 4.2, Paykit spec 4). If that read
 fails, the call returns the read's error and the edit itself is not saved. Reads
 made before the failure may already have done what a `receive` does, and their
-events arrive with the next `receive`. Until a read reaches the end of the feed,
-the call is refused with `NotNowReason::RecordReadOwed`. The call makes these
-reads itself, so call `receive` and make the edit again later. The refusal lasts
-while the feed has entries not read yet, a read stops, or a listing of the app's
+events arrive with the next `receive`. Treat the read's error as a receive error:
+take the duties from `wallet.app_mut().unacknowledged_events()` and acknowledge
+them as "Notices and errors" says after a receive error. Until a read reaches
+the end of the feed, the call is refused with `NotNowReason::RecordReadOwed`.
+The call makes these reads itself, so call `receive` and make the edit again
+later. The refusal lasts while the feed has entries not read yet, a read stops,
+or a listing of the app's
 shared records is still owed or waits for a scope key. The reads an edit makes
 hand their events and effects to the host only in the summary of the next
 `receive`, so after an edit of the app record, call `receive` before dropping
@@ -160,7 +163,8 @@ when the certificate lacks `paykit_request`, otherwise with `Refusal::Usage`.
 The withdrawal is signed though the call returned an error. Read
 `own_public_endpoints` to see the result.
 
-A reload or a restore before that holds the saved edit aside, and the wallet
+A reload or a restore before the next `receive` signs an edit saved after a
+failed time read holds that saved edit aside, and the wallet
 never signs it, a withdrawal included (Paykit spec 4, "Changes saved and not yet
 signed"). The load or the restore itself, before it returns and before any read,
 raises `NoticeKind::PublicEndpointChangeNotPublished` and clears the held edit,
