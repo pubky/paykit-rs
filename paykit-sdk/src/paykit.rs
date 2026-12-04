@@ -1142,6 +1142,13 @@ impl Paykit {
     /// A `missed` item's listing is made inside the client's read, before any later entry is
     /// handed over (Dispatch spec 8.2): a listing that fails there fails the read, and this
     /// call returns its error; the next receive lists first.
+    ///
+    /// A change of the app's public endpoints held aside and not yet told is told before the
+    /// client reads, since the read can take a renewed certificate and sign the record (Paykit
+    /// spec 4, "Changes saved and not yet signed"): while it can't be told, the receive ends
+    /// before it reads, on an alarm, a store failure or [`Refusal::HeldForUser`] as itself,
+    /// or with [`crate::NotNowReason::EndpointChangeUntold`]. An app the client stopped, left
+    /// or gone reads on, and its read reports that itself.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         let _delivery = self.delivery_operation();
         // The read's future goes on the heap: the client's read nests deep, and a host
@@ -1179,6 +1186,9 @@ impl Paykit {
         // cannot be made leaves the first read owed (Dispatch spec 12.4, "The held cursor").
         let first_read = self.first_read_pending();
         if first_read && self.certificate_refused().is_none() {
+            // The refresh can take a renewal, which signs the record: a held change is told
+            // first (`Paykit::held_change_settled_before_read`).
+            on_heap(|| self.held_change_settled_before_read()).await?;
             let refreshed = self.app.refresh_identity().await;
             // The refresh can take a renewal into the own record.
             self.note_own_record_write(&refreshed);
@@ -1201,6 +1211,11 @@ impl Paykit {
         if self.certificate_refused().is_none() {
             on_heap(|| self.drop_unblocks_not_kept()).await?;
         }
+        // From here the steps and the read reach the own Dispatch. The read can take a renewal
+        // or adopt a certificate, which signs the record, and so can any answer that names a
+        // later generation, which the client follows (Dispatch wire 7.1): a held change is
+        // told first (`Paykit::held_change_settled_before_read`).
+        on_heap(|| self.held_change_settled_before_read()).await?;
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
         // record makes while its read is owed, after the read that reaches the end of the

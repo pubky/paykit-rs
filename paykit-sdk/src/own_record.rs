@@ -19,6 +19,11 @@
 //! that stays open without receiving builds its next edit on the record it holds, and
 //! another device's newer record signed meanwhile is replaced the same way.
 //!
+//! A change of Paykit's member the client holds aside is told to the host before anything
+//! of the record is signed (`Paykit::held_change_settled`), and before each read of a
+//! receive, which can take a renewed certificate and sign the record with it
+//! (`Paykit::held_change_settled_before_read`).
+//!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
 //! [`Paykit::remove_public_endpoint`] and [`Paykit::set_public_endpoints`] change them, and
@@ -518,7 +523,8 @@ impl Paykit {
     /// later call that would sign tries it again, and is refused with
     /// [`crate::NotNowReason::EndpointChangeUntold`] while it fails, so the change is never
     /// signed and what the user asked of it is never written over before it is told
-    /// (Paykit spec 4, "Changes saved and not yet signed").
+    /// (Paykit spec 4, "Changes saved and not yet signed"). A receive tries it before its
+    /// reads too, since a read can sign the record ([`Paykit::held_change_settled_before_read`]).
     ///
     /// # Errors
     ///
@@ -526,17 +532,45 @@ impl Paykit {
     /// itself, [`Refusal::HeldForUser`] while the store couldn't tell whether a write of the
     /// record was applied, and [`Refusal::NotNow`] for any other failure.
     pub(crate) async fn held_change_settled(&mut self) -> Result<()> {
+        self.tell_held_change().await.map_err(untold_refusal)
+    }
+
+    /// The gate before each read of the client that Paykit makes itself, at a receive
+    /// ([`Paykit::receive`]): a held change is told first, as before a signing
+    /// ([`Paykit::held_change_settled`]). The client signs Paykit's member under a renewed
+    /// certificate inside the call that takes it, and must take it (Dispatch spec 3.2, 4.2;
+    /// `PaykitProtocol::member_for`): a read that takes one signs the record without the gate
+    /// of every other signing, and a change held aside would be written over before it is
+    /// told (Paykit spec 4, "Changes saved and not yet signed"). So the read waits for the
+    /// telling, which is local and needs no read: a restore's first read waits for it too.
+    ///
+    /// Security: the client's own refusal of an app stopped on an alarm, left or gone lets
+    /// the read go on, the change still untold. The client refuses the telling's local calls
+    /// there for as long as the handle is open, and its read then reports the stop itself,
+    /// taking no certificate: that assumption rests on the pinned client's read and identity
+    /// refresh, which refuse an app stopped or left, and report a gone one as stopped, without
+    /// asking the service. The reads Paykit doesn't
+    /// gate can still take a certificate while a change is untold: the identity refresh before
+    /// a payment and the one for a loss report, reads of the own directory during sends, and
+    /// any call a host makes through [`Paykit::app_mut`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::held_change_settled`], but for the client's refusal of a stopped app.
+    pub(crate) async fn held_change_settled_before_read(&mut self) -> Result<()> {
+        match self.tell_held_change().await {
+            Err(PaykitError::Client(AppError::Refused(
+                ClientRefusal::Stopped | ClientRefusal::Left | ClientRefusal::Gone,
+            ))) => Ok(()),
+            told => told.map_err(untold_refusal),
+        }
+    }
+
+    /// Tell and clear a held change once per handle ([`Paykit::settle_held_endpoint_change`]),
+    /// with the failure as it is.
+    async fn tell_held_change(&mut self) -> Result<()> {
         if self.held_change_untold {
-            if let Err(error) = on_heap(|| self.settle_held_endpoint_change()).await {
-                // An alarm, a store failure and a reload the store asks for reach the caller
-                // as themselves, as at every other step, and a receive ends on them; only
-                // another failure is this wait.
-                return Err(match error {
-                    error @ (PaykitError::Client(AppError::Alarm(_) | AppError::Store(_))
-                    | PaykitError::Refused(Refusal::HeldForUser(_))) => error,
-                    _ => Refusal::NotNow(crate::NotNowReason::EndpointChangeUntold).into(),
-                });
-            }
+            on_heap(|| self.settle_held_endpoint_change()).await?;
             self.held_change_untold = false;
         }
         Ok(())
@@ -881,6 +915,17 @@ impl Paykit {
         let updated = record.updated_at();
         let lifetime = record.trusted_until(max_age_s).saturating_sub(updated);
         Ok(now > updated.saturating_add(lifetime / 2))
+    }
+}
+
+/// The gate's refusal for a held change that couldn't be told ([`Paykit::held_change_settled`]).
+/// An alarm, a store failure and a reload the store asks for reach the caller as themselves,
+/// as at every other step, and a receive ends on them; only another failure is this wait.
+fn untold_refusal(error: PaykitError) -> PaykitError {
+    match error {
+        error @ (PaykitError::Client(AppError::Alarm(_) | AppError::Store(_))
+        | PaykitError::Refused(Refusal::HeldForUser(_))) => error,
+        _ => Refusal::NotNow(crate::NotNowReason::EndpointChangeUntold).into(),
     }
 }
 
@@ -1377,6 +1422,48 @@ mod gate_tests {
             ("own_record.rs".to_owned(), 7),
         ]);
         assert_eq!(counts, expected);
+    }
+
+    #[test]
+    fn test_own_record_every_read_that_can_take_a_certificate_tells_a_held_change_first() {
+        // The client signs Paykit's member when a read takes a renewal or adopts a
+        // certificate (`PaykitProtocol::member_for`), so each read of the client a receive
+        // makes comes after the pre-read gate in its function, with no other such read
+        // between them (`Paykit::held_change_settled_before_read`). A new read fails this
+        // test until it is gated and counted here.
+        const READS: [&str; 2] = ["self.app.receive(", ".refresh_identity("];
+        const GATE: &str = "self.held_change_settled_before_read()";
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/paykit.rs"),
+        )
+        .unwrap();
+        let code: String = text
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let mut reads = 0;
+        for read in READS {
+            for (at, _) in code.match_indices(read) {
+                reads += 1;
+                let before = &code[..at];
+                let function = before.rfind("asyncfn").map_or("", |start| &before[start..]);
+                let gated = function.rfind(GATE).is_some_and(|gate| {
+                    READS
+                        .iter()
+                        .all(|other| function.rfind(other).is_none_or(|earlier| earlier < gate))
+                });
+                assert!(
+                    gated,
+                    "paykit.rs: a read of `{read}` before the held change is told"
+                );
+            }
+        }
+        assert_eq!(reads, 2);
     }
 
     #[test]
