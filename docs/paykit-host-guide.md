@@ -250,14 +250,19 @@ journal before any restore write. If an SDK-restored store is still in
 reconciliation on startup, reopen it with the SDK load constructors.
 
 A backup restored in place, into the store of the installation it came from, keeps
-what that installation still holds that stops a payment: a cancellation or an
-Allowance end not yet recorded, an Allowance removed from the consent list, an
-answer held back, a block not yet in the deny list, the newest payee records seen
-and a list held over an unreadable record. The restored app can only do less
-because of them, and the user can act on each as before, by unblocking or
-consenting to a new Allowance. If the installation's store is damaged so that
-`Paykit::restore` refuses it, restore into a new, empty store instead: that
-restore reads nothing of the old installation.
+what that installation still holds that stops a payment or records the payment
+method's answer: a cancellation or an Allowance end not yet recorded, an Allowance
+removed from the consent list, an answer held back, a block not yet in the deny
+list, the newest payee records seen, a list held over an unreadable record, and
+each attempt's payment-method proof or failure (`jf/`). Those method facts are
+merged with the backup's and laid over every restored journal entry, so a backup
+entry still `Paying` whose installation already learned the proof is restored as
+paid and the restored app finishes writing `done` and sending the proof; for the
+other kept items the restored app can only do less because of them, and the user
+can act on each as before, by unblocking or consenting to a new Allowance. If the
+installation's store is damaged or its kept proof or payment time for an attempt
+disagrees with the backup's so that `Paykit::restore` refuses it, restore into a
+new, empty store instead: that restore reads nothing of the old installation.
 
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some

@@ -2744,6 +2744,7 @@ pub(crate) enum StateKey {
     },
     /// `j/<attempt ID>`: a journal entry.
     Journal(AttemptId),
+    /// `jf/<attempt ID>`: what the payment method said of an attempt.
     AttemptFacts(AttemptId),
     /// `po/<attempt ID>`: a payment outcome kept until acknowledged by the host.
     PaymentOutcome(AttemptId),

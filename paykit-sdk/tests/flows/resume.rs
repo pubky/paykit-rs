@@ -1284,6 +1284,9 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
         .unwrap();
     w.rail.settle(&attempt_id, true);
     let outcomes = wallet.resume_payments().await.unwrap();
+    for outcome in &outcomes {
+        wallet.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
     let sent = outcomes
         .iter()
         .find_map(|o| match o {
@@ -1786,4 +1789,111 @@ async fn test_resolved_outcome_survives_wallet_wide_stop_on_later_entry_in_resum
             "unrequested={unrequested}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_resume_float_proof_round_trip_returns_paid() {
+    // A method proof carrying a floating-point number that `serde_json` rounds on decode must
+    // still succeed in `pay_request` (`learn_paid` -> `learn_sent`) and not trip a corrupt
+    // store error on `AttemptFacts` comparison (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let proof = serde_json::json!({ "x": 100.0_f64 * 1.1 })
+        .as_object()
+        .unwrap()
+        .clone();
+    w.rail.set_next_proof(proof);
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .expect("float proof must round-trip cleanly without corrupt-store refusal");
+    assert!(
+        matches!(
+            outcome,
+            PayOutcome::Paid {
+                proof_msg_id: Some(_),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_resume_returns_refused_recheck_lookup_while_asking() {
+    // A non-wait lookup failure (`RailError::Refused`) on a failed attempt whose recheck is
+    // still asking is returned by `resume_payments` (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Fail);
+    let PayOutcome::Failed { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected method failure");
+    };
+    w.rail.set_lookup_refused(&attempt_id, true);
+    let err = wallet
+        .resume_payments()
+        .await
+        .expect_err("non-wait lookup refusal must be returned while recheck still asks");
+    assert!(
+        matches!(
+            err,
+            paykit_sdk::PaykitError::Rail(paykit_sdk::RailError::Refused(_))
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_resume_stops_returning_refused_recheck_lookup_once_ask_again_clears() {
+    // Once the method's history retention passes and `ask_again` clears, `resume_payments`
+    // stops asking for that attempt and no longer returns the non-wait lookup refusal
+    // (Paykit spec 7.2).
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(60_000, 30_000)
+            .with_idempotent(true)
+            .with_history(true)
+            .with_history_retention_ms(60_000),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Fail);
+    let PayOutcome::Failed { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected method failure");
+    };
+    w.rail.set_lookup_refused(&attempt_id, true);
+    // Still within retention: recheck asks and returns the refusal.
+    let err = wallet.resume_payments().await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            paykit_sdk::PaykitError::Rail(paykit_sdk::RailError::Refused(_))
+        ),
+        "{err:?}"
+    );
+    // Past history retention: `ask_again` clears and the lookup refusal is no longer returned.
+    w.clock.advance_ms(120_000);
+    wallet
+        .resume_payments()
+        .await
+        .expect("recheck must stop asking and succeed once history retention closes");
 }

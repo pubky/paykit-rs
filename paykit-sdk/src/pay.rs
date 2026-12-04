@@ -1371,15 +1371,26 @@ fn open_outcome(now: &EntryFacts, turns: &Turns) -> PayOutcome {
     }
 }
 
+fn failure_past(work: Work, entry: &EntryFacts) -> bool {
+    match work {
+        Work::Step => !entry.open(),
+        Work::Acceptance => matches!(entry.stage, Stage::Finished | Stage::Abandoned),
+        Work::Recheck => !entry.ask_again,
+    }
+}
+
 /// The one outcome of an entry over, `None` only for one abandoned before
 /// its attempt reached the claim. Read from the entry, in this order:
 ///
 /// 1. the method's proof: paid, whatever else the entry says;
 /// 2. an acceptance still owed, which only a payment `done` says was made owes, and the
-///    user's resolution ([`JournalEntry::user_resolved`]): failed where the user said so,
-///    and otherwise [`PayOutcome::Resolved`], never a failure the user didn't state;
+///    user's resolution ([`JournalEntry::user_resolved`]): [`PayOutcome::Resolved`] when
+///    the user said `done` or `unknown` (never a failure the user didn't state), and failed
+///    where the user said so, with the method's failure as the reason when both the method
+///    and the user said it failed;
 /// 3. the method's word that the payment failed ([`AttemptFacts::method_failed`]): failed,
-///    as the method reported;
+///    as the method reported (also the reason when both the method and the user said it
+///    failed);
 /// 4. this app's own `failed` written on the claim while the attempt was before the
 ///    method's call, or the method's refusal of a first call
 ///    ([`JournalEntry::failed_before_call`]): failed, no payment started. The
@@ -2603,6 +2614,26 @@ impl Paykit {
             .collect()
     }
 
+    /// Every journal entry of `obligation`, each read with the facts laid over it
+    /// ([`JournalEntry::with_facts`]), reading `jf/` only for matching attempts.
+    pub(crate) async fn journal_for_obligation(
+        &self,
+        obligation: &[u8; 32],
+    ) -> Result<Vec<JournalEntry>> {
+        let mut out = Vec::new();
+        for (_, stored) in self.local_scan::<state::StoredEntry>(key::JOURNAL).await? {
+            if &stored.obligation() != obligation {
+                continue;
+            }
+            let attempt = stored.attempt()?;
+            let facts = self
+                .local_get::<state::StoredFacts>(&key::attempt_facts(&attempt))
+                .await?;
+            out.push(stored.with_facts(facts.as_ref())?);
+        }
+        Ok(out)
+    }
+
     /// The journal entry of `attempt`, read back checked and bound to its key: of that
     /// attempt, its claim key the one its payee and request, or its attempt for a payment
     /// without a request, blind to, its record the one its request or attempt names
@@ -2805,10 +2836,7 @@ impl Paykit {
     /// [`Refusal::AlreadyPaid`].
     pub(crate) async fn restored_attempts(&self, obligation: &[u8; 32]) -> Result<Vec<AttemptId>> {
         let mut restored = Vec::new();
-        for entry in self.journal().await? {
-            if &entry.obligation != obligation {
-                continue;
-            }
+        for entry in self.journal_for_obligation(obligation).await? {
             // The user said a restored handoff no claim showed was paid: its obligation is
             // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
             if entry.user_paid {
@@ -5737,12 +5765,7 @@ impl Paykit {
             let entry = failure
                 .attempt
                 .and_then(|(attempt_id, _)| after.iter().find(|now| now.attempt_id == attempt_id));
-            let past = entry.is_some_and(|entry| match failure.work {
-                Work::Step => !entry.open(),
-                Work::Acceptance => matches!(entry.stage, Stage::Finished | Stage::Abandoned),
-                Work::Recheck => !entry.ask_again,
-            });
-            if !past {
+            if !entry.is_some_and(|entry| failure_past(failure.work, entry)) {
                 return Err(failure.error);
             }
         }
@@ -6014,6 +6037,12 @@ impl Paykit {
         proof: serde_json::Map<String, serde_json::Value>,
         paid_at_ms: Option<u64>,
     ) -> Result<()> {
+        // Normalize the proof through one JSON encode/decode round trip so the in-memory copy
+        // matches the stored form in `jf/` (for example, floats that `serde_json` rounds on
+        // decode; a second round trip is stable) (Paykit spec 7.2).
+        let proof: serde_json::Map<String, serde_json::Value> = serde_json::to_vec(&proof)
+            .and_then(|bytes| serde_json::from_slice(&bytes))
+            .map_err(|_| PaykitError::corrupt())?;
         let mut updated = entry.clone();
         updated.rail_proof = Some(proof.clone());
         updated.paid_at_ms = paid_at_ms;
@@ -6334,11 +6363,15 @@ impl Paykit {
         // it is carried out again (Paykit spec 7.2, "no second execution"; 8.3, 8.4). The
         // proof counts where only the journal holds it, such as a Billing Period's whose
         // record write is held.
-        if self.journal().await?.iter().any(|other| {
-            other.obligation == entry.obligation
-                && (other.user_paid
-                    || other.attempt_id != entry.attempt_id && other.rail_proof.is_some())
-        }) {
+        if self
+            .journal_for_obligation(&entry.obligation)
+            .await?
+            .iter()
+            .any(|other| {
+                other.user_paid
+                    || other.attempt_id != entry.attempt_id && other.rail_proof.is_some()
+            })
+        {
             return Ok(true);
         }
         // An earlier-generation handoff is never repeated after a provider loss
@@ -7920,6 +7953,26 @@ mod tests {
         assert!(signed
             .merged(seen(PaidSource::PayerProof { dated: true }, [2; 32], 1))
             .is_err());
+    }
+
+    #[test]
+    fn test_failure_past_recheck_follows_ask_again() {
+        let base = EntryFacts {
+            attempt_id: AttemptId::from_bytes([7; 16]),
+            stage: Stage::Finished,
+            proof: false,
+            proof_msg_id: None,
+            method_failed: true,
+            ask_again: true,
+            failed_before_call: false,
+            user_resolved: None,
+        };
+        assert!(!failure_past(Work::Recheck, &base));
+        let cleared = EntryFacts {
+            ask_again: false,
+            ..base
+        };
+        assert!(failure_past(Work::Recheck, &cleared));
     }
 
     fn is_client(error: &PaykitError, expected: &ClientRefusal) -> bool {

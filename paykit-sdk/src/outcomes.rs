@@ -21,7 +21,7 @@ use crate::app_records::PublicAppFailure;
 use crate::error::{PaykitError, Result};
 use crate::pay::{PayOutcome, PayResult};
 use crate::paykit::Paykit;
-use crate::state::{self, key, Tx};
+use crate::state::{self, key, StoredEntry, Tx};
 
 /// A payment outcome stored per attempt under `p/po/<attempt_id>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,7 +336,7 @@ impl Paykit {
         }
         let mut tx = Tx::default();
         if self
-            .local_get::<state::StoredEntry>(&key::journal(&attempt_id))
+            .local_get::<StoredEntry>(&key::journal(&attempt_id))
             .await?
             .is_some()
         {
