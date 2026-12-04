@@ -846,6 +846,17 @@ pub(crate) fn restore_paykit_layer(
             .map_err(|_| "the installation holds an invalid queued stop")?;
         previous_stops.insert(k, stop);
     }
+    // Durable settled-obligation marks kept by this installation survive an in-place restore
+    // so an older backup never forgets an obligation already seen SETTLED (Paykit spec 7.2).
+    let mut previous_settled = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::SETTLED_OBLIGATION.as_bytes())
+        .map_err(|_| "the installation's settled obligation marks cannot be read")?
+    {
+        let settled = state::restored::<state::SettledObligation>(&k, &value, &binder)
+            .map_err(|_| "the installation holds an invalid settled obligation mark")?;
+        previous_settled.insert(k, settled);
+    }
     // A held send told is told with its notice: the installation's notice of one it gave
     // up stays with its entry, and one the host has acknowledged, which deleted it, stays
     // gone whatever the backup holds (Paykit spec 8.1, "Undelivered messages").
@@ -1059,6 +1070,18 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::NotPaidBeforeLoss(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
+            StateKey::SettledObligation(_) => {
+                let carried = state::restored::<state::SettledObligation>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
+                let merged = match previous_settled.remove(&key) {
+                    Some(previous) => previous.merge(carried),
+                    None => carried,
+                };
+                let value = state::encode(&merged)
+                    .map_err(|_| "a settled obligation mark cannot be written")?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -1699,6 +1722,11 @@ pub(crate) fn restore_paykit_layer(
     }
     for (key, stop) in previous_stops {
         let value = state::encode(&stop).map_err(|_| "a queued stop cannot be written")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    for (key, settled) in previous_settled {
+        let value =
+            state::encode(&settled).map_err(|_| "a settled obligation mark cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, value) in stop_notices {

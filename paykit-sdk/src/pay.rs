@@ -2620,13 +2620,16 @@ impl Paykit {
     }
 
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
-    /// SETTLED claim is paid; another open attempt is another wallet's; a pinned deadline
-    /// other than this app's may already be paid, with no confirmation passing it. Otherwise
-    /// the doubt, `restored` with the claim's and a provider loss's for `request`, or its
-    /// Billing Period named by `period`, read now: a doubtful one is refused
-    /// with it ([`PaymentDoubt`]) unless the user confirmed exactly it, and one a provider
-    /// loss leaves in doubt is refused an automatic payment `by` whatever was confirmed.
-    /// A Billing Period with unresolved pre-loss history also holds a manual payment.
+    /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
+    /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
+    /// raising a rollback alarm if a FREE view appears before the kept tombstone's deletion
+    /// bound; another open attempt is another wallet's; a pinned deadline other than this
+    /// app's may already be paid, with no confirmation passing it. Otherwise the doubt,
+    /// `restored` with the claim's and a provider loss's for `request`, or its Billing Period
+    /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
+    /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
+    /// refused an automatic payment `by` whatever was confirmed. A Billing Period with
+    /// unresolved pre-loss history also holds a manual payment.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn payable_claim(
         &mut self,
@@ -2638,9 +2641,71 @@ impl Paykit {
         options: &PayOptions,
         by: Initiator,
     ) -> Result<Option<ClaimView>> {
+        const SETTLED_CLAIM_ROLLBACK: &str =
+            "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
+        // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
+        // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
+        // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
+        // proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        let kept_settled = self
+            .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
+            .await?;
+        let before_evidence = self.app.claim_evidence(obligation).await?;
         let view = self.app.read_claim(obligation).await?.map(|read| read.view);
         if let Some(view) = &view {
+            if view.status == ClaimStatus::Settled {
+                let fresh_evidence = self.app.claim_evidence(obligation).await?;
+                let settled = crate::state::SettledObligation::merge_opt(
+                    kept_settled,
+                    crate::state::SettledObligation::merge_opt(
+                        before_evidence
+                            .as_ref()
+                            .and_then(crate::state::SettledObligation::from_evidence),
+                        crate::state::SettledObligation::merge_opt(
+                            fresh_evidence
+                                .as_ref()
+                                .and_then(crate::state::SettledObligation::from_evidence),
+                            crate::state::SettledObligation::from_view(view),
+                        ),
+                    ),
+                );
+                if let Some(settled) = settled {
+                    if kept_settled != Some(settled) {
+                        self.local_put(&key::settled_obligation(obligation), &settled)
+                            .await?;
+                    }
+                }
+                return Err(Refusal::AlreadyPaid.into());
+            }
+        }
+        let settled = crate::state::SettledObligation::merge_opt(
+            kept_settled,
+            before_evidence
+                .as_ref()
+                .and_then(crate::state::SettledObligation::from_evidence),
+        );
+        if let Some(settled) = settled {
+            if kept_settled != Some(settled) {
+                self.local_put(&key::settled_obligation(obligation), &settled)
+                    .await?;
+            }
+            if view.is_some() && !settled.deletable(self.service_time()) {
+                let alarm = self
+                    .app
+                    .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
+                    .await?;
+                return Err(AppError::Alarm(alarm).into());
+            }
+            // Past the claim's deletion time the service may show no claim or a later FREE
+            // claim while this app still keeps its SETTLED view or proof and treats the
+            // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
+            // wire 6.8).
+            return Err(Refusal::AlreadyPaid.into());
+        }
+        if let Some(view) = &view {
             self.refuse_claim(view)?;
+        }
+        if let Some(view) = &view {
             if !view.attempts.is_empty() && view.deadline != deadline {
                 return Err(Refusal::MayBePaid {
                     reason: "Paykit spec 7.1: the claim's pinned deadline isn't this app's".into(),
