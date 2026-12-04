@@ -149,8 +149,10 @@ const DESCRIPTION: &str =
 amount and count of counted entries in the period containing t (anchored) or with t < at + \
 60 s + L (rolling), the lifetime amount including compacted totals, and entry counts \
 reserved, spent and released. A ledger or claim done, or a validated payer proof, spends. \
-Open and unknown claims reserve entries without an outcome. Every failed attempt is \
-released, whoever wrote the failure, while its claim remains and after it is gone: it \
+Open and unknown claims reserve entries without an outcome. The cases carry no \
+payment-method history: each failure is one whose attempt a complete history omits (spec \
+8.3, Pending holds a failure), and every such failed attempt is released, whoever wrote the \
+failure, while its claim remains and after it is gone: it \
 counts in no amount and no count. Done or a paid proof overrides the release and spends. \
 An entry without an outcome whose claim is gone spends. Compacted totals.failed items use \
 the same rule for lifetime usage. Candidates are checked against every limit; refused_by \
