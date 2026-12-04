@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use paykit_lib::allowances::{usage, AllowanceTerms, AttemptEvidence, ClaimState, Ledger, Usage};
 use paykit_lib::AttemptId;
 
+use crate::journal::PaidSource;
 use crate::rail::{AllowanceHandoff, Rail, RailOutcome};
 
 /// The proposal must belong to the Allower's surviving history as of the grant.
@@ -171,6 +172,30 @@ fn attempt_verdict(seen: Seen) -> Verdict {
     Verdict { counts, writes }
 }
 
+/// The sightings ([`Paykit::paid_seen`]) [`reconciled_usage`] takes, out of all of them with
+/// where each was first seen. One the method's history alone made, of a compacted failure
+/// that history lists paid now, is left out: it is that history's own word, not a proof, and
+/// v0.2's hold on such a failure stays until the payer's own proof or a `done` accounts for
+/// it. Leaving it out never releases the attempt, as the history's paid answer counts it spent
+/// (Paykit spec 8.3, `failed` releases). Every other sighting stays.
+fn settling_sightings(
+    ledger: &Ledger,
+    inventory: &[AllowanceHandoff],
+    sightings: HashMap<AttemptId, PaidSource>,
+) -> HashSet<AttemptId> {
+    sightings
+        .into_iter()
+        .filter(|&(id, source)| {
+            source != PaidSource::PaidHistory
+                || !ledger.failed.iter().any(|item| item.attempt_id == id)
+                || !inventory.iter().any(|handoff| {
+                    handoff.attempt_id == id && matches!(handoff.outcome, RailOutcome::Paid(_))
+                })
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
 // Each input is a separate piece of evidence the count must see, named so a caller can't
 // leave one out unnoticed; bundling them would hide which one a caller lacks.
 #[allow(clippy::too_many_arguments)]
@@ -264,9 +289,11 @@ fn reconciled_usage(
             // v0.2's check on a compacted failure, kept: the method's history showing it
             // pending, or failed with no claim that shows the failure, holds the ledger unless
             // a proof or a `done` shows it paid; showing it paid leaves it unclassified until
-            // the payer's own proof accounts for it. The spec's rule for a recorded failure
-            // doesn't ask for this (Paykit spec 8.3, `failed` releases); whether to ask it of
-            // an entry too is the spec's to say.
+            // the payer's own proof accounts for it. A sighting only that history made isn't
+            // such a proof: `sighted` doesn't hold it (`settling_sightings`), so it doesn't
+            // settle the failure here, while the history's paid answer still counts it spent
+            // below. The spec's rule for a recorded failure doesn't ask for this (Paykit spec
+            // 8.3, `failed` releases); whether to ask it of an entry too is the spec's to say.
             Some(_) => {
                 let settled =
                     payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done);
@@ -739,14 +766,53 @@ mod tests {
         assert!(read(different, &claims).is_none());
         // v0.2's check on a compacted failure, kept: the method's history showing it paid
         // leaves it for the payer's own proof to account for, unless a `done` already does.
+        // A restore keeps a sighting of every payment it sees made, and passes on the ones
+        // `settling_sightings` keeps, as here.
+        let read_sighted = |handoff: AllowanceHandoff, claims: &HashMap<_, _>, source| {
+            let sighted = settling_sightings(
+                &ledger,
+                std::slice::from_ref(&handoff),
+                HashMap::from([(id, source)]),
+            );
+            reconciled_usage(
+                vec![handoff],
+                &terms,
+                &ledger,
+                claims,
+                &HashMap::new(),
+                &mut HashMap::new(),
+                HashMap::new(),
+                &HashSet::new(),
+                &sighted,
+                100_000_000,
+            )
+        };
         let mut paid = handoff.clone();
         paid.outcome = RailOutcome::Paid(crate::rail::RailPaid {
             proof: serde_json::Map::new(),
             paid_at_ms: None,
         });
-        let accounting = read(paid.clone(), &claims).unwrap();
+        // The sighting that history alone made doesn't settle it; the history still counts
+        // it spent, and with no claim the ledger holds.
+        let accounting = read_sighted(paid.clone(), &claims, PaidSource::PaidHistory).unwrap();
         assert_eq!(accounting.unclassified.len(), 1);
         assert_eq!(accounting.unclassified[0].attempt_id, id);
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(read_sighted(paid.clone(), &HashMap::new(), PaidSource::PaidHistory).is_none());
+        // A sighting of the payer's proof, kept from an earlier read, settles it.
+        let accounting = read_sighted(
+            paid.clone(),
+            &claims,
+            PaidSource::PayerProof { dated: true },
+        )
+        .unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(accounting.unclassified.is_empty());
+        // A history that showed it paid before and shows it failed now: the sighting stays,
+        // so the failure isn't released.
+        let accounting = read_sighted(handoff.clone(), &claims, PaidSource::PaidHistory).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(accounting.unclassified.is_empty());
         let done = HashMap::from([(
             id,
             ReservationClaim {
@@ -754,7 +820,7 @@ mod tests {
                 state: ClaimState::Done,
             },
         )]);
-        let accounting = read(paid, &done).unwrap();
+        let accounting = read_sighted(paid, &done, PaidSource::SignedDone).unwrap();
         assert_eq!(accounting.counted.lifetime().as_str(), "70");
         assert!(accounting.unclassified.is_empty());
         // The method's history still showing it pending holds the ledger.

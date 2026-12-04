@@ -2624,14 +2624,23 @@ async fn test_compacted_failure_paid_by_receipt_survives_reopen_and_restore() {
 
 #[tokio::test]
 async fn test_restore_copies_a_compacted_failures_late_proof() {
-    paykit_sdk::with_early_ledger_compaction(Box::pin(restored_compacted_failure_paid())).await;
+    paykit_sdk::with_early_ledger_compaction(Box::pin(restored_compacted_failure_paid(false)))
+        .await;
+}
+
+#[tokio::test]
+async fn test_restore_holds_a_compacted_failure_only_its_history_shows_paid() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(restored_compacted_failure_paid(true))).await;
 }
 
 /// A compacted failure a restored installation holds, paid after all and receipted: the
 /// claim shows `done` and the payer record holds the payment's dated proof, which is copied
 /// into the ledger's paid totals, and the Allowance counts it (Paykit spec 8.3, `failed`
-/// releases).
-async fn restored_compacted_failure_paid() {
+/// releases). With `history_first`, the method's history lists the payment paid before the
+/// payer holds its proof: the history alone doesn't settle the compacted failure, so the
+/// Allowance holds while the sighting is kept, and the payer's own proof then settles it,
+/// counted spent once.
+async fn restored_compacted_failure_paid(history_first: bool) {
     use paykit_lib::allowances::EntryOutcome;
     use paykit_sdk::rail::Behaviour;
 
@@ -2690,6 +2699,31 @@ async fn restored_compacted_failure_paid() {
     // The failed payment completes after all; the seller receipts it, which marks the claim
     // done, and the payer record holds its proof.
     world.rail.complete_after_failure(&attempt_id);
+    if history_first {
+        world.rail.refresh_history_outcome(&attempt_id);
+        assert!(Box::pin(restored.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .is_none());
+        let facts = restored
+            .app()
+            .protocol_get("paykit", format!("jf/{}", attempt_id.to_text()).as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+        assert_eq!(
+            facts["d"]["paid_seen"]["source"],
+            json!({"kind": "paid_history"})
+        );
+        assert_eq!(only_ledger(&restored).await.1, compacted_version);
+        Box::pin(restored.resume_payments()).await.unwrap();
+        let usage = Box::pin(restored.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .expect("the payer's proof settles the compacted failure");
+        assert_eq!(usage.lifetime().as_str(), "8");
+    }
     Box::pin(restored.resume_payments()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
     let sale = shop
