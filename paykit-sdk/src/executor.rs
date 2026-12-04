@@ -263,16 +263,18 @@ fn reconciled_usage(
             None => {}
             // v0.2's check on a compacted failure, kept: the method's history showing it
             // pending, or failed with no claim that shows the failure, holds the ledger unless
-            // a proof or a `done` shows it paid. The spec's rule for a recorded failure doesn't
-            // ask for this (Paykit spec 8.3, `failed` releases); whether to ask it of an
-            // entry too is the spec's to say.
+            // a proof or a `done` shows it paid; showing it paid leaves it unclassified until
+            // the payer's own proof accounts for it. The spec's rule for a recorded failure
+            // doesn't ask for this (Paykit spec 8.3, `failed` releases); whether to ask it of
+            // an entry too is the spec's to say.
             Some(_) => {
                 let settled =
                     payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done);
                 let failed_claim =
                     claim.is_some_and(|claim| matches!(claim.state, ClaimState::Failed { .. }));
                 match &handoff.outcome {
-                    RailOutcome::Paid(_) => {}
+                    RailOutcome::Paid(_) if settled => {}
+                    RailOutcome::Paid(_) => unclassified.push(handoff),
                     RailOutcome::Failed if settled || failed_claim => {}
                     RailOutcome::Pending if settled => {}
                     RailOutcome::Failed | RailOutcome::Pending => return None,
@@ -439,6 +441,8 @@ mod tests {
                 (Recorded, NotListed, SignedDone, Absent, false),
                 Some(("70", "0", Done_)),
             ),
+            // A restore holds the ledger before it gets here: of an entry, a read showing
+            // `done` without its bound opening holds it.
             (
                 (Recorded, NotListed, ShownDone, Absent, false),
                 Some(("70", "0", Failed_)),
@@ -495,6 +499,8 @@ mod tests {
                 (Unset, NotListed, SignedDone, Absent, false),
                 Some(("70", "0", Done_)),
             ),
+            // A restore holds the ledger before it gets here: of an entry, a read showing
+            // `done` without its bound opening holds it.
             (
                 (Unset, NotListed, ShownDone, Absent, false),
                 Some(("70", "0", Unset_)),
@@ -731,8 +737,27 @@ mod tests {
         let mut different = handoff.clone();
         different.amount.value = Decimal::new("69").unwrap();
         assert!(read(different, &claims).is_none());
-        // v0.2's check on a compacted failure, kept: the method's history still showing it
-        // pending holds the ledger.
+        // v0.2's check on a compacted failure, kept: the method's history showing it paid
+        // leaves it for the payer's own proof to account for, unless a `done` already does.
+        let mut paid = handoff.clone();
+        paid.outcome = RailOutcome::Paid(crate::rail::RailPaid {
+            proof: serde_json::Map::new(),
+            paid_at_ms: None,
+        });
+        let accounting = read(paid.clone(), &claims).unwrap();
+        assert_eq!(accounting.unclassified.len(), 1);
+        assert_eq!(accounting.unclassified[0].attempt_id, id);
+        let done = HashMap::from([(
+            id,
+            ReservationClaim {
+                obligation: [6; 32],
+                state: ClaimState::Done,
+            },
+        )]);
+        let accounting = read(paid, &done).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(accounting.unclassified.is_empty());
+        // The method's history still showing it pending holds the ledger.
         let mut pending = handoff;
         pending.outcome = RailOutcome::Pending;
         assert!(read(pending, &claims).is_none());

@@ -952,7 +952,9 @@ impl Paykit {
                     || read.view.attempt(&entry.attempt_id.to_bytes()).is_some()
                 {
                     // An uncertain view or an attempt without its bound opening doesn't
-                    // establish that this claim has disappeared.
+                    // establish that this claim has disappeared. This also holds an entry whose
+                    // `done` only the read shows, so of an entry only a signed `done` this app
+                    // holds reaches the count below.
                     return Ok(None);
                 } else if shown != super::ClaimShows::Gone {
                     unverified.insert(entry.attempt_id, shown);
