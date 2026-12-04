@@ -262,7 +262,8 @@ restore reads nothing of the old installation.
 Every restore, in place or into a new store, installs the seen marks the backup
 carries in place of the store's own (Dispatch spec 12.4 "Seen marks"). When some
 were left out, the restore reports `AppEvent::SeenMarksIncomplete` once for each
-registered protocol (`WalletEventData::SeenMarksIncomplete` in the bindings). It
+registered protocol (`WalletEventData::Record { event: RecordEvent::SeenMarksIncomplete { .. } }`
+in the bindings). It
 is a notice, with nothing to acknowledge: from then on a record without a mark
 is checked as new. A backup made before backups carried seen marks is refused.
 
@@ -301,13 +302,19 @@ existing `PaymentView::attempt_id` and use its `stage` to track progress. A dura
 pending. Use `resume_payments` to progress outstanding work, then read
 `payments()` again to refresh the journal view.
 
-`resume_payments` returns one outcome for each payment that is still open
-and one for each payment the call ended, as the journal holds it when the
-call returns. A payment that ended without this wallet's own outcome, because
-the user or another app resolved it, comes as `PayOutcome::Resolved`: show
-nothing new to pay and read its state from `payments()`. A payment that was
-already over before the call is not listed again, unless the call found it
-made after all.
+`resume_payments` returns every payment outcome the host has not yet acknowledged:
+one outcome for each payment that is still open, one for each payment the call ended,
+and any unacknowledged outcome produced earlier (including by a background settle, a
+cancelled host call, or before a restart). A payment that ended without this wallet's
+own outcome, because the user or another app resolved it, comes as
+`PayOutcome::Resolved`: show nothing new to pay and read its state from `payments()`.
+After durably recording or showing an outcome returned by `pay_*`, `resume_payments`,
+`reconcile`, or `payment_outcomes`, pass that exact outcome to
+`acknowledge_payment_outcome` (`Paykit::acknowledge_payment_outcome` /
+`NativeWallet::acknowledge_payment_outcome`). Once acknowledged, no later
+`payment_outcomes`, `resume_payments`, or `reconcile` call reports that same outcome
+again unless a more conclusive outcome supersedes it (such as a payment found paid
+after an earlier open or failed outcome; Paykit spec 7.2).
 
 When another wallet marks a subscription manual-only, the wallet that started
 a payment by hand can still resume that attempt after a restart. The SDK
@@ -571,7 +578,7 @@ Which payment-method output a proof names is the integrator's to check: Paykit n
 
 ### Sharing a Private Payment List from several selling apps
 
-A selling app that publishes a Private Payment List keeps a counter for each recipient and generation of its own identity. Another app holding the unlabelled selling scope (`paykit_request`) can write that counter. When `publish_list_to` or `withdraw_list_from` has to reserve a new list version and the counter holds another app's write, the call is refused with `HeldForUser`, a withdrawal included: with `PublicationConflict` (code `publication_conflict`) when that write verifies, and with `Unresolved` (code `held_unresolved`) while the counter can't be verified, as when the Dispatch client flagged a write to it. In Rust the conflict's text names the app that wrote the counter; a binding host gets the code only. A flagged write is reported first as `AppEvent::WriteFlagged` (`WalletEventData::WriteFlagged` in the bindings), which names the app that wrote it: look at that event before revoking anything. With another app's verified write on the counter, retries give the same refusal throughout the same generation; an unverified counter may clear on a later read. The refusal holds publication to that one recipient; other recipients are not affected. To stop that recipient paying this app's list now, revoke this selling app in the signer and enroll it again. That ends this app's lists for every recipient, not only this one, once they read the payee's current identity document, at most 10 minutes later. Otherwise the list lapses at its signed expiry or 30 days after the recipient accepted it. Revoke the app that made the foreign write too.
+A selling app that publishes a Private Payment List keeps a counter for each recipient and generation of its own identity. Another app holding the unlabelled selling scope (`paykit_request`) can write that counter. When `publish_list_to` or `withdraw_list_from` has to reserve a new list version and the counter holds another app's write, the call is refused with `HeldForUser`, a withdrawal included: with `PublicationConflict` (code `publication_conflict`) when that write verifies, and with `Unresolved` (code `held_unresolved`) while the counter can't be verified, as when the Dispatch client flagged a write to it. In Rust the conflict's text names the app that wrote the counter; a binding host gets the code only. A flagged write is reported first as `AppEvent::WriteFlagged` (`WalletEventData::Record { event: RecordEvent::WriteFlagged { .. } }` in the bindings), which names the app that wrote it: look at that event before revoking anything. With another app's verified write on the counter, retries give the same refusal throughout the same generation; an unverified counter may clear on a later read. The refusal holds publication to that one recipient; other recipients are not affected. To stop that recipient paying this app's list now, revoke this selling app in the signer and enroll it again. That ends this app's lists for every recipient, not only this one, once they read the payee's current identity document, at most 10 minutes later. Otherwise the list lapses at its signed expiry or 30 days after the recipient accepted it. Revoke the app that made the foreign write too.
 
 ### Receive events the host acts on
 
@@ -585,7 +592,7 @@ These three are not kept after the call returns. A crash before the host handles
 
 `AppEvent::RecordEditsHeld` is a duty event the wallet takes for Paykit: it tells and clears Paykit's held record change at the open as above, works out the held accepted kinds again at the first `receive` that reads, and then acknowledges the event for `"paykit"`. A held change of another protocol named in it is that protocol's to read and clear.
 
-`AppEvent::MessagesHeldAtRestore` (`WalletEventData::MessagesHeldAtRestore { held }` in the bindings) is a duty event the wallet takes for Paykit: `held` counts the messages this restore newly held, and Paykit decides each as "Messages held at restore" says, acknowledging the event for `"paykit"`. The host acts on the receive summary's `held_messages` and on the deliveries it is told of, not on this event.
+`AppEvent::MessagesHeldAtRestore` (`WalletEventData::Recovery { event: RecoveryEvent::MessagesHeldAtRestore { held } }` in the bindings) is a duty event the wallet takes for Paykit: `held` counts the messages this restore newly held, and Paykit decides each as "Messages held at restore" says, acknowledging the event for `"paykit"`. The host acts on the receive summary's `held_messages` and on the deliveries it is told of, not on this event.
 
 `AppEvent::RestoreLeftBehind` counts, in `record_edits` (also in the bindings), the unsigned changes of the app's record the restore couldn't hand to a protocol: they didn't read, or belong to no protocol this app registers. They are gone and never signed. Show the user that a change of the app's record made before the restore wasn't kept, with the record as it stands, so the user can make it again, then acknowledge the event.
 
@@ -742,11 +749,11 @@ After a restore, Paykit decides every held message of its own kinds, a hold of o
 | --- | --- |
 | Payee or payer cancellation, or request rejection | Released while the record holds it. When the record shows the counterparty's own stop, it is withdrawn and nothing more is needed. When the record no longer shows it and the request is still open, it is withdrawn with `StopNotRecorded`, whose `stop` names the request, and the user may stop that request again. |
 | End of an accepted Allowance | Released while the Allowance record holds it, judged as an end the app made unless the user's origin is known. For a conflicted Allowance it is withdrawn with no notice: an end is never sent for one. When the record no longer shows it and the Allowance is still open, it is withdrawn with `StopNotRecorded`, whose `stop` names the Allowance's record, and the user may end that Allowance again. |
-| Payment proof | Released while the payer's record holds it and no receipt for its attempt. With a receipt recorded it is withdrawn and nothing is owed. When the record holds neither, it is withdrawn and told as `DeliveryUnknown`: reconcile the payment with the payee. |
+| Payment proof | Released while the payer's record holds it and no receipt for its attempt. With a receipt recorded it is withdrawn and nothing is owed. When the record holds neither, it is withdrawn and told as every withdrawal is, as `DeliveryUnknown` or, never tried, as `MessageUndelivered`: reconcile the payment with the payee. |
 | One-time or recurring Payment Request | Withdrawn. Show the original first. If the payer never answered, the user may authorize a new request. |
 | Period details | Withdrawn. The payee may issue new details for an open period, within its limit of eight. The payer may ask for the originals by re-send request. |
 | Receipt | Withdrawn. The payer may ask for the receipt retained in the payee record by re-send request. |
-| Acceptance reporting a payment | Withdrawn and told as unknown, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
+| Acceptance reporting a payment | Withdrawn and told as every withdrawal is, and never signed again: the payee gets the payment's proof, which carries what it needs, and credits by it (Paykit spec 7.2). The payment finishes on its proof. |
 | Subscription acceptance | Withdrawn. The user may accept again if the payer record still has no response. |
 | Private Payment List request or re-send request | Withdrawn. The payer asks for a list at its next need. Restore and ordinary re-send rules handle further re-send requests. |
 | Allowance proposal | Withdrawn. Show the possibly delivered original before the user authorizes a new proposal. |

@@ -1048,6 +1048,7 @@ async fn test_certificate_renewal_dropping_pay_rechecks_no_failed_payment() {
     let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = outcome else {
         panic!("{outcome:?}");
     };
+    wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
     w.rail.complete_after_failure(&attempt_id);
     let old = wallet.app().cert().clone();
     let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);

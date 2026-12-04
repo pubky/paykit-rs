@@ -1865,10 +1865,7 @@ impl Paykit {
             )
         })
         .await;
-        PayResult {
-            outcome,
-            public_failures,
-        }
+        self.finish_pay_result(outcome, public_failures).await
     }
 
     /// [`Paykit::pay_request`] started as an automatic payment ([`Initiator::Automatic`]), for
@@ -1899,10 +1896,7 @@ impl Paykit {
             )
         })
         .await;
-        PayResult {
-            outcome,
-            public_failures,
-        }
+        self.finish_pay_result(outcome, public_failures).await
     }
 
     /// Pay an eligible one-time request under this app's accepted Allowance. The
@@ -1945,10 +1939,7 @@ impl Paykit {
             )
         })
         .await;
-        PayResult {
-            outcome,
-            public_failures,
-        }
+        self.finish_pay_result(outcome, public_failures).await
     }
 
     async fn pay_request_inner(
@@ -2316,10 +2307,7 @@ impl Paykit {
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         let outcome =
             on_heap(|| self.pay_without_request_inner(payment, &mut public_failures)).await;
-        PayResult {
-            outcome,
-            public_failures,
-        }
+        self.finish_pay_result(outcome, public_failures).await
     }
 
     async fn pay_without_request_inner(
@@ -4501,11 +4489,22 @@ impl Paykit {
         };
         let mut finished = entry.clone();
         finished.stage = Stage::Finished;
+        let outcome_write = if finished.rail_proof.is_none() {
+            self.outcome_write_for(&PayOutcome::Resolved {
+                attempt_id: finished.attempt()?,
+            })
+            .await?
+        } else {
+            None
+        };
         match write {
             Some(write) => {
-                let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+                let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
                     .entry(write)
                     .local(self.journal_write(&finished)?);
+                if let Some(outcome) = outcome_write {
+                    batch = batch.local(outcome);
+                }
                 match self.submit(batch).await {
                     Ok(_) => {}
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => {
@@ -4515,7 +4514,15 @@ impl Paykit {
                     Err(error) => return Err(error.into()),
                 }
             }
-            None => self.save(&finished).await?,
+            None => {
+                let mut writes = vec![self.journal_write(&finished)?];
+                if let Some(outcome) = outcome_write {
+                    writes.push(outcome);
+                }
+                self.app
+                    .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                    .await?;
+            }
         }
         *entry = finished;
         Ok(())
@@ -4763,11 +4770,19 @@ impl Paykit {
         let paid = entry.rail_proof.is_some();
         if entry.offline.is_some() {
             if !paid {
-                self.set_stage(entry, Stage::Finished).await?;
-                return Ok(PayOutcome::Failed {
+                let failed = PayOutcome::Failed {
                     attempt_id,
                     reason: METHOD_FAILED.into(),
-                });
+                };
+                entry.stage = Stage::Finished;
+                let mut writes = vec![self.journal_write(entry)?];
+                if let Some(write) = self.outcome_write_for(&failed).await? {
+                    writes.push(write);
+                }
+                self.app
+                    .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                    .await?;
+                return Ok(failed);
             }
             match on_heap(|| self.record_offline_attempt(entry)).await {
                 Ok(true) => {}
@@ -4965,12 +4980,45 @@ impl Paykit {
             };
             finished.record_held = false;
             finished.proof_msg_id = proof.as_ref().map(|p| p.msg_id().to_owned());
+            let written_outcome = if paid {
+                Some(PayOutcome::Paid {
+                    attempt_id: finished.attempt()?,
+                    proof_msg_id: finished.proof_msg_id.clone(),
+                })
+            } else if finished.failed_by_method {
+                Some(PayOutcome::Failed {
+                    attempt_id: finished.attempt()?,
+                    reason: METHOD_FAILED.into(),
+                })
+            } else if finished.failed_before_call {
+                Some(PayOutcome::Failed {
+                    attempt_id: finished.attempt()?,
+                    reason: NO_PAYMENT_STARTED.into(),
+                })
+            } else {
+                Some(PayOutcome::Resolved {
+                    attempt_id: finished.attempt()?,
+                })
+            };
+            let outcome_write = match written_outcome.as_ref() {
+                Some(outcome) => self.outcome_write_for(outcome).await?,
+                None => None,
+            };
             batch = batch.local(self.journal_write(&finished)?);
+            if let Some(write) = outcome_write.clone() {
+                batch = batch.local(write);
+            }
             if batch.is_empty() {
                 if let Some(PaidProof::New(proof)) = proof {
                     self.app.queue_signed(*proof).await?;
                 }
-                self.save(&finished).await?;
+                let mut writes = vec![self.journal_write(&finished)?];
+                if let Some(write) = outcome_write {
+                    writes.push(write);
+                }
+                self.app
+                    .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                    .await?;
                 *entry = finished;
                 self.learn_sent(entry).await?;
                 return Ok(Written::Done);
@@ -5507,9 +5555,12 @@ impl Paykit {
                 return Err(error);
             }
         }
-        // What the call returns: one function of the journal before and after it.
+        // What the call computed for this pass: one function of the journal before and after it.
+        // Record every outcome durably before any failure return so finished attempts are never
+        // lost to a later error, cancelled call, background settle, or restart (Paykit spec 7.2).
         let after = EntryFacts::of(&self.journal_with_facts().await?);
         let out = resume_outcomes(&before, &after, &turns);
+        self.record_payment_outcomes(&out).await?;
         // A failure stands only while what it failed at is still to do: a step's while its
         // entry is open, an owed acceptance's while the entry still owes it, a recheck's
         // lookup while the recheck still asks. A later resume meets it again. One whose work
@@ -5541,7 +5592,7 @@ impl Paykit {
             );
         }
         self.prune_journal().await?;
-        Ok(out)
+        self.payment_outcomes().await
     }
 
     /// The journal entry `listed` names as the journal holds it now, through the method's word
@@ -5725,7 +5776,19 @@ impl Paykit {
             }
             return Ok(());
         }
-        self.set_stage(entry, Stage::Finished).await
+        let resolved = PayOutcome::Resolved {
+            attempt_id: entry.attempt()?,
+        };
+        entry.end_before_the_call();
+        entry.stage = Stage::Finished;
+        let mut writes = vec![self.journal_write(entry)?];
+        if let Some(write) = self.outcome_write_for(&resolved).await? {
+            writes.push(write);
+        }
+        self.app
+            .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+            .await?;
+        Ok(())
     }
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
@@ -5850,10 +5913,13 @@ impl Paykit {
         let service = self.service_time();
         let now = self.now();
         let mut tx = state::Tx::default();
+        let mut kept_attempts = std::collections::HashSet::new();
         for entry in self.journal().await? {
+            let attempt = entry.attempt()?;
             // A user's `done` that no claim settled: with a deadline, the request is refused
             // past it; without one, nothing else stops a second payment.
             if entry.user_paid && entry.deadline.is_none() {
+                kept_attempts.insert(attempt);
                 continue;
             }
             let Some(bound) = prune_bound(
@@ -5864,15 +5930,15 @@ impl Paykit {
                 entry.deadline,
                 entry.journaled_at_ms,
             ) else {
+                kept_attempts.insert(attempt);
                 continue;
             };
             if bound_passed(bound, service, now) {
-                let attempt = entry.attempt()?;
                 tx.delete(&key::journal(&attempt))
                     .delete(&key::attempt_facts(&attempt))
                     .delete(&key::offline_batch(&attempt));
-                // Its acknowledged notices go with it; one not acknowledged stays for the
-                // host, and goes when acknowledged.
+                // Its acknowledged notices and payment outcome go with it; one not
+                // acknowledged stays for the host, and goes when acknowledged.
                 for kind in [NoticeKind::PaidAfterFailed, NoticeKind::HeldWithoutPay] {
                     let notice = key::notice(&attempt, kind);
                     if self
@@ -5883,6 +5949,25 @@ impl Paykit {
                         tx.delete(&notice);
                     }
                 }
+                let outcome = key::payment_outcome(&attempt);
+                if self
+                    .local_get::<crate::outcomes::KeptPaymentOutcome>(&outcome)
+                    .await?
+                    .is_some_and(|kept| kept.acknowledged)
+                {
+                    tx.delete(&outcome);
+                }
+            } else {
+                kept_attempts.insert(attempt);
+            }
+        }
+        for (_, kept) in self
+            .local_scan::<crate::outcomes::KeptPaymentOutcome>(key::PAYMENT_OUTCOMES)
+            .await?
+        {
+            let attempt = kept.attempt()?;
+            if kept.acknowledged && !kept_attempts.contains(&attempt) {
+                tx.delete(&key::payment_outcome(&attempt));
             }
         }
         self.local_commit(tx).await

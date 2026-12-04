@@ -62,7 +62,9 @@ impl From<paykit_sdk::Doubtful> for DoubtfulPayment {
 /// Results of the SDK's account-wide reconciliation on this wallet.
 #[derive(uniffi::Record)]
 pub struct WalletReconciliation {
-    /// Outcomes decided by the wallet.
+    /// Unacknowledged outcomes decided by the wallet across `pay`, `resume_payments`,
+    /// `reconcile`, and background settles; acknowledge each via `acknowledge_payment_outcome`
+    /// once durably handled (Paykit spec 7.2, 7.3).
     pub resolved: Vec<PaymentOutcome>,
     /// Obligations that could not be decided.
     pub doubtful: Vec<DoubtfulPayment>,

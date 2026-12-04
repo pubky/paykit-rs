@@ -958,6 +958,23 @@ pub(crate) fn restore_paykit_layer(
         };
         facts.insert(attempt, merged);
     }
+    // An in-place restore keeps payment outcomes already recorded or acknowledged by the
+    // running installation, merged with the backup's outcomes (Paykit spec 7.2).
+    let mut payment_outcomes: std::collections::BTreeMap<
+        Vec<u8>,
+        crate::outcomes::KeptPaymentOutcome,
+    > = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::PAYMENT_OUTCOMES.as_bytes())
+        .map_err(|_| "the installation's payment outcomes cannot be read")?
+    {
+        if matches!(StateKey::parse(&k), Some(StateKey::PaymentOutcome(_))) {
+            let outcome =
+                state::restored::<crate::outcomes::KeptPaymentOutcome>(&k, &value, &binder)
+                    .map_err(|_| "the installation holds an invalid payment outcome")?;
+            payment_outcomes.insert(k, outcome);
+        }
+    }
     let mut cursor_time_ms = 0;
     let mut bounded = BoundedFamilies::default();
     // An in-place restore can retain a stop signed after the backup (Dispatch spec 12.4).
@@ -1132,6 +1149,24 @@ pub(crate) fn restore_paykit_layer(
             StateKey::Journal(attempt) => attempt,
             // Taken above, and written with the journal below.
             StateKey::AttemptFacts(_) => continue,
+            StateKey::PaymentOutcome(_) => {
+                let incoming =
+                    state::restored::<crate::outcomes::KeptPaymentOutcome>(&key, &value, &binder)
+                        .map_err(|_| unread())?;
+                match payment_outcomes.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(mut held) => {
+                        let merged = crate::outcomes::KeptPaymentOutcome::merge_restore(
+                            held.get(),
+                            &incoming,
+                        );
+                        *held.get_mut() = merged;
+                    }
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(incoming);
+                    }
+                }
+                continue;
+            }
             StateKey::CursorTime => {
                 cursor_time_ms =
                     state::restored::<u64>(&key, &value, &binder).map_err(|_| unread())?;
@@ -1770,6 +1805,10 @@ pub(crate) fn restore_paykit_layer(
             }
         }
         let value = state::encode(&notice).map_err(|_| "a notice cannot be written")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    for (key, outcome) in payment_outcomes {
+        let value = state::encode(&outcome).map_err(|_| "a payment outcome cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     if !recordings.is_subset(&awaiting_recording) {

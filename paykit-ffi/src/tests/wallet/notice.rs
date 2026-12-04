@@ -3,7 +3,12 @@ use super::*;
 
 fn required(events: &[WalletEvent], notice: &WalletRecoveryNotice) -> TestResult<Vec<u8>> {
     let mut matching = events.iter().filter(|event| {
-        matches!(&event.data, WalletEventData::RecoveryRequired { notice: seen } if seen == notice)
+        matches!(
+            &event.data,
+            WalletEventData::Recovery {
+                event: RecoveryEvent::RecoveryRequired { notice: seen }
+            } if seen == notice
+        )
     });
     let event = matching
         .next()
@@ -67,7 +72,10 @@ async fn recovery(world: &World) -> TestResult {
     for _ in 0..8 {
         let report = Box::pin(payer.receive()).await?;
         for event in report.events {
-            if let WalletEventData::RecoveryNoticeCleared { generation: lost } = event.data {
+            if let WalletEventData::Recovery {
+                event: RecoveryEvent::RecoveryNoticeCleared { generation: lost },
+            } = event.data
+            {
                 assert_eq!(lost, generation);
                 assert_eq!(report.generation, recovered.generation());
                 assert_eq!(event.owners, ["paykit"]);
@@ -86,8 +94,13 @@ async fn recovery(world: &World) -> TestResult {
 
     let payer = host.load(app).await?;
     let pending = payer.unacknowledged_events().await?;
-    assert!(pending.iter().any(|e| e.id.as_ref() == Some(&cleared) &&
-        matches!(e.data, WalletEventData::RecoveryNoticeCleared { generation: old } if old == generation)));
+    assert!(pending.iter().any(|e| e.id.as_ref() == Some(&cleared)
+        && matches!(
+            e.data,
+            WalletEventData::Recovery {
+                event: RecoveryEvent::RecoveryNoticeCleared { generation: old }
+            } if old == generation
+        )));
     payer.acknowledge_events(cleared.clone()).await?;
     assert!(payer
         .unacknowledged_events()

@@ -352,6 +352,7 @@ async fn test_one_time_rail_refusal_writes_failed_and_may_be_paid_again() {
         .outcome
         .unwrap();
     assert!(matches!(outcome, PayOutcome::Failed { .. }), "{outcome:?}");
+    wallet.acknowledge_payment_outcome(&outcome).await.unwrap();
     assert!(wallet.resume_payments().await.unwrap().is_empty());
     assert!(w.rail.all_executions().is_empty());
     assert_eq!(

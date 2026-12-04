@@ -48,7 +48,7 @@ internal suspend fun checkLists(fixture: CheckoutFixture, wallet: NativeWallet) 
         for (read in 1..8) {
             val report = wallet.receive()
             for (event in report.events) {
-                val message = event.data as? WalletEventData.MessageReceived ?: continue
+                val message = (event.data as? WalletEventData.Inbox)?.event as? InboxEvent.MessageReceived ?: continue
                 if (message.kind == "paykit.private_payment_list" && message.sender.contentEquals(recipient)) {
                     received.add(message.msgId)
                 }

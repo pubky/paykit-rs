@@ -272,12 +272,14 @@ private suspend fun acknowledgeRecovery(issuer: String, cleared: Boolean) {
             check(event.owners == listOf("paykit"))
             check(event.toString() == "WalletEvent(<redacted>)")
             check(event.data.toString() == "WalletEventData(<redacted>)")
+            val recovery = (event.data as WalletEventData.Recovery).event
+            check(recovery.toString() == "RecoveryEvent(<redacted>)")
             if (cleared) {
                 check(wallet.recoveryRequired() == null)
-                check((event.data as WalletEventData.RecoveryNoticeCleared).generation == generation)
+                check((recovery as RecoveryEvent.RecoveryNoticeCleared).generation == generation)
             } else {
                 val notice = checkNotNull(wallet.recoveryRequired())
-                check((event.data as WalletEventData.RecoveryRequired).notice == notice)
+                check((recovery as RecoveryEvent.RecoveryRequired).notice == notice)
                 check(notice.generation == generation && notice.reason == RecoveryReason.BEHIND && !notice.permanent)
                 check(notice.firstSeenMs == values[2].toULong() && notice.serviceTimeMs == values[3].toULong())
             }
