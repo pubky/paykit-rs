@@ -264,10 +264,12 @@ impl Paykit {
                 break;
             }
         }
+        // A record a read left held unknown waits for a load, not for another read.
+        self.own_record_known()?;
         if self.own_record_read_owed {
             return Err(Refusal::NotNow(crate::NotNowReason::RecordReadOwed).into());
         }
-        self.own_record_known()
+        Ok(())
     }
 
     /// Whether the client's read `report` took the feed to its end, as far as the client's
