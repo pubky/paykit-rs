@@ -785,6 +785,9 @@ impl Paykit {
     /// Paykit checks its layer before the first write. To reopen a store after an SDK
     /// restore that is still in reconciliation, use [`Paykit::load_with_protocols`].
     ///
+    /// As after a load, the first edit of the app's own record, right after [`App::join`]
+    /// too, waits for a read to the end of the feed ([`Paykit::set_public_endpoints`]).
+    ///
     /// # Errors
     ///
     /// The client's `Usage` refusal if the protocol differs from the registered one,

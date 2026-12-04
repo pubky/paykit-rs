@@ -509,7 +509,9 @@ pub enum NotNowKind {
     /// The first edit of the app record after a load waits for a read to the end of the
     /// feed. The edit makes the reads itself: receive and make the edit again later. This
     /// lasts while the feed has entries not read yet, a read stops, or a listing of the app's
-    /// shared records is still owed or waits for a scope key.
+    /// shared records is still owed or waits for a scope key. A read that stops under a
+    /// certificate Paykit refuses, or for good, such as at the app's removal, returns that
+    /// refusal instead.
     RecordReadOwed,
     /// A raise of the block floor left unwritten waits before it is tried again.
     FloorRaiseWaiting,

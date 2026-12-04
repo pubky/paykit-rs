@@ -58,7 +58,9 @@ pub enum NotNowReason {
     /// Dispatch keeps the later `updated_at` (Dispatch spec 4.2, Paykit spec 4). The edit
     /// makes the reads itself: the host receives and makes the edit again later. This lasts
     /// while the feed has entries not read yet, a read stops, or a listing of the app's
-    /// shared records is still owed or waits for a scope key.
+    /// shared records is still owed or waits for a scope key. A read that stops under a
+    /// certificate Paykit refuses returns [`crate::Refusal::CertificateRefused`] instead, and
+    /// one stopped for good, such as by the app's removal, the client's refusal.
     #[error(
         "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's record \
          after a load waits for a read to the end of the feed (Paykit spec 4)"
