@@ -563,8 +563,11 @@ fn memo_key(signed: &SignedDoc, identity: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Whether a verified certificate was in force at the service-authenticated time of a
-/// record write (Dispatch wire 6.2, step 4). A removal includes its cutoff and a closed
-/// renewal excludes its end; the standing rule is the Dispatch's own.
+/// record write (Dispatch wire 6.2, step 4). A removed app's certificate counts through its
+/// `distrust_from` and, where `identity.json` keeps a closed `renewed` entry for that
+/// certificate, only before that entry's `until` (Dispatch wire 3.3, 6.2 step 4). A closed
+/// renewal of a listed app also counts only before its `until`. The standing rule is the
+/// Dispatch's own.
 pub fn certificate_in_force_at_write(identity: &IdentityDoc, cert: &AppCert, written: u64) -> bool {
     identity
         .standing(&cert.app_id(), &cert.hash())
@@ -993,6 +996,67 @@ mod tests {
 
     fn certificate_identity() -> [u8; 32] {
         IdentityKey::from_secret([6; 32]).public()
+    }
+
+    /// `identity.json` of identity `[6; 32]` listing `cert`'s app in `removed` from
+    /// `distrust_from`, keeping a closed `renewed` entry for `cert` up to `until` when given
+    /// (Dispatch wire 3.3).
+    fn removed_with_closed_renewal(
+        cert: &AppCert,
+        distrust_from: u64,
+        until: Option<u64>,
+    ) -> IdentityDoc {
+        use pubky_dispatch_core::records::{IdentityBody, Inbox, RemovedApp, RenewedCert};
+        let key = IdentityKey::from_secret([6; 32]);
+        let mut body = IdentityBody::first(
+            key.public(),
+            [4; 16],
+            Inbox::new("https://dispatch.example", [7; 32]),
+            Default::default(),
+        );
+        body.version = 2;
+        body.removed.push(RemovedApp {
+            app_id: cert.app_id(),
+            distrust_from,
+        });
+        if let Some(until) = until {
+            body.renewed.push(RenewedCert {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+                until: Some(until),
+            });
+        }
+        IdentityDoc::sign(&key, body).unwrap()
+    }
+
+    #[test]
+    fn test_scopes_removed_app_write_before_closed_renewal_end_in_force() {
+        let cert = valid(1);
+        let until = cert.issued_at() + 1_000;
+        let distrust_from = until + 1_000;
+        let identity = removed_with_closed_renewal(&cert, distrust_from, Some(until));
+        assert!(certificate_in_force_at_write(&identity, &cert, until - 1));
+        // Without the kept entry, only `distrust_from` cuts the certificate off.
+        let identity = removed_with_closed_renewal(&cert, distrust_from, None);
+        assert!(certificate_in_force_at_write(&identity, &cert, until));
+        assert!(certificate_in_force_at_write(
+            &identity,
+            &cert,
+            distrust_from
+        ));
+    }
+
+    #[test]
+    fn test_scopes_removed_app_write_at_closed_renewal_end_refused() {
+        let cert = valid(1);
+        let until = cert.issued_at() + 1_000;
+        let distrust_from = until + 1_000;
+        let identity = removed_with_closed_renewal(&cert, distrust_from, Some(until));
+        assert!(!certificate_in_force_at_write(&identity, &cert, until));
+        // The cutoff holds even where `until` equals `distrust_from`.
+        let identity = removed_with_closed_renewal(&cert, until, Some(until));
+        assert!(!certificate_in_force_at_write(&identity, &cert, until));
+        assert!(certificate_in_force_at_write(&identity, &cert, until - 1));
     }
 
     #[test]

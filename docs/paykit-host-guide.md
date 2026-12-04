@@ -170,10 +170,31 @@ host must:
 Until then a withdrawn endpoint stays published, and the upkeep keeps renewing
 the record that holds it.
 
-After restoring a backup, drive the wallet's first receive: until it has read,
-the record isn't changed or published. A change asked before it is refused with
-`Refusal::NotNow`, and the client's own publication reports
-`Publication::AwaitingRead`. When publication
+After restoring a backup, drive the wallet's first receive: until it has read
+the record the Dispatch holds for the app, the record isn't changed or
+published (Dispatch spec 4.2, 12.4). A change asked before then is refused with
+the Dispatch client's `NotNow` (code `client_not_now` in the bindings), and the
+client's own publication reports `Publication::AwaitingRead`.
+
+The refusal can last past the first receive. It stays while the Dispatch client
+reports the record base unread (`AppEvent::RecordBaseUnread`): the read
+couldn't take the record the Dispatch holds as the base for the next record.
+The causes are an entry of the app in the Dispatch's directory that doesn't
+verify, a record under another certificate, and a record under a renewal the
+app refused (Dispatch spec 4.2). Each later receive looks again. It also stays
+while `identity.json` lists a renewed certificate the app refused
+(`AppEvent::CertificateRefused`): the Dispatch refuses a record under the
+certificate the app presents until the app takes one it runs with. Meanwhile
+`receive` keeps going and leaves the record owed in
+`ReceiveSummary::app_record_owed`. Keep the change pending and make it again
+once the cause clears. Only for an entry that doesn't verify may the user
+choose to go on from the record this device holds, with the Dispatch
+client's `build_on_held_record` (in Rust, through `Paykit::app_mut`); the
+wallet never does so unasked (Dispatch spec 4.2). The bindings show
+`RecordBaseUnread` only as `WalletEventData::Other` and don't offer
+`build_on_held_record` yet; a later version adds both.
+
+When publication
 returns `Publication::AwaitingRecord`, the wallet still has a newer record
 choice to settle. Keep the change pending and continue normal receives. A held
 record change of any protocol in the app makes publication wait until it is
