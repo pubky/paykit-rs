@@ -753,7 +753,11 @@ impl Paykit {
         let waiting = match self.app.queued_messages(crate::protocol::BACKUP_NAME).await {
             // One the client holds waits for its release, which a read doesn't bring.
             Ok(queued) => queued.iter().any(|queued| {
-                !queued.resend && !queued.may_send && !queued.held && !queued.counterparty_held
+                !queued.resend
+                    && !queued.may_send
+                    && !queued.held
+                    && !queued.restore_held
+                    && !queued.counterparty_held
             }),
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => return Err(error.into()),
             // A listing the client can't give now observes nothing: what waits keeps waiting.
@@ -955,7 +959,9 @@ impl Paykit {
             // A copy a restore holds is the restore's to end (`restore_held.rs`), on verified
             // service time: this step judges on the device clock when none is verified, so
             // it could end a held stop early, with none of the restore's notices.
-            let restore_held = queued.get(&stop.msg_id).is_some_and(|copy| copy.held);
+            let restore_held = queued
+                .get(&stop.msg_id)
+                .is_some_and(|copy| copy.restore_held);
             if !restore_held
                 && past_replay_window(stop.created_at_ms, now)
                 && !self.delivery_held(&stop.to).await?

@@ -1600,7 +1600,8 @@ async fn restored_receipt_delivery_after_cancellation(
         assert_eq!(
             historical.standing(&shop_id, &issued.cert().hash()),
             pubky_dispatch_core::records::Standing::Removed {
-                distrust_from: cutoff
+                distrust_from: cutoff,
+                until: None,
             }
         );
         Box::pin(check_receipt_at_removal(
