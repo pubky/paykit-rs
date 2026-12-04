@@ -10,7 +10,7 @@ use super::checkpoint::{ledger_target, AcceptedLedger};
 use super::evidence::AppliedRecord;
 use super::spend::JournalAllowance;
 use crate::state::{self, key, Binder};
-use crate::{Paykit, PaykitError, Refusal, Result};
+use crate::{Paykit, PaykitError, Result};
 
 /// The wallet stages the complete proposal before handing the batch to Dispatch. Only
 /// the ID Dispatch commits with its signed batch makes this a submitted preparation.
@@ -111,6 +111,9 @@ impl super::restore::ReconciledLedger {
         let Condition::RecordCurrent { key, .. } = self.grant else {
             return Err(PaykitError::corrupt());
         };
+        // What this installation keeps beside an attempt the write drops isn't in the batch:
+        // a kept batch applied after a later commit would put an older snapshot back. The
+        // accepted read that no longer lists the attempt changes it (`Paykit::ledger_dropped`).
         let target = ledger_target(&self.ledger.counterparty, &self.ledger.allowance_id);
         let value = self.ledger.to_json()?;
         let mut conditions = vec![self.grant, self.current];
@@ -225,15 +228,6 @@ impl Paykit {
         }
         Ok(Some(applied))
     }
-}
-
-/// No executor checkpoint of this app for the Allowance, or one whose grant and ledger don't
-/// verify: no read takes execution up, so it is shown (Paykit spec 8.3, "Executor").
-pub(super) fn no_executor_base() -> PaykitError {
-    Refusal::HeldForUser(crate::HeldForUserReason::AllowanceExecutionHeld(
-        "this app can't establish its executor grant and ledger for the Allowance",
-    ))
-    .into()
 }
 
 /// The ledger write was applied, but the Dispatch's proof doesn't show the ledger at the

@@ -9,7 +9,6 @@ mod ledger;
 #[cfg(feature = "test-support")]
 pub use ledger::with_early_ledger_compaction;
 mod outcomes;
-pub use outcomes::ReservedByOtherApp;
 mod preparation;
 pub(crate) use evidence::OwnWrite;
 pub(crate) use preparation::LedgerProposal;
@@ -21,9 +20,7 @@ pub(crate) use spend::{standing, AllowanceReservation, JournalAllowance, Standin
 
 use std::collections::{HashMap, HashSet};
 
-use paykit_lib::allowances::{
-    counts, usage, AllowanceTerms, AttemptEvidence, ClaimState, Counting, Ledger, Usage,
-};
+use paykit_lib::allowances::{usage, AllowanceTerms, AttemptEvidence, ClaimState, Ledger, Usage};
 use paykit_lib::AttemptId;
 
 use crate::rail::{AllowanceHandoff, Rail, RailOutcome};
@@ -39,7 +36,7 @@ pub(crate) fn in_grant_history(
 
 /// Claim state for a verified reservation. A settled tombstone for an already accepted
 /// payment also needs the dated payer proof and the independently matched transfer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReservationClaim {
     obligation: [u8; 32],
     state: ClaimState,
@@ -50,11 +47,8 @@ struct ReservationClaim {
 struct Accounting {
     counted: Usage,
     unclassified: Vec<AllowanceHandoff>,
-    /// The ledger's entries `counted` holds reserved that the method's inventory doesn't
-    /// show, each with its amount, scaled: the only reservations whose room an outcome may
-    /// still give back (Paykit spec 8.3). Judged entry by entry on the evidence `counted`
-    /// was computed from, the method's history included.
-    reserved_before_call: Vec<(AttemptId, u128)>,
+    /// The evidence the ledger write takes, from the same verdicts as `counted`.
+    writes: HashMap<AttemptId, AttemptEvidence>,
 }
 
 async fn wallet_inventory(rail: &dyn Rail, payer: [u8; 32]) -> Option<Vec<AllowanceHandoff>> {
@@ -65,25 +59,153 @@ async fn wallet_inventory(rail: &dyn Rail, payer: [u8; 32]) -> Option<Vec<Allowa
     rail.allowance_history(payer).await.ok()?
 }
 
+/// What the payment method's history shows of an attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MethodShows {
+    /// The history doesn't list it.
+    Nothing,
+    /// Failed.
+    Failed,
+    /// Still pending.
+    Pending,
+    /// Paid.
+    Paid,
+}
+
+impl From<&RailOutcome> for MethodShows {
+    fn from(outcome: &RailOutcome) -> Self {
+        match outcome {
+            RailOutcome::Failed => Self::Failed,
+            RailOutcome::Pending => Self::Pending,
+            RailOutcome::Paid(_) => Self::Paid,
+        }
+    }
+}
+
+/// What this app holds of an attempt's claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimShows {
+    /// The claim, or the attempt in it, is gone, or nothing verifies what it shows.
+    Gone,
+    /// The freshest state this app verifies against the attempt's signed opening and
+    /// outcomes; a later signed `done` wins over a read that lags.
+    Verified(ClaimState),
+    /// A signed `done` this app holds, without the opening it follows.
+    SignedDone,
+    /// `done`, which only the read shows: nothing signed verifies it.
+    ShownDone,
+}
+
+/// Everything this app holds of one attempt the ledger lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    claim: ClaimShows,
+    /// A payer proof of the attempt in a dated write of the current payer record.
+    dated_proof: bool,
+    /// A payer proof of the attempt that can't be dated now: only this app's copy of the
+    /// record holds it, or its write isn't held.
+    undated_proof: bool,
+    /// This installation saw the payment made before, from any source, and keeps that
+    /// sighting ([`Paykit::paid_seen`]).
+    sighted: bool,
+    method: MethodShows,
+}
+
+/// One verdict on an attempt, which both the usage count and the ledger write take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Verdict {
+    /// The evidence usage counts by.
+    counts: AttemptEvidence,
+    /// The evidence an outcome copied into the ledger may rest on.
+    writes: AttemptEvidence,
+}
+
+/// The verdict on an attempt (Paykit spec 8.3, `failed` releases: "an attempt whose outcome
+/// is `failed` releases its reservation"; "a claim or ledger entry that later shows `done`,
+/// or a payer record holding a proof of this attempt naming this Allowance, counts it as
+/// spent again"). Anything this app holds that says the money moved counts the attempt
+/// spent: a proof, dated or not, a claim showing `done`, signed or only read, or the
+/// method's history showing it paid; counting a payment that may have been made is the
+/// safe answer. Only what another installation can check is written: a dated proof or a
+/// signed `done`. A payment counted spent on anything else writes nothing, so no ledger
+/// write ever records `failed` for an attempt this app counts paid. Without such evidence,
+/// the failure the wallet recorded releases, as the spec says the wallet decides, unless
+/// this executor's own method still reports the attempt pending: then it stays reserved and
+/// no `failed` is copied until the method answers (Paykit spec 8.3, Pending holds a
+/// failure).
+fn attempt_verdict(seen: Seen) -> Verdict {
+    let claim = match seen.claim {
+        ClaimShows::Verified(state) => Some(state),
+        ClaimShows::SignedDone => Some(ClaimState::Done),
+        ClaimShows::ShownDone | ClaimShows::Gone => None,
+    };
+    let provable = seen.dated_proof || claim == Some(ClaimState::Done);
+    let method_paid = match seen.method {
+        MethodShows::Paid => true,
+        MethodShows::Nothing | MethodShows::Failed | MethodShows::Pending => false,
+    };
+    let paid = provable
+        || seen.undated_proof
+        || seen.sighted
+        || seen.claim == ClaimShows::ShownDone
+        || method_paid;
+    let method_pending = match seen.method {
+        MethodShows::Pending => true,
+        MethodShows::Nothing | MethodShows::Failed | MethodShows::Paid => false,
+    };
+    let counts = AttemptEvidence {
+        claim,
+        paid,
+        method_pending,
+    };
+    let writes = match (paid, provable, method_pending) {
+        // Counted paid on evidence another installation can't check, or a failure its method
+        // still reports pending: nothing is written.
+        (true, false, _) | (false, _, true) => AttemptEvidence::default(),
+        (true, true, _) | (false, _, false) => AttemptEvidence {
+            claim,
+            paid: seen.dated_proof,
+            method_pending: false,
+        },
+    };
+    Verdict { counts, writes }
+}
+
+// Each input is a separate piece of evidence the count must see, named so a caller can't
+// leave one out unnoticed; bundling them would hide which one a caller lacks.
+#[allow(clippy::too_many_arguments)]
 fn reconciled_usage(
     inventory: Vec<AllowanceHandoff>,
     terms: &AllowanceTerms,
     ledger: &Ledger,
     claims: &HashMap<AttemptId, ReservationClaim>,
+    unverified: &HashMap<AttemptId, ClaimShows>,
     retired: &mut HashMap<AttemptId, compaction::Retired>,
-    mut evidence: HashMap<AttemptId, AttemptEvidence>,
+    dated: HashMap<AttemptId, AttemptEvidence>,
+    undated: &HashSet<AttemptId>,
+    sighted: &HashSet<AttemptId>,
     at: u64,
 ) -> Option<Accounting> {
     let mut unclassified = Vec::new();
     let mut seen = HashSet::new();
+    let mut methods = HashMap::new();
     for entry in &ledger.entries {
-        if let Some(claim) = claims.get(&entry.attempt_id) {
-            if claim.obligation != entry.obligation {
-                return None;
-            }
-            evidence.entry(entry.attempt_id).or_default().claim = Some(claim.state);
+        if claims
+            .get(&entry.attempt_id)
+            .is_some_and(|claim| claim.obligation != entry.obligation)
+        {
+            return None;
         }
     }
+    let proved = |id: &AttemptId| {
+        dated.get(id).is_some_and(|fact| fact.paid)
+            || undated.contains(id)
+            || sighted.contains(id)
+            || matches!(
+                unverified.get(id),
+                Some(ClaimShows::SignedDone | ClaimShows::ShownDone)
+            )
+    };
     for handoff in inventory {
         let id = handoff.attempt_id;
         if !seen.insert(id) {
@@ -122,49 +244,74 @@ fn reconciled_usage(
             continue;
         };
         let claim = claims.get(&id);
-        let payer_proved = evidence.get(&id).is_some_and(|fact| fact.paid);
+        // A proof or a `done` accounts for the payment and counts it spent; an entry's own
+        // recorded `failed` accounts for it as the failure the wallet decided, also once its
+        // claim is gone (Paykit spec 8.3, `failed` releases).
+        let payer_proved = proved(&id);
+        let recorded_failure = entry.is_some_and(|entry| {
+            entry.outcome == Some(paykit_lib::allowances::EntryOutcome::Failed)
+        });
         if claim.is_some_and(|claim| *obligation != claim.obligation)
-            || (claim.is_none() && !payer_proved)
+            || (claim.is_none() && !payer_proved && !recorded_failure)
             || asset != &handoff.amount.asset
             || value != &handoff.amount.value
         {
             return None;
         }
-        if failed.is_some() {
-            // A verified Done claim or dated payer proof settles this exact reservation
-            // even when the method inventory still reports its earlier failure.
-            if payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done) {
-                continue;
+        methods.insert(id, MethodShows::from(&handoff.outcome));
+        match failed {
+            None => {}
+            // A compacted failure the method's history shows paid counts spent, once, through
+            // the verdict below and the sighting that history leaves (Paykit spec 8.3, `failed`
+            // releases and Pending holds a failure: a paid answer counts it spent); v0.2's
+            // extra check of the payer's own proof in this case is not kept. v0.2's other
+            // check on a compacted failure is kept: the method's history showing it pending,
+            // or failed with no claim that shows the failure, holds the ledger unless a proof
+            // or a `done` shows it paid. The spec's rule for a recorded failure doesn't ask
+            // for this (Paykit spec 8.3, `failed` releases); whether to ask it of an entry too
+            // is the spec's to say.
+            Some(_) => {
+                let settled =
+                    payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done);
+                let failed_claim =
+                    claim.is_some_and(|claim| matches!(claim.state, ClaimState::Failed { .. }));
+                match &handoff.outcome {
+                    RailOutcome::Paid(_) => {}
+                    RailOutcome::Failed if settled || failed_claim => {}
+                    RailOutcome::Pending if settled => {}
+                    RailOutcome::Failed | RailOutcome::Pending => return None,
+                }
             }
-            match &handoff.outcome {
-                RailOutcome::Failed
-                    if claim.is_some_and(|claim| {
-                        matches!(claim.state, ClaimState::Failed { by_owner: true })
-                    }) => {}
-                RailOutcome::Paid(_) => unclassified.push(handoff),
-                _ => return None,
-            }
-            // The ledger already counts this failure in full. Its method history cannot release it.
-            continue;
         }
-        evidence.get_mut(&id)?.paid |= matches!(handoff.outcome, RailOutcome::Paid(_));
     }
-    let reserved_before_call = ledger
+    // One verdict per attempt the ledger lists, for the count and the write alike.
+    let mut counts = HashMap::new();
+    let mut writes = HashMap::new();
+    for id in ledger
         .entries
         .iter()
-        .filter(|entry| {
-            !seen.contains(&entry.attempt_id)
-                && counts(
-                    entry,
-                    evidence.get(&entry.attempt_id).copied().unwrap_or_default(),
-                ) == Counting::Reserved
-        })
-        .map(|entry| (entry.attempt_id, entry.value.scaled()))
-        .collect();
+        .map(|entry| entry.attempt_id)
+        .chain(ledger.failed.iter().map(|item| item.attempt_id))
+    {
+        let claim = match (claims.get(&id), unverified.get(&id)) {
+            (Some(claim), _) => ClaimShows::Verified(claim.state),
+            (None, Some(shown)) => *shown,
+            (None, None) => ClaimShows::Gone,
+        };
+        let verdict = attempt_verdict(Seen {
+            claim,
+            dated_proof: dated.get(&id).is_some_and(|fact| fact.paid),
+            undated_proof: undated.contains(&id),
+            sighted: sighted.contains(&id),
+            method: methods.get(&id).copied().unwrap_or(MethodShows::Nothing),
+        });
+        counts.insert(id, verdict.counts);
+        writes.insert(id, verdict.writes);
+    }
     Some(Accounting {
-        counted: usage(terms, ledger, &evidence, at).ok()?,
+        counted: usage(terms, ledger, &counts, at).ok()?,
         unclassified,
-        reserved_before_call,
+        writes,
     })
 }
 
@@ -201,13 +348,338 @@ mod tests {
             terms,
             ledger,
             claims,
+            &HashMap::new(),
             &mut HashMap::new(),
             HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
             at,
         )
     }
     #[test]
-    fn test_compacted_method_failure_counts_once_and_requires_its_original_claim() {
+    fn test_allowance_verdict_counts_and_writes_as_the_table_says() {
+        use paykit_lib::allowances::{record_outcomes, CompactedFailed, EntryOutcome, LedgerEntry};
+        use Claim::*;
+        use Held::*;
+        use Method::*;
+        use Proof::*;
+        use Written::*;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Held {
+            Recorded,
+            Unset,
+            Compacted,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Method {
+            NotListed,
+            HistFailed,
+            HistPending,
+            HistPaid,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Claim {
+            Gone,
+            VFailed,
+            VDone,
+            VOpen,
+            VUnknown,
+            SignedDone,
+            ShownDone,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Proof {
+            Absent,
+            Dated,
+            Undated,
+        }
+        /// What the ledger holds for the attempt after the copy.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Written {
+            /// An entry with no outcome.
+            Unset_,
+            /// An entry, or a compacted item, holding `failed`.
+            Failed_,
+            /// An entry holding `done`, or a compacted item moved into the paid totals.
+            Done_,
+        }
+        /// The whole ledger holds: no usage.
+        const HOLD: Option<(&str, &str, Written)> = None;
+
+        // (held, method, claim, proof, sighted) => (lifetime, reserved amount, written)
+        type Row = (Held, Method, Claim, Proof, bool);
+        type Expected = Option<(&'static str, &'static str, Written)>;
+        let rows: &[(Row, Expected)] = &[
+            // An entry's own `failed`: it releases unless something says the money moved.
+            (
+                (Recorded, NotListed, Gone, Absent, false),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Recorded, HistFailed, Gone, Absent, false),
+                Some(("0", "0", Failed_)),
+            ),
+            // The method still reports it pending: the failure stays reserved, and nothing
+            // more is written, until the method answers (Paykit spec 8.3, Pending holds a
+            // failure).
+            (
+                (Recorded, HistPending, VFailed, Absent, false),
+                Some(("70", "70", Failed_)),
+            ),
+            (
+                (Recorded, HistPaid, VFailed, Absent, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Recorded, NotListed, VFailed, Dated, false),
+                Some(("70", "0", Done_)),
+            ),
+            (
+                (Recorded, NotListed, VFailed, Undated, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Recorded, NotListed, SignedDone, Absent, false),
+                Some(("70", "0", Done_)),
+            ),
+            // A restore holds the ledger before it gets here: of an entry, a read showing
+            // `done` without its bound opening holds it.
+            (
+                (Recorded, NotListed, ShownDone, Absent, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Recorded, NotListed, VDone, Absent, false),
+                Some(("70", "0", Done_)),
+            ),
+            // The read shows `failed`, but a sighting is held: a later read (the copied
+            // successor's) showed `done`. It ends counted, never released.
+            (
+                (Recorded, HistFailed, VFailed, Absent, true),
+                Some(("70", "0", Failed_)),
+            ),
+            // No outcome yet: a verified failed claim writes `failed` only when nothing says paid.
+            (
+                (Unset, NotListed, VFailed, Absent, false),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Unset, HistPending, VFailed, Absent, false),
+                Some(("70", "70", Unset_)),
+            ),
+            (
+                (Unset, NotListed, VFailed, Undated, false),
+                Some(("70", "0", Unset_)),
+            ),
+            (
+                (Unset, HistPaid, VFailed, Absent, false),
+                Some(("70", "0", Unset_)),
+            ),
+            (
+                (Unset, NotListed, VFailed, Absent, true),
+                Some(("70", "0", Unset_)),
+            ),
+            (
+                (Unset, NotListed, VFailed, Dated, false),
+                Some(("70", "0", Done_)),
+            ),
+            (
+                (Unset, NotListed, VOpen, Absent, false),
+                Some(("70", "70", Unset_)),
+            ),
+            (
+                (Unset, NotListed, VUnknown, Absent, false),
+                Some(("70", "70", Unset_)),
+            ),
+            (
+                (Unset, NotListed, Gone, Absent, false),
+                Some(("70", "0", Unset_)),
+            ),
+            ((Unset, HistFailed, Gone, Absent, false), HOLD),
+            (
+                (Unset, NotListed, SignedDone, Absent, false),
+                Some(("70", "0", Done_)),
+            ),
+            // A restore holds the ledger before it gets here: of an entry, a read showing
+            // `done` without its bound opening holds it.
+            (
+                (Unset, NotListed, ShownDone, Absent, false),
+                Some(("70", "0", Unset_)),
+            ),
+            // A compacted failure: v0.2's holds kept; a proven payment moves into the totals.
+            (
+                (Compacted, NotListed, Gone, Absent, false),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Compacted, HistFailed, VFailed, Absent, false),
+                Some(("0", "0", Failed_)),
+            ),
+            ((Compacted, HistFailed, Gone, Absent, false), HOLD),
+            ((Compacted, HistPending, VFailed, Absent, false), HOLD),
+            ((Compacted, HistPaid, Gone, Absent, false), HOLD),
+            // The method's history showing it paid counts it spent, with nothing to write.
+            (
+                (Compacted, HistPaid, VFailed, Absent, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Compacted, HistPaid, Gone, Absent, true),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Compacted, NotListed, VFailed, Dated, false),
+                Some(("70", "0", Done_)),
+            ),
+            (
+                (Compacted, NotListed, SignedDone, Absent, false),
+                Some(("70", "0", Done_)),
+            ),
+            (
+                (Compacted, NotListed, ShownDone, Absent, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Compacted, NotListed, VFailed, Undated, false),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Compacted, NotListed, VFailed, Absent, true),
+                Some(("70", "0", Failed_)),
+            ),
+        ];
+
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
+            "per_payment_amount":null,"active_from":null,"expires_at":null,
+            "allowed_payment_endpoint_identifiers":null
+        }))
+        .unwrap();
+        let id = AttemptId::from_bytes([5; 16]);
+        let obligation = [6; 32];
+        let value = Decimal::new("70").unwrap();
+        for &((held, method, claim, proof, sighted), expected) in rows {
+            let case = format!("{held:?} {method:?} {claim:?} {proof:?} sighted {sighted}");
+            let mut ledger = Ledger::empty(
+                [7; 32],
+                AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
+                [8; 32],
+            );
+            let entry = |outcome| LedgerEntry {
+                obligation,
+                attempt_id: id,
+                value: value.clone(),
+                asset: terms.asset.clone(),
+                at: 1_000,
+                outcome,
+            };
+            match held {
+                Recorded => ledger.entries.push(entry(Some(EntryOutcome::Failed))),
+                Unset => ledger.entries.push(entry(None)),
+                Compacted => {
+                    ledger.failed.push(CompactedFailed {
+                        obligation,
+                        attempt_id: id,
+                        value: value.clone(),
+                    });
+                    ledger.spent = Some(Decimal::new("0").unwrap());
+                }
+            }
+            let verified = |state| HashMap::from([(id, ReservationClaim { obligation, state })]);
+            let failed = ClaimState::Failed { by_owner: false };
+            let (claims, unverified) = match claim {
+                Gone => (HashMap::new(), HashMap::new()),
+                VFailed => (verified(failed), HashMap::new()),
+                VDone => (verified(ClaimState::Done), HashMap::new()),
+                VOpen => (verified(ClaimState::Open), HashMap::new()),
+                VUnknown => (verified(ClaimState::Unknown), HashMap::new()),
+                SignedDone => (
+                    HashMap::new(),
+                    HashMap::from([(id, ClaimShows::SignedDone)]),
+                ),
+                ShownDone => (HashMap::new(), HashMap::from([(id, ClaimShows::ShownDone)])),
+            };
+            let outcome = match method {
+                NotListed => None,
+                HistFailed => Some(RailOutcome::Failed),
+                HistPending => Some(RailOutcome::Pending),
+                HistPaid => Some(RailOutcome::Paid(crate::rail::RailPaid {
+                    proof: serde_json::Map::new(),
+                    paid_at_ms: None,
+                })),
+            };
+            let inventory = outcome
+                .map(|outcome| AllowanceHandoff {
+                    attempt_id: id,
+                    amount: PaymentAmount {
+                        asset: terms.asset.clone(),
+                        value: value.clone(),
+                    },
+                    outcome,
+                })
+                .into_iter()
+                .collect();
+            let dated = match proof {
+                Dated => HashMap::from([(
+                    id,
+                    AttemptEvidence {
+                        paid: true,
+                        ..Default::default()
+                    },
+                )]),
+                Absent | Undated => HashMap::new(),
+            };
+            let undated = match proof {
+                Undated => HashSet::from([id]),
+                Absent | Dated => HashSet::new(),
+            };
+            let seen = match sighted {
+                true => HashSet::from([id]),
+                false => HashSet::new(),
+            };
+            let accounting = reconciled_usage(
+                inventory,
+                &terms,
+                &ledger,
+                &claims,
+                &unverified,
+                &mut HashMap::new(),
+                dated,
+                &undated,
+                &seen,
+                1_000_000,
+            );
+            let got = accounting.map(|accounting| {
+                // The actual write: what the ledger holds after the outcomes are copied.
+                let next = record_outcomes(&terms, &ledger, &accounting.writes)
+                    .unwrap()
+                    .unwrap_or_else(|| ledger.clone());
+                let written = match (next.entries.first(), next.failed.is_empty()) {
+                    (Some(entry), _) => match entry.outcome {
+                        None => Unset_,
+                        Some(EntryOutcome::Failed) => Failed_,
+                        Some(EntryOutcome::Done) => Done_,
+                    },
+                    (None, false) => Failed_,
+                    (None, true) => Done_,
+                };
+                let usage = accounting.counted;
+                (
+                    usage.lifetime().as_str().to_owned(),
+                    usage.reserved_amount().as_str().to_owned(),
+                    written,
+                )
+            });
+            let expected = expected.map(|(lifetime, reserved, written)| {
+                (lifetime.to_owned(), reserved.to_owned(), written)
+            });
+            assert_eq!(got, expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn test_executor_compacted_method_failure_releases_and_requires_its_original_claim() {
         use paykit_lib::allowances::CompactedFailed;
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
@@ -249,18 +721,82 @@ mod tests {
                 &terms,
                 &ledger,
                 claims,
+                &HashMap::new(),
                 &mut HashMap::new(),
                 HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
                 100_000_000,
             )
         };
+        // The verified failure releases the 70, whichever own app wrote it (Paykit spec
+        // 8.3, `failed` releases), and the method's history agrees.
         let accounting = read(handoff.clone(), &claims).unwrap();
-        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert_eq!(accounting.counted.lifetime().as_str(), "0");
+        assert!(accounting.unclassified.is_empty());
+        let by_another = HashMap::from([(
+            id,
+            ReservationClaim {
+                obligation: [6; 32],
+                state: ClaimState::Failed { by_owner: false },
+            },
+        )]);
+        let accounting = read(handoff.clone(), &by_another).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "0");
         assert!(accounting.unclassified.is_empty());
         assert!(read(handoff.clone(), &HashMap::new()).is_none());
         let mut different = handoff.clone();
         different.amount.value = Decimal::new("69").unwrap();
         assert!(read(different, &claims).is_none());
+        // The method's history showing it paid counts it spent, once, and nothing waits for
+        // the payer's own proof (Paykit spec 8.3, `failed` releases and Pending holds a
+        // failure). A restore keeps a sighting of every payment it sees made, that history's
+        // paid answer included, as here.
+        let read_sighted = |handoff: AllowanceHandoff, claims: &HashMap<_, _>| {
+            reconciled_usage(
+                vec![handoff],
+                &terms,
+                &ledger,
+                claims,
+                &HashMap::new(),
+                &mut HashMap::new(),
+                HashMap::new(),
+                &HashSet::new(),
+                &HashSet::from([id]),
+                100_000_000,
+            )
+        };
+        let mut paid = handoff.clone();
+        paid.outcome = RailOutcome::Paid(crate::rail::RailPaid {
+            proof: serde_json::Map::new(),
+            paid_at_ms: None,
+        });
+        for accounting in [
+            read(paid.clone(), &claims),
+            read_sighted(paid.clone(), &claims),
+            read_sighted(paid.clone(), &HashMap::new()),
+        ] {
+            let accounting = accounting.unwrap();
+            assert_eq!(accounting.counted.lifetime().as_str(), "70");
+            assert!(accounting.unclassified.is_empty());
+        }
+        // A history that showed it paid before and shows it failed now: the sighting stays,
+        // so the failure isn't released.
+        let accounting = read_sighted(handoff.clone(), &claims).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(accounting.unclassified.is_empty());
+        let done = HashMap::from([(
+            id,
+            ReservationClaim {
+                obligation: [6; 32],
+                state: ClaimState::Done,
+            },
+        )]);
+        let accounting = read_sighted(paid, &done).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        assert!(accounting.unclassified.is_empty());
+        // v0.2's check on a compacted failure, kept: the method's history still showing it
+        // pending holds the ledger.
         let mut pending = handoff;
         pending.outcome = RailOutcome::Pending;
         assert!(read(pending, &claims).is_none());
@@ -299,12 +835,14 @@ mod tests {
             at: 1_001,
             outcome: None,
         });
-        for (state, reserved, spent) in [
-            (Some(ClaimState::Open), 1, 0),
-            (Some(ClaimState::Unknown), 1, 0),
-            (Some(ClaimState::Done), 0, 1),
-            (Some(ClaimState::Failed { by_owner: true }), 0, 1),
-            (None, 0, 1),
+        // Open, unknown, done and a missing claim keep the 70 counted; a failure releases it.
+        for (state, lifetime, reserved, spent, released) in [
+            (Some(ClaimState::Open), "70", 1, 0, 0),
+            (Some(ClaimState::Unknown), "70", 1, 0, 0),
+            (Some(ClaimState::Done), "70", 0, 1, 0),
+            (Some(ClaimState::Failed { by_owner: true }), "0", 0, 0, 1),
+            (Some(ClaimState::Failed { by_owner: false }), "0", 0, 0, 1),
+            (None, "70", 0, 1, 0),
         ] {
             let claims = state
                 .map(|state| (id, ReservationClaim { obligation, state }))
@@ -315,16 +853,20 @@ mod tests {
                 &terms,
                 &ledger,
                 &claims,
+                &HashMap::new(),
                 &mut HashMap::new(),
                 HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
                 1_001,
             )
             .unwrap()
             .counted;
-            assert_eq!(usage.lifetime().as_str(), "70");
+            assert_eq!(usage.lifetime().as_str(), lifetime, "{state:?}");
             assert_eq!(
                 (usage.reserved(), usage.spent(), usage.released()),
-                (reserved, spent, 0)
+                (reserved, spent, released),
+                "{state:?}"
             );
         }
         rail.next(crate::rail::Behaviour::Hang);
@@ -360,16 +902,13 @@ mod tests {
         let Accounting {
             counted,
             unclassified,
-            reserved_before_call,
+            ..
         } = read_usage(&rail, payer, &terms, &ledger, &claims, 1_001)
             .await
             .unwrap();
         assert!(unclassified.is_empty());
         assert_eq!(counted.lifetime().as_str(), "70");
-        // Paid by the method's history: spent, and no reservation an outcome frees.
-        assert!(reserved_before_call.is_empty());
-        // 10 more reserved that the history doesn't show: the only room that may come back,
-        // whatever the 70 are counted as.
+        // 10 more reserved that the history doesn't show count beside the paid 70.
         let later = AttemptId::from_bytes([9; 16]);
         let mut both = ledger.clone();
         both.entries.push(LedgerEntry {
@@ -392,10 +931,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mixed.counted.lifetime().as_str(), "80");
-        assert_eq!(
-            mixed.reserved_before_call,
-            vec![(later, Decimal::new("10").unwrap().scaled())]
-        );
+        assert_eq!(mixed.counted.reserved_amount().as_str(), "10");
         assert_eq!(
             check_limits(&terms, &counted, &Decimal::new("31").unwrap()),
             Err(LimitKind::Lifetime)

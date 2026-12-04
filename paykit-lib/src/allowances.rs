@@ -585,8 +585,10 @@ fn period_limit_json(limit: &PeriodLimit) -> Value {
 pub enum EntryOutcome {
     /// `done`: final.
     Done,
-    /// `failed`: written only when the attempt's owner failed it or the user released the
-    /// amount; a later `done` may replace it.
+    /// `failed`: written from a claim that shows the attempt failed, whichever own app wrote
+    /// it; it releases the reservation, unless the executor's payment method still reports
+    /// the payment pending ([`AttemptEvidence::method_pending`]), and a later `done` may
+    /// replace it.
     Failed,
 }
 
@@ -996,14 +998,17 @@ pub enum ClaimState {
 pub enum Counting {
     /// Held against the limits until its outcome is known.
     Reserved,
-    /// Counted as spent, including a failed attempt without never-handed-off evidence.
+    /// Counted as spent: paid, or without an outcome once its claim is gone.
     Spent,
-    /// Freed by durable evidence that handoff never started and cannot start.
+    /// Freed: the attempt failed, and counts in no amount and no count until a later
+    /// `done` or proof counts it spent.
     Released,
 }
 
-/// Evidence used to count an attempt (Paykit spec 8.3, Paykit wire 5.5).
-/// Claim state alone never proves a failed payment was not handed off. Callers must
+/// Evidence used to count an attempt (Paykit spec 8.3, Paykit wire 5.5). A verified failed
+/// claim releases the attempt until a done claim or payer proof shows it paid, unless the
+/// executor's payment method still reports the payment pending, which keeps it reserved
+/// (Paykit spec 8.3, Pending holds a failure). Callers must
 /// validate and bind this evidence to the entry's attempt, obligation, Allowance,
 /// amount, asset and owner before using it to count usage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1012,10 +1017,10 @@ pub struct AttemptEvidence {
     pub claim: Option<ClaimState>,
     /// The payer's validated proof or durable journal shows the attempt was paid.
     pub paid: bool,
-    /// The executor's durable journal proves the attempt ended before the payment
-    /// method's call and can never hand off. A restored journal, user confirmation or
-    /// reported failure is insufficient. This evidence must bind to this attempt.
-    pub never_dispatched: bool,
+    /// The executor's own payment method still reports the attempt pending: handed off,
+    /// neither paid nor failed. A failure then stays reserved until that method's history
+    /// answers (Paykit spec 8.3, Pending holds a failure).
+    pub method_pending: bool,
 }
 
 impl From<ClaimState> for AttemptEvidence {
@@ -1027,32 +1032,35 @@ impl From<ClaimState> for AttemptEvidence {
     }
 }
 
-/// How an entry counts (Paykit spec 8.3, Paykit wire 5.5). A paid outcome, claim or
-/// proof spends. Every failed attempt spends unless durable never-handed-off evidence
-/// releases it. Without an outcome, open and unknown reserve, and a missing claim spends.
+/// How an entry counts (Paykit spec 8.3, `failed` releases; Paykit wire 5.5). A paid
+/// outcome, claim or proof spends. Every failed attempt, whoever recorded the failure, is
+/// released, except one the executor's own payment method still reports pending, which
+/// stays reserved (Paykit spec 8.3, Pending holds a failure). Without an outcome, open and
+/// unknown reserve, and a missing claim spends.
 pub fn counts(entry: &LedgerEntry, evidence: AttemptEvidence) -> Counting {
     counting(entry.outcome, evidence)
 }
 
 fn counting(outcome: Option<EntryOutcome>, evidence: AttemptEvidence) -> Counting {
-    if outcome == Some(EntryOutcome::Done)
-        || evidence.claim == Some(ClaimState::Done)
-        || evidence.paid
-    {
+    // A payment shown anywhere spends, over any failure (Paykit spec 8.3, `failed`
+    // releases).
+    if evidence.paid {
         return Counting::Spent;
     }
-    if outcome == Some(EntryOutcome::Failed)
-        || matches!(evidence.claim, Some(ClaimState::Failed { .. }))
-    {
-        return if evidence.never_dispatched {
-            Counting::Released
-        } else {
-            Counting::Spent
-        };
-    }
-    match evidence.claim {
-        Some(ClaimState::Open | ClaimState::Unknown) => Counting::Reserved,
-        _ => Counting::Spent,
+    match (outcome, evidence.claim) {
+        (Some(EntryOutcome::Done), _) | (_, Some(ClaimState::Done)) => Counting::Spent,
+        (Some(EntryOutcome::Failed), _) | (None, Some(ClaimState::Failed { .. })) => {
+            // While pending, the method hasn't said the money did not move (Paykit spec
+            // 8.3, Pending holds a failure).
+            if evidence.method_pending {
+                Counting::Reserved
+            } else {
+                Counting::Released
+            }
+        }
+        (None, Some(ClaimState::Open | ClaimState::Unknown)) => Counting::Reserved,
+        // Without an outcome, a claim that is gone or doesn't hold the attempt spends.
+        (None, None) => Counting::Spent,
     }
 }
 
@@ -1084,15 +1092,16 @@ pub struct Usage {
     lifetime: Decimal,
     periods: Vec<PeriodUsage>,
     reserved: u64,
+    reserved_amount: Decimal,
     spent: u64,
     released: u64,
     limits: Vec<PeriodLimit>,
 }
 
 impl Usage {
-    /// The lifetime amount: compacted spent totals and counted entries, including
-    /// compacted failed attempts. Failures stay spent unless bound durable
-    /// never-handed-off evidence releases them; `done` or paid evidence always spends.
+    /// The lifetime amount: compacted spent totals and counted entries. Failed attempts,
+    /// compacted ones included, are released, except those the executor's payment method
+    /// still reports pending, which stay counted; `done` or paid evidence always spends.
     pub fn lifetime(&self) -> &Decimal {
         &self.lifetime
     }
@@ -1105,6 +1114,14 @@ impl Usage {
     /// Entries reserved.
     pub fn reserved(&self) -> u64 {
         self.reserved
+    }
+
+    /// The amount of the entries reserved, and of the compacted failed attempts still
+    /// pending at the payment method, which [`Usage::reserved`] doesn't count: all counted
+    /// in [`Usage::lifetime`]. It is the room their outcomes may give back, as a failure
+    /// releases, with no one acting.
+    pub fn reserved_amount(&self) -> &Decimal {
+        &self.reserved_amount
     }
 
     /// Entries spent.
@@ -1148,8 +1165,12 @@ fn in_limit(period: &LimitPeriod, entry_at: u64, t: u64) -> Result<bool> {
 
 /// Usage at time `t` (Paykit spec 8.3, Paykit wire 5.5): every entry counted by
 /// [`counts`] with its attempt's `evidence`, for every period limit and the lifetime
-/// amount. Missing evidence never releases capacity. A `totals.failed` item counts by
-/// the same failed-attempt rule, in the lifetime amount only.
+/// amount. Only a recorded or claimed failure releases capacity, and only while
+/// [`AttemptEvidence::method_pending`] is unset: the caller supplies the payment method's
+/// answer for every failed attempt, and doesn't count usage while that history can't be
+/// read (Paykit spec 8.3, Pending holds a failure). An attempt without such a failure is
+/// never released by missing evidence. A `totals.failed` item counts by the same
+/// failed-attempt rule, in the lifetime amount only.
 ///
 /// # Errors
 ///
@@ -1179,13 +1200,20 @@ pub fn usage(
     let mut lifetime = ledger.spent_scaled();
     let mut periods = vec![(0u128, 0u64); terms.period_limits.len()];
     let (mut reserved, mut spent, mut released) = (0u64, 0u64, 0u64);
+    let mut reserved_amount = 0u128;
     for item in &ledger.failed {
-        if counting(
+        match counting(
             Some(EntryOutcome::Failed),
             evidence.get(&item.attempt_id).copied().unwrap_or_default(),
-        ) != Counting::Released
-        {
-            lifetime = add(lifetime, item.value.scaled())?;
+        ) {
+            Counting::Released => {}
+            // A failure its method still reports pending stays reserved: its room may come
+            // back once the method answers (Paykit spec 8.3, Pending holds a failure).
+            Counting::Reserved => {
+                lifetime = add(lifetime, item.value.scaled())?;
+                reserved_amount = add(reserved_amount, item.value.scaled())?;
+            }
+            Counting::Spent => lifetime = add(lifetime, item.value.scaled())?,
         }
     }
     for entry in &ledger.entries {
@@ -1195,7 +1223,10 @@ pub fn usage(
         ) {
             // Counts of the ledger's entries, informational: a ledger holds fewer entries than
             // a u64 counts, so these never saturate; the limits use the checked sums below.
-            Counting::Reserved => reserved = reserved.saturating_add(1),
+            Counting::Reserved => {
+                reserved = reserved.saturating_add(1);
+                reserved_amount = add(reserved_amount, entry.value.scaled())?;
+            }
             Counting::Spent => spent = spent.saturating_add(1),
             Counting::Released => {
                 released = released.saturating_add(1);
@@ -1220,6 +1251,7 @@ pub fn usage(
             })
             .collect(),
         reserved,
+        reserved_amount: Decimal::from_scaled(reserved_amount),
         spent,
         released,
         limits: terms.period_limits.clone(),
@@ -1382,8 +1414,11 @@ pub fn compact(terms: &AllowanceTerms, ledger: &Ledger, now: u64) -> Result<Opti
 /// Copy verified outcomes into the executor's ledger (Paykit spec 8.3, Paykit wire 5.5).
 /// The caller binds each claim or payer proof to the reservation. For this write, `paid`
 /// means the payer record holds a verified proof for this attempt and Allowance.
-/// An owner-written failure can fill an unset outcome. A paid claim or proof takes
-/// precedence and moves a compacted failed attempt into the paid totals exactly once.
+/// A failure on the claim, whichever own app wrote it, can fill an unset outcome. A paid
+/// claim or proof takes precedence and moves a compacted failed attempt into the paid totals
+/// exactly once. [`AttemptEvidence::method_pending`] isn't read here: whether to copy a
+/// failure while the payment method still reports the payment pending is the caller's
+/// decision, made in the evidence it passes.
 /// Returns `None` if the evidence makes no change.
 ///
 /// # Errors
@@ -1403,9 +1438,7 @@ pub fn record_outcomes(
         };
         let outcome = if entry.outcome != Some(EntryOutcome::Done) && paid(fact) {
             EntryOutcome::Done
-        } else if entry.outcome.is_none()
-            && fact.claim == Some(ClaimState::Failed { by_owner: true })
-        {
+        } else if entry.outcome.is_none() && matches!(fact.claim, Some(ClaimState::Failed { .. })) {
             EntryOutcome::Failed
         } else {
             continue;
@@ -1631,9 +1664,9 @@ fn larger(a: &Decimal, b: &Decimal) -> Decimal {
 /// service time the batch landed at, and the entry already counts the attempt from then on:
 /// it counts while `t < at + 60 s + L` in a rolling limit, past the attempt's own `t < e + L`
 /// for any `e` before `at + 60 s`, and the window is cut at the next boundary of any anchored
-/// limit, so `e` lies in the entry's period. A `failed` outcome `kept` holds stays, as the
-/// attempt's owner or the user wrote it, and a `totals.failed` item counts in the lifetime
-/// amount only, whatever its time.
+/// limit, so `e` lies in the entry's period. A `failed` outcome `kept` holds stays, and a
+/// `totals.failed` item counts nothing, whatever its time, until a later `done` or proof
+/// counts it.
 ///
 /// The merge may count an attempt twice, never less: an entry `shown` lists that `kept`
 /// compacted into `spent` and `count` is added again, as nothing in the inputs tells it
@@ -2131,10 +2164,13 @@ mod tests {
             (Some(ClaimState::Open), Counting::Reserved),
             (Some(ClaimState::Unknown), Counting::Reserved),
             (Some(ClaimState::Done), Counting::Spent),
-            (Some(ClaimState::Failed { by_owner: true }), Counting::Spent),
+            (
+                Some(ClaimState::Failed { by_owner: true }),
+                Counting::Released,
+            ),
             (
                 Some(ClaimState::Failed { by_owner: false }),
-                Counting::Spent,
+                Counting::Released,
             ),
             (None, Counting::Spent),
         ] {
@@ -2155,11 +2191,14 @@ mod tests {
             ..open
         };
         assert_eq!(counts(&failed, ClaimState::Done.into()), Counting::Spent);
-        assert_eq!(counts(&failed, AttemptEvidence::default()), Counting::Spent);
+        assert_eq!(
+            counts(&failed, AttemptEvidence::default()),
+            Counting::Released
+        );
     }
 
     #[test]
-    fn test_allowance_failed_attempts_spend_without_handoff_evidence() {
+    fn test_allowance_failed_attempts_release_until_paid_evidence() {
         let mut attempt = entry(1, "0.01", "2026-02-01T00:00:00.000Z", None);
         for claim in [
             None,
@@ -2171,31 +2210,25 @@ mod tests {
             for outcome in [None, Some(EntryOutcome::Failed)] {
                 attempt.outcome = outcome;
                 let failed = outcome.is_some() || matches!(claim, Some(ClaimState::Failed { .. }));
-                let expected =
-                    if !failed && matches!(claim, Some(ClaimState::Open | ClaimState::Unknown)) {
-                        Counting::Reserved
-                    } else {
-                        Counting::Spent
-                    };
+                let expected = if failed {
+                    Counting::Released
+                } else if matches!(claim, Some(ClaimState::Open | ClaimState::Unknown)) {
+                    Counting::Reserved
+                } else {
+                    Counting::Spent
+                };
                 let evidence = AttemptEvidence {
                     claim,
                     ..AttemptEvidence::default()
                 };
                 assert_eq!(counts(&attempt, evidence), expected);
-                let never = AttemptEvidence {
-                    never_dispatched: true,
-                    ..evidence
-                };
-                assert_eq!(
-                    counts(&attempt, never),
-                    if failed { Counting::Released } else { expected }
-                );
+                // A later proof, or a claim showing it done, counts it spent again.
                 assert_eq!(
                     counts(
                         &attempt,
                         AttemptEvidence {
                             paid: true,
-                            ..never
+                            ..evidence
                         }
                     ),
                     Counting::Spent
@@ -2205,7 +2238,7 @@ mod tests {
                         &attempt,
                         AttemptEvidence {
                             claim: Some(ClaimState::Done),
-                            ..never
+                            ..evidence
                         }
                     ),
                     Counting::Spent
@@ -2214,19 +2247,82 @@ mod tests {
         }
         attempt.outcome = Some(EntryOutcome::Done);
         assert_eq!(
-            counts(
-                &attempt,
-                AttemptEvidence {
-                    never_dispatched: true,
-                    ..AttemptEvidence::default()
-                }
-            ),
+            counts(&attempt, ClaimState::Failed { by_owner: true }.into()),
             Counting::Spent
         );
     }
 
     #[test]
-    fn test_allowance_compacted_failure_needs_the_same_handoff_evidence() {
+    fn test_allowance_failure_stays_reserved_while_its_method_reports_pending() {
+        let mut attempt = entry(1, "0.01", "2026-02-01T00:00:00.000Z", None);
+        let pending = |claim| AttemptEvidence {
+            claim,
+            paid: false,
+            method_pending: true,
+        };
+        // A failure, the entry's own or its claim's, holds its room while the method
+        // still reports the attempt pending, and releases once it doesn't.
+        for (outcome, claim) in [
+            (Some(EntryOutcome::Failed), None),
+            (
+                Some(EntryOutcome::Failed),
+                Some(ClaimState::Failed { by_owner: true }),
+            ),
+            (None, Some(ClaimState::Failed { by_owner: false })),
+        ] {
+            attempt.outcome = outcome;
+            assert_eq!(counts(&attempt, pending(claim)), Counting::Reserved);
+            assert_eq!(
+                counts(
+                    &attempt,
+                    AttemptEvidence {
+                        method_pending: false,
+                        ..pending(claim)
+                    }
+                ),
+                Counting::Released
+            );
+            // Paid evidence spends over a pending method.
+            assert_eq!(
+                counts(
+                    &attempt,
+                    AttemptEvidence {
+                        paid: true,
+                        ..pending(claim)
+                    }
+                ),
+                Counting::Spent
+            );
+        }
+        // Pending changes nothing where no failure is recorded.
+        attempt.outcome = None;
+        assert_eq!(counts(&attempt, pending(None)), Counting::Spent);
+        assert_eq!(
+            counts(&attempt, pending(Some(ClaimState::Open))),
+            Counting::Reserved
+        );
+        attempt.outcome = Some(EntryOutcome::Done);
+        assert_eq!(counts(&attempt, pending(None)), Counting::Spent);
+        // A compacted failure on pending history is reserved, amount and count.
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let mut l = ledger(Vec::new());
+        let id = AttemptId::from_bytes([8; 16]);
+        l.failed.push(CompactedFailed {
+            obligation: [8; 32],
+            attempt_id: id,
+            value: Decimal::parse("0.01").unwrap(),
+        });
+        let at = t("2026-03-01T00:00:00.000Z");
+        let evidence = HashMap::from([(id, pending(None))]);
+        let used = super::usage(&terms, &l, &evidence, at).unwrap();
+        assert_eq!(
+            (used.lifetime().as_str(), used.reserved_amount().as_str()),
+            ("0.01", "0.01")
+        );
+    }
+
+    #[test]
+    fn test_allowance_compacted_failure_releases_until_paid_evidence() {
         let terms = AllowanceTerms::from_json(&terms()).unwrap();
         let mut l = ledger(Vec::new());
         let attempt = AttemptId::from_bytes([8; 16]);
@@ -2241,20 +2337,17 @@ mod tests {
             Some(ClaimState::Failed { by_owner: true }),
             Some(ClaimState::Failed { by_owner: false }),
         ] {
-            for never_dispatched in [false, true] {
+            {
                 let mut evidence = HashMap::from([(
                     attempt,
                     AttemptEvidence {
                         claim,
-                        never_dispatched,
                         paid: false,
+                        method_pending: false,
                     },
                 )]);
                 let used = super::usage(&terms, &l, &evidence, at).unwrap();
-                assert_eq!(
-                    used.lifetime().as_str(),
-                    if never_dispatched { "0" } else { "0.01" }
-                );
+                assert_eq!(used.lifetime().as_str(), "0");
                 evidence.get_mut(&attempt).unwrap().paid = true;
                 assert_eq!(
                     super::usage(&terms, &l, &evidence, at)
@@ -2265,6 +2358,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_allowance_wrong_failure_goes_past_a_limit_by_at_most_its_amount() {
+        // Period limit 0.03 and 3 payments. Attempt 1 recorded failed gives its 0.01 and its
+        // count back, and three later payments fill the period again.
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let mut entries = vec![entry(
+            1,
+            "0.01",
+            "2026-02-01T00:00:00.000Z",
+            Some(EntryOutcome::Failed),
+        )];
+        for id in 2..=4 {
+            entries.push(entry(
+                id,
+                "0.01",
+                &format!("2026-02-0{id}T00:00:00.000Z"),
+                Some(EntryOutcome::Done),
+            ));
+        }
+        let l = ledger(entries);
+        let at = t("2026-02-10T00:00:00.000Z");
+        let one = Decimal::parse("0.01").unwrap();
+        let mut evidence: HashMap<AttemptId, AttemptEvidence> = HashMap::new();
+        let used = super::usage(&terms, &l, &evidence, at).unwrap();
+        assert_eq!(
+            (
+                used.periods()[0].amount().as_str(),
+                used.periods()[0].count(),
+                used.released()
+            ),
+            ("0.03", 3, 1)
+        );
+        assert_eq!(
+            check_limits(&terms, &used, &one),
+            Err(LimitKind::PeriodAmount)
+        );
+        // The failure was wrong: a proof shows attempt 1 paid. It counts spent again, once,
+        // and the period goes past its limits by that attempt's amount and one count, no
+        // more; nothing further fits.
+        evidence.insert(
+            AttemptId::from_bytes([1; 16]),
+            AttemptEvidence {
+                claim: None,
+                paid: true,
+                method_pending: false,
+            },
+        );
+        let used = super::usage(&terms, &l, &evidence, at).unwrap();
+        assert_eq!(
+            (
+                used.periods()[0].amount().as_str(),
+                used.periods()[0].count(),
+                used.lifetime().as_str(),
+                used.spent(),
+                used.released()
+            ),
+            ("0.04", 4, "0.04", 4, 0)
+        );
+        assert_eq!(
+            check_limits(&terms, &used, &one),
+            Err(LimitKind::PeriodAmount)
+        );
     }
 
     #[test]
@@ -2422,7 +2579,7 @@ mod tests {
     }
 
     #[test]
-    fn test_record_outcomes_copies_paid_and_owner_failed_attempts_once() {
+    fn test_record_outcomes_copies_paid_and_failed_attempts_once() {
         let terms = AllowanceTerms::from_json(&terms()).unwrap();
         let mut held = ledger(vec![
             entry(1, "0.01", "2026-03-01T00:00:00.000Z", None),
@@ -2462,7 +2619,7 @@ mod tests {
                 Some(EntryOutcome::Done),
                 Some(EntryOutcome::Failed),
                 Some(EntryOutcome::Done),
-                None
+                Some(EntryOutcome::Failed)
             ]
         );
         assert!(next.failed.is_empty());

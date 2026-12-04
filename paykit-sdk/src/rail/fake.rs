@@ -77,6 +77,8 @@ struct Inner {
     forgotten: Vec<AttemptId>,
     lookups_failing: u64,
     unavailable_lookups: Vec<AttemptId>,
+    refused_lookups: Vec<AttemptId>,
+    next_proof: Option<Map<String, Value>>,
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
     declaration: Option<RailDeclaration>,
@@ -325,6 +327,21 @@ impl FakeRail {
         }
     }
 
+    /// Make every lookup of `key`'s payment fail with a non-wait refusal
+    /// ([`RailError::Refused`]), until `refused` is false again.
+    pub fn set_lookup_refused(&self, key: &AttemptId, refused: bool) {
+        let mut inner = self.lock();
+        inner.refused_lookups.retain(|k| k != key);
+        if refused {
+            inner.refused_lookups.push(*key);
+        }
+    }
+
+    /// Return `proof` from the next successful payment instead of the default fake proof.
+    pub fn set_next_proof(&self, proof: Map<String, Value>) {
+        self.lock().next_proof = Some(proof);
+    }
+
     /// Finish a payment left in flight: paid or failed.
     pub fn settle(&self, key: &AttemptId, paid: bool) {
         let now = self.now();
@@ -537,7 +554,15 @@ impl Rail for FakeRail {
                     let counter = inner.counter;
                     let outcome = match behaviour {
                         Behaviour::Succeed | Behaviour::LoseAnswer => {
-                            paid_outcome(&key, counter, now)
+                            if let Some(proof) = inner.next_proof.take() {
+                                let paid = RailPaid::new(proof);
+                                RailOutcome::Paid(match now {
+                                    Some(ms) => paid.with_paid_at_ms(ms),
+                                    None => paid,
+                                })
+                            } else {
+                                paid_outcome(&key, counter, now)
+                            }
                         }
                         Behaviour::InSettlement(settlement) => paid_in_settlement(&settlement, now),
                         // A refusal was answered above.
@@ -576,6 +601,14 @@ impl Rail for FakeRail {
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         let mut inner = self.lock();
+        if inner.refused_lookups.contains(&idempotency_key) {
+            drop(inner);
+            return Box::pin(async {
+                Err(RailError::Refused(
+                    "the method refused the history lookup".into(),
+                ))
+            });
+        }
         let unavailable = inner.unavailable_lookups.contains(&idempotency_key);
         if unavailable || inner.lookups_failing > 0 {
             if !unavailable {

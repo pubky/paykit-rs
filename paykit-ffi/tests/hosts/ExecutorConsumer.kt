@@ -41,25 +41,11 @@ private suspend fun checkExecutorCheckout(
         val result = wallet.payUnderAllowance(request, record)
         check(result.publicFailures.isEmpty())
         val refused = (result.decision as PaymentDecision.Error).error
-        val attempt = "AAAAAAAAAAAAAAAAAAAAAA"
-        try {
-            wallet.releaseAllowanceAttempt(record, attempt, false)
-            error("released a reservation without confirmation")
-        } catch (error: WalletException.InvalidInput) {
-            check(error.field == "user_confirmed")
-        }
         if (account == null) {
             (refused as WalletException.NeedsUser).failure.use { check(it.code() == "allowance_execution_held") }
         } else {
             (refused as WalletException.Permanent).failure.use { check(it.code() == "not_automatic") }
             check(account.transfers == 0)
-            check(wallet.reservedByOtherApps(record).isEmpty())
-            try {
-                wallet.releaseAllowanceAttempt(record, attempt, true)
-                error("released an absent attempt")
-            } catch (error: WalletException.NotSent) {
-                error.failure.use { check(it.code() == "usage") }
-            }
         }
         check(wallet.payments().none { it.requestHash?.contentEquals(request.requestHash) == true })
     } finally {

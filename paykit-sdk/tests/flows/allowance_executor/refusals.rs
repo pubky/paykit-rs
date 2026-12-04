@@ -436,11 +436,12 @@ async fn test_allowance_refusals_payment_outside_the_per_payment_range_is_not_au
 }
 
 #[tokio::test]
-async fn test_allowance_refusals_lifetime_limit_counts_a_dispatched_payment_as_spent() {
+async fn test_allowance_refusals_lifetime_limit_waits_for_a_payment_at_the_method() {
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     w.rail.set_history_payer(payer.identity());
-    // 70 of 100 handed off and still pending: spent whether it pays or fails (Paykit spec
-    // 8.3), so 50 never fits.
+    // 70 of 100 at the method and still pending. A failure releases it even after the method
+    // was called (Paykit spec 8.3, `failed` releases), so 50 waits for its outcome rather
+    // than being refused for good.
     let first = Box::pin(one_time(&w, &mut shop, &mut payer, "70")).await;
     w.rail.next(Behaviour::Hang);
     let PayOutcome::Pending { attempt_id, .. } = Box::pin(payer.pay_under_allowance(&first, &key))
@@ -451,9 +452,12 @@ async fn test_allowance_refusals_lifetime_limit_counts_a_dispatched_payment_as_s
         panic!("the first payment did not stay in flight");
     };
     let second = Box::pin(one_time(&w, &mut shop, &mut payer, "50")).await;
+    let waits = Refusal::NotNow(paykit_sdk::NotNowReason::AllowanceLimit {
+        limit: "lifetime".into(),
+    });
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&second, &key)).await),
-        Refusal::NotAutomatic("the lifetime limit has no room".into())
+        waits
     );
     // More than the lifetime limit alone never fits, whatever the reservation does.
     let over = Box::pin(one_time(&w, &mut shop, &mut payer, "101")).await;
@@ -468,7 +472,8 @@ async fn test_allowance_refusals_lifetime_limit_counts_a_dispatched_payment_as_s
         refused(Box::pin(payer.pay_under_allowance(&second, &key)).await),
         Refusal::NotAutomatic("the lifetime limit has no room".into())
     );
-    // 70 paid and 10 more handed off: 25 and 40 never fit, whatever the 10 answer.
+    // 70 paid and 10 more at the method: 25 waits for the 10, which a failure gives back;
+    // 40 never fits.
     let third = Box::pin(one_time(&w, &mut shop, &mut payer, "10")).await;
     w.rail.next(Behaviour::Hang);
     assert!(matches!(
@@ -481,7 +486,7 @@ async fn test_allowance_refusals_lifetime_limit_counts_a_dispatched_payment_as_s
     let fits_later = Box::pin(one_time(&w, &mut shop, &mut payer, "25")).await;
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&fits_later, &key)).await),
-        Refusal::NotAutomatic("the lifetime limit has no room".into())
+        waits
     );
     let never = Box::pin(one_time(&w, &mut shop, &mut payer, "40")).await;
     assert_eq!(
@@ -491,10 +496,11 @@ async fn test_allowance_refusals_lifetime_limit_counts_a_dispatched_payment_as_s
     assert_eq!(w.rail.all_executions().len(), 2);
 }
 #[tokio::test]
-async fn test_allowance_refusals_lifetime_limit_stays_final_once_the_method_reports_failure() {
+async fn test_allowance_refusals_lifetime_limit_comes_back_once_the_method_reports_failure() {
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     w.rail.set_history_payer(payer.identity());
-    // 70 of 100 at the method and still pending: 50 never fits, whatever the 70 answer.
+    // 70 of 100 at the method and still pending: 50 waits for the 70's outcome, which a
+    // failure gives back even after the call (Paykit spec 8.3, `failed` releases).
     let first = Box::pin(one_time(&w, &mut shop, &mut payer, "70")).await;
     w.rail.next(Behaviour::Hang);
     let PayOutcome::Pending { attempt_id, .. } = Box::pin(payer.pay_under_allowance(&first, &key))
@@ -505,30 +511,34 @@ async fn test_allowance_refusals_lifetime_limit_stays_final_once_the_method_repo
         panic!("the first payment did not stay in flight");
     };
     let second = Box::pin(one_time(&w, &mut shop, &mut payer, "50")).await;
-    let never = Refusal::NotAutomatic("the lifetime limit has no room".into());
+    let waits = Refusal::NotNow(paykit_sdk::NotNowReason::AllowanceLimit {
+        limit: "lifetime".into(),
+    });
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&second, &key)).await),
-        never
+        waits
     );
     // The method reports the failure, and its outcome isn't written yet: the attempt is
-    // still counted reserved, but it reached the method, so nothing gives its room back.
+    // still counted reserved, so 50 still waits.
     w.rail.settle(&attempt_id, false);
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&second, &key)).await),
-        never
+        waits
     );
-    // The failure written: an attempt that reached the method stays counted (Paykit spec
-    // 8.3), so the same payment is refused the same way.
+    // The failure written: the 70 come back, and the same 50 that waited is paid.
     let resumed = Box::pin(payer.resume_payments()).await.unwrap();
     assert!(
         matches!(resumed.as_slice(), [PayOutcome::Failed { .. }]),
         "{resumed:?}"
     );
-    assert_eq!(
-        refused(Box::pin(payer.pay_under_allowance(&second, &key)).await),
-        never
-    );
-    // What still fits beside the 70 goes.
+    assert!(matches!(
+        Box::pin(payer.pay_under_allowance(&second, &key))
+            .await
+            .outcome
+            .unwrap(),
+        PayOutcome::Paid { .. }
+    ));
+    // 30 more still fits beside the 50; 21 more would not.
     let fits = Box::pin(one_time(&w, &mut shop, &mut payer, "30")).await;
     assert!(matches!(
         Box::pin(payer.pay_under_allowance(&fits, &key))
@@ -537,7 +547,12 @@ async fn test_allowance_refusals_lifetime_limit_stays_final_once_the_method_repo
             .unwrap(),
         PayOutcome::Paid { .. }
     ));
-    assert_eq!(w.rail.all_executions().len(), 2);
+    let over = Box::pin(one_time(&w, &mut shop, &mut payer, "21")).await;
+    assert_eq!(
+        refused(Box::pin(payer.pay_under_allowance(&over, &key)).await),
+        Refusal::NotAutomatic("the lifetime limit has no room".into())
+    );
+    assert_eq!(w.rail.all_executions().len(), 3);
 }
 
 #[tokio::test]

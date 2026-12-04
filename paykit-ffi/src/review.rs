@@ -57,6 +57,9 @@ pub struct PriorPaymentDoubt {
     pub orphaned: Vec<String>,
     /// The next payment could duplicate the prior transfer.
     pub next_possibly_duplicate: bool,
+    /// Attempts recorded failed that the payment method still reports pending, so their
+    /// money may still move.
+    pub pending_at_method: Vec<String>,
     /// The activity record or its history diverges.
     pub divergent: bool,
     /// The evidence falls after a recorded distrust boundary.
@@ -225,7 +228,7 @@ pub enum RefusalKind {
     /// Not paid automatically, for good: the subscription or service time doesn't authorize
     /// automatic payment (Paykit spec 8.2), or the request or Billing Period doesn't qualify
     /// under its Allowance: outside its terms, or its lifetime limit used up with nothing
-    /// reserved or to release, the Allowance the payment was reserved under expired before
+    /// reserved that could come back, the Allowance the payment was reserved under expired before
     /// its first handoff, or it was set up before a provider loss and never granted here:
     /// end it and set up a new one (Paykit spec 8.3); or, after a provider loss, the request
     /// is one-time, under the shared post-loss hold (Paykit spec 8.1). The user may still pay it by hand.
@@ -309,6 +312,7 @@ impl PaymentRefusal {
                     unknown: d.unknown.iter().map(|i| i.to_text()).collect(),
                     orphaned: d.orphaned.iter().map(|i| i.to_text()).collect(),
                     next_possibly_duplicate: d.next_possibly_duplicate,
+                    pending_at_method: d.pending_at_method.iter().map(|i| i.to_text()).collect(),
                     divergent: d.divergent,
                     after_distrust: d.after_distrust,
                     early_pin: d.early_pin,
@@ -516,7 +520,8 @@ pub enum NotNowKind {
     EarlierWriteUnresolved,
     /// The same call made again clears this.
     CallAgain,
-    /// An Allowance limit has no room now; its window rolling makes room.
+    /// An Allowance limit has no room now; its window rolling, or an earlier payment's
+    /// release, makes room.
     AllowanceLimit {
         /// The limit with no room.
         limit: String,

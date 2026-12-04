@@ -2199,6 +2199,56 @@ async fn test_restore_entry_holding_the_users_resolution_before_it_finished_refu
 }
 
 #[tokio::test]
+async fn test_restore_keeps_a_sighting_of_a_payment_this_installation_did_not_journal() {
+    // Facts go with their journal entry, but a sighting of a payment made goes without one:
+    // an attempt another own app made under an Allowance is known here only from the ledger
+    // and the claim. Facts with neither an entry nor a sighting are left out.
+    let w = World::new();
+    let (good, _) = backup_with_a_payment(&w).await;
+    let mut layer = layer_of(&good);
+    let entry = layer
+        .iter()
+        .find(|(k, _)| k.starts_with(b"j/"))
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let orphan = |byte: u8, sighted: bool| {
+        let mut value = entry.clone();
+        let attempt = paykit_lib::AttemptId::from_bytes([byte; 16]).to_text();
+        value["d"] = serde_json::json!({
+            "attempt_id": attempt,
+            "proof": null,
+            "paid_at_ms": null,
+            "proof_msg_id": null,
+            "method_failed": false,
+            "ask_again": false,
+            "paid_seen": sighted.then(|| serde_json::json!({
+                "source": { "kind": "paid_history" },
+                "obligation": entry["d"]["obligation"],
+                "first_seen_ms": 1,
+            })),
+            "ledger_dropped": false,
+        });
+        let key = format!("jf/{attempt}");
+        (key.into_bytes(), value)
+    };
+    layer.push(orphan(8, true));
+    layer.push(orphan(9, false));
+    let backup = with_layer(&good, layer);
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let wallet = restored(&w, &backup).await;
+    let held = |byte: u8| {
+        let key = format!(
+            "jf/{}",
+            paykit_lib::AttemptId::from_bytes([byte; 16]).to_text()
+        );
+        let app = wallet.app();
+        async move { app.protocol_get("paykit", key.as_bytes()).await.unwrap() }
+    };
+    assert!(held(8).await.is_some());
+    assert!(held(9).await.is_none());
+}
+
+#[tokio::test]
 async fn test_restore_entry_paid_off_the_claim_and_resolved_otherwise_refused() {
     // The user's `done` off the claim goes with the user's resolution as done: a backup entry
     // paid off the claim but resolved failed or unknown is refused, writing nothing. Resolved
@@ -2222,6 +2272,317 @@ async fn test_restore_entry_paid_off_the_claim_and_resolved_otherwise_refused() 
             "{resolution}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_restore_refuses_a_payments_facts_under_another_attempts_key() {
+    // What the method said of a payment names its attempt, and is read only at that
+    // attempt's key: a backup holding one payment's proof under another attempt's key would
+    // make that attempt paid, so it is refused, writing nothing.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    let app_id = wallet.app_id();
+    let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut layer = layer_of(&good);
+    let (_, facts) = layer
+        .iter()
+        .find(|(k, _)| k.starts_with(b"jf/"))
+        .cloned()
+        .expect("the payment's facts are in the backup");
+    assert!(!facts["d"]["proof"].is_null(), "{facts}");
+    let other = paykit_lib::AttemptId::from_bytes([9; 16]).to_text();
+    layer.push((format!("jf/{other}").into_bytes(), facts));
+    refused_writing_nothing(
+        &w,
+        with_layer(&good, layer),
+        app_id,
+        "a payment's facts under another attempt's key",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_restore_refuses_conflicting_attempt_facts_between_backup_and_installation() {
+    // An in-place restore merges the backup's and the installation's facts for one attempt:
+    // unequal present values for the proof or payment time are refused rather than choosing
+    // one side, writing nothing and leaving the installation's facts intact (Paykit spec 7.2).
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected paid");
+    };
+    let app_id = wallet.app_id();
+    let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let installed_before = wallet
+        .app()
+        .protocol_get("paykit", facts_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("installed facts present");
+    let installed_json: serde_json::Value = serde_json::from_slice(&installed_before).unwrap();
+    let paid_at_ms = installed_json["d"]["paid_at_ms"]
+        .as_u64()
+        .expect("paid_at_ms present");
+    drop(wallet);
+
+    let layer = layer_of(&good);
+    let facts_pos = layer
+        .iter()
+        .position(|(k, _)| k == facts_key.as_bytes())
+        .expect("facts in backup");
+    for (what, mutate) in [
+        (
+            "different proof",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof"] = serde_json::json!({"ref": "conflicting-backup-proof"});
+            }) as Box<dyn Fn(&mut serde_json::Value)>,
+        ),
+        (
+            "different paid_at_ms",
+            Box::new(move |d: &mut serde_json::Value| {
+                d["paid_at_ms"] = serde_json::json!(paid_at_ms + 1);
+            }),
+        ),
+    ] {
+        let mut edited = layer.clone();
+        mutate(&mut edited[facts_pos].1["d"]);
+        let fault = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+        let error = refused_restore(
+            &w,
+            with_layer(&good, edited),
+            Arc::clone(&fault) as Arc<dyn StateStore>,
+        )
+        .await;
+        assert!(is_refused(&error), "{what}: {error:?}");
+        assert_eq!(fault.commits(), 0, "{what}");
+    }
+    // The installation was left untouched and still loads with its original facts.
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let installed_after = reopened
+        .app()
+        .protocol_get("paykit", facts_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("installed facts kept");
+    assert_eq!(installed_after, installed_before);
+}
+
+#[tokio::test]
+async fn test_restore_refuses_journal_and_facts_disagreement_and_fills_missing_metadata() {
+    // Overlaying a payment's facts onto its journal entry refuses any disagreement on the
+    // proof or payment time (writing nothing), while applying compatible missing metadata from
+    // the facts (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected paid");
+    };
+    let app_id = wallet.app_id();
+    let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
+    let good: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let layer = layer_of(&good);
+    let journal_key = format!("j/{}", attempt_id.to_text());
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let journal_pos = layer
+        .iter()
+        .position(|(k, _)| k == journal_key.as_bytes())
+        .expect("journal in backup");
+    let facts_pos = layer
+        .iter()
+        .position(|(k, _)| k == facts_key.as_bytes())
+        .expect("facts in backup");
+    let expected_paid_at = layer[facts_pos].1["d"]["paid_at_ms"]
+        .as_u64()
+        .expect("paid_at_ms present");
+    let expected_msg_id = layer[facts_pos].1["d"]["proof_msg_id"]
+        .as_str()
+        .expect("proof_msg_id present")
+        .to_owned();
+
+    for (what, mutate) in [
+        (
+            "different proof",
+            Box::new(|d: &mut serde_json::Value| {
+                d["proof"] = serde_json::json!({"ref": "conflicting-facts-proof"});
+            }) as Box<dyn Fn(&mut serde_json::Value)>,
+        ),
+        (
+            "different paid_at_ms",
+            Box::new(move |d: &mut serde_json::Value| {
+                d["paid_at_ms"] = serde_json::json!(expected_paid_at + 1);
+            }),
+        ),
+    ] {
+        let mut edited = layer.clone();
+        mutate(&mut edited[facts_pos].1["d"]);
+        refused_writing_nothing(&w, with_layer(&good, edited), app_id, what).await;
+    }
+
+    // Compatible missing metadata on the journal entry is filled from the facts during
+    // restore.
+    let mut missing_meta = layer;
+    missing_meta[journal_pos].1["d"]["paid_at_ms"] = serde_json::Value::Null;
+    missing_meta[journal_pos].1["d"]["proof_msg_id"] = serde_json::Value::Null;
+    let backup =
+        PaykitBackup::from_bytes(&serde_json::to_vec(&with_layer(&good, missing_meta)).unwrap())
+            .unwrap();
+    let app = restored(&w, &backup).await;
+    let stored = app
+        .app()
+        .protocol_get("paykit", journal_key.as_bytes())
+        .await
+        .unwrap()
+        .expect("restored journal present");
+    let stored_json: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(stored_json["d"]["paid_at_ms"], expected_paid_at);
+    assert_eq!(stored_json["d"]["proof_msg_id"], expected_msg_id);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_merges_differing_proof_msg_ids_from_two_healthy_stores() {
+    // A non-billing-period attempt is reported failed, backed up, and restored into a second
+    // store. The method later reports the payment made: both healthy stores recheck and each
+    // signs and sends its own PaymentProof under a distinct `msg_id` (`M1` vs `M2`) for the
+    // same proof and payment time. Restoring the first store's backup in place over the second
+    // succeeds and keeps the installation's `proof_msg_id` (`M2`) in both `jf/` and `j/`
+    // (Paykit spec 7.2; Dispatch spec 12.4).
+    let w = World::new();
+    let store_a = store();
+    let mut wallet_a = w.wallet_on("wallet", Arc::clone(&store_a)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet_a.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Fail);
+    let PayOutcome::Failed { attempt_id, .. } = wallet_a
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected failed attempt");
+    };
+    let failed_backup = wallet_a.backup().await.unwrap();
+
+    // Restore the failed backup into a second store (store B).
+    let store_b = store();
+    let mut wallet_b = Paykit::restore(
+        w.env(&w.alice, Arc::clone(&store_b)),
+        PaykitConfig::default(),
+        &failed_backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    wallet_b.reconcile().await.unwrap();
+    wallet_b.end_reconcile(UserConfirmed::new()).await.unwrap();
+
+    // The method now reports the attempt paid; both stores recheck and each signs its own
+    // PaymentProof with its own `msg_id`.
+    w.rail.complete_after_failure(&attempt_id);
+    wallet_a.resume_payments().await.unwrap();
+    wallet_b.resume_payments().await.unwrap();
+
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let journal_key = format!("j/{}", attempt_id.to_text());
+    let read_msg_id = |bytes: Vec<u8>| {
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["d"]["proof_msg_id"]
+            .as_str()
+            .expect("proof_msg_id recorded")
+            .to_owned()
+    };
+    let msg_a = read_msg_id(
+        wallet_a
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .expect("store A facts"),
+    );
+    let msg_b = read_msg_id(
+        wallet_b
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .expect("store B facts"),
+    );
+    assert_ne!(
+        msg_a, msg_b,
+        "two healthy stores signed distinct proof msg_ids"
+    );
+
+    let backup_a = wallet_a.backup().await.unwrap();
+    drop(wallet_a);
+    drop(wallet_b);
+
+    // Restoring store A's backup in place over store B succeeds and keeps store B's
+    // (the installation's) `proof_msg_id` in both `jf/` and `j/`.
+    let restored_b = Paykit::restore(
+        w.env(&w.alice, store_b),
+        PaykitConfig::default(),
+        &backup_a,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("in-place restore across two healthy stores must succeed");
+    let merged_facts_msg = read_msg_id(
+        restored_b
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .expect("merged facts"),
+    );
+    let merged_journal_msg = read_msg_id(
+        restored_b
+            .app()
+            .protocol_get("paykit", journal_key.as_bytes())
+            .await
+            .unwrap()
+            .expect("merged journal"),
+    );
+    assert_eq!(merged_facts_msg, msg_b);
+    assert_eq!(merged_journal_msg, msg_b);
 }
 
 /// A backup of alice's wallet with a payment priced by a rate in flight, confirmed at the

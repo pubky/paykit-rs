@@ -31,14 +31,18 @@ const MISSING_PAYMENT: &str =
 /// The SDK keeps the authenticated application it accepted. The spending batch must still
 /// condition on both current records and atomically open the new attempt and reservation.
 pub(super) struct ReconciledLedger {
-    pub(super) facts: super::outcomes::LedgerFacts,
+    /// The evidence an outcome copied into the ledger may rest on, per attempt: narrower
+    /// than what counts, so never count usage with it.
+    pub(super) facts: HashMap<paykit_lib::AttemptId, paykit_lib::allowances::AttemptEvidence>,
     pub(super) signers: super::checkpoint::ReservationSigners,
     pub(super) applied_proposals: Vec<String>,
+    /// The attempts the accepted ledger listed that this read, its verified successor, no
+    /// longer lists, whichever installation's write dropped them: what this installation
+    /// keeps of them changes in the commit that accepts the read
+    /// ([`Paykit::ledger_dropped`]).
+    pub(super) dropped: Vec<paykit_lib::AttemptId>,
     pub(super) ledger: Ledger,
     pub(super) usage: Usage,
-    /// The entries `usage` holds reserved that the method's inventory doesn't show, with
-    /// their amounts, scaled ([`super::Accounting`]).
-    pub(super) reserved_before_call: Vec<(paykit_lib::AttemptId, u128)>,
     pub(super) evidence: KeptOp,
     pub(super) grant: Condition,
     pub(super) current: Condition,
@@ -61,6 +65,108 @@ fn compacted_transfer_matches(
         _ => return false,
     };
     saved == (obligation, &amount.asset, &amount.value)
+}
+
+/// How the claim of an attempt the ledger holds reads for counting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimClass {
+    /// A state verified against a signed opening: a failure gives way to a later signed
+    /// `done` (Paykit spec 8.3, `failed` releases).
+    Verified(super::ReservationClaim),
+    /// No opening verifies it: what the read, or a signed `done` held without its opening,
+    /// shows.
+    Shown(super::ClaimShows),
+}
+
+/// [`ClaimClass`] of `attempt` on `obligation`, from its claim `read` (none when the claim is
+/// gone), the signed `openings` that bind it, each with its sequence, and `verifies`, which
+/// says whether this app holds a signed outcome for a state after an opening's sequence. A
+/// read can lag behind the claim, so a later signed `done` wins over a failure it shows, and
+/// a signed `done` counts even without its opening.
+fn classify_claim(
+    read: Option<&pubky_dispatch_client::app::ClaimRead>,
+    attempt: paykit_lib::AttemptId,
+    obligation: [u8; 32],
+    openings: &[(super::ReservationClaim, u64)],
+    verifies: impl Fn(super::ReservationClaim, u64) -> bool,
+) -> ClaimClass {
+    for &(claim, opened) in openings {
+        if let Some(state) = super::evidence::settled_state(claim, |state| verifies(state, opened))
+        {
+            return ClaimClass::Verified(state);
+        }
+    }
+    let signed_done = verifies(
+        super::ReservationClaim {
+            obligation,
+            state: ClaimState::Done,
+        },
+        0,
+    );
+    ClaimClass::Shown(match read {
+        Some(read) => unverified_claim(read, attempt, signed_done),
+        None if signed_done => super::ClaimShows::SignedDone,
+        None => super::ClaimShows::Gone,
+    })
+}
+
+/// Each attempt the ledger lists, an entry or a compacted failure, with its obligation.
+pub(super) fn ledger_attempts(ledger: &Ledger) -> Vec<(paykit_lib::AttemptId, [u8; 32])> {
+    ledger
+        .entries
+        .iter()
+        .map(|entry| (entry.attempt_id, entry.obligation))
+        .chain(
+            ledger
+                .failed
+                .iter()
+                .map(|item| (item.attempt_id, item.obligation)),
+        )
+        .collect()
+}
+
+impl Paykit {
+    /// The attempts `ledger` lists that this installation ever saw paid, for the obligation
+    /// the ledger holds ([`Paykit::paid_seen`]).
+    async fn sighted_of(
+        &self,
+        ledger: &Ledger,
+    ) -> Result<std::collections::HashSet<paykit_lib::AttemptId>> {
+        let attempts = ledger_attempts(ledger);
+        let ids: Vec<_> = attempts.iter().map(|(id, _)| *id).collect();
+        let seen = self.paid_seen_of(&ids).await?;
+        Ok(attempts
+            .into_iter()
+            .filter(|(id, obligation)| {
+                seen.get(id)
+                    .is_some_and(|sighting| sighting.obligation == *obligation)
+            })
+            .map(|(id, _)| id)
+            .collect())
+    }
+}
+
+/// What a claim read shows of `attempt` when no signed opening verifies it: a `done` it shows,
+/// or a signed `done` held without its opening (`signed_done`), which counts the attempt
+/// spent; anything else leaves the failure the ledger holds as it is (Paykit spec 8.3,
+/// `failed` releases).
+fn unverified_claim(
+    read: &pubky_dispatch_client::app::ClaimRead,
+    attempt: paykit_lib::AttemptId,
+    signed_done: bool,
+) -> super::ClaimShows {
+    use pubky_dispatch_core::claims::Outcome;
+    let shown = read
+        .view
+        .attempt(&attempt.to_bytes())
+        .map(|shown| shown.outcome);
+    match (signed_done, shown) {
+        (true, _) => super::ClaimShows::SignedDone,
+        (false, Some(Outcome::Done)) => super::ClaimShows::ShownDone,
+        (false, Some(Outcome::Open | Outcome::Unknown | Outcome::Failed) | None) => {
+            super::ClaimShows::Gone
+        }
+    }
 }
 
 /// `read` with a restored executor's refusal for being behind its own ledger read as no base.
@@ -399,6 +505,7 @@ impl Paykit {
         };
         if !checked.applied_proposals.is_empty()
             || history.0.len() > 1
+            || !checked.dropped.is_empty()
             || (!checked.at_initial_ledger && checkpoint.later.as_ref() != Some(&checked.evidence))
         {
             Box::pin(self.keep_executor_checkpoint(record, &mut checkpoint, &checked)).await?;
@@ -422,6 +529,11 @@ impl Paykit {
                 return Err(crate::PaykitError::corrupt());
             };
             tx.put(&receipt.key(&key)?, receipt)?;
+        }
+        // Accepting the read and what this installation keeps of the attempts it no longer
+        // lists go in one commit: a crash before it leaves both to the next read.
+        for attempt in &checked.dropped {
+            self.ledger_dropped(attempt, &mut tx).await?;
         }
         checkpoint.signers = checked.signers.clone();
         if !checked.at_initial_ledger {
@@ -528,6 +640,7 @@ impl Paykit {
         let mut signers = checkpoint.signers.clone();
         let mut compaction = None;
         let mut reads = HashMap::new();
+        let mut unverified = HashMap::new();
         let mut recovered_copy = false;
         if current.revision != accepted.application.revision {
             if restored_behind(checkpoint.restored, &current, &accepted.application, |op| {
@@ -579,23 +692,25 @@ impl Paykit {
                         else {
                             return Ok(None);
                         };
-                        if matches!(opening.state, ClaimState::Done | ClaimState::Failed { .. })
-                            && !super::evidence::ClaimResults::new(
-                                &self.app,
-                                &with_claim.ops,
-                                &signers,
-                                &accepted,
-                                &current,
-                            )
-                            .confirms(
-                                entry.attempt_id,
-                                opening,
-                                seq,
-                                None,
-                            )
-                        {
+                        // The state to count is the verified one: a later signed `done` wins
+                        // over a read that still shows the failure (Paykit spec 8.3, `failed`
+                        // releases), and a state that doesn't verify establishes nothing.
+                        let results = super::evidence::ClaimResults::new(
+                            &self.app,
+                            &with_claim.ops,
+                            &signers,
+                            &accepted,
+                            &current,
+                        );
+                        let ClaimClass::Verified(opening) = classify_claim(
+                            Some(&claim),
+                            entry.attempt_id,
+                            entry.obligation,
+                            &[(opening, seq)],
+                            |state, opened| results.confirms(entry.attempt_id, state, opened, None),
+                        ) else {
                             return Ok(None);
-                        }
+                        };
                         // The service proved both operations in the same reservation batch.
                         if signers
                             .keep(
@@ -640,6 +755,7 @@ impl Paykit {
                             &current,
                             &ledger,
                             &exact_grant,
+                            &reads,
                         ))
                         .await?)
                 {
@@ -672,34 +788,59 @@ impl Paykit {
         if compaction.is_some() {
             signers.retain(&ledger);
         }
-        let result =
-            |usage, reserved_before_call, ledger, grant, compaction, facts| ReconciledLedger {
-                signers,
-                facts,
-                applied_proposals: applied_proposals.suffixes,
-                compaction,
-                at_initial_ledger: current.revision == approval.ledger.revision,
-                at,
-                terms: proposed.terms.clone(),
-                ledger,
-                usage,
-                reserved_before_call,
-                evidence: evidence.clone(),
-                grant,
-                current: Condition::RecordCurrent {
-                    key: ledger_key,
-                    revision: current.revision,
-                    deleted: false,
-                },
-            };
+        // Only a read accepted here marks what this installation keeps of a dropped attempt.
+        // Where none is accepted again (the grant changes, a handoff or end intervenes, a
+        // successor can't be verified, or two writes land between reads) a sighting in those
+        // facts stays after the journal entry is pruned, or for good where there is none.
+        // That costs only storage: a sighting counts only for an attempt the ledger lists
+        // (`sighted_of`), so it never counts or releases anything (Paykit spec 7.2, 8.3).
+        let listed: std::collections::HashSet<_> = ledger_attempts(&ledger)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let dropped = ledger_attempts(&accepted.ledger)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !listed.contains(id))
+            .collect();
+        let result = |usage, ledger, grant, compaction, facts| ReconciledLedger {
+            signers,
+            facts,
+            applied_proposals: applied_proposals.suffixes,
+            compaction,
+            at_initial_ledger: current.revision == approval.ledger.revision,
+            at,
+            terms: proposed.terms.clone(),
+            dropped,
+            ledger,
+            usage,
+            evidence: evidence.clone(),
+            grant,
+            current: Condition::RecordCurrent {
+                key: ledger_key,
+                revision: current.revision,
+                deleted: false,
+            },
+        };
         if !needs_inventory {
-            let Ok(counted) = usage(&proposed.terms, &ledger, &HashMap::new(), at) else {
+            // Counted with no claim read, but never without a payment this installation saw.
+            let seen: HashMap<_, _> = self
+                .sighted_of(&ledger)
+                .await?
+                .into_iter()
+                .map(|id| {
+                    let paid = paykit_lib::allowances::AttemptEvidence {
+                        paid: true,
+                        ..Default::default()
+                    };
+                    (id, paid)
+                })
+                .collect();
+            let Ok(counted) = usage(&proposed.terms, &ledger, &seen, at) else {
                 return Ok(None);
             };
-            // Counted with no claim read: nothing is held reserved.
             return Ok(Some(result(
                 counted,
-                Vec::new(),
                 ledger,
                 exact_grant,
                 compaction,
@@ -769,26 +910,46 @@ impl Paykit {
                 )
             };
             for entry in entries {
-                let Some(read) = reads.get(&entry.obligation).and_then(Option::as_ref) else {
+                let read = reads.get(&entry.obligation).and_then(Option::as_ref);
+                let candidates: Vec<_> = read
+                    .map(|read| {
+                        openings()
+                            .filter_map(|(op, purpose)| {
+                                let op = checkpoint.signers.original(entry.attempt_id, op)?;
+                                accepted.application.opening_for(
+                                    &self.app,
+                                    &op,
+                                    &entry.obligation,
+                                    entry.attempt_id,
+                                    read,
+                                    Some((&exact_grant, entry.at)),
+                                    purpose,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let class = classify_claim(
+                    read,
+                    entry.attempt_id,
+                    entry.obligation,
+                    &candidates,
+                    |claim, seq| results.confirms(entry.attempt_id, claim, seq, None),
+                );
+                let shown = match class {
+                    ClaimClass::Verified(claim) => {
+                        claims.insert(entry.attempt_id, claim);
+                        continue;
+                    }
+                    ClaimClass::Shown(shown) => shown,
+                };
+                let Some(read) = read else {
+                    if shown != super::ClaimShows::Gone {
+                        unverified.insert(entry.attempt_id, shown);
+                    }
                     continue;
                 };
-                if let Some(opening) = openings().find_map(|(op, purpose)| {
-                    let op = checkpoint.signers.original(entry.attempt_id, op)?;
-                    let (claim, seq) = accepted.application.opening_for(
-                        &self.app,
-                        &op,
-                        &entry.obligation,
-                        entry.attempt_id,
-                        read,
-                        Some((&exact_grant, entry.at)),
-                        purpose,
-                    )?;
-                    results
-                        .confirms(entry.attempt_id, claim, seq, None)
-                        .then_some(claim)
-                }) {
-                    claims.insert(entry.attempt_id, opening);
-                } else if let Some(payment) = handed_off.get(&entry.attempt_id).filter(|payment| {
+                if let Some(payment) = handed_off.get(&entry.attempt_id).filter(|payment| {
                     matches!(payment.outcome, crate::rail::RailOutcome::Paid(_))
                         && settled_after_accepted_payment(
                             read,
@@ -811,51 +972,86 @@ impl Paykit {
                     || read.view.attempt(&entry.attempt_id.to_bytes()).is_some()
                 {
                     // An uncertain view or an attempt without its bound opening doesn't
-                    // establish that this claim has disappeared.
+                    // establish that this claim has disappeared. This also holds an entry whose
+                    // `done` only the read shows, so of an entry only a signed `done` this app
+                    // holds reaches the count below.
                     return Ok(None);
+                } else if shown != super::ClaimShows::Gone {
+                    unverified.insert(entry.attempt_id, shown);
                 }
             }
             for entry in failed {
-                let Some(read) = reads.get(&entry.obligation).and_then(Option::as_ref) else {
-                    continue;
-                };
-                if let Some(opening) = openings().find_map(|(op, purpose)| {
-                    let op = checkpoint.signers.original(entry.attempt_id, op)?;
-                    let (claim, seq) = current.opening_for(
-                        &self.app,
-                        &op,
-                        &entry.obligation,
-                        entry.attempt_id,
-                        read,
-                        Some((&exact_grant, 0)),
-                        purpose,
-                    )?;
-                    results
-                        .confirms(entry.attempt_id, claim, seq, None)
-                        .then_some(claim)
-                }) {
-                    claims.insert(entry.attempt_id, opening);
+                let read = reads.get(&entry.obligation).and_then(Option::as_ref);
+                let candidates: Vec<_> = read
+                    .map(|read| {
+                        openings()
+                            .filter_map(|(op, purpose)| {
+                                let op = checkpoint.signers.original(entry.attempt_id, op)?;
+                                current.opening_for(
+                                    &self.app,
+                                    &op,
+                                    &entry.obligation,
+                                    entry.attempt_id,
+                                    read,
+                                    Some((&exact_grant, 0)),
+                                    purpose,
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // What the claim shows counts as the shared rule says; nothing is decided
+                // here, before the proofs are read and copied (Paykit spec 8.3).
+                match classify_claim(
+                    read,
+                    entry.attempt_id,
+                    entry.obligation,
+                    &candidates,
+                    |claim, seq| results.confirms(entry.attempt_id, claim, seq, None),
+                ) {
+                    ClaimClass::Verified(claim) => {
+                        claims.insert(entry.attempt_id, claim);
+                    }
+                    ClaimClass::Shown(super::ClaimShows::Gone) => {}
+                    ClaimClass::Shown(shown) => {
+                        unverified.insert(entry.attempt_id, shown);
+                    }
                 }
             }
         }
-        let facts = Box::pin(self.allowance_outcomes(
-            &ledger,
-            &proposed.terms.asset,
-            &exact_grant,
-            &claims,
-            &handed_off,
-        ))
-        .await?;
-        let mut counting = facts.signed.clone();
-        for entry in &ledger.entries {
-            if let Some(fact) = counting.get_mut(&entry.attempt_id) {
-                if entry.outcome.is_none()
-                    && fact.claim == Some(ClaimState::Failed { by_owner: false })
-                {
-                    fact.never_dispatched = false;
-                }
+        let (facts, undated) =
+            Box::pin(self.allowance_outcomes(&ledger, &claims, &handed_off)).await?;
+        let undated: std::collections::HashSet<_> = undated.into_iter().collect();
+        // Every payment seen made, from any source, is kept the moment it is seen, and the
+        // count reads first what was ever seen: a later read, an expired claim or a deleted
+        // record can't take it back (Paykit spec 8.3, `failed` releases).
+        for (id, obligation) in ledger_attempts(&ledger) {
+            use crate::journal::PaidSource;
+            let source = if facts.get(&id).is_some_and(|fact| fact.paid) {
+                Some(PaidSource::PayerProof { dated: true })
+            } else if undated.contains(&id) {
+                Some(PaidSource::PayerProof { dated: false })
+            } else if claims
+                .get(&id)
+                .is_some_and(|claim| claim.state == ClaimState::Done)
+                || unverified.get(&id) == Some(&super::ClaimShows::SignedDone)
+            {
+                Some(PaidSource::SignedDone)
+            } else if unverified.get(&id) == Some(&super::ClaimShows::ShownDone) {
+                Some(PaidSource::ClaimShowsDone)
+            } else if handed_off
+                .get(&id)
+                .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_)))
+            {
+                Some(PaidSource::PaidHistory)
+            } else {
+                None
+            };
+            if let Some(source) = source {
+                self.saw_paid(&id, obligation, source).await?;
             }
         }
+        let sighted = self.sighted_of(&ledger).await?;
         let mut retired = if ledger.count == 0 {
             HashMap::new()
         } else {
@@ -872,17 +1068,21 @@ impl Paykit {
             };
             retired
         };
+        // The count and the outcomes copied into the ledger take the same verdicts.
         let Some(Accounting {
             counted,
             unclassified,
-            reserved_before_call,
+            writes,
         }) = reconciled_usage(
             inventory,
             &proposed.terms,
             &ledger,
             &claims,
+            &unverified,
             &mut retired,
-            counting,
+            facts,
+            &undated,
+            &sighted,
             at,
         )
         else {
@@ -1064,11 +1264,10 @@ impl Paykit {
         }
         Ok(Some(result(
             counted,
-            reserved_before_call,
             ledger,
             exact_grant,
             compaction,
-            facts,
+            writes,
         )))
     }
 }
@@ -1326,6 +1525,125 @@ mod tests {
                 "{scope}, {proof_label}, {payment_reference:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_restore_classifies_every_claim_read_for_counting() {
+        use super::super::{ClaimShows, ReservationClaim};
+        use pubky_dispatch_client::app::ClaimRead;
+        use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
+
+        let attempt = AttemptId::from_bytes([4; 16]);
+        let obligation = [2; 32];
+        let claim = |state| ReservationClaim { obligation, state };
+        let failed = ClaimState::Failed { by_owner: false };
+        let read = |outcome: Option<Outcome>, rebuilt: bool, divergent: bool| ClaimRead {
+            entries: Vec::new(),
+            view: ClaimView {
+                claim_key: obligation,
+                status: ClaimStatus::Settled,
+                owner: None,
+                attempt_id: None,
+                step: 2,
+                attempts: outcome
+                    .map(|outcome| AttemptView {
+                        attempt_id: attempt.to_bytes(),
+                        owner: [7; 16],
+                        outcome,
+                        opened_at: 1002,
+                        orphan_after: 60,
+                        orphaned: false,
+                        possibly_duplicate: false,
+                        duplicate: false,
+                        resolved_by: Some([9; 16]),
+                    })
+                    .into_iter()
+                    .collect(),
+                tombstone: false,
+                deadline: None,
+                divergent,
+                rebuilt,
+                next_possibly_duplicate: false,
+            },
+        };
+        // `held`: the outcomes this app holds signed; an open or `unknown` state always
+        // verifies, as the real check says.
+        let class = |read: Option<&ClaimRead>,
+                     openings: &[(ReservationClaim, u64)],
+                     held: &[ClaimState]| {
+            classify_claim(read, attempt, obligation, openings, |shown, _| {
+                matches!(shown.state, ClaimState::Open | ClaimState::Unknown)
+                    || held.contains(&shown.state)
+            })
+        };
+        let shows_failed = read(Some(Outcome::Failed), false, false);
+        let opened = [(claim(failed), 3)];
+        // A lagging read shows the failure while this app holds the later signed `done`.
+        assert_eq!(
+            class(Some(&shows_failed), &opened, &[failed, ClaimState::Done]),
+            ClaimClass::Verified(claim(ClaimState::Done))
+        );
+        assert_eq!(
+            class(Some(&shows_failed), &opened, &[failed]),
+            ClaimClass::Verified(claim(failed))
+        );
+        assert_eq!(
+            class(Some(&shows_failed), &[(claim(ClaimState::Open), 3)], &[]),
+            ClaimClass::Verified(claim(ClaimState::Open))
+        );
+        // A stale read still shows the attempt open or `unknown` while this app holds the
+        // later signed `done`: the attempt counts paid.
+        for stale in [ClaimState::Open, ClaimState::Unknown] {
+            assert_eq!(
+                class(
+                    Some(&read(Some(Outcome::Open), false, false)),
+                    &[(claim(stale), 3)],
+                    &[ClaimState::Done]
+                ),
+                ClaimClass::Verified(claim(ClaimState::Done)),
+                "{stale:?}"
+            );
+        }
+        // A signed `done` without its opening counts, whether the claim reads or is gone.
+        assert_eq!(
+            class(Some(&shows_failed), &[], &[ClaimState::Done]),
+            ClaimClass::Shown(ClaimShows::SignedDone)
+        );
+        assert_eq!(
+            class(None, &[], &[ClaimState::Done]),
+            ClaimClass::Shown(ClaimShows::SignedDone)
+        );
+        // A `done` only the read shows, without its opening.
+        assert_eq!(
+            class(Some(&read(Some(Outcome::Done), false, false)), &[], &[]),
+            ClaimClass::Shown(ClaimShows::ShownDone)
+        );
+        // Anything else without a verified opening leaves the recorded failure as it is: a
+        // divergent or rebuilt view, or one showing the attempt open, `unknown` or failed.
+        for other in [
+            read(Some(Outcome::Failed), true, false),
+            read(Some(Outcome::Failed), false, true),
+            read(None, true, false),
+            read(Some(Outcome::Open), false, false),
+            read(Some(Outcome::Unknown), false, false),
+        ] {
+            assert_eq!(
+                class(Some(&other), &[], &[]),
+                ClaimClass::Shown(ClaimShows::Gone),
+                "{:?}",
+                other.view
+            );
+        }
+        // The failure the ledger holds, shown without its opening, or nothing at all.
+        assert_eq!(
+            class(Some(&shows_failed), &opened, &[]),
+            ClaimClass::Shown(ClaimShows::Gone)
+        );
+        assert_eq!(
+            class(Some(&read(None, false, false)), &[], &[]),
+            ClaimClass::Shown(ClaimShows::Gone)
+        );
+        assert_eq!(class(None, &[], &[]), ClaimClass::Shown(ClaimShows::Gone));
     }
 
     #[test]

@@ -233,8 +233,25 @@ async fn test_recovery_attempt_resolved_failed_may_be_paid_again() {
         wallet.request(&request).await.unwrap().status,
         paykit_sdk::RequestStatus::Open
     );
-    let again = wallet
+    // The method still reports the first payment pending, so the user pays again only over
+    // that doubt, once shown it (Paykit spec 7.1, No automatic payment of doubtful claims).
+    let held = wallet
         .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = held.refusal()
+    else {
+        panic!("{held:?}");
+    };
+    assert_eq!(doubt.pending_at_method, vec![attempt_id]);
+    let again = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed((**doubt).clone()),
+        )
         .await
         .outcome
         .unwrap();
@@ -1204,4 +1221,133 @@ async fn test_recovery_repeat_ends_the_resume_at_a_store_failure_in_its_identity
         .find(|p| p.attempt_id == later)
         .unwrap();
     assert_eq!(later.stage, Stage::Paying);
+}
+
+#[tokio::test]
+async fn test_recovery_method_failure_over_an_unsigned_done_ends_at_the_users_done() {
+    // An unsigned claim read showed the attempt `done`, and the method then reports it
+    // failed. Nothing writes `failed` over a payment seen made (Paykit spec 7.2, "Failed
+    // means definitively not paid"; 8.3, `failed` releases): every resume reports it
+    // uncertain, and neither the user's `failed` nor a second payment goes. The user's
+    // `done`, which is what the sighting says, settles it (Paykit spec 7.3).
+    use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // The sighting this installation keeps beside the attempt, as a claim read showing it
+    // `done` without a signature leaves it.
+    let key = format!("jf/{}", attempt_id.to_text());
+    let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
+        _ => serde_json::json!({ "v": 1, "d": {
+            "attempt_id": attempt_id.to_text(), "proof": null, "paid_at_ms": null,
+            "proof_msg_id": null, "method_failed": false, "ask_again": false,
+            "paid_seen": null, "ledger_dropped": false,
+        }}),
+    };
+    facts["d"]["paid_seen"] = serde_json::json!({
+        "source": { "kind": "claim_shows_done" },
+        "obligation": pubky_dispatch_core::enc::b64(&obligation),
+        "first_seen_ms": w.clock.now_ms(),
+    });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: key.into_bytes(),
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt_id, false);
+    for _ in 0..2 {
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+            "{resumed:?}"
+        );
+    }
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.attempts[0].outcome, Outcome::Open);
+    let refused = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(|e| e.refusal()),
+        Some(&paykit_sdk::Refusal::PaymentInProgress),
+        "{again:?}"
+    );
+
+    // The user's `done` finishes the entry and settles the claim: nothing is left to resume,
+    // and the obligation reads paid.
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    let payment = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(payment.stage, Stage::Finished);
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.status, ClaimStatus::Settled);
+    assert_eq!(claim.view.attempts[0].outcome, Outcome::Done);
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(|e| e.refusal()),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{again:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }

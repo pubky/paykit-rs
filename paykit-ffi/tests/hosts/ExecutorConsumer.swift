@@ -36,26 +36,11 @@ private func checkExecutorCheckout(
         try await wallet.finishReceive()
         let result = try await wallet.payUnderAllowance(id: request, allowance: record)
         precondition(result.publicFailures.isEmpty)
-        let attempt = "AAAAAAAAAAAAAAAAAAAAAA"
-        do {
-            try await wallet.releaseAllowanceAttempt(record: record, attemptId: attempt, userConfirmed: false)
-            preconditionFailure("released a reservation without confirmation")
-        } catch WalletError.InvalidInput(let field) {
-            precondition(field == "user_confirmed")
-        }
         if let account {
             guard case let .error(.Permanent(failure)) = result.decision else {
                 preconditionFailure("expected the per-payment limit to refuse the checkout")
             }
             precondition(failure.code() == "not_automatic" && account.transferCount == 0)
-            let reserved = try await wallet.reservedByOtherApps(record: record)
-            precondition(reserved.isEmpty)
-            do {
-                try await wallet.releaseAllowanceAttempt(record: record, attemptId: attempt, userConfirmed: true)
-                preconditionFailure("released an absent attempt")
-            } catch WalletError.NotSent(let failure) {
-                precondition(failure.code() == "usage")
-            }
         } else {
             guard case let .error(.NeedsUser(failure)) = result.decision else {
                 preconditionFailure("expected unavailable account history to hold the payment")
