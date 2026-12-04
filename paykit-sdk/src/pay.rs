@@ -2923,27 +2923,34 @@ impl Paykit {
     ) -> Result<Option<ClaimView>> {
         const SETTLED_CLAIM_ROLLBACK: &str =
             "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
+        // Snapshot kept claim evidence before `read_claim` so a recreated FREE claim at step >=
+        // a kept proofless SETTLED tombstone view cannot overwrite that view before we check it
+        // (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8).
+        let before_evidence = self.app.claim_evidence(obligation).await?;
         let view = self.app.read_claim(obligation).await?.map(|read| read.view);
         if let Some(view) = &view {
             self.refuse_claim(view)?;
         }
-        if let Some(evidence) = self.app.claim_evidence(obligation).await? {
-            if evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some() {
-                if view.is_some()
-                    && !Self::settled_evidence_deletable(&evidence, self.service_time())
-                {
-                    let alarm = self
-                        .app
-                        .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
-                        .await?;
-                    return Err(AppError::Alarm(alarm).into());
-                }
-                // Past the claim's deletion time the service may show no claim or a later FREE
-                // claim while this app still keeps its SETTLED view or proof and treats the
-                // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
-                // wire 6.8).
-                return Err(Refusal::AlreadyPaid.into());
+        let after_evidence = self.app.claim_evidence(obligation).await?;
+        let settled_evidence = [before_evidence, after_evidence]
+            .into_iter()
+            .flatten()
+            .find(|evidence| {
+                evidence.view.status == ClaimStatus::Settled || evidence.settled_proof.is_some()
+            });
+        if let Some(evidence) = settled_evidence {
+            if view.is_some() && !Self::settled_evidence_deletable(&evidence, self.service_time()) {
+                let alarm = self
+                    .app
+                    .raise_rollback(crate::protocol::BACKUP_NAME, SETTLED_CLAIM_ROLLBACK)
+                    .await?;
+                return Err(AppError::Alarm(alarm).into());
             }
+            // Past the claim's deletion time the service may show no claim or a later FREE
+            // claim while this app still keeps its SETTLED view or proof and treats the
+            // obligation as paid (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch
+            // wire 6.8).
+            return Err(Refusal::AlreadyPaid.into());
         }
         if let Some(view) = &view {
             if !view.attempts.is_empty() && view.deadline != deadline {
