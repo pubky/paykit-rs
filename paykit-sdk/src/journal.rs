@@ -1769,7 +1769,7 @@ mod tests {
                     if members.proof {
                         entry.paid_at_ms = Some(5);
                         entry.proof_msg_id = (stage == Stage::Finished).then(|| "sent".into());
-                    } else if bit(9) {
+                    } else if bit(9) && !entry.never_dispatched {
                         continue;
                     }
                     entry.step = Some(4);
@@ -1803,6 +1803,7 @@ mod tests {
             entries.len(),
             records.len()
         );
+        assert!(entries.iter().any(|e| e.never_dispatched));
         for entry in &entries {
             for facts in &records {
                 let read = entry.clone().with_facts(Some(facts)).unwrap();
