@@ -552,7 +552,9 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
 
 /// Bob's shop holding `paykit_pay` on two devices: the first offers A and B, which the
 /// second reads; with the first closed, Alice's wallet sends the shop `unread` unrelated
-/// inbox entries, then the second changes B. Returns the first's store and app ID.
+/// inbox entries, then the second changes B. With entries unread, the second's Homeserver
+/// write of that change fails, so the published copy still holds the old B and the newer
+/// record is only on the feed, behind those entries. Returns the first's store and app ID.
 async fn b_changed_while_closed(w: &World, unread: u32) -> (Arc<dyn StateStore>, [u8; 16]) {
     let kept = store();
     let (mut first, mut second) = shop_on_two_devices(w, true, Arc::clone(&kept)).await;
@@ -589,10 +591,31 @@ async fn b_changed_while_closed(w: &World, unread: u32) -> (Arc<dyn StateStore>,
             Default::default(),
         );
     }
-    second
+    if unread == 0 {
+        second
+            .set_public_endpoint(b(), payload("bc1qnew"))
+            .await
+            .unwrap();
+        return (kept, app_id);
+    }
+    // The Dispatch accepts the change; only its Homeserver write is owed.
+    w.homeserver.fail_writes(1, false);
+    let publication = second
         .set_public_endpoint(b(), payload("bc1qnew"))
         .await
         .unwrap();
+    assert!(
+        matches!(
+            publication,
+            pubky_dispatch_client::app::Publication::Owed { .. }
+        ),
+        "{publication:?}"
+    );
+    let published = PaykitMember::read(&super::on_homeserver(w, &second).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qold")
+    );
     (kept, app_id)
 }
 
@@ -697,9 +720,10 @@ async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails()
 #[tokio::test]
 async fn test_own_record_edit_after_a_reload_waits_for_the_end_of_the_feed() {
     // The other device's newer record is behind unrelated inbox entries that fill more pages
-    // than the edit's reads take: the edit is refused for now and signs nothing. Once the
-    // host has read to the end of the feed, the same edit keeps the other device's newer B
-    // (Dispatch spec 4.2, Paykit spec 4).
+    // than the edit's reads take, and its published copy lags, still holding the old B: the
+    // newer record is only behind the unread entries. The edit is refused for now and signs
+    // nothing. Once the host has read to the end of the feed, the same edit keeps the other
+    // device's newer B (Dispatch spec 4.2, Paykit spec 4).
     use pubky_dispatch_client::app::{AppConfig, AppError, Refusal, FEED_PAGES_PER_READ};
 
     let w = World::new();
