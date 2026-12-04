@@ -570,8 +570,7 @@ pub fn certificate_in_force_at_write(identity: &IdentityDoc, cert: &AppCert, wri
         .standing(&cert.app_id(), &cert.hash())
         .counts_for_write_at(written)
         && cert.identity() == identity.identity()
-        && cert.issued_at() <= written
-        && !cert.expired_at(written)
+        && cert.valid_at(written)
 }
 
 /// The scopes among `scopes` that have scope keys (Paykit spec 3.5), in order: Paykit's
