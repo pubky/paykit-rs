@@ -8,7 +8,11 @@
 //! another device of the app may have signed a newer record while this one was closed, and
 //! the Dispatch keeps the later `updated_at`, so a record built on the one this handle held
 //! would replace it (Dispatch spec 4.2, Paykit spec 4). The read's events reach the host in
-//! its next receive summary.
+//! its next receive summary. Until a read has reached the end of the feed, no receive runs
+//! the record's upkeep either, which would sign from the copy held: the upkeep, `accepts`
+//! included, waits for the receive whose read gets there. Only the first edit after a load
+//! is covered: a handle that stays open without receiving builds its next edit on the record
+//! it holds, and another device's newer record signed meanwhile is replaced the same way.
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -63,7 +67,8 @@ use serde::{Deserialize, Serialize};
 use paykit_lib::app_record::{PaykitMember, PROTOCOL_NAME};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::app::{
-    AppError, ProtocolRecord, Publication, RecordExpiry, Refusal as ClientRefusal,
+    AppError, AppEvent, ProtocolRecord, Publication, ReceiveReport, RecordExpiry,
+    Refusal as ClientRefusal,
 };
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::ops::{sign_batch, OpKind};
@@ -169,7 +174,8 @@ impl Paykit {
     /// client error. A valid edit waiting for a sibling to renew its record is
     /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
     /// load reads the feed first (module docs): that read's error, with nothing saved or
-    /// signed, or the client's `Refusal::NotNow` when its reads don't reach the end of the
+    /// signed; a read stopped for good, such as by the app's removal, as the client's
+    /// refusal; or the client's `Refusal::NotNow` when its reads don't reach the end of the
     /// feed; the host receives, then edits again.
     pub async fn set_public_endpoints(
         &mut self,
@@ -196,11 +202,14 @@ impl Paykit {
     /// Read the feed to its end before the first edit of the record after a load (module
     /// docs): the edit then builds on the newest record of the app's, not on the one this
     /// handle held (Dispatch spec 4.2, Paykit spec 4). The reads' summaries go to the host's
-    /// next receive. Nothing is signed here beyond what a receive does.
+    /// next receive. Nothing is signed here beyond what a receive does, and a receive signs
+    /// no record while this read is owed.
     ///
     /// # Errors
     ///
-    /// A read's error; the client's `Refusal::NotNow` when the reads stop or don't reach the
+    /// A read's error; a stopped read's own cause, as the edit meets it without the read: a
+    /// certificate Paykit refuses, then the client's refusal of an app stopped, left or gone;
+    /// the client's `Refusal::NotNow` for any other stop, or when the reads don't reach the
     /// end of the feed; [`Refusal::HeldForUser`] when a read left the record held unknown.
     async fn read_before_record_edit(&mut self) -> Result<()> {
         for _ in 0..READS_BEFORE_RECORD_EDIT {
@@ -211,6 +220,13 @@ impl Paykit {
             let stopped = summary.report.stopped;
             self.remember_read(summary);
             if stopped {
+                // The edit's own checks of the app's standing, in its order: Paykit's of the
+                // certificate, then the client's. A stop for good, such as the app's removal,
+                // reaches the host as itself, not as a wait.
+                self.refresh_own()?;
+                let read = self.app.protocol_record(PROTOCOL_NAME).await;
+                self.note_own_record_write(&read);
+                read?;
                 break;
             }
         }
@@ -224,6 +240,34 @@ impl Paykit {
             .into());
         }
         self.own_record_known()
+    }
+
+    /// Whether the client's read `report` took the feed to its end, as far as the client's
+    /// public report and its listing mark show: it neither stopped nor left more for the next
+    /// read, it read at least one feed page, and no listing of the collections still waits,
+    /// for a scope key or for a protocol behind the item that owes it, since such a read
+    /// reads no feed, or ends its page walk at that item (Dispatch spec 8.2, 8.3).
+    ///
+    /// It can't see the client's own proof that a read reached the feed's head under a clean
+    /// held cursor (Dispatch spec 8.3), which the client doesn't make public. So a read whose
+    /// held cursor is unknown or ahead, or one in which a protocol stays held at an earlier
+    /// call it failed while the read goes on for the others, counts as read to its end.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn read_to_feed_end(&self, report: &ReceiveReport) -> Result<bool> {
+        if report.stopped
+            || report.more
+            || report.held_cursor.is_none()
+            || report
+                .events
+                .iter()
+                .any(|event| matches!(event, AppEvent::ListingWaitsForKey))
+        {
+            return Ok(false);
+        }
+        Ok(!self.app.listing_owed().await?)
     }
 
     async fn desired_record(&mut self) -> Result<ProtocolRecord> {
