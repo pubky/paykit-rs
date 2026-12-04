@@ -743,12 +743,14 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// [`Refusal::ScopeMissing`] without `paykit_request`; a store or client failure. While
-    /// a restore's search for this app's earlier publications is owed (Paykit spec 8.4.1),
-    /// its listing first tells a change of the public endpoints saved earlier and not
-    /// signed: while it can't, the call ends with the store's failure, or with
-    /// [`Refusal::NotNow`] ([`crate::NotNowReason::EndpointChangeUntold`]), the list kept as
-    /// set (Paykit spec 4, "Changes saved and not yet signed").
+    /// [`Refusal::ScopeMissing`] without `paykit_request`; a store or client failure. The
+    /// call makes a restore's first read while it is pending, and lists this app's earlier
+    /// publications while a restore's search for them is owed (Paykit spec 8.4.1). Each
+    /// first tells a change of the public endpoints saved earlier and not signed: while it
+    /// can't, the call ends with the store's failure, or with [`Refusal::NotNow`]
+    /// ([`crate::NotNowReason::EndpointChangeUntold`]), before the list is set when the
+    /// first read waits for the telling, and with the list kept as set when the listing does
+    /// (Paykit spec 4, "Changes saved and not yet signed").
     pub async fn set_list_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,

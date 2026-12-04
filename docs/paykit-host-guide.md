@@ -211,11 +211,11 @@ A limit remains. When a renewed certificate is taken, the client signs the app
 record as this device last held it signed, never the held change (Dispatch spec
 4.2). That record can be older than one another installation of the app had
 accepted, when the certificate is taken before this device has read that
-record. These calls try the telling before they read, and can end on it: a
-`receive`, `reconcile` and the other calls that list the shared records first,
-`set_list_endpoints` while a restore's search for earlier list publications is
-owed, `propose_allowance` and `propose_executable_allowance`, and a `block`
-that makes a restore's first read. The other reads don't tell the change first:
+record. A call tries the telling before it reads, and can end on it, when it is
+a `receive`, when it makes a restore's first read (every write that waits for
+that read does, a `block` included), when it lists the app's shared records,
+such as `reconcile`, and when it proposes an Allowance (`propose_allowance` and
+`propose_executable_allowance`). The other reads don't tell the change first:
 the refresh of the own `identity.json` before a payment or a send and for a
 loss report (`recovery_members`), the reads of the own directory at the
 Dispatch during sends, and any call the host makes through `Paykit::app_mut`
@@ -960,7 +960,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `scope_keys_awaited` | `NotNowReason::ScopeKeysAwaited` | `RetryLater` | The signer stores the certificate's keys when it is next online; tell the user if it stays. |
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
-| `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. These calls try the telling before they read and can end on it: a `receive`, a listing of the shared records such as `reconcile`'s, `propose_allowance` and `propose_executable_allowance`, and a `block` that makes a restore's first read. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
+| `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure, an alarm or a reload the store asks for, which come as themselves. Nothing of the app record is signed until it is. A call tries the telling before it reads and can end on it when it is a `receive`, when it makes a restore's first read (every write that waits for that read does, a `block` included), when it lists the app's shared records, such as `reconcile`, and when it proposes an Allowance. Such a call reads nothing at the Dispatch until the change is told, unless the client itself stopped the app, or the app left or is gone, which its read then reports. The next `receive`, or the next of those calls or of the calls that sign, tries again with no one acting. |
 | `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). The edit makes the reads itself: call `receive` and edit again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
 | `floor_record_unreadable` | `HeldForUserReason::FloorRecordUnreadable` | `NeedsUser` | The block floor record doesn't read, and no later read clears it. This version has no call that repairs it: it reads again only once another of the user's wallets that holds a readable floor writes it. Until then an unblock is refused and the counterparty stays blocked, a block still takes effect, and one-time requests are paid by hand. Show that. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
