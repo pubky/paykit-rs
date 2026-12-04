@@ -137,6 +137,16 @@ answer of the service such as `dispatch_unavailable`. Call `receive` and read
 `own_public_endpoints` before trying again: sending the same map again changes
 nothing, while a different map replaces the saved edit.
 
+After a load, the first edit of the app record, and `update_own_record`, reads
+the feed before it signs, unless a `receive` since the load has read to the end
+of the feed. Another device of the app may have signed a newer record meanwhile,
+and the Dispatch keeps the later `updated_at`, so the edit builds on that record,
+not on the one this wallet held (Dispatch spec 4.2, Paykit spec 4). If that read
+fails, the call returns the read's error and nothing is saved. Until a read
+reaches the end of the feed, the call is refused with `Refusal::NotNow`: call
+`receive`, then edit again. The read's events and effects arrive in the summary
+of the next `receive`.
+
 A reload or a restore before that holds the saved edit aside, and the wallet
 never signs it, a withdrawal included (Paykit spec 4, "Changes saved and not yet
 signed"). The load or the restore itself, before it returns and before any read,
@@ -157,7 +167,8 @@ host must:
   the user again: the user already asked. The read first brings the record other
   devices had signed since, so the call removes under the current record and
   doesn't sign this device's older copy of the other endpoints over theirs. After
-  a restore, the call is refused (`Refusal::NotNow`) until that read. If another
+  a load, the call makes that read itself when no `receive` has. After a
+  restore, the call is refused (`Refusal::NotNow`) until that read. If another
   device offered that endpoint again since, the user offers it again;
 - show the user `endpoints_offered`, `endpoints_changed` and the current
   `own_public_endpoints`, and make those offers and payload changes again only
@@ -598,7 +609,7 @@ These three are not kept after the call returns. A crash before the host handles
 
 ### Withdrawing public endpoints and paying offline
 
-To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
+To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. After a load, the edit builds on the record it reads afresh, as "Publish a public endpoint" says. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
 
 With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and the endpoint named in the payment's options. It needs the app's own identity document confirmed within the last 60 seconds, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
 
