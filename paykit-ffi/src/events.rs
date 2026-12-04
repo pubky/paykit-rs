@@ -891,12 +891,17 @@ project_event_families! {
             /// The call whose writes were refused.
             call: RefusedCall => call.into(),
         },
-        /// The service registered the push handle.
+        /// The app's push registration is set at its current service (Dispatch spec 9 steps
+        /// 1 to 3).
         PushRegistered {
-            /// The handles the service keeps.
+            /// How many handles the service keeps for the registration.
             handles: u64,
         },
-        /// The service removed the push handle.
+        /// The app's push registration was removed on this device by `unregister_push`, went
+        /// with the service it was made at, or ended because the app stopped being current
+        /// (Dispatch spec 9). When push is still wanted, register again at the current
+        /// service: `reregister_push` uses the setting the app keeps after a provider change,
+        /// and `register_push` starts afresh once that setting is gone.
         PushRemoved,
     }
 
@@ -1296,6 +1301,12 @@ mod tests {
             WalletEventData::from(app::AppEvent::Held { seq: 1 }),
             WalletEventData::Inbox {
                 event: InboxEvent::Held { seq: 1 }
+            }
+        ));
+        assert!(matches!(
+            WalletEventData::from(app::AppEvent::PushRegistered { handles: 2 }),
+            WalletEventData::Delivery {
+                event: DeliveryEvent::PushRegistered { handles: 2 }
             }
         ));
         assert!(matches!(
