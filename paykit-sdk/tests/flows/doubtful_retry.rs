@@ -4,7 +4,9 @@
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaymentDoubt, Refusal, RequestRef, Resolution};
+use paykit_sdk::{
+    PayOptions, PayOutcome, Paykit, PaymentDoubt, RailDeclaration, Refusal, RequestRef, Resolution,
+};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
@@ -115,4 +117,44 @@ async fn test_doubtful_retry_a_history_that_cant_be_read_makes_no_attempt() {
         "{error:?}"
     );
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_doubtful_retry_by_hand_a_history_that_cant_be_read_makes_no_attempt() {
+    // A user is shown no doubt to confirm while the method's history may still report the
+    // failed attempt pending: the payment stops (Paykit spec 7.1).
+    let w = World::new();
+    let (mut wallet, request, attempt) = failed_while_pending(&w).await;
+    w.rail.set_lookup_unavailable(&attempt, true);
+    let error = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(error, paykit_sdk::PaykitError::Rail(_)),
+        "{error:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_doubtful_retry_a_method_without_history_is_not_asked() {
+    // A method that declares no history reports nothing pending (Paykit spec 7.2, What a
+    // payment method declares), so a failed attempt raises no doubt of its own and the
+    // method isn't asked, even when asking it would fail.
+    let w = World::new();
+    w.rail.set_declaration(RailDeclaration::new(
+        paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+        paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+    ));
+    let (mut wallet, request, attempt) = failed_while_pending(&w).await;
+    w.rail.set_lookup_unavailable(&attempt, true);
+    let paid = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert_ne!(paid.attempt_id(), attempt);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
 }

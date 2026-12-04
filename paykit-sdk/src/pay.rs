@@ -2975,7 +2975,9 @@ impl Paykit {
     /// a failure). The method may have taken the money though the attempt was recorded
     /// failed, so a new attempt is made only by a user who has seen that, never
     /// automatically. The history this app's method keeps answers for attempts it was
-    /// handed; one it doesn't list holds nothing here.
+    /// handed; one it doesn't list holds nothing here. A method that declares no history
+    /// (Paykit spec 7.2, What a payment method declares) reports nothing pending, so it isn't
+    /// asked.
     ///
     /// # Errors
     ///
@@ -2983,6 +2985,9 @@ impl Paykit {
     /// while it may still report one pending.
     async fn pending_at_method(&self, view: &ClaimView) -> Result<Vec<AttemptId>> {
         let mut pending = Vec::new();
+        if !self.rail.declaration().history {
+            return Ok(pending);
+        }
         for shown in &view.attempts {
             if shown.outcome != Outcome::Failed {
                 continue;
