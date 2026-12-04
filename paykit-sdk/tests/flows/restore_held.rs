@@ -59,7 +59,7 @@ async fn unknown(app: &mut Paykit, id: &str) {
 
 async fn held(app: &Paykit, id: &str) -> bool {
     app.app()
-        .held_messages("paykit")
+        .restore_held_messages("paykit")
         .await
         .unwrap()
         .iter()
@@ -474,7 +474,7 @@ async fn test_restore_held_payer_rejection_waits_while_payee_blocked() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && q.waits() && !q.held));
+        .any(|q| q.msg_id == stop && q.waits() && !q.restore_held));
 }
 
 #[tokio::test]
@@ -515,7 +515,7 @@ async fn test_restore_held_permanent_allowance_end_reaches_counterparty() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && !q.held));
+        .any(|q| q.msg_id == stop && !q.restore_held));
     contacts.app_mut().undeny(&w.alice_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     shop.receive(None).await.unwrap();
@@ -2482,7 +2482,7 @@ async fn test_restore_held_stop_notice_shown_whichever_hold_listing_fails() {
         drop(wallet);
         let storage = Arc::new(FaultStore::new(store(), StoreFault::None));
         let mut wallet = Box::pin(restore(&w, &w.alice, storage.clone(), &backup)).await;
-        storage.fail_scan(b"outheld/", after);
+        storage.fail_scan(b"outrheld/", after);
         // The receive that meets the failed listing fails with it; the ones after go on.
         let mut failed = 0;
         for _ in 0..4 {
@@ -3146,7 +3146,7 @@ async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush(
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == original && !q.held));
+        .any(|q| q.msg_id == original && !q.restore_held));
     let recipient = format!("lrec/{}", pubky_dispatch_core::enc::b64(&to));
     assert!(shop
         .app()
@@ -3318,7 +3318,7 @@ async fn test_restore_held_resent_accepted_list_gets_no_unknown_notice() {
         .into_iter()
         .find(|q| q.msg_id == original)
         .unwrap();
-    assert!(resend.resend && resend.held);
+    assert!(resend.resend && resend.restore_held);
     let at = format!("lres/{}", pubky_dispatch_core::enc::b64(&to));
     let reservation = shop
         .app()

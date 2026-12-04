@@ -65,15 +65,11 @@ async fn approval(world: &World) -> TestResult {
     ));
     let backup =
         pubky_dispatch_core::records::app_backup_path(&first.app_id.clone().try_into().unwrap());
-    let auth = AuthRequest {
-        caps: format!("{backup}:rw,{}", auth.caps),
-        ..auth
-    };
+    let mut auth = auth;
+    auth.caps = format!("{backup}:rw,{}", auth.caps);
     let original = prepare(&host, reference.clone(), &auth).await?;
-    let reordered = AuthRequest {
-        caps: format!("{}:rw,{backup}:rw", first.app_record_path),
-        ..auth.clone()
-    };
+    let mut reordered = auth.clone();
+    reordered.caps = format!("{}:rw,{backup}:rw", first.app_record_path);
     assert!(matches!(
         prepare(&host, reference.clone(), &reordered).await,
         Err(WalletError::EnrollmentConflict)
@@ -88,10 +84,8 @@ async fn approval(world: &World) -> TestResult {
     let accepted = buyer.approve(restored).await?;
     let other_ref = vec![2; 16];
     let other_info = host.begin_enrollment(other_ref.clone()).await?;
-    let other_auth = AuthRequest {
-        caps: format!("{}:rw", other_info.app_record_path),
-        ..auth.clone()
-    };
+    let mut other_auth = auth.clone();
+    other_auth.caps = format!("{}:rw", other_info.app_record_path);
     let wrong = prepare(&host, other_ref, &other_auth).await?;
     let separate_doc = serde_json::from_slice(&wrong.signed_request)?;
     let separate = other.review(&separate_doc, &other_auth)?;

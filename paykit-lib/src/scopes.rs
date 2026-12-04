@@ -16,7 +16,7 @@
 //! that fails them is invalid at Paykit's verifiers even though the Dispatch takes it and
 //! enforces its signed `permissions` (Paykit wire 3.1).
 
-use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
+use pubky_dispatch_core::records::{AppCert, IdentityDoc};
 use pubky_dispatch_core::scopes::{self as dispatch_scopes, Permission};
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -564,15 +564,11 @@ fn memo_key(signed: &SignedDoc, identity: &[u8; 32]) -> [u8; 32] {
 
 /// Whether a verified certificate was in force at the service-authenticated time of a
 /// record write (Dispatch wire 6.2, step 4). A removal includes its cutoff and a closed
-/// renewal excludes its end.
+/// renewal excludes its end; the standing rule is the Dispatch's own.
 pub fn certificate_in_force_at_write(identity: &IdentityDoc, cert: &AppCert, written: u64) -> bool {
-    let counts = match identity.standing(&cert.app_id(), &cert.hash()) {
-        Standing::Listed | Standing::RenewedOpen => true,
-        Standing::RenewedClosed { until } => written < until,
-        Standing::Removed { distrust_from } => written <= distrust_from,
-        Standing::None => false,
-    };
-    counts
+    identity
+        .standing(&cert.app_id(), &cert.hash())
+        .counts_for_write_at(written)
         && cert.identity() == identity.identity()
         && cert.issued_at() <= written
         && !cert.expired_at(written)
