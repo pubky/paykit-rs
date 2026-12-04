@@ -1368,7 +1368,8 @@ async fn outcome_delivery(world: &World) -> TestResult {
         // Drop `paying` to cancel the host's wait, then immediately release the method before
         // `PAY_LIMIT` so `pay_request` itself completes on the worker and drops its answer.
     }
-    account.park.store(false, Ordering::SeqCst);
+    // Release while `park` still holds: the method may not have read `park` yet, and if it
+    // read `false` it would skip its wait and leave this permit for the next parked `pay`.
     account.finish.notify_one();
     let mut first_attempt = None;
     for _ in 0..500 {
@@ -1380,6 +1381,7 @@ async fn outcome_delivery(world: &World) -> TestResult {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let first_attempt = first_attempt.ok_or("cancelled call outcome did not reach the host")?;
+    account.park.store(false, Ordering::SeqCst);
 
     // Restart before the host acknowledges: the outcome survives reopen.
     payer.shutdown().await?;
