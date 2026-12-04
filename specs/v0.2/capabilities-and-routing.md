@@ -179,7 +179,12 @@ Check 10 `check_body_handling` (`paykit-lib/src/bodies.rs`). `paykit-sdk` on `v0
   `paykit.resend_request` recovery; if the required victim has an uncertain effect, intake requests
   the client admission wait instead of exceeding either bound.
 - **Adapter ownership:** profile adapters consume raw verified extension messages and keep their
-  own domain state, retries, and status machines outside Paykit's collections.
+  own domain state, retries, and status machines outside Paykit's collections. `paykit_ext:paykit-cap`
+  carries no collections of its own (Paykit spec 3.1); the single exception is the
+  `allowance-route/1` flow reservation record, which lives in Paykit's permanent
+  `allowance_route_flows` Shared collection (Section 4.1.2, added to `specs/v0.2/spec.md` Section 6
+  and `specs/v0.2/wire-format.md` Section 5.1 in Slice 1) because its compare-and-swap anti-replay
+  guarantee couples directly to Section 8.3 Executor authorization.
 
 ---
 
@@ -379,11 +384,21 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
   2. For a cross-asset payment, `paykit-solver` negotiates an RFQ and signed quote with `P` during
      `plan` over `paykit_ext:paykit-cap` (`profile: "allowance-route/1"`), bounded by wallet policy
      `max_cost_bps`. After user confirmation, `execute` writes the Payee's Paykit `attempt`,
-     writes a durable owner-scoped **flow reservation Shared record** keyed by `flow_id` in state
-     `open` (`{flow_id, contract_hash, quoted_debit, provider: P, payee_attempt_id, state: "open"}`),
-     and commits with `P`. Storing the reservation as a versioned owner-scoped Shared record ensures
-     the Executor app can read it even when another own app ran `execute`, and ensures it survives
-     both Executor handoff and restore into a fresh store (Paykit spec 7.2).
+     creates a permanent **flow reservation Shared record** in Paykit's `allowance_route_flows`
+     collection (defined in `specs/v0.2/spec.md` Section 6 and `specs/v0.2/wire-format.md` Section
+     5.1 in Slice 1), keyed by `flow_id` at version `{0, 0}` in state `open`
+     (`{flow_id, contract_hash, quoted_debit, provider: P, payee_attempt_id, state: "open"}`), and
+     commits with `P`. The `allowance_route_flows` collection uses a fixed Dispatch operation-specific
+     permanent policy (Dispatch wire 6.2): `read_scope = "paykit_pay"` (held by both the app running
+     `execute` and the Executor, since `paykit_allowance_execute` requires `paykit_pay`, Paykit spec
+     3.1), `create_scope = "paykit_pay"` (so a `paykit_pay` holder creates the reservation as
+     `open`), `write_scopes = ["paykit_allowance_execute"]` (so only an Executor performs the
+     `open` -> `bound` -> `consumed` compare-and-swap updates), and
+     `"permanent": {"generation": null}` (so the service refuses deletion and a consumed flow can
+     never be deleted or recreated at version `{0, 0}` as `open`, Paykit spec 6). Storing the
+     reservation in `allowance_route_flows` ensures the Executor app can read it even when another
+     own app ran `execute`, and ensures it survives both Executor handoff and restore into a fresh
+     store (Paykit spec 7.2).
   3. `P` sends a standard `paykit.payment_request` in `btc` carrying `{"paykit_cap": {"flow_id",
      "contract_hash"}}` in its open `metadata` member.
   4. **Flow-bound funding payment (via Slice 3 SDK hook):** on `origin/v0.2`, `Rail` receives no
@@ -392,13 +407,16 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
      `metadata`, counterparty, and Allowance context to the host / `allowance-route/1` adapter
      before writing a funding attempt. The hook allows automatic payment of a `btc` request from
      `P` only when:
-     - `metadata.paykit_cap` matches a reservation record for `P` at the exact `quoted_debit` whose
-       state is `open` (or already `bound` to this exact `funding_request_hash`);
-     - before funding `P`, the Executor atomically transitions that versioned Shared reservation
-       record via compare-and-swap from `open` to `bound(funding_request_hash, funding_attempt_id)`
-       (and `consumed` once funded). Because the transition is persisted in the versioned Shared
-       record before funding, a stale backup restored after funding cannot revert `flow_id` to
-       `open` or authorize a second Allowance debit on a fresh request hash from `P`; and
+     - `metadata.paykit_cap` matches an `allowance_route_flows` reservation record for `P` at the
+       exact `quoted_debit` whose state is `open` (or already `bound` to this exact
+       `funding_request_hash`);
+     - before funding `P`, the Executor atomically transitions that permanent
+       `allowance_route_flows` record via compare-and-swap from `open` to
+       `bound(funding_request_hash, funding_attempt_id)` (and `consumed` once funded). Because the
+       record uses `"permanent": {"generation": null}` and the transition is persisted before
+       funding, neither a delete/recreate nor a stale backup restored after funding can revert
+       `flow_id` to `open` or authorize a second Allowance debit on a fresh request hash from `P`;
+       and
      - every Section 8.3 Allowance check still passes.
      Any non-matching request from `P` (missing `paykit_cap`, mismatched amount, reused `flow_id`
      with a different `funding_request_hash`, or no matching open reservation) is never paid
@@ -611,15 +629,19 @@ Paykit link), `#733` (normative identifier table), and `#449` (solver preference
 implementation proceeds in five PR-sized slices:
 
 1. **Slice 1 -- `paykit-rs` (`v0.2`) App Record Capabilities, Normative Identifier Table (`#733`) & Spec Vectors:**
-   - Extend `specs/v0.2/spec.md` (Sections 1, 4, 7.2, 8.1, and 8.4) and `specs/v0.2/wire-format.md`
-     (Sections 1.5 and 3.2) with the `#733` versioned normative identifier table, static Payee
+   - Extend `specs/v0.2/spec.md` (Sections 1, 4, 6, 7.2, 8.1, and 8.4) and `specs/v0.2/wire-format.md`
+     (Sections 1.5, 3.2, and 5.1) with the `#733` versioned normative identifier table, static Payee
      `paykit-features/1` declarations (decoupled from `paykit_pay`-only `capabilities` and spec 4's
      Homeserver publication rule so labelled selling apps such as `paykit-server` can publish them),
-     the `routed-fill-v1` delivered-leg settlement-ID binding rule (updating `Rail::settlement_id`'s
-     contract for Payee `Rail`s), and Section 10 swap attempt rules from `#302` /
-     `coreyphillips/pubky-swap#142`.
-   - Update `paykit-lib/src/app_record.rs` and `paykit-sdk/src/own_record.rs`, and regenerate
-     `specs/v0.2/vectors/documents.json` with positive and malformed capability/feature cases.
+     the permanent `allowance_route_flows` Shared record collection (`read_scope = "paykit_pay"`,
+     `create_scope = "paykit_pay"`, `write_scopes = ["paykit_allowance_execute"]`,
+     `"permanent": {"generation": null}`, Section 4.1.2), the `routed-fill-v1` delivered-leg
+     settlement-ID binding rule (updating `Rail::settlement_id`'s contract for Payee `Rail`s), and
+     Section 10 swap attempt rules from `#302` / `coreyphillips/pubky-swap#142`.
+   - Update `paykit-lib/src/app_record.rs`, `paykit-lib` Shared collection definitions, and
+     `paykit-sdk/src/own_record.rs`, and regenerate `specs/v0.2/vectors/documents.json` and
+     `specs/v0.2/vectors/identifiers.json` with positive and malformed capability/feature cases and
+     the `allowance_route_flows` policy hash.
 2. **Slice 2 -- `paykit-rs` (`v0.2`) Multi-Protocol FFI Enrollment & Extension Host Wiring:**
    - `paykit-sdk` already ships `join_with_protocols` / `load_with_protocols` /
      `restore_with_protocols` / `attach`, `PaykitConfig::with_extension_kinds`, `send_extension`
@@ -643,8 +665,9 @@ implementation proceeds in five PR-sized slices:
      3. **Executor pre-execution context & authorization hook:** passes verified request hash,
         `metadata`, counterparty, Allowance context, and execution mode to the host /
         `paykit-solver` before an Executor attempt (enabling Gates 4 & 6, host payment-method fee
-        policy, and `allowance-route/1` compare-and-swap reservation binding against restore replay
-        in Section 4.1.2 step 4), with positive, mismatch, and stale-backup replay refusal tests.
+        policy, and `allowance-route/1` compare-and-swap reservation binding on the permanent
+        `allowance_route_flows` collection against delete/recreate and restore replay in Section
+        4.1.2 step 4), with positive, mismatch, and stale-backup replay refusal tests.
 4. **Slice 4 -- `pubky-swap` & `bitkit-core` Pubky Dispatch `swap` Protocol + Contacts Pubky Swaps:**
    - Implement the `swap` Pubky Dispatch `Protocol` (`protocols.swap`, `swap.*` messages, ordinary
      `swaps` Collection, Invite-code first contact, exact-output reverse claim fee budgeting) and
