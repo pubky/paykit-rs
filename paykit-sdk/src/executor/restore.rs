@@ -127,21 +127,21 @@ pub(super) fn ledger_attempts(ledger: &Ledger) -> Vec<(paykit_lib::AttemptId, [u
 
 impl Paykit {
     /// The attempts `ledger` lists that this installation ever saw paid, for the obligation
-    /// the ledger holds, each with where it was first seen ([`Paykit::paid_seen`]).
+    /// the ledger holds ([`Paykit::paid_seen`]).
     async fn sighted_of(
         &self,
         ledger: &Ledger,
-    ) -> Result<HashMap<paykit_lib::AttemptId, crate::journal::PaidSource>> {
+    ) -> Result<std::collections::HashSet<paykit_lib::AttemptId>> {
         let attempts = ledger_attempts(ledger);
         let ids: Vec<_> = attempts.iter().map(|(id, _)| *id).collect();
         let seen = self.paid_seen_of(&ids).await?;
         Ok(attempts
             .into_iter()
-            .filter_map(|(id, obligation)| {
-                seen.get(&id)
-                    .filter(|sighting| sighting.obligation == obligation)
-                    .map(|sighting| (id, sighting.source))
+            .filter(|(id, obligation)| {
+                seen.get(id)
+                    .is_some_and(|sighting| sighting.obligation == *obligation)
             })
+            .map(|(id, _)| id)
             .collect())
     }
 }
@@ -827,7 +827,7 @@ impl Paykit {
             let seen: HashMap<_, _> = self
                 .sighted_of(&ledger)
                 .await?
-                .into_keys()
+                .into_iter()
                 .map(|id| {
                     let paid = paykit_lib::allowances::AttemptEvidence {
                         paid: true,
@@ -1051,8 +1051,7 @@ impl Paykit {
                 self.saw_paid(&id, obligation, source).await?;
             }
         }
-        let sighted =
-            super::settling_sightings(&ledger, &inventory, self.sighted_of(&ledger).await?);
+        let sighted = self.sighted_of(&ledger).await?;
         let mut retired = if ledger.count == 0 {
             HashMap::new()
         } else {

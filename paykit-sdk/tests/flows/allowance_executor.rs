@@ -2629,17 +2629,18 @@ async fn test_restore_copies_a_compacted_failures_late_proof() {
 }
 
 #[tokio::test]
-async fn test_restore_holds_a_compacted_failure_only_its_history_shows_paid() {
+async fn test_restore_counts_a_compacted_failure_its_history_shows_paid_once() {
     paykit_sdk::with_early_ledger_compaction(Box::pin(restored_compacted_failure_paid(true))).await;
 }
 
 /// A compacted failure a restored installation holds, paid after all and receipted: the
 /// claim shows `done` and the payer record holds the payment's dated proof, which is copied
 /// into the ledger's paid totals, and the Allowance counts it (Paykit spec 8.3, `failed`
-/// releases). With `history_first`, the method's history lists the payment paid before the
-/// payer holds its proof: the history alone doesn't settle the compacted failure, so the
-/// Allowance holds while the sighting is kept, and the payer's own proof then settles it,
-/// counted spent once.
+/// releases). With `history_first`, the method's history lists the payment paid before
+/// anything else shows it: that paid answer alone counts the compacted failure spent, and the
+/// sighting it leaves is kept; every later read, the one after the payer's own proof
+/// arrives included, counts it once, never twice, and never releases it (Paykit spec 8.3,
+/// `failed` releases and Pending holds a failure).
 async fn restored_compacted_failure_paid(history_first: bool) {
     use paykit_lib::allowances::EntryOutcome;
     use paykit_sdk::rail::Behaviour;
@@ -2700,29 +2701,45 @@ async fn restored_compacted_failure_paid(history_first: bool) {
     // done, and the payer record holds its proof.
     world.rail.complete_after_failure(&attempt_id);
     if history_first {
+        let facts_key = format!("jf/{}", attempt_id.to_text());
+        let seen_from = |facts: Option<Vec<u8>>| {
+            let facts: serde_json::Value = serde_json::from_slice(&facts.unwrap()).unwrap();
+            facts["d"]["paid_seen"]["source"].clone()
+        };
         world.rail.refresh_history_outcome(&attempt_id);
-        assert!(Box::pin(restored.reconcile_allowance(&key))
+        // Only the history shows it paid: no claim `done` and no proof yet.
+        let usage = Box::pin(restored.reconcile_allowance(&key))
             .await
             .unwrap()
-            .is_none());
+            .expect("the history's paid answer counts the compacted failure");
+        assert_eq!(usage.lifetime().as_str(), "8");
         let facts = restored
             .app()
-            .protocol_get("paykit", format!("jf/{}", attempt_id.to_text()).as_bytes())
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(seen_from(facts), json!({"kind": "paid_history"}));
+        assert_eq!(only_ledger(&restored).await.1, compacted_version);
+        // A later read with nothing new still counts it, once.
+        let usage = Box::pin(restored.reconcile_allowance(&key))
             .await
             .unwrap()
-            .unwrap();
-        let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
-        assert_eq!(
-            facts["d"]["paid_seen"]["source"],
-            json!({"kind": "paid_history"})
-        );
-        assert_eq!(only_ledger(&restored).await.1, compacted_version);
+            .expect("the kept sighting and the history still count it");
+        assert_eq!(usage.lifetime().as_str(), "8");
+        // The payer's dated proof arrives: still counted once, and the sighting kept is the
+        // first one.
         Box::pin(restored.resume_payments()).await.unwrap();
         let usage = Box::pin(restored.reconcile_allowance(&key))
             .await
             .unwrap()
-            .expect("the payer's proof settles the compacted failure");
+            .expect("the payer's proof counts the same payment");
         assert_eq!(usage.lifetime().as_str(), "8");
+        let facts = restored
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(seen_from(facts), json!({"kind": "paid_history"}));
     }
     Box::pin(restored.resume_payments()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
