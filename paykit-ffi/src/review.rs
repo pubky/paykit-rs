@@ -506,6 +506,13 @@ pub enum NotNowKind {
     /// A change of the public endpoints saved earlier and not signed isn't told yet; nothing
     /// of the app record is signed until it is. A receive tries again.
     EndpointChangeUntold,
+    /// The first edit of the app record after a load waits for a read to the end of the
+    /// feed. The edit makes the reads itself: receive and make the edit again later. This
+    /// lasts while the feed has entries not read yet, a read stops, or a listing of the app's
+    /// shared records is still owed or waits for a scope key. A read that stops under a
+    /// certificate Paykit refuses, or for good, such as at the app's removal, returns that
+    /// refusal instead.
+    RecordReadOwed,
     /// A raise of the block floor left unwritten waits before it is tried again.
     FloorRaiseWaiting,
     /// No service time is verified yet; a read of the Dispatch clears this.
@@ -621,6 +628,7 @@ impl From<&paykit_sdk::NotNowReason> for NotNowKind {
             R::ValueAwaitsKey => Self::ValueAwaitsKey,
             R::FloorUnreadable => Self::FloorUnreadable,
             R::EndpointChangeUntold => Self::EndpointChangeUntold,
+            R::RecordReadOwed => Self::RecordReadOwed,
             R::FloorRaiseWaiting => Self::FloorRaiseWaiting,
             R::NoServiceTime(_) => Self::NoServiceTime,
             R::ReadAgain(_) => Self::ReadAgain,

@@ -155,6 +155,51 @@ async fn test_restore_held_payee_cancellation_delivered_once() {
 }
 
 #[tokio::test]
+async fn test_restore_held_flush_decides_what_another_calls_first_read_left_held() {
+    // Another call makes the restore's first read, which stops before the payer's rejection
+    // and leaves the stop held. The flush that follows makes one more receive, which reads
+    // the rejection and withdraws the stop as every receive decides it (Paykit spec 7.2,
+    // Dispatch spec 12.4).
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+
+    let w = World::new();
+    let (mut wallet, request, stop, backup) = Box::pin(cancellation_backup(&w)).await;
+    let config = PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let mut shop = Box::pin(Paykit::restore(
+        w.env(&w.bob, store()),
+        config,
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    // Each unrelated inbox entry fills one page, so the first read ends before the rejection.
+    for _ in 0..FEED_PAGES_PER_READ / 2 {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[shop.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    wallet.reject_request(&request, None).await.unwrap();
+    wallet.flush().await.unwrap();
+    Box::pin(shop.allow_connect(&w.alice_id())).await.unwrap();
+    assert!(held(&shop, &stop).await);
+    Box::pin(shop.flush()).await.unwrap();
+    assert!(!held(&shop, &stop).await);
+    // The flush's receive is told with the next one.
+    withdrawn(&mut shop).await;
+}
+
+#[tokio::test]
 async fn test_restore_held_waits_for_the_rest_of_the_feed() {
     use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
 
