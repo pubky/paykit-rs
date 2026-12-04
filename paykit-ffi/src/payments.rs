@@ -185,6 +185,37 @@ impl From<PayOutcome> for PaymentOutcome {
         }
     }
 }
+impl TryFrom<PaymentOutcome> for PayOutcome {
+    type Error = WalletError;
+    fn try_from(o: PaymentOutcome) -> Result<Self, Self::Error> {
+        let parse_id = |text: String| {
+            paykit_lib::AttemptId::parse(&text).map_err(|_| WalletError::invalid("attempt_id"))
+        };
+        Ok(match o {
+            PaymentOutcome::Paid {
+                attempt_id,
+                proof_message_id,
+            } => Self::paid(parse_id(attempt_id)?, proof_message_id),
+            PaymentOutcome::PaidUnreported { attempt_id } => {
+                Self::paid_unreported(parse_id(attempt_id)?)
+            }
+            PaymentOutcome::Failed { attempt_id, reason } => {
+                Self::failed(parse_id(attempt_id)?, reason)
+            }
+            PaymentOutcome::Pending { attempt_id } => Self::pending(parse_id(attempt_id)?),
+            PaymentOutcome::Uncertain { attempt_id } => Self::uncertain(parse_id(attempt_id)?),
+            PaymentOutcome::PaidOutcomeUnwritten { attempt_id } => {
+                Self::paid_outcome_unwritten(parse_id(attempt_id)?)
+            }
+            PaymentOutcome::RecordHeld { attempt_id } => Self::record_held(parse_id(attempt_id)?),
+            PaymentOutcome::RecordDivergent { attempt_id, record } => {
+                Self::record_divergent(parse_id(attempt_id)?, fixed(record, "record")?)
+            }
+            PaymentOutcome::Resolved { attempt_id } => Self::resolved(parse_id(attempt_id)?),
+            PaymentOutcome::Other { .. } => return Err(WalletError::invalid("outcome")),
+        })
+    }
+}
 /// Where a payment stands in the paying order (Paykit spec 7.2).
 #[derive(uniffi::Enum)]
 pub enum PaymentStage {
@@ -307,6 +338,9 @@ impl NativeWallet {
         .await
     }
     /// Resolve original attempts according to their stored stage and method evidence.
+    ///
+    /// Returns all payment outcomes not yet acknowledged by the host, including outcomes
+    /// produced by a background settle, a cancelled call, or before a restart (Paykit spec 7.2).
     pub async fn resume_payments(&self) -> Result<Vec<PaymentOutcome>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -317,6 +351,36 @@ impl NativeWallet {
                     .map(Into::into)
                     .collect())
             })
+        })
+        .await
+    }
+    /// List payment outcomes that the host has not yet acknowledged, including outcomes from
+    /// background settles, cancelled calls, and restarts (Paykit spec 7.2).
+    pub async fn payment_outcomes(&self) -> Result<Vec<PaymentOutcome>, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                Ok(app
+                    .payment_outcomes()
+                    .await?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect())
+            })
+        })
+        .await
+    }
+    /// Acknowledge that the host has durably handled this exact payment outcome (Paykit spec 7.2).
+    ///
+    /// Once acknowledged, no later `payment_outcomes`, `resume_payments`, or `reconcile` call
+    /// reports this same outcome again. A newer, more conclusive outcome for the same attempt
+    /// stays unacknowledged.
+    pub async fn acknowledge_payment_outcome(
+        &self,
+        outcome: PaymentOutcome,
+    ) -> Result<(), WalletError> {
+        let outcome: PayOutcome = outcome.try_into()?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.acknowledge_payment_outcome(&outcome).await?) })
         })
         .await
     }
