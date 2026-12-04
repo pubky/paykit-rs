@@ -35,7 +35,7 @@ internal fun driveConsumers() = runBlocking {
                         checkPeriods(fixture, wallet)
                         checkAllowances(fixture, wallet)
                         checkExecutor(fixture, wallet)
-                        checkPush(fixture, wallet)
+                        checkPush(wallet)
                         wallet.shutdown()
                         checkClosedInbox(wallet, fixture.payee())
                     }

@@ -1,6 +1,6 @@
 use paykit_sdk::{PaykitError, Refusal};
 use pubky_dispatch_client::{
-    app::{AppError, Refusal as AppRefusal},
+    app::{AppError, PushRelayError, Refusal as AppRefusal},
     error::StoreError,
 };
 use std::sync::Arc;
@@ -684,9 +684,16 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             }
             (category, failure)
         }
-        // A lasting refusal: fix the device token, relay origin or relay URL, or rotate the
-        // push key when the relay's quota is full; a retry repeats the service start unchanged.
-        AppError::PushRelay(relay) if relay.is_refusal() => failure(NotSent, "push_relay_refused"),
+        // The relay's `429 quota_exceeded`: the push key holds all the handles the relay keeps,
+        // and registering again at the same relay URL keeps the key, so only a rotation helps.
+        AppError::PushRelay(PushRelayError::Refused {
+            status: Some(429), ..
+        }) => failure(NeedsUser, "push_relay_quota_exceeded"),
+        // A lasting refusal after the service start applied, which may have replaced the
+        // registration, with the refused inputs saved: the host registers with new ones.
+        AppError::PushRelay(relay) if relay.is_refusal() => {
+            failure(NeedsUser, "push_relay_refused")
+        }
         // The relay may come back, and `reregister_push` resumes from the saved setting.
         AppError::PushRelay(relay) => {
             let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");

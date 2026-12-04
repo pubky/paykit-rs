@@ -725,6 +725,10 @@ fn every_other_failure() -> Vec<WalletError> {
             status: Some(400),
             reason: reason(),
         }),
+        AppError::PushRelay(PushRelayError::Refused {
+            status: Some(429),
+            reason: reason(),
+        }),
         AppError::PushRelay(PushRelayError::Unavailable {
             status: Some(503),
             retry_after: Some(2),
@@ -884,7 +888,6 @@ fn test_wallet_errors_match_the_host_guide_table() {
             "label",                 // refused before the request was sent
             "method_not_submitted",  // the method submitted nothing
             "no_destination",        // refused before the attempt was written
-            "push_relay_refused",    // the relay refused the device for good
             "recurring",             // refused before the attempt was written
             "transport_first_send_expired", // a first send never released
             "transport_first_send_unavailable", // a first send that couldn't be timed
@@ -1213,6 +1216,10 @@ fn test_wallet_errors_context_carries_no_outside_text() {
             status: Some(400),
             reason: text(),
         })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Refused {
+            status: Some(429),
+            reason: text(),
+        })),
         PaykitError::Client(AppError::PushRelay(PushRelayError::Unavailable {
             status: Some(503),
             retry_after: Some(2),
@@ -1268,15 +1275,46 @@ fn test_wallet_errors_push_relay_retry_after() {
         (case, failure.code.as_str(), failure.retry_after_ms),
         ("retry_later", "push_relay_unavailable", Some(2000))
     );
-    let refused = AppError::PushRelay(PushRelayError::Refused {
-        status: Some(429),
-        reason: String::from("reason"),
-    });
-    let (case, failure) = categorized(refused.into()).expect("a categorized failure");
+}
+
+#[test]
+fn test_wallet_errors_push_relay_quota_comes_as_its_own_code() {
+    let refused = |status| {
+        AppError::PushRelay(PushRelayError::Refused {
+            status,
+            reason: String::from("reason"),
+        })
+    };
+    // The relay's `429 quota_exceeded` frees only with a rotated push key.
+    let (case, failure) = categorized(refused(Some(429)).into()).expect("a categorized failure");
     assert_eq!(
         (case, failure.code.as_str(), failure.retry_after_ms),
-        ("not_sent", "push_relay_refused", None)
+        ("needs_user", "push_relay_quota_exceeded", None)
     );
+    // Any other refusal, or a `429` that may pass, keeps its own code.
+    for (error, case, code) in [
+        (refused(Some(400)), "needs_user", "push_relay_refused"),
+        (refused(None), "needs_user", "push_relay_refused"),
+        (
+            AppError::PushRelay(PushRelayError::Transport(TransportError::InvalidRequest(
+                String::from("reason"),
+            ))),
+            "needs_user",
+            "push_relay_refused",
+        ),
+        (
+            AppError::PushRelay(PushRelayError::Unavailable {
+                status: Some(429),
+                retry_after: None,
+                reason: String::from("reason"),
+            }),
+            "retry_later",
+            "push_relay_unavailable",
+        ),
+    ] {
+        let (found, failure) = categorized(error.into()).expect("a categorized failure");
+        assert_eq!((found, failure.code.as_str()), (case, code));
+    }
 }
 
 /// What each case tells the host, as `context` and `reason()` spell it.

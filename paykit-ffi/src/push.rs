@@ -65,7 +65,7 @@ pub struct WalletPushRelay {
 pub struct WalletPushRegistration {
     /// The relay URL the service sends pushes to.
     pub relay_url: String,
-    /// The handles the service keeps for this registration.
+    /// How many handles the service keeps for this registration.
     pub handles: u64,
 }
 
@@ -101,6 +101,12 @@ impl NativeWallet {
     /// keeps the push key; another relay URL replaces the registration. Each step is saved as
     /// it completes, so after a failure the same call, or `reregister_push`, resumes it. The
     /// next receive reports `PushRegistered`.
+    ///
+    /// The relay is asked only after the service has started the registration, so after a
+    /// `push_relay_refused` the previous registration may no longer be active and the saved
+    /// setting holds the refused inputs: call this again with correct ones (`reregister_push`
+    /// would repeat the refused ones). After `push_relay_quota_exceeded`, call
+    /// `rotate_push_key`: registering again at the same relay URL keeps the push key.
     pub async fn register_push(
         &self,
         relay: Arc<WalletPushRelay>,
@@ -141,7 +147,9 @@ impl NativeWallet {
 
     /// Rotate the push key: the service mints a new one in place of the current, and the
     /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
-    /// `client_not_now` without a registration at the current service.
+    /// `client_not_now` without a registration at the current service. After a
+    /// `push_relay_refused` the old push key may no longer be active and the saved setting
+    /// holds the refused inputs: call `register_push` again with correct ones.
     pub async fn rotate_push_key(
         &self,
         relay: Arc<WalletPushRelay>,

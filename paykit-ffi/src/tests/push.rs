@@ -37,6 +37,8 @@ enum Answer {
     Refuse,
     /// `503 unavailable` with a `retry-after`: a failure that may pass.
     Unavailable,
+    /// `429 quota_exceeded`: the push key holds all the handles the relay keeps.
+    QuotaExceeded,
 }
 
 /// A push relay's `POST /v1/register` (Dispatch wire 8.3) on top of the test world's
@@ -75,6 +77,7 @@ impl ScriptedRelay {
                 vec![Header::new("retry-after", &RETRY_AFTER_S.to_string())],
                 json!({ "code": "unavailable" }),
             ),
+            Answer::QuotaExceeded => (429, vec![], json!({ "code": "quota_exceeded" })),
         };
         Response {
             status,
@@ -252,7 +255,7 @@ async fn relay_refusal(world: &World) -> TestResult {
         wallet
             .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
             .await,
-        "not_sent",
+        "needs_user",
         "push_relay_refused",
     )?;
     // A relay's refusal keeps the setting and the push key the service minted: the
@@ -321,6 +324,42 @@ fn test_push_relay_unavailable_retries_later_on_postgresql() {
     run(Backend::Service, relay_unavailable);
 }
 
+async fn relay_quota(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    wallet
+        .register_push(relay.clone(), RELAY_URL.into(), "first-token".into())
+        .await?;
+    scripted.answer(Answer::QuotaExceeded);
+    refused(
+        wallet
+            .register_push(relay.clone(), RELAY_URL.into(), "second-token".into())
+            .await,
+        "needs_user",
+        "push_relay_quota_exceeded",
+    )?;
+    // A rotation binds the token to a new push key, which the quota doesn't hold.
+    scripted.answer(Answer::Accept);
+    let rotated = wallet.rotate_push_key(relay).await?;
+    assert_eq!(rotated.relay_url, RELAY_URL);
+    assert_eq!(rotated.handles, 1);
+    let keys = scripted.push_keys();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_quota_asks_for_a_rotation_on_scripted() {
+    run(Backend::Scripted, relay_quota);
+}
+#[test]
+fn test_push_relay_quota_asks_for_a_rotation_on_postgresql() {
+    run(Backend::Service, relay_quota);
+}
+
 async fn unregistration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
@@ -377,7 +416,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
                 "device-token".into(),
             )
             .await,
-        "not_sent",
+        "needs_user",
         "push_relay_refused",
     )?;
     assert_eq!(scripted.calls(), 0);
@@ -438,7 +477,7 @@ async fn token_redaction(world: &World) -> TestResult {
     let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
     assert_eq!(
         (case, failure.code().as_str()),
-        ("not_sent", "push_relay_refused")
+        ("needs_user", "push_relay_refused")
     );
     for text in shown
         .iter()
