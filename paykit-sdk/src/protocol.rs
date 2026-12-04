@@ -2257,11 +2257,12 @@ impl Protocol for PaykitProtocol {
     /// receive's reads and before its listings of the records
     /// (`Paykit::held_change_settled_before_read`), and those don't sign the record over a
     /// change the host wasn't told of (Paykit spec 4, "Changes saved and not yet signed").
-    /// Not every read is gated: the reads that can still take a certificate while a change is
-    /// untold are listed on that gate. The callback still signs the member this device
-    /// holds as signed, with this run's own changes, and never a change held aside (Dispatch
-    /// spec 4.2): a held change, a withdrawal included, has no effect on what it signs. It
-    /// reads nothing else, so nothing of a held change can reach it.
+    /// Not every request is gated: any other request to the own Dispatch can still take a
+    /// certificate while a change is untold, and that gate names examples. The callback still
+    /// signs the member this device holds as signed, with this run's own changes, and never a
+    /// change held aside (Dispatch spec 4.2): a held change, a withdrawal included, has no
+    /// effect on what it signs. It reads nothing else, so nothing of a held change can reach
+    /// it.
     fn member_for(
         &self,
         member: Option<&Map<String, Value>>,

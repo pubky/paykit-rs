@@ -211,16 +211,22 @@ A limit remains. When a renewed certificate is taken, the client signs the app
 record as this device last held it signed, never the held change (Dispatch spec
 4.2). That record can be older than one another installation of the app had
 accepted, when the certificate is taken before this device has read that
-record. A call tries the telling before it reads, and can end on it, when it is
-a `receive`, when it makes a restore's first read (every write that waits for
-that read does, a `block` included), when it lists the app's shared records,
-such as `reconcile`, and when it proposes an Allowance (`propose_allowance` and
-`propose_executable_allowance`). The other reads don't tell the change first:
-the refresh of the own `identity.json` before a payment or a send and for a
-loss report (`recovery_members`), the reads of the own directory at the
-Dispatch during sends, and any call the host makes through `Paykit::app_mut`
-can still take the certificate while the change is untold: from a failed
-telling at the open until one of those calls or a call that signs tells it.
+record. Paykit tells the change before the reads that take a certificate in the
+ordinary course: a receive's reads, its listings of the shared records and the
+flush of a held message. A call tries the telling before it reads, and can end
+on it, when it is a `receive`, when it makes a restore's first read (every
+write that waits for that read does, a `block` included), when it lists the
+app's shared records, such as `reconcile`, and when it proposes an Allowance
+(`propose_allowance` and `propose_executable_allowance`). Any other request to
+the app's own Dispatch can still take a certificate while the change is untold,
+when its answer shows that the identity moved or isn't hosted there and the
+client then reads the own `identity.json`. Examples are the refresh of the deny
+and allow lists before a send or a flush, the refresh of the own
+`identity.json` before a payment or a send and for a loss report
+(`recovery_members`), the reads of the own directory during sends, the calls of
+a provider move or a provider loss, and any call the host makes through
+`Paykit::app_mut`. This lasts from a failed telling at the open until a call
+that tells the change, or a call that signs, tells it.
 
 After restoring a backup, drive the wallet's first receive: until it has read,
 the record isn't changed or published. A change asked before it is refused with

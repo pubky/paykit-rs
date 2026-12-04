@@ -551,12 +551,17 @@ impl Paykit {
     /// telling's local calls for as long as the handle is open, on its read and identity
     /// refresh refusing an app stopped or left, and reporting a gone one as stopped, and on
     /// its listings refusing all three, without asking the service, so no certificate is
-    /// taken. The reads Paykit doesn't gate can still take a certificate while a change is
-    /// untold: the identity refresh before a payment and the one for a loss report, reads of
-    /// the own directory during sends, and any call a host makes through [`Paykit::app_mut`].
-    /// A call that makes a receive's read or a listing on its way, such as
-    /// [`Paykit::reconcile`], [`Paykit::propose_allowance`] or a block that makes a restore's
-    /// first read, tries the telling first and can end on it.
+    /// taken. Paykit gates the reads that take a certificate in the ordinary course: a
+    /// receive's reads, its listings and the flush of a held message. Any other request to
+    /// the own Dispatch can still take one while a change is untold, when its answer shows
+    /// the identity moved or isn't hosted there and the client then reads the identity
+    /// document. Examples are the refresh of the deny and allow lists before a send or a
+    /// flush, the identity refresh before a payment and the one for a loss report, reads of
+    /// the own directory during sends, the calls of a provider move or a provider loss, and
+    /// any call a host makes through [`Paykit::app_mut`]. A call that makes a receive's read
+    /// or a listing on its way, such as [`Paykit::reconcile`], [`Paykit::propose_allowance`]
+    /// or a block that makes a restore's first read, tries the telling first and can end on
+    /// it.
     ///
     /// # Errors
     ///
@@ -1438,8 +1443,10 @@ mod gate_tests {
         // outside `UNGATED` has the telling earlier in its function, and so has the flush of
         // a held message, which can write its record job at the own Dispatch
         // (`Paykit::give_up_expired_held`). The identity refreshes and the send's flush in
-        // `UNGATED` are not gated and are counted, with the rest, so a new read or flush
-        // fails this test until it is placed.
+        // `UNGATED` are not gated. This pins the calls named below: each one is counted per
+        // file, so a new call of one of them fails this test until it is placed. Other
+        // requests that can take a certificate, such as the lists refresh before a send, are
+        // not checked here (`Paykit::held_change_settled_before_read`).
         const GATE: &str = "self.held_change_settled_before_read()";
         const UNGATED: [&str; 3] = ["outbound.rs", "pay.rs", "reports.rs"];
         const REACHES_DISPATCH: [&str; 4] = [

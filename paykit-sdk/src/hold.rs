@@ -1039,7 +1039,9 @@ impl Paykit {
     /// commit: a crash before it leaves the records to be listed again. Refused while a wider certificate's scope
     /// keys are missing ([`Paykit::refuse_while_scope_keys_missing`]): a listing before them
     /// keeps values the app can't open, and keeping the certificate then would mark them
-    /// listed for good. Every listing of the records comes here. The listing reads the own
+    /// listed for good. Every listing of the shared collections comes here, except the
+    /// discovery of the Private Payment List records in `Paykit::tend_private_lists`, which
+    /// tells a held change itself. The listing reads the own
     /// directory, which can take a renewed certificate, and the client then signs Paykit's
     /// member (Dispatch spec 3.2, 4.2), so a held change is told first, as before a
     /// receive's read ([`Paykit::held_change_settled_before_read`]).
