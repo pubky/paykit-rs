@@ -694,7 +694,16 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
         AppError::PushRelay(relay) if relay.is_refusal() => {
             failure(NeedsUser, "push_relay_refused")
         }
-        // The relay may come back, and `reregister_push` resumes from the saved setting.
+        // The request reached the relay and its answer was larger than the transport takes:
+        // the same call gets the same answer, so it comes as such an answer from the Dispatch.
+        AppError::PushRelay(PushRelayError::Transport(
+            transport @ pubky_dispatch_client::error::TransportError::TooLarge(_),
+        )) => {
+            let (category, code) = transport_category(transport);
+            failure(category, code)
+        }
+        // Any other failure may pass: the relay may come back, and `reregister_push` resumes
+        // from the saved setting.
         AppError::PushRelay(relay) => {
             let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");
             failure.retry_after_ms = relay.retry_after().map(|s| s.saturating_mul(1000));

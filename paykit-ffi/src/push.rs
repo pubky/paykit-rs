@@ -107,6 +107,12 @@ impl NativeWallet {
     /// setting holds the refused inputs: call this again with correct ones (`reregister_push`
     /// would repeat the refused ones). After `push_relay_quota_exceeded`, call
     /// `rotate_push_key`: registering again at the same relay URL keeps the push key.
+    ///
+    /// After a restore, the call makes the restore's first read before it writes, as
+    /// Paykit's own outgoing calls do, and the next receive reports what that read found
+    /// (Dispatch spec 12.4). When that read fails, the call fails as the read does, and
+    /// while it can't settle the restore yet, the call is refused with `client_not_now`;
+    /// either way it registers nothing.
     pub async fn register_push(
         &self,
         relay: Arc<WalletPushRelay>,
@@ -115,6 +121,7 @@ impl NativeWallet {
     ) -> Result<WalletPushRegistration, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.read_first_after_restore().await?;
                 Ok(app
                     .app_mut()
                     .register_push(&relay.relay, &relay_url, &device_token)
@@ -128,13 +135,15 @@ impl NativeWallet {
     /// Register again with the relay URL and device token the app keeps, when its
     /// registration isn't set at its current service: after a provider change, or a
     /// registration a failure left half done. The registration as it stands when it is set
-    /// already; `None` when the app keeps no push setting.
+    /// already; `None` when the app keeps no push setting. After a restore, the call makes
+    /// the restore's first read first, as `register_push` does.
     pub async fn reregister_push(
         &self,
         relay: Arc<WalletPushRelay>,
     ) -> Result<Option<WalletPushRegistration>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.read_first_after_restore().await?;
                 Ok(app
                     .app_mut()
                     .reregister_push(&relay.relay)
@@ -149,13 +158,17 @@ impl NativeWallet {
     /// device registers with the relay again under it (Dispatch spec 9 step 1). Refused as
     /// `client_not_now` without a registration at the current service. After a
     /// `push_relay_refused` the old push key may no longer be active and the saved setting
-    /// holds the refused inputs: call `register_push` again with correct ones.
+    /// holds the refused inputs: call `register_push` again with correct ones. After a
+    /// restore, the call makes the restore's first read first, as `register_push` does.
     pub async fn rotate_push_key(
         &self,
         relay: Arc<WalletPushRelay>,
     ) -> Result<WalletPushRegistration, WalletError> {
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.app_mut().rotate_push_key(&relay.relay).await?.into()) })
+            Box::pin(async move {
+                app.read_first_after_restore().await?;
+                Ok(app.app_mut().rotate_push_key(&relay.relay).await?.into())
+            })
         })
         .await
     }
@@ -163,9 +176,15 @@ impl NativeWallet {
     /// Remove this device's push registration at the app's current service and the push
     /// setting the app keeps (Dispatch spec 9 step 3). Without a setting this changes nothing.
     /// The next receive reports `PushRemoved` when a registration was removed, and
-    /// `reregister_push` then answers `None`.
+    /// `reregister_push` then answers `None`. After a restore, the call makes the restore's
+    /// first read first, as `register_push` does.
     pub async fn unregister_push(&self) -> Result<(), WalletError> {
-        self.with_wallet(|app| Box::pin(async move { Ok(app.app_mut().unregister_push().await?) }))
-            .await
+        self.with_wallet(|app| {
+            Box::pin(async move {
+                app.read_first_after_restore().await?;
+                Ok(app.app_mut().unregister_push().await?)
+            })
+        })
+        .await
     }
 }

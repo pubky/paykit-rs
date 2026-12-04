@@ -6,7 +6,10 @@ use super::{
     refusal::categorized,
     wallet::{enrolled_payer, run},
 };
-use crate::{ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData, WalletPushRelay};
+use crate::{
+    ApnsEnv, BackupDevice, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData,
+    WalletPushRelay,
+};
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Header, Request, Response, Transport, TransportError,
 };
@@ -15,7 +18,7 @@ use serde_json::{json, Value};
 use std::{
     error::Error,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -48,9 +51,48 @@ struct ScriptedRelay {
     answer: Mutex<Answer>,
     calls: AtomicUsize,
     push_keys: Mutex<Vec<String>>,
+    /// Each request's method and path, without the query, in the order they were sent.
+    sent: Mutex<Vec<String>>,
+    /// Whether the own feed's reads fail to connect.
+    feed_down: AtomicBool,
 }
 
 impl ScriptedRelay {
+    fn over(world: Arc<dyn Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            world,
+            answer: Mutex::new(Answer::Accept),
+            calls: AtomicUsize::new(0),
+            push_keys: Mutex::default(),
+            sent: Mutex::default(),
+            feed_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Note `request`; `false` when it is a feed read the transport fails.
+    fn note(&self, request: &Request) -> bool {
+        let path = request.path_and_query.split('?').next().unwrap_or_default();
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("{} {path}", request.method));
+        !(request.method == "GET"
+            && path.ends_with("/feed")
+            && self.feed_down.load(Ordering::SeqCst))
+    }
+
+    /// Where the first request with `method` and a path ending in `suffix` was sent.
+    fn first_sent(&self, method: &str, suffix: &str) -> Option<usize> {
+        self.sent.lock().unwrap().iter().position(|sent| {
+            sent.strip_prefix(method)
+                .is_some_and(|path| path.starts_with(' ') && path.ends_with(suffix))
+        })
+    }
+
+    fn forget_sent(&self) {
+        self.sent.lock().unwrap().clear();
+    }
+
     fn answer(&self, answer: Answer) {
         *self.answer.lock().unwrap() = answer;
     }
@@ -89,6 +131,9 @@ impl ScriptedRelay {
 
 impl Transport for ScriptedRelay {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if !self.note(&request) {
+            return Box::pin(async { Err(TransportError::Connect("feed down".into())) });
+        }
         if request.method == "POST" && request.url() == format!("{RELAY_ORIGIN}/v1/register") {
             let response = self.register(&request);
             return Box::pin(async move { Ok(response) });
@@ -101,6 +146,9 @@ impl Transport for ScriptedRelay {
         request: Request,
         first: &'a FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        if !self.note(&request) {
+            return Box::pin(async { Err(TransportError::Connect("feed down".into())) });
+        }
         self.world.send_before(request, first)
     }
 }
@@ -114,12 +162,7 @@ async fn pushing_wallet(
     let account = Arc::new(Account::open(root, world.clock().clone()));
     let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account)).await?;
     wallet.shutdown().await?;
-    let scripted = Arc::new(ScriptedRelay {
-        world: host.transport.clone(),
-        answer: Mutex::new(Answer::Accept),
-        calls: AtomicUsize::new(0),
-        push_keys: Mutex::default(),
-    });
+    let scripted = ScriptedRelay::over(host.transport.clone());
     let mut relayed = (*host).clone();
     relayed.transport = scripted.clone();
     let wallet = relayed.load(app_id).await?;
@@ -247,7 +290,7 @@ fn test_push_rotate_key_binds_a_new_push_key_on_postgresql() {
     run(Backend::Service, rotation);
 }
 
-async fn relay_refusal(world: &World) -> TestResult {
+async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Refuse);
@@ -258,15 +301,16 @@ async fn relay_refusal(world: &World) -> TestResult {
         "needs_user",
         "push_relay_refused",
     )?;
-    // A relay's refusal keeps the setting and the push key the service minted: the
-    // registration resumes from them, with no call naming the token again.
+    // A relay's refusal keeps the setting with the refused inputs, and the push key the
+    // service minted: `reregister_push` sends those same inputs again under that push key,
+    // with no call naming the token. Here the relay takes them the second time.
     scripted.answer(Answer::Accept);
-    let resumed = wallet
+    let again = wallet
         .reregister_push(relay.clone())
         .await?
         .ok_or("the setting the refused registration left")?;
-    assert_eq!(resumed.relay_url, RELAY_URL);
-    assert_eq!(resumed.handles, 1);
+    assert_eq!(again.relay_url, RELAY_URL);
+    assert_eq!(again.handles, 1);
     let keys = scripted.push_keys();
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], keys[1]);
@@ -279,12 +323,77 @@ async fn relay_refusal(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_push_relay_refusal_resumes_from_the_kept_setting_on_scripted() {
-    run(Backend::Scripted, relay_refusal);
+fn test_push_relay_refusal_keeps_the_refused_setting_on_scripted() {
+    run(Backend::Scripted, relay_refusal_keeps_setting);
 }
 #[test]
-fn test_push_relay_refusal_resumes_from_the_kept_setting_on_postgresql() {
-    run(Backend::Service, relay_refusal);
+fn test_push_relay_refusal_keeps_the_refused_setting_on_postgresql() {
+    run(Backend::Service, relay_refusal_keeps_setting);
+}
+
+/// After a restore, a push registration makes the restore's first read before it writes
+/// (Dispatch spec 12.4), and is refused while that read can't be made.
+async fn registration_after_restore(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (_, wallet, app_id, _) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let fresh = tempfile::tempdir()?;
+    let host = super::wallet::host(world, fresh.path(), account);
+    let scripted = ScriptedRelay::over(host.transport.clone());
+    let mut relayed = (*host).clone();
+    relayed.transport = scripted.clone();
+    let restored = relayed
+        .restore(app_id, backup, BackupDevice::InPossession)
+        .await?;
+    let relay = restored.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
+    assert!(restored.restore_state().await?.cursor.is_none());
+
+    // While the first read can't be made, the call fails as that read does, and nothing is
+    // registered.
+    scripted.feed_down.store(true, Ordering::SeqCst);
+    scripted.forget_sent();
+    let error = restored
+        .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
+        .await
+        .err()
+        .ok_or("a registration before the first read")?;
+    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+    // The read's own failure, which may pass.
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("retry_later", "transport")
+    );
+    assert!(scripted.first_sent("GET", "/feed").is_some());
+    assert_eq!(scripted.first_sent("PUT", "/push"), None);
+    assert_eq!(scripted.calls(), 0);
+
+    // Once it can, the first read comes before the service starts the registration.
+    scripted.feed_down.store(false, Ordering::SeqCst);
+    scripted.forget_sent();
+    let registered = restored
+        .register_push(relay, RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    let read = scripted.first_sent("GET", "/feed").ok_or("no first read")?;
+    let start = scripted
+        .first_sent("PUT", "/push")
+        .ok_or("no registration")?;
+    assert!(read < start, "the first read comes first");
+    assert!(restored.restore_state().await?.cursor.is_some());
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_register_reads_first_after_a_restore_on_scripted() {
+    run(Backend::Scripted, registration_after_restore);
+}
+#[test]
+fn test_push_register_reads_first_after_a_restore_on_postgresql() {
+    run(Backend::Service, registration_after_restore);
 }
 
 async fn relay_unavailable(world: &World) -> TestResult {

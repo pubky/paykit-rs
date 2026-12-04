@@ -736,6 +736,7 @@ fn every_other_failure() -> Vec<WalletError> {
         }),
         AppError::PushRelay(PushRelayError::Transport(TransportError::Timeout)),
         AppError::PushRelay(PushRelayError::Transport(TransportError::Refused(reason()))),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::TooLarge(1))),
     ];
     errors.extend(app.into_iter().map(PaykitError::Client));
     // A store failure behind a kept batch may have applied; bare, it keeps its own case.
@@ -1231,6 +1232,9 @@ fn test_wallet_errors_context_carries_no_outside_text() {
         PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
             TransportError::Refused(text()),
         ))),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::TooLarge(1),
+        ))),
     ];
     for error in errors {
         let error = WalletError::from(error);
@@ -1315,6 +1319,24 @@ fn test_wallet_errors_push_relay_quota_comes_as_its_own_code() {
         let (found, failure) = categorized(error.into()).expect("a categorized failure");
         assert_eq!((found, failure.code.as_str()), (case, code));
     }
+}
+
+#[test]
+fn test_wallet_errors_push_relay_answer_too_large_comes_as_the_transport_code() {
+    // The relay's answer over the transport's cap is the same on every try: it is no wait.
+    let too_large = AppError::PushRelay(PushRelayError::Transport(TransportError::TooLarge(1)));
+    let (case, failure) = categorized(too_large.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str(), failure.retry_after_ms),
+        ("outcome_unknown", "transport_answer_too_large", None)
+    );
+    // Another transport failure on the way to the relay may pass.
+    let timeout = AppError::PushRelay(PushRelayError::Transport(TransportError::Timeout));
+    let (case, failure) = categorized(timeout.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str()),
+        ("retry_later", "push_relay_unavailable")
+    );
 }
 
 /// What each case tells the host, as `context` and `reason()` spell it.
