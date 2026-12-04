@@ -20,9 +20,9 @@
 //! another device's newer record signed meanwhile is replaced the same way.
 //!
 //! A change of Paykit's member the client holds aside is told to the host before anything
-//! of the record is signed (`Paykit::held_change_settled`), and before each read of a
-//! receive, which can take a renewed certificate and sign the record with it
-//! (`Paykit::held_change_settled_before_read`).
+//! of the record is signed (`Paykit::held_change_settled`), and before a receive reaches
+//! the own Dispatch, where a read can take a renewed certificate and sign the record with
+//! it (`Paykit::held_change_settled_before_read`).
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -535,23 +535,21 @@ impl Paykit {
         self.tell_held_change().await.map_err(untold_refusal)
     }
 
-    /// The gate before each read of the client that Paykit makes itself, at a receive
-    /// ([`Paykit::receive`]): a held change is told first, as before a signing
-    /// ([`Paykit::held_change_settled`]). The client signs Paykit's member under a renewed
-    /// certificate inside the call that takes it, and must take it (Dispatch spec 3.2, 4.2;
-    /// `PaykitProtocol::member_for`): a read that takes one signs the record without the gate
-    /// of every other signing, and a change held aside would be written over before it is
-    /// told (Paykit spec 4, "Changes saved and not yet signed"). So the read waits for the
-    /// telling, which is local and needs no read: a restore's first read waits for it too.
+    /// The gate before a receive reaches the own Dispatch ([`Paykit::receive`]): a held
+    /// change is told first, as before a signing ([`Paykit::held_change_settled`]). A read
+    /// can take a renewed certificate, and the client then signs Paykit's member inside that
+    /// call and can't decline it (Dispatch spec 3.2, 4.2; `PaykitProtocol::member_for`), so
+    /// a change held aside would be written over before it is told (Paykit spec 4, "Changes
+    /// saved and not yet signed"). The telling is local and needs no read, so a restore's
+    /// first read waits for it too.
     ///
-    /// Security: the client's own refusal of an app stopped on an alarm, left or gone lets
-    /// the read go on, the change still untold. The client refuses the telling's local calls
-    /// there for as long as the handle is open, and its read then reports the stop itself,
-    /// taking no certificate: that assumption rests on the pinned client's read and identity
-    /// refresh, which refuse an app stopped or left, and report a gone one as stopped, without
-    /// asking the service. The reads Paykit doesn't
-    /// gate can still take a certificate while a change is untold: the identity refresh before
-    /// a payment and the one for a loss report, reads of the own directory during sends, and
+    /// Security: when the client refuses the app as stopped on an alarm, left or gone, the
+    /// read goes on with the change untold. This rests on the pinned client refusing the
+    /// telling's local calls for as long as the handle is open, and on its read and identity
+    /// refresh refusing an app stopped or left, and reporting a gone one as stopped, without
+    /// asking the service, so no certificate is taken. The reads Paykit doesn't gate can
+    /// still take a certificate while a change is untold: the identity refresh before a
+    /// payment and the one for a loss report, reads of the own directory during sends, and
     /// any call a host makes through [`Paykit::app_mut`].
     ///
     /// # Errors
@@ -1331,20 +1329,14 @@ pub(crate) fn own_record_left_owed(error: &PaykitError) -> Option<&'static str> 
 }
 #[cfg(test)]
 mod gate_tests {
-    /// The calls that sign or publish the app's record: each one of Paykit's, by file, with
-    /// the code before it, outside the tests.
-    fn signing_calls() -> Vec<(String, String)> {
-        const NEEDLES: [&str; 4] = [
-            ".set_protocol_member",
-            ".renew_record",
-            ".update_accepts()",
-            ".publish_record()",
-        ];
-        fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    /// Each call of Paykit's that holds one of `needles`, by file, with the code before it,
+    /// outside the tests and the comments.
+    fn calls_of(needles: &[&str]) -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, needles: &[&str], out: &mut Vec<(String, String)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    walk(&path, out);
+                    walk(&path, needles, out);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let code: String = text
@@ -1356,7 +1348,7 @@ mod gate_tests {
                         .collect::<Vec<_>>()
                         .join("\n");
                     let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                    for needle in NEEDLES {
+                    for needle in needles {
                         for (at, _) in code.match_indices(needle) {
                             out.push((name.clone(), code[..at].to_owned()));
                         }
@@ -1367,6 +1359,7 @@ mod gate_tests {
         let mut out = Vec::new();
         walk(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            needles,
             &mut out,
         );
         out
@@ -1378,7 +1371,13 @@ mod gate_tests {
         // `Paykit::signing_app`, so a change held aside is told before anything is signed
         // (Paykit spec 4, "Changes saved and not yet signed"). A new call fails this test
         // until it goes through the gate and is counted here.
-        let calls = signing_calls();
+        // The calls that sign or publish the app's record.
+        let calls = calls_of(&[
+            ".set_protocol_member",
+            ".renew_record",
+            ".update_accepts()",
+            ".publish_record()",
+        ]);
         let mut counts = std::collections::BTreeMap::new();
         for (file, before) in &calls {
             *counts.entry(file.clone()).or_insert(0) += 1;
@@ -1427,43 +1426,49 @@ mod gate_tests {
     #[test]
     fn test_own_record_every_read_that_can_take_a_certificate_tells_a_held_change_first() {
         // The client signs Paykit's member when a read takes a renewal or adopts a
-        // certificate (`PaykitProtocol::member_for`), so each read of the client a receive
-        // makes comes after the pre-read gate in its function, with no other such read
-        // between them (`Paykit::held_change_settled_before_read`). A new read fails this
-        // test until it is gated and counted here.
-        const READS: [&str; 2] = ["self.app.receive(", ".refresh_identity("];
+        // certificate (`PaykitProtocol::member_for`), so a receive tells a held change before
+        // its first step that reaches the own Dispatch
+        // (`Paykit::held_change_settled_before_read`). The reads outside a receive are not
+        // gated and are counted here, so a new read fails this test until it is placed.
         const GATE: &str = "self.held_change_settled_before_read()";
-        let text = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/paykit.rs"),
-        )
-        .unwrap();
-        let code: String = text
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(str::chars)
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let mut reads = 0;
-        for read in READS {
-            for (at, _) in code.match_indices(read) {
-                reads += 1;
-                let before = &code[..at];
-                let function = before.rfind("asyncfn").map_or("", |start| &before[start..]);
-                let gated = function.rfind(GATE).is_some_and(|gate| {
-                    READS
-                        .iter()
-                        .all(|other| function.rfind(other).is_none_or(|earlier| earlier < gate))
-                });
-                assert!(
-                    gated,
-                    "paykit.rs: a read of `{read}` before the held change is told"
-                );
+        const REACHES_DISPATCH: [&str; 4] = [
+            ".refresh_identity(",
+            "self.align_accepts()",
+            "self.refresh_lists_when_due()",
+            "self.send_own_blocks_again()",
+        ];
+        let mut counts = std::collections::BTreeMap::new();
+        let mut after_gate = std::collections::BTreeSet::new();
+        for (file, before) in calls_of(&["self.app.receive(", ".refresh_identity("]) {
+            *counts.entry(file.clone()).or_insert(0) += 1;
+            if file != "paykit.rs" {
+                continue;
+            }
+            let code: String = before.chars().filter(|c| !c.is_whitespace()).collect();
+            let function = code.rfind("asyncfn").map_or("", |at| &code[at..]);
+            let gate = function.find(GATE);
+            assert!(
+                gate.is_some(),
+                "paykit.rs: a read with no telling before it"
+            );
+            for step in REACHES_DISPATCH {
+                if let Some(at) = function.find(step) {
+                    assert!(
+                        Some(at) > gate,
+                        "paykit.rs: `{step}` reaches the Dispatch before the held change is told"
+                    );
+                    after_gate.insert(step);
+                }
             }
         }
-        assert_eq!(reads, 2);
+        // The receive's read comes after every one of those steps, each still by its name.
+        assert_eq!(after_gate.len(), REACHES_DISPATCH.len());
+        let expected = std::collections::BTreeMap::from([
+            ("paykit.rs".to_owned(), 2),
+            ("pay.rs".to_owned(), 1),
+            ("reports.rs".to_owned(), 1),
+        ]);
+        assert_eq!(counts, expected);
     }
 
     #[test]

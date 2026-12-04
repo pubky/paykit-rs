@@ -1281,26 +1281,23 @@ async fn load_untold_with(
     (shop, recorded)
 }
 
-/// Whether `error` is the store's refusal of the notice that tells a held change.
-fn notice_refused(error: &paykit_sdk::PaykitError) -> bool {
-    matches!(
-        error,
-        paykit_sdk::PaykitError::Client(AppError::Store(
-            pubky_dispatch_client::StoreError::TooLarge { .. }
-        ))
-    )
-}
-
 /// `shop` receives while its held change can't be told: the receive ends on the store's
 /// failure before it reads, so nothing is sent, and the certificate presented and the record
 /// held stay the earlier ones. The change stays held.
 async fn receive_untold(shop: &mut Paykit, recorded: &Recorded) {
     let cert = shop.app().cert().hash();
     let record = shop.app().record().clone();
-    let sent = recorded.requests();
     let error = shop.receive(None).await.unwrap_err();
-    assert!(notice_refused(&error), "{error:?}");
-    assert_eq!(recorded.requests(), sent);
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Store(
+                pubky_dispatch_client::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(recorded.requests(), 0);
     assert_eq!(shop.app().cert().hash(), cert);
     assert_eq!(shop.app().record(), &record);
     assert!(still_held(shop).await);
@@ -1320,7 +1317,6 @@ async fn renew_while_untold(
     receive_untold(shop, recorded).await;
     crate::certificate::list_for(&w.bob, shop.app_id(), &old, &renewed);
     receive_untold(shop, recorded).await;
-    assert_eq!(recorded.requests(), 0);
     renewed
 }
 
@@ -1343,12 +1339,7 @@ async fn told_then_renewed(
     assert_eq!(shop.app().cert().hash(), renewed.hash());
     assert!(told(shop).await.is_some());
     assert!(!still_held(shop).await);
-    let record = pubky_dispatch_core::records::AppRecord::verify(
-        shop.app().record(),
-        &w.bob.identity().public(),
-    )
-    .unwrap();
-    assert_eq!(record.cert().hash(), renewed.hash());
+    assert_eq!(super::held(shop, w.bob_id()).cert().hash(), renewed.hash());
 }
 
 #[tokio::test]
@@ -1475,8 +1466,6 @@ async fn test_own_record_renewal_while_untold_on_two_installations_waits_for_the
     let faulty = Arc::new(FaultStore::new(kept, Fault::None));
     let (mut first, recorded) = load_untold(&w, &faulty, app_id).await;
     receive_untold(&mut first, &recorded).await;
-    assert_eq!(recorded.requests(), 0);
-    assert_eq!(first.app().cert().hash(), old.hash());
     told_then_renewed(&w, &faulty, &mut first, &renewed).await;
     let notice = told(&first).await.unwrap();
     assert_eq!(
@@ -1527,11 +1516,7 @@ async fn test_own_record_receive_while_untold_leaves_an_entry_unread() {
     );
     let cursor = shop.app().cursor();
     receive_untold(&mut shop, &recorded).await;
-    assert_eq!(recorded.requests(), 0);
-    assert_eq!(
-        (shop.app().cursor().generation, shop.app().cursor().seq),
-        (cursor.generation, cursor.seq)
-    );
+    assert_eq!(shop.app().cursor(), cursor);
     faulty.refuse_puts_as_too_large(None);
     shop.receive(None).await.unwrap();
     assert!(shop.app().cursor().seq > cursor.seq);
