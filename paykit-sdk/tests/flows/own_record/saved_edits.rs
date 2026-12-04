@@ -551,9 +551,9 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
 }
 
 /// Bob's shop holding `paykit_pay` on two devices: the first offers A and B, which the
-/// second reads; with the first closed, the second changes B. Returns the first's store and
-/// app ID.
-async fn b_changed_while_closed(w: &World) -> (Arc<dyn StateStore>, [u8; 16]) {
+/// second reads; with the first closed, Alice's wallet sends the shop `unread` unrelated
+/// inbox entries, then the second changes B. Returns the first's store and app ID.
+async fn b_changed_while_closed(w: &World, unread: u32) -> (Arc<dyn StateStore>, [u8; 16]) {
     let kept = store();
     let (mut first, mut second) = shop_on_two_devices(w, true, Arc::clone(&kept)).await;
     first
@@ -570,6 +570,25 @@ async fn b_changed_while_closed(w: &World) -> (Arc<dyn StateStore>, [u8; 16]) {
     assert_eq!(second.own_public_endpoints().unwrap().len(), 2);
     let app_id = first.app_id();
     drop(first);
+    if unread > 0 {
+        w.join(
+            &w.alice,
+            "wallet",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    }
+    for _ in 0..unread {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[app_id],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
     second
         .set_public_endpoint(b(), payload("bc1qnew"))
         .await
@@ -591,7 +610,7 @@ async fn test_own_record_edit_after_a_reload_reads_another_devices_record_first(
     // nothing; the first edit reads the feed before it builds and signs, so it keeps the
     // newer B and never sends the B it held (Dispatch spec 4.2, Paykit spec 4).
     let w = World::new();
-    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let (kept, app_id) = b_changed_while_closed(&w, 0).await;
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
     assert_eq!(recorded.requests(), 0);
@@ -609,7 +628,7 @@ async fn test_own_record_update_after_a_reload_reads_another_devices_record_firs
     // signs go with the other device's newer B, never the B this device held (Dispatch spec
     // 4.2, Paykit spec 4).
     let w = World::new();
-    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let (kept, app_id) = b_changed_while_closed(&w, 0).await;
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
     // The payment method now pays one more identifier, so the update signs a record.
@@ -638,7 +657,7 @@ async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails()
     // and the record held is unchanged. The same edit, once the Dispatch answers, reads
     // first and keeps the other device's newer B (Dispatch spec 4.2, Paykit spec 4).
     let w = World::new();
-    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let (kept, app_id) = b_changed_while_closed(&w, 0).await;
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
     let held = signed_endpoints(&first);
@@ -677,31 +696,15 @@ async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails()
 
 #[tokio::test]
 async fn test_own_record_edit_after_a_reload_waits_for_the_end_of_the_feed() {
-    // Unrelated inbox entries fill more pages than the edit's reads take: the edit is refused
-    // for now and signs nothing. Once the host has read to the end of the feed, the same edit
-    // keeps the other device's newer B (Dispatch spec 4.2, Paykit spec 4).
+    // The other device's newer record is behind unrelated inbox entries that fill more pages
+    // than the edit's reads take: the edit is refused for now and signs nothing. Once the
+    // host has read to the end of the feed, the same edit keeps the other device's newer B
+    // (Dispatch spec 4.2, Paykit spec 4).
     use pubky_dispatch_client::app::{AppConfig, AppError, Refusal, FEED_PAGES_PER_READ};
 
     let w = World::new();
-    let (kept, app_id) = b_changed_while_closed(&w).await;
-    w.join(
-        &w.alice,
-        "wallet",
-        AppScopes::new().request().build().unwrap(),
-    )
-    .await;
     // Each unrelated inbox entry fills one page.
-    for _ in 0..8 * FEED_PAGES_PER_READ {
-        w.inject(
-            &w.alice,
-            "wallet",
-            &w.bob,
-            &[app_id],
-            "chat.item",
-            Vec::new(),
-            Default::default(),
-        );
-    }
+    let (kept, app_id) = b_changed_while_closed(&w, 8 * FEED_PAGES_PER_READ).await;
     let config = PaykitConfig::default().with_app(AppConfig {
         publishes_record: true,
         page_size: 1,
