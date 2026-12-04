@@ -684,6 +684,15 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             }
             (category, failure)
         }
+        // A lasting refusal: fix the device token, relay origin or relay URL, or rotate the
+        // push key when the relay's quota is full; a retry repeats the service start unchanged.
+        AppError::PushRelay(relay) if relay.is_refusal() => failure(NotSent, "push_relay_refused"),
+        // The relay may come back, and `reregister_push` resumes from the saved setting.
+        AppError::PushRelay(relay) => {
+            let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");
+            failure.retry_after_ms = relay.retry_after().map(|s| s.saturating_mul(1000));
+            (category, failure)
+        }
         _ => failure(CLIENT_UNCLASSIFIED.0, CLIENT_UNCLASSIFIED.1),
     };
     failure.service_code = e.code().map(|code| code.as_str().into());

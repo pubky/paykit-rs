@@ -4,7 +4,7 @@ use crate::{
 };
 use paykit_sdk::{PaykitError, RailError, Refusal};
 use pubky_dispatch_client::{
-    app::{AppError, Refusal as AppRefusal},
+    app::{AppError, PushRelayError, Refusal as AppRefusal},
     error::ClientError,
     transport::TransportError,
 };
@@ -721,6 +721,17 @@ fn every_other_failure() -> Vec<WalletError> {
         ))),
         AppError::NotAnsweringAsAccount { since_ms: 0 },
         AppError::Alarm(pubky_dispatch_client::app::Alarm::Rollback { reason: reason() }),
+        AppError::PushRelay(PushRelayError::Refused {
+            status: Some(400),
+            reason: reason(),
+        }),
+        AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after: Some(2),
+            reason: reason(),
+        }),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::Timeout)),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::Refused(reason()))),
     ];
     errors.extend(app.into_iter().map(PaykitError::Client));
     // A store failure behind a kept batch may have applied; bare, it keeps its own case.
@@ -873,6 +884,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
             "label",                 // refused before the request was sent
             "method_not_submitted",  // the method submitted nothing
             "no_destination",        // refused before the attempt was written
+            "push_relay_refused",    // the relay refused the device for good
             "recurring",             // refused before the attempt was written
             "transport_first_send_expired", // a first send never released
             "transport_first_send_unavailable", // a first send that couldn't be timed
@@ -1197,6 +1209,21 @@ fn test_wallet_errors_context_carries_no_outside_text() {
         PaykitError::Lib(paykit_lib::Error::Invalid(text())),
         PaykitError::Conflict(text()),
         PaykitError::Homeserver(TransportError::Connect(text())),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Refused {
+            status: Some(400),
+            reason: text(),
+        })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after: Some(2),
+            reason: text(),
+        })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::Connect(text()),
+        ))),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::Refused(text()),
+        ))),
     ];
     for error in errors {
         let error = WalletError::from(error);
@@ -1227,6 +1254,29 @@ fn test_wallet_errors_context_carries_no_outside_text() {
             assert!(!text.contains(sentinel), "{code}: {text}");
         }
     }
+}
+
+#[test]
+fn test_wallet_errors_push_relay_retry_after() {
+    let unavailable = AppError::PushRelay(PushRelayError::Unavailable {
+        status: Some(503),
+        retry_after: Some(2),
+        reason: String::from("reason"),
+    });
+    let (case, failure) = categorized(unavailable.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str(), failure.retry_after_ms),
+        ("retry_later", "push_relay_unavailable", Some(2000))
+    );
+    let refused = AppError::PushRelay(PushRelayError::Refused {
+        status: Some(429),
+        reason: String::from("reason"),
+    });
+    let (case, failure) = categorized(refused.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str(), failure.retry_after_ms),
+        ("not_sent", "push_relay_refused", None)
+    );
 }
 
 /// What each case tells the host, as `context` and `reason()` spell it.
