@@ -461,10 +461,10 @@ async fn test_own_record_endpoint_change_notice_survives_an_in_place_restore_of_
     assert!(told_not_published(&restored).await);
 }
 
-/// Bob's publishing shop on `kept`, and a second device of it restored from its backup,
-/// each having read once.
-async fn shop_on_two_devices(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
-    let mut first = shop_on(w, false, kept).await;
+/// Bob's publishing shop on `kept`, with `paykit_pay` when `pay`, and a second device of it
+/// restored from its backup, each having read once.
+async fn shop_on_two_devices(w: &World, pay: bool, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
+    let mut first = shop_on(w, pay, kept).await;
     first.receive(None).await.unwrap();
     let backup = first.backup().await.unwrap();
     let mut second = Paykit::restore(
@@ -524,7 +524,7 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
     // to withdraw A again, which it does under the record it read.
     let w = World::new();
     let kept = store();
-    let (mut first, mut second) = shop_on_two_devices(&w, Arc::clone(&kept)).await;
+    let (mut first, mut second) = shop_on_two_devices(&w, false, Arc::clone(&kept)).await;
     offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
     let app_id = first.app_id();
     drop(first);
@@ -550,12 +550,200 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
     assert!(!recorded.sent("bc1qold"));
 }
 
+/// Bob's shop holding `paykit_pay` on two devices: the first offers A and B, which the
+/// second reads; with the first closed, the second changes B. Returns the first's store and
+/// app ID.
+async fn b_changed_while_closed(w: &World) -> (Arc<dyn StateStore>, [u8; 16]) {
+    let kept = store();
+    let (mut first, mut second) = shop_on_two_devices(w, true, Arc::clone(&kept)).await;
+    first
+        .set_public_endpoints(
+            std::collections::BTreeMap::from([
+                (a(), payload("lno1tips")),
+                (b(), payload("bc1qold")),
+            ]),
+            None,
+        )
+        .await
+        .unwrap();
+    second.receive(None).await.unwrap();
+    assert_eq!(second.own_public_endpoints().unwrap().len(), 2);
+    let app_id = first.app_id();
+    drop(first);
+    second
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    (kept, app_id)
+}
+
+/// The endpoints signed once the other device changed B and this one offered A anew.
+fn a_new_and_b_new() -> Vec<(String, String)> {
+    vec![
+        (a().as_str().to_owned(), "lno1new".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ]
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_reads_another_devices_record_first() {
+    // Another device of the app changes B while this one is closed. The reload sends
+    // nothing; the first edit reads the feed before it builds and signs, so it keeps the
+    // newer B and never sends the B it held (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    assert_eq!(recorded.requests(), 0);
+    first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    assert_eq!(signed_endpoints(&first), a_new_and_b_new());
+}
+
+#[tokio::test]
+async fn test_own_record_update_after_a_reload_reads_another_devices_record_first() {
+    // An update of the record after a reload reads the feed first too: the capabilities it
+    // signs go with the other device's newer B, never the B this device held (Dispatch spec
+    // 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    // The payment method now pays one more identifier, so the update signs a record.
+    let mut identifiers = w.rail.endpoint_identifiers();
+    identifiers.push(endpoint("btc-another-method"));
+    w.rail.set_endpoint_identifiers(identifiers.clone());
+    identifiers.sort();
+    first.update_own_record().await.unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    let want = vec![
+        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(&first), want);
+    let published = PaykitMember::read(&super::on_homeserver(&w, &first).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qnew")
+    );
+    assert_eq!(published.endpoint_identifiers, identifiers);
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails() {
+    // The read before the first edit after a reload fails: nothing is saved, sent or signed,
+    // and the record held is unchanged. The same edit, once the Dispatch answers, reads
+    // first and keeps the other device's newer B (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    let held = signed_endpoints(&first);
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    let error = first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Transport(_))
+        ),
+        "{error:?}"
+    );
+    assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+    assert!(
+        !first
+            .app_mut()
+            .protocol_record("paykit")
+            .await
+            .unwrap()
+            .pending
+    );
+    assert_eq!(signed_endpoints(&first), held);
+    first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    assert_eq!(signed_endpoints(&first), a_new_and_b_new());
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_waits_for_the_end_of_the_feed() {
+    // Unrelated inbox entries fill more pages than the edit's reads take: the edit is refused
+    // for now and signs nothing. Once the host has read to the end of the feed, the same edit
+    // keeps the other device's newer B (Dispatch spec 4.2, Paykit spec 4).
+    use pubky_dispatch_client::app::{AppConfig, AppError, Refusal, FEED_PAGES_PER_READ};
+
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    w.join(
+        &w.alice,
+        "wallet",
+        AppScopes::new().request().build().unwrap(),
+    )
+    .await;
+    // Each unrelated inbox entry fills one page.
+    for _ in 0..8 * FEED_PAGES_PER_READ {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[app_id],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    let config = PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, config, &recorded).await;
+    let error = first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::NotNow(_)))
+        ),
+        "{error:?}"
+    );
+    assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+    assert_eq!(
+        first.own_public_endpoints().unwrap().get(&a()),
+        Some(&payload("lno1tips"))
+    );
+    let mut reads = 0;
+    while first.receive(None).await.unwrap().report.more {
+        reads += 1;
+        assert!(reads < 16, "the feed has an end");
+    }
+    first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    assert_eq!(signed_endpoints(&first), a_new_and_b_new());
+}
+
 #[tokio::test]
 async fn test_own_record_restore_tells_a_withdrawal_over_another_devices_change() {
     // The backup carries A's withdrawal saved during an outage; another device then changes
     // B. Restored, the newer B stays and the host is told to withdraw A again.
     let w = World::new();
-    let (mut first, mut second) = shop_on_two_devices(&w, store()).await;
+    let (mut first, mut second) = shop_on_two_devices(&w, false, store()).await;
     offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
     let backup = first.backup().await.unwrap();
     drop(first);

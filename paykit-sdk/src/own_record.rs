@@ -3,7 +3,12 @@
 //! Paykit wire 3.2).
 //!
 //! After a restore, public mutations wait for the identity-confirmed first read, and
-//! scheduled upkeep runs only after a completed read (Dispatch spec 12.4).
+//! scheduled upkeep runs only after a completed read (Dispatch spec 12.4). After a load,
+//! the first edit of the record reads the feed to its end before it builds and signs:
+//! another device of the app may have signed a newer record while this one was closed, and
+//! the Dispatch keeps the later `updated_at`, so a record built on the one this handle held
+//! would replace it (Dispatch spec 4.2, Paykit spec 4). The read's events reach the host in
+//! its next receive summary.
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -75,6 +80,10 @@ use crate::state::key;
 /// The most public endpoints the app publishes: a payer's read takes at most this many over
 /// all of a payee's apps, so a record with more would never be paid (Paykit spec 4).
 pub const MAX_OWN_PUBLIC_ENDPOINTS: usize = crate::app_records::MAX_PUBLIC_ENDPOINTS;
+
+/// The most reads the first edit of the record after a load makes to reach the end of the
+/// feed ([`Paykit::read_before_record_edit`]).
+const READS_BEFORE_RECORD_EDIT: usize = 4;
 
 impl Paykit {
     /// The public endpoints the app's record holds now, by Payment Endpoint Identifier: the
@@ -158,7 +167,10 @@ impl Paykit {
     /// An unavailable first read after restore, a missing selling grant or publication
     /// setting, too many endpoints, a cutoff outside the writable time range, or a
     /// client error. A valid edit waiting for a sibling to renew its record is
-    /// reported as [`PaykitError::PublicEndpointChangePending`].
+    /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
+    /// load reads the feed first (module docs): that read's error, with nothing saved or
+    /// signed, or the client's `Refusal::NotNow` when its reads don't reach the end of the
+    /// feed; the host receives, then edits again.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
@@ -174,10 +186,44 @@ impl Paykit {
     async fn publication_for_edit(&mut self) -> Result<ProtocolRecord> {
         self.own_record_known()?;
         on_heap(|| self.first_read_before_writing()).await?;
+        on_heap(|| self.read_before_record_edit()).await?;
         // Before this call's ask is kept over a held change's.
         Box::pin(self.held_change_settled()).await?;
         self.refresh_own()?;
         on_heap(|| self.desired_record()).await
+    }
+
+    /// Read the feed to its end before the first edit of the record after a load (module
+    /// docs): the edit then builds on the newest record of the app's, not on the one this
+    /// handle held (Dispatch spec 4.2, Paykit spec 4). The reads' summaries go to the host's
+    /// next receive. Nothing is signed here beyond what a receive does.
+    ///
+    /// # Errors
+    ///
+    /// A read's error; the client's `Refusal::NotNow` when the reads stop or don't reach the
+    /// end of the feed; [`Refusal::HeldForUser`] when a read left the record held unknown.
+    async fn read_before_record_edit(&mut self) -> Result<()> {
+        for _ in 0..READS_BEFORE_RECORD_EDIT {
+            if !self.own_record_read_owed {
+                break;
+            }
+            let summary = Box::pin(self.receive(None)).await?;
+            let stopped = summary.report.stopped;
+            self.remember_read(summary);
+            if stopped {
+                break;
+            }
+        }
+        if self.own_record_read_owed {
+            return Err(AppError::Refused(ClientRefusal::NotNow(
+                "Dispatch spec 4.2: the later updated_at wins, so the first edit of the app's \
+                 record after a load waits for a read to the end of the feed (Paykit spec 4); \
+                 receive, then edit again"
+                    .into(),
+            ))
+            .into());
+        }
+        self.own_record_known()
     }
 
     async fn desired_record(&mut self) -> Result<ProtocolRecord> {
@@ -240,12 +286,14 @@ impl Paykit {
     /// deferred endpoint withdrawal is reported as [`PaykitError::PublicEndpointChangePending`].
     /// A capabilities list the record can't carry leaves the signed record unchanged
     /// (module docs). A delivery that fails stays owed by the client and goes again at the
-    /// next read or update.
+    /// next read or update. The first update after a load reads the feed first, as
+    /// [`Paykit::set_public_endpoints`] says.
     pub async fn update_own_record(&mut self) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.own_record_known()?;
         on_heap(|| self.first_read_before_writing()).await?;
+        on_heap(|| self.read_before_record_edit()).await?;
         Box::pin(self.held_change_settled()).await?;
         self.refresh_own()?;
         match on_heap(|| self.tend_own_record()).await? {

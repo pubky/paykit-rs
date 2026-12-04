@@ -422,6 +422,12 @@ pub struct Paykit {
     pub(crate) first_read_done: bool,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
+    /// Whether this load still owes a read to the end of the feed before the first edit of
+    /// the app's own record: another device of the app may have signed a newer record, and
+    /// the Dispatch keeps the later `updated_at` (Dispatch spec 4.2, Paykit spec 4). Set at a
+    /// load, cleared by a read that reaches the end of the feed; a join or a restore owes
+    /// none (`crate::own_record`).
+    pub(crate) own_record_read_owed: bool,
     /// Whether a write of the app's own record ended with the store unable to tell whether
     /// it was applied: the record this handle holds may not be the stored one, so no
     /// public endpoint edit builds on it until the app is loaded again
@@ -525,6 +531,7 @@ impl Paykit {
             config,
             first_read_done: false,
             first_read_summary: None,
+            own_record_read_owed: false,
             own_record_unknown: false,
             held_change_untold: true,
             capability_snapshot: None,
@@ -819,6 +826,9 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        // The record this handle holds may be older than another device's: the first edit
+        // of it reads the feed first (`crate::own_record`).
+        self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
         // were taken: look at each held record once (`divergent.rs`).
         on_heap(|| self.sweep_divergent()).await?;
@@ -1081,8 +1091,10 @@ impl Paykit {
     /// (`AppEvent::StoredEntryDropped`) counts in its sender's mark, which asks that sender
     /// to send it again (`marks.rs`).
     ///
-    /// An outgoing method may make the restore's first read before preparing its effects.
-    /// This receive includes that read's events and effects in its summary, then its own.
+    /// An outgoing method may make the restore's first read before preparing its effects,
+    /// and the first edit of the app's own record after a load reads the feed to its end
+    /// before it signs (Dispatch spec 4.2, Paykit spec 4). This receive includes those reads'
+    /// events and effects in its summary, then its own.
     /// After a reload, the client still holds unacknowledged duty events for the host.
     /// When a deletion stops a record job, the host can read [`AppEvent::RecordJobStopped`]
     /// from the report. The message protocol and the record collection's protocol can each
@@ -1201,6 +1213,10 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
+        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
+        if !report.stopped && !report.more {
+            self.own_record_read_owed = false;
+        }
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
         // A successful call can stop while keys or a listing wait, before any page.
