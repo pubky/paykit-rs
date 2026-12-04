@@ -110,7 +110,8 @@ impl Paykit {
 
     /// Publish `payload` as the app's public endpoint `endpoint`, replacing the one it held
     /// there (module docs). The other public endpoints stay only while the app is eligible
-    /// to publish and its existing offer has not reached its cutoff.
+    /// to publish and its existing offer has not reached its cutoff. After a load, the edit
+    /// reads the feed to its end first, as [`Paykit::set_public_endpoints`] says.
     ///
     /// # Errors
     ///
@@ -128,7 +129,9 @@ impl Paykit {
     /// Stop publishing the app's public endpoint `endpoint`; one the record doesn't hold is
     /// removed already. A record is still signed when something else of it is owed: the
     /// capabilities the payment method pays changed, or a restored record the Dispatch never
-    /// accepted is signed anew ([`Paykit::set_public_endpoints`]).
+    /// accepted is signed anew ([`Paykit::set_public_endpoints`]). After a load, the removal
+    /// waits for a read to the end of the feed as any edit does, and its reads' events reach
+    /// the host with the next receive ([`Paykit::set_public_endpoints`]).
     ///
     /// # Errors
     ///
@@ -167,14 +170,24 @@ impl Paykit {
     /// Renewal, single-endpoint edits and reopen preserve an existing offer's cutoff.
     /// Other protocols can ask for an earlier deadline for the signed record.
     ///
+    /// After a load, the first edit reads the feed to its end before it signs (module docs),
+    /// a withdrawal included, since a removal signs the whole record too: while that read is
+    /// owed, the host receives until its read no longer reports `more`, then edits again.
+    /// While every read stops, a withdrawal can't go through this handle. The reads an edit
+    /// makes hand their events to the host only with the next [`Paykit::receive`], so the
+    /// host receives after an edit of the record before it drops this handle. At an app that
+    /// doesn't publish its record, the read's upkeep can withdraw every endpoint before an
+    /// edit that still offers one is refused: the host reads
+    /// [`Paykit::own_public_endpoints`] to see the result.
+    ///
     /// # Errors
     ///
     /// An unavailable first read after restore, a missing selling grant or publication
     /// setting, too many endpoints, a cutoff outside the writable time range, or a
     /// client error. A valid edit waiting for a sibling to renew its record is
     /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
-    /// load reads the feed first (module docs): that read's error, with nothing saved or
-    /// signed; a read stopped for good, such as by the app's removal, as the client's
+    /// load reads the feed first (module docs): that read's error, with the edit not saved,
+    /// though reads made before it may have done what a receive does; a read stopped for good, such as by the app's removal, as the client's
     /// refusal; or [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end
     /// of the feed; the host receives, then edits again.
     pub async fn set_public_endpoints(
@@ -326,7 +339,9 @@ impl Paykit {
     /// A capabilities list the record can't carry leaves the signed record unchanged
     /// (module docs). A delivery that fails stays owed by the client and goes again at the
     /// next read or update. The first update after a load reads the feed first, as
-    /// [`Paykit::set_public_endpoints`] says.
+    /// [`Paykit::set_public_endpoints`] says; those reads hand their events to the host only
+    /// with the next [`Paykit::receive`], so the host receives after the update before it
+    /// drops this handle.
     pub async fn update_own_record(&mut self) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
