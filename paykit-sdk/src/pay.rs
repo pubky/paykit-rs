@@ -2709,16 +2709,19 @@ impl Paykit {
         &self,
         attempt: &AttemptId,
     ) -> Result<Option<crate::journal::PaidSeen>> {
-        if let Some(seen) = self
-            .attempt_facts(attempt)
-            .await?
-            .and_then(|facts| facts.paid_seen)
-        {
+        // One read of the facts serves both: the sighting kept, and the overlay the journal
+        // entry is read through, as [`Paykit::journal_entry`] lays it.
+        let stored = self
+            .local_get::<state::StoredFacts>(&key::attempt_facts(attempt))
+            .await?;
+        if let Some(seen) = stored.as_ref().and_then(|facts| facts.facts().paid_seen) {
             return Ok(Some(seen));
         }
         Ok(self
-            .journal_entry(attempt)
+            .local_get::<state::StoredEntry>(&key::journal(attempt))
             .await?
+            .map(|entry| entry.with_facts(stored.as_ref()))
+            .transpose()?
             .filter(|entry| entry.rail_proof.is_some())
             .map(|entry| crate::journal::PaidSeen {
                 source: crate::journal::PaidSource::MethodProof,
@@ -2749,15 +2752,24 @@ impl Paykit {
         &self,
         attempt: &AttemptId,
     ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>> {
-        let Some(held) = self.attempt_facts(attempt).await? else {
+        let key = key::attempt_facts(attempt);
+        let Some(stored) = self.local_get::<state::StoredFacts>(&key).await? else {
             return Ok(Vec::new());
         };
-        let key = key::attempt_facts(attempt);
-        if self.journal_entry(attempt).await?.is_none() {
+        // The entry is read through the facts just read, as [`Paykit::journal_entry`] reads
+        // it, so an entry the facts don't bind to is still a corrupt store.
+        let journaled = self
+            .local_get::<state::StoredEntry>(&key::journal(attempt))
+            .await?
+            .map(|entry| entry.with_facts(Some(&stored)))
+            .transpose()?
+            .is_some();
+        if !journaled {
             return Ok(vec![pubky_dispatch_client::app::LocalWrite::Delete {
                 key: key.into_bytes(),
             }]);
         }
+        let held = stored.into_facts();
         let next = AttemptFacts {
             ledger_dropped: true,
             ..held.clone()
@@ -6109,7 +6121,7 @@ impl Paykit {
         let now = self.now();
         let mut tx = state::Tx::default();
         let mut kept_attempts = std::collections::HashSet::new();
-        for entry in self.journal().await? {
+        for (entry, facts) in self.journal_with_facts().await? {
             let attempt = entry.attempt()?;
             // A user's `done` that no claim settled: with a deadline, the request is refused
             // past it; without one, nothing else stops a second payment.
@@ -6133,11 +6145,8 @@ impl Paykit {
                     .delete(&key::offline_batch(&attempt));
                 // The facts go with the entry, but a sighting of the payment stays until the
                 // Allowance ledger no longer lists the attempt (`ledger_dropped_writes`).
-                let sighted = self
-                    .attempt_facts(&attempt)
-                    .await?
-                    .is_some_and(|facts| facts.keeps_sighting());
-                if !sighted {
+                // An attempt with no facts kept reads as `AttemptFacts::of`: no sighting.
+                if !facts.keeps_sighting() {
                     tx.delete(&key::attempt_facts(&attempt));
                 }
                 // Its acknowledged notices and payment outcome go with it; one not
