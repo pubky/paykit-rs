@@ -36,9 +36,11 @@ pub(super) struct ReconciledLedger {
     pub(super) facts: HashMap<paykit_lib::AttemptId, paykit_lib::allowances::AttemptEvidence>,
     pub(super) signers: super::checkpoint::ReservationSigners,
     pub(super) applied_proposals: Vec<String>,
-    /// The attempts the ledger listed as read: a write that drops one also drops what this
-    /// installation keeps of it ([`Paykit::ledger_dropped_writes`]).
-    pub(super) read_attempts: Vec<paykit_lib::AttemptId>,
+    /// The attempts the accepted ledger listed that this read, its verified successor, no
+    /// longer lists, whichever installation's write dropped them: what this installation
+    /// keeps of them changes in the commit that accepts the read
+    /// ([`Paykit::ledger_dropped`]).
+    pub(super) dropped: Vec<paykit_lib::AttemptId>,
     pub(super) ledger: Ledger,
     pub(super) usage: Usage,
     pub(super) evidence: KeptOp,
@@ -503,6 +505,7 @@ impl Paykit {
         };
         if !checked.applied_proposals.is_empty()
             || history.0.len() > 1
+            || !checked.dropped.is_empty()
             || (!checked.at_initial_ledger && checkpoint.later.as_ref() != Some(&checked.evidence))
         {
             Box::pin(self.keep_executor_checkpoint(record, &mut checkpoint, &checked)).await?;
@@ -526,6 +529,11 @@ impl Paykit {
                 return Err(crate::PaykitError::corrupt());
             };
             tx.put(&receipt.key(&key)?, receipt)?;
+        }
+        // Accepting the read and what this installation keeps of the attempts it no longer
+        // lists go in one commit: a crash before it leaves both to the next read.
+        for attempt in &checked.dropped {
+            self.ledger_dropped(attempt, &mut tx).await?;
         }
         checkpoint.signers = checked.signers.clone();
         if !checked.at_initial_ledger {
@@ -780,6 +788,15 @@ impl Paykit {
         if compaction.is_some() {
             signers.retain(&ledger);
         }
+        let listed: std::collections::HashSet<_> = ledger_attempts(&ledger)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let dropped = ledger_attempts(&accepted.ledger)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !listed.contains(id))
+            .collect();
         let result = |usage, ledger, grant, compaction, facts| ReconciledLedger {
             signers,
             facts,
@@ -788,10 +805,7 @@ impl Paykit {
             at_initial_ledger: current.revision == approval.ledger.revision,
             at,
             terms: proposed.terms.clone(),
-            read_attempts: ledger_attempts(&ledger)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect(),
+            dropped,
             ledger,
             usage,
             evidence: evidence.clone(),

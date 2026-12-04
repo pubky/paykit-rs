@@ -3,6 +3,7 @@
 mod enrolled;
 mod refusals;
 mod regrant;
+mod sightings;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
 use paykit_lib::records::AllowanceRecord;

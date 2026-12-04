@@ -2744,17 +2744,20 @@ impl Paykit {
         Ok(seen)
     }
 
-    /// The local writes that go in the same commit as an Allowance ledger write that drops
-    /// `attempt`: its facts deleted where no journal entry is left beside them, and marked
-    /// dropped where one is, so the journal's pruning deletes them with the entry
-    /// ([`AttemptFacts::ledger_dropped`]). None where nothing is kept for it.
-    pub(crate) async fn ledger_dropped_writes(
+    /// Add to `tx` what changes of `attempt`'s facts once an Allowance ledger read this
+    /// installation accepts no longer lists the attempt: deleted where no journal entry is
+    /// left beside them, and marked dropped where one is, so the journal's pruning deletes
+    /// them with the entry ([`AttemptFacts::ledger_dropped`]). Nothing where none are kept.
+    /// The facts are read now and only grow ([`AttemptFacts::grows_to`]); `tx` goes in a
+    /// local commit, never in a batch, whose kept copy could put an older snapshot back.
+    pub(crate) async fn ledger_dropped(
         &self,
         attempt: &AttemptId,
-    ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>> {
+        tx: &mut state::Tx,
+    ) -> Result<()> {
         let key = key::attempt_facts(attempt);
         let Some(stored) = self.local_get::<state::StoredFacts>(&key).await? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         // The entry is read through the facts just read, as [`Paykit::journal_entry`] reads
         // it, so an entry the facts don't bind to is still a corrupt store.
@@ -2765,11 +2768,13 @@ impl Paykit {
             .transpose()?
             .is_some();
         if !journaled {
-            return Ok(vec![pubky_dispatch_client::app::LocalWrite::Delete {
-                key: key.into_bytes(),
-            }]);
+            tx.delete(&key);
+            return Ok(());
         }
         let held = stored.into_facts();
+        if held.ledger_dropped {
+            return Ok(());
+        }
         let next = AttemptFacts {
             ledger_dropped: true,
             ..held.clone()
@@ -2777,7 +2782,8 @@ impl Paykit {
         if !held.grows_to(&next) {
             return Err(PaykitError::corrupt());
         }
-        Ok(vec![state::local_put(&key, &next)?])
+        tx.put(&key, &next)?;
+        Ok(())
     }
 
     /// Keep what the payment method said of `entry`'s attempt, with the entry, in one commit
@@ -6144,7 +6150,7 @@ impl Paykit {
                 tx.delete(&key::journal(&attempt))
                     .delete(&key::offline_batch(&attempt));
                 // The facts go with the entry, but a sighting of the payment stays until the
-                // Allowance ledger no longer lists the attempt (`ledger_dropped_writes`).
+                // Allowance ledger no longer lists the attempt (`Paykit::ledger_dropped`).
                 // An attempt with no facts kept reads as `AttemptFacts::of`: no sighting.
                 if !facts.keeps_sighting() {
                     tx.delete(&key::attempt_facts(&attempt));

@@ -494,15 +494,20 @@ pub(crate) struct PaidSeen {
 /// What this app knows of one attempt beside its journal entry (`jf/<attempt_id>`): what the
 /// payment method said of it. No batch carries it. A batch kept from before carries the
 /// entry's journal copy as it was when the batch was built, and applying it replaces the
-/// entry, so the method's word could not survive in the entry alone; here nothing but the
-/// writers of [`Paykit::learn`] touches it, and it only grows ([`AttemptFacts::grows_to`]).
-/// Every read of an entry lays it over the entry ([`JournalEntry::with_facts`]). It names its
-/// attempt, as the entry does, and is read only at that attempt's key. It also keeps where
-/// the payment was first seen made, which an attempt this installation didn't journal can
-/// hold too. Deleted only with its entry, or, holding a sighting, once the Allowance ledger
-/// no longer lists the attempt too (Paykit spec 7.2, 8.3).
+/// entry, so the method's word could not survive in the entry alone. Here only local commits
+/// that read the facts first write them, and they only grow ([`AttemptFacts::grows_to`]):
+/// [`Paykit::learn`], beside the entry; [`Paykit::saw_paid`], with or without one; and
+/// [`Paykit::ledger_dropped`], in the commit that accepts an Allowance ledger read that no
+/// longer lists the attempt. Every read of an entry lays it over the entry
+/// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
+/// at that attempt's key. It also keeps where the payment was first seen made, which an
+/// attempt this installation didn't journal can hold too, and which outlives the entry.
+/// Deleted with its entry; holding a sighting, once the entry is gone and the Allowance
+/// ledger no longer lists the attempt (Paykit spec 7.2, 8.3).
 ///
 /// [`Paykit::learn`]: crate::Paykit
+/// [`Paykit::saw_paid`]: crate::Paykit
+/// [`Paykit::ledger_dropped`]: crate::Paykit
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttemptFacts {
@@ -525,8 +530,9 @@ pub(crate) struct AttemptFacts {
     pub(crate) ask_again: bool,
     /// Where the payment was first seen made. Never changed once set.
     pub(crate) paid_seen: Option<PaidSeen>,
-    /// The Allowance ledger no longer lists the attempt: the sighting is needed no more once
-    /// the entry goes. Never cleared.
+    /// An Allowance ledger read this installation accepted no longer lists the attempt: the
+    /// sighting is needed no more once the entry goes. Set in the commit that accepts that
+    /// read, never by a batch. Never cleared.
     pub(crate) ledger_dropped: bool,
 }
 
