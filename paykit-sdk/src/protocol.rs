@@ -1745,9 +1745,7 @@ pub(crate) fn restore_paykit_layer(
     for (attempt, kept) in facts {
         // Facts go with their entry, as pruning deletes them with it; a sighting of the
         // payment goes without one too, as the Allowance ledger may still list the attempt.
-        if journaled.contains(&attempt)
-            || kept.facts().paid_seen.is_some() && !kept.facts().ledger_dropped
-        {
+        if journaled.contains(&attempt) || kept.facts().keeps_sighting() {
             writes.push(
                 state::local_put(&key::attempt_facts(&attempt), kept.facts())
                     .map_err(|_| "a payment's method facts cannot be written")?,

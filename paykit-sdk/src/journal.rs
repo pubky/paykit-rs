@@ -549,6 +549,12 @@ impl AttemptFacts {
         }
     }
 
+    /// Whether these facts outlive their journal entry: they hold a sighting of the
+    /// payment, and the Allowance ledger may still list the attempt (Paykit spec 8.3).
+    pub(crate) fn keeps_sighting(&self) -> bool {
+        self.paid_seen.is_some() && !self.ledger_dropped
+    }
+
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its
     /// time and the `msg_id` it was sent under once each is held, and the method's failure
     /// once said. Only the recheck's own flag may go. A write that would lose any of them is

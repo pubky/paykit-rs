@@ -586,7 +586,9 @@ pub enum EntryOutcome {
     /// `done`: final.
     Done,
     /// `failed`: written from a claim that shows the attempt failed, whichever own app wrote
-    /// it; it releases the reservation, and a later `done` may replace it.
+    /// it; it releases the reservation, unless the executor's payment method still reports
+    /// the payment pending ([`AttemptEvidence::method_pending`]), and a later `done` may
+    /// replace it.
     Failed,
 }
 
@@ -1004,7 +1006,9 @@ pub enum Counting {
 }
 
 /// Evidence used to count an attempt (Paykit spec 8.3, Paykit wire 5.5). A verified failed
-/// claim releases the attempt until a done claim or payer proof shows it paid. Callers must
+/// claim releases the attempt until a done claim or payer proof shows it paid, unless the
+/// executor's payment method still reports the payment pending, which keeps it reserved
+/// (Paykit spec 8.3, Pending holds a failure). Callers must
 /// validate and bind this evidence to the entry's attempt, obligation, Allowance,
 /// amount, asset and owner before using it to count usage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1045,15 +1049,14 @@ fn counting(outcome: Option<EntryOutcome>, evidence: AttemptEvidence) -> Countin
     }
     match (outcome, evidence.claim) {
         (Some(EntryOutcome::Done), _) | (_, Some(ClaimState::Done)) => Counting::Spent,
-        // The method hasn't said the money did not move (Paykit spec 8.3, Pending holds a
-        // failure).
-        (Some(EntryOutcome::Failed), _) | (None, Some(ClaimState::Failed { .. }))
-            if evidence.method_pending =>
-        {
-            Counting::Reserved
-        }
         (Some(EntryOutcome::Failed), _) | (None, Some(ClaimState::Failed { .. })) => {
-            Counting::Released
+            // While pending, the method hasn't said the money did not move (Paykit spec
+            // 8.3, Pending holds a failure).
+            if evidence.method_pending {
+                Counting::Reserved
+            } else {
+                Counting::Released
+            }
         }
         (None, Some(ClaimState::Open | ClaimState::Unknown)) => Counting::Reserved,
         // Without an outcome, a claim that is gone or doesn't hold the attempt spends.
@@ -1097,7 +1100,8 @@ pub struct Usage {
 
 impl Usage {
     /// The lifetime amount: compacted spent totals and counted entries. Failed attempts,
-    /// compacted ones included, are released; `done` or paid evidence always spends.
+    /// compacted ones included, are released, except those the executor's payment method
+    /// still reports pending, which stay counted; `done` or paid evidence always spends.
     pub fn lifetime(&self) -> &Decimal {
         &self.lifetime
     }
@@ -1112,8 +1116,10 @@ impl Usage {
         self.reserved
     }
 
-    /// The amount of the entries reserved, counted in [`Usage::lifetime`]: the room their
-    /// outcomes may give back, as a failure releases, with no one acting.
+    /// The amount of the entries reserved, and of the compacted failed attempts still
+    /// pending at the payment method, which [`Usage::reserved`] doesn't count: all counted
+    /// in [`Usage::lifetime`]. It is the room their outcomes may give back, as a failure
+    /// releases, with no one acting.
     pub fn reserved_amount(&self) -> &Decimal {
         &self.reserved_amount
     }
@@ -1159,9 +1165,12 @@ fn in_limit(period: &LimitPeriod, entry_at: u64, t: u64) -> Result<bool> {
 
 /// Usage at time `t` (Paykit spec 8.3, Paykit wire 5.5): every entry counted by
 /// [`counts`] with its attempt's `evidence`, for every period limit and the lifetime
-/// amount. Only a recorded or claimed failure releases capacity; missing evidence never
-/// does. A `totals.failed` item counts by the same failed-attempt rule, in the lifetime
-/// amount only.
+/// amount. Only a recorded or claimed failure releases capacity, and only while
+/// [`AttemptEvidence::method_pending`] is unset: the caller supplies the payment method's
+/// answer for every failed attempt, and doesn't count usage while that history can't be
+/// read (Paykit spec 8.3, Pending holds a failure). An attempt without such a failure is
+/// never released by missing evidence. A `totals.failed` item counts by the same
+/// failed-attempt rule, in the lifetime amount only.
 ///
 /// # Errors
 ///
@@ -1407,7 +1416,9 @@ pub fn compact(terms: &AllowanceTerms, ledger: &Ledger, now: u64) -> Result<Opti
 /// means the payer record holds a verified proof for this attempt and Allowance.
 /// A failure on the claim, whichever own app wrote it, can fill an unset outcome. A paid
 /// claim or proof takes precedence and moves a compacted failed attempt into the paid totals
-/// exactly once.
+/// exactly once. [`AttemptEvidence::method_pending`] isn't read here: whether to copy a
+/// failure while the payment method still reports the payment pending is the caller's
+/// decision, made in the evidence it passes.
 /// Returns `None` if the evidence makes no change.
 ///
 /// # Errors
@@ -1654,7 +1665,8 @@ fn larger(a: &Decimal, b: &Decimal) -> Decimal {
 /// it counts while `t < at + 60 s + L` in a rolling limit, past the attempt's own `t < e + L`
 /// for any `e` before `at + 60 s`, and the window is cut at the next boundary of any anchored
 /// limit, so `e` lies in the entry's period. A `failed` outcome `kept` holds stays, and a
-/// `totals.failed` item counts nothing, whatever its time, until a later `done` counts it.
+/// `totals.failed` item counts nothing, whatever its time, until a later `done` or proof
+/// counts it.
 ///
 /// The merge may count an attempt twice, never less: an entry `shown` lists that `kept`
 /// compacted into `spent` and `count` is added again, as nothing in the inputs tells it

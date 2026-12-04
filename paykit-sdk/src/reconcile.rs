@@ -672,7 +672,8 @@ impl Paykit {
     /// - a record this app can't find or rebuild holds too ([`Refusal::RecordHeld`]).
     ///
     /// `unknown` and `failed` move no money toward the payee and need no record update. Neither
-    /// is taken for an own attempt whose payment the method reported made.
+    /// is taken for an own attempt whose payment the method reported made, and `failed` is
+    /// taken for no attempt this installation saw paid, whichever app made it.
     ///
     /// # Errors
     ///
@@ -681,7 +682,8 @@ impl Paykit {
     /// user's `done` or `failed` then finishes its journal entry, `done` with the record's
     /// update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is refused;
     /// [`Refusal::AlreadyPaid`] for
-    /// `failed` or `unknown` on an own attempt the method reported paid; [`Refusal::RecordHeld`] for a
+    /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
+    /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; the Dispatch's refusal, such
     /// as `409 conflict`, for a resolution its rows don't allow now.
     pub async fn resolve_attempt(

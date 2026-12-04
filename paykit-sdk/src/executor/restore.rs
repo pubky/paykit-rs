@@ -31,6 +31,8 @@ const MISSING_PAYMENT: &str =
 /// The SDK keeps the authenticated application it accepted. The spending batch must still
 /// condition on both current records and atomically open the new attempt and reservation.
 pub(super) struct ReconciledLedger {
+    /// The evidence an outcome copied into the ledger may rest on, per attempt: narrower
+    /// than what counts, so never count usage with it.
     pub(super) facts: HashMap<paykit_lib::AttemptId, paykit_lib::allowances::AttemptEvidence>,
     pub(super) signers: super::checkpoint::ReservationSigners,
     pub(super) applied_proposals: Vec<String>,

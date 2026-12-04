@@ -6136,7 +6136,7 @@ impl Paykit {
                 let sighted = self
                     .attempt_facts(&attempt)
                     .await?
-                    .is_some_and(|facts| facts.paid_seen.is_some() && !facts.ledger_dropped);
+                    .is_some_and(|facts| facts.keeps_sighting());
                 if !sighted {
                     tx.delete(&key::attempt_facts(&attempt));
                 }

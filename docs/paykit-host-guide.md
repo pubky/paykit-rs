@@ -361,7 +361,7 @@ current store.
 | `Stage::Abandoned` | The journal entry ended before the attempt was written or money could move. |
 | `Resolution::Done` | The user confirms the attempt was paid. |
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
-| `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back. A timeout, a missing receipt or an unreadable history is no such confirmation. |
+| `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. |
 | `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
 | `MessageDelivery::Queued` | Keep the same message ID while the outbox retries. |
 | `MessageDelivery::WaitingForAdmission` | Tell the user the recipient needs to admit this identity. |
@@ -460,7 +460,10 @@ wallet's confirmation of an attempt it can't resolve otherwise
 the bindings). The wallet decides, so confirm a
 failure only when this exact attempt did not move money and can't settle
 later. A timeout, a missing receipt or a history that can't be read leaves the
-attempt unresolved, and it stays counted. Receive or resume and read the
+attempt unresolved, and it stays counted. A failed attempt whose payment the
+wallet's payment-method history still reports pending stays reserved too, and
+its claim is not paid again automatically, until the history answers (Paykit
+spec 8.3, Pending holds a failure). Receive or resume and read the
 verified usage again before showing the capacity back. If the payment turns
 out to have gone through, a later paid outcome or proof counts it spent again,
 once, which can take the Allowance past a limit by at most that payment.
