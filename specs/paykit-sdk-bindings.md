@@ -357,8 +357,10 @@ For installed v0.2 wallet bindings ([Installed wallet bindings](v0.2/spec.md#ins
   `Pending` or `Failed`) becomes unacknowledged and is delivered once, and
   acknowledging a stale outcome never hides a newer one. After a restore into a
   fresh store, only state as of the backup is restored, so hosts must
-  deduplicate by attempt ID and only outcomes re-derivable from the restored
-  journal or `reconcile` reappear.
+  deduplicate by attempt ID and outcome (ignoring any outcome no more conclusive
+  than one already handled for that attempt, while still accepting a more
+  conclusive one such as `Paid` after `Pending` or `Failed`), and only outcomes
+  re-derivable from the restored journal or `reconcile` reappear.
 - **Event families:** generated receive event enums are grouped by domain family
   (inbox, delivery, record, key, account, recovery) under a small top-level
   discriminated union (`WalletEventData`), with an unknown-case fallback at both
