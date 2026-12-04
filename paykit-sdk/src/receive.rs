@@ -1947,11 +1947,14 @@ fn receipt_effect(
         |request, start| obligation(cx, &sender, request, start),
         |attempt| paykit_lib::derive::payment_obligation_blinded(&cx.blind(&attempt.to_bytes())),
     );
-    let journaled = JournalEntry::on_claim(
-        state::cx_get::<JournalEntry>(cx, &key::journal(&attempt_id))?,
-        &claim,
-    )
-    .map_err(|_| Fail::corrupt())?;
+    // And through what the method said of it, as every read of an entry lays it over
+    // ([`JournalEntry::with_facts`]).
+    let facts = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(&attempt_id))?;
+    let entry = state::cx_get::<state::StoredEntry>(cx, &key::journal(&attempt_id))?
+        .map(|entry| entry.with_facts(facts.as_ref()))
+        .transpose()
+        .map_err(|_| Fail::corrupt())?;
+    let journaled = JournalEntry::on_claim(entry, &claim).map_err(|_| Fail::corrupt())?;
     // A receipt reaches only an app holding `paykit_pay`, which carries `claims.write`, and an
     // entry that comes under a certificate without it is held unprocessed: without it, which
     // only a certificate Paykit's checks would refuse has, the receipt is placed and settles
