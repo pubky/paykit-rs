@@ -323,7 +323,7 @@ jobs:
             flags=()
             if [ "$variant" = checkout ]; then
               sources+=(paykit-ffi/tests/hosts/CheckoutConsumer.swift paykit-ffi/tests/hosts/ConsumerWallet.swift)
-              for group in Inbox Payer Payee Lists Public Periods Allowance Executor; do
+              for group in Inbox Payer Payee Lists Public Periods Allowance Executor Push; do
                 sources+=("paykit-ffi/tests/hosts/${group}Consumer.swift")
               done
               flags=(-D PAYKIT_CHECKOUT_TEST)

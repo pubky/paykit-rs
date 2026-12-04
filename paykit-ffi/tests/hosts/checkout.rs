@@ -18,18 +18,60 @@ use pubky_dispatch_core::{
 };
 use pubky_dispatch_harness::{parties::Asking, World};
 use pubky_dispatch_signer::Signer;
-use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::sync::Mutex;
 
 use crate::fixture_signer as signer;
 
+/// The reference push relay's registration URL (Dispatch wire 8.3). The checkout service
+/// answers it itself, so the host programs' fake device tokens never reach the network.
+const PUSH_RELAY_REGISTER: &str = "https://push.example/v1/register";
+
 // Poll the in-process service on its own task, as a remote service would be. The host
-// executor still runs the wallet and its actual protocol verifiers.
-struct CheckoutService(Arc<dyn Transport>);
+// executor still runs the wallet and its actual protocol verifiers. It also stands in for the
+// reference push relay.
+struct CheckoutService {
+    service: Arc<dyn Transport>,
+    push_handles: AtomicU64,
+}
+
+impl CheckoutService {
+    /// A push relay's `POST /v1/register` (Dispatch wire 8.3): a new handle, or a lasting
+    /// `400 bad_request` for a device token starting with `refused-`.
+    fn register_push(&self, request: &Request) -> Response {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        let refused = body["device_token"]
+            .as_str()
+            .is_some_and(|token| token.starts_with("refused-"));
+        let (status, body) = if refused {
+            (400, serde_json::json!({ "code": "bad_request" }))
+        } else {
+            let n = self.push_handles.fetch_add(1, Ordering::Relaxed) + 1;
+            (200, serde_json::json!({ "handle": format!("handle-{n}") }))
+        };
+        Response {
+            status,
+            headers: vec![],
+            body: body.to_string().into_bytes(),
+        }
+    }
+}
 
 impl Transport for CheckoutService {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        let service = self.0.clone();
+        if request.method == "POST" && request.url() == PUSH_RELAY_REGISTER {
+            let response = self.register_push(&request);
+            return Box::pin(async move { Ok(response) });
+        }
+        let service = self.service.clone();
         Box::pin(async move {
             tokio::spawn(async move { service.send(request).await })
                 .await
@@ -42,7 +84,7 @@ impl Transport for CheckoutService {
         request: Request,
         first: &'a FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        self.0.send_before(request, first)
+        self.service.send_before(request, first)
     }
 }
 
@@ -73,7 +115,10 @@ impl CheckoutFixture {
         let host = Arc::new(WalletHost {
             config,
             clock: world.clock().clone(),
-            transport: Arc::new(CheckoutService(world.transport())),
+            transport: Arc::new(CheckoutService {
+                service: world.transport(),
+                push_handles: AtomicU64::new(0),
+            }),
             home: world.files().clone(),
             writer: world.files().clone(),
             store,
