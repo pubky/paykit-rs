@@ -6478,10 +6478,16 @@ impl Paykit {
                     // Opened again, so the outcome's batch is built afresh rather than taken
                     // as done.
                     self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-                    if !was_method_failed
-                        && !entry.failed_on_claim
+                    // The claim says whether the attempt was written `failed`, where neither
+                    // the method nor the user's word on the entry settles it: with no word,
+                    // or the user's `unknown`, which the user may have resolved `failed`
+                    // since on the claim alone (Paykit spec 7.2, 7.3).
+                    if !entry.failed_on_claim
                         && entry.offline.is_none()
-                        && entry.user_resolved.is_none()
+                        && matches!(
+                            entry.user_resolved,
+                            None | Some(crate::journal::UserResolution::Unknown)
+                        )
                     {
                         match self.attempt_state(&entry).await {
                             Ok(Some((_, Outcome::Failed))) => {

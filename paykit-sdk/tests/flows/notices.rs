@@ -58,6 +58,89 @@ async fn receipt(shop: &mut Paykit) {
 }
 
 #[tokio::test]
+async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_one() {
+    // A handoff the method gives no word on: the user resolves it `unknown`, then `failed`,
+    // which changes only the claim, the entry keeping `unknown`. The method's history then
+    // shows the payment made: the claim tells it was written `failed`, so a late receipt
+    // raises "marked failed, was paid" (Paykit spec 7.2, 7.3).
+    use paykit_sdk::Resolution;
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // `unknown` is for an attempt orphaned on its claim.
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    for resolution in [Resolution::Unknown, Resolution::Failed] {
+        wallet
+            .resolve_attempt(
+                &obligation,
+                attempt_id,
+                resolution,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    w.rail.settle(&attempt_id, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(
+            |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
+        ),
+        "{resumed:?}"
+    );
+    let entry: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", format!("j/{}", attempt_id.to_text()).as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry["d"]["failed_on_claim"], true, "{entry}");
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    wallet.receive(None).await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    receipt(&mut shop).await;
+    wallet.receive(None).await.unwrap();
+    let notices = wallet.notices().await.unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, NoticeKind::PaidAfterFailed);
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_notices_late_receipt_of_a_payment_written_failed_raises_one() {
     let w = World::new();
     let (mut wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
