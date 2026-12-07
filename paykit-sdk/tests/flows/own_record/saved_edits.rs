@@ -1528,6 +1528,52 @@ async fn test_own_record_reconcile_while_untold_lists_nothing_and_takes_no_renew
 }
 
 #[tokio::test]
+async fn test_own_record_renewal_through_the_clients_own_read_while_untold_signs_the_signed_member_and_keeps_the_change_held(
+) {
+    // Paykit gates only the reads it makes in the ordinary course; a read the host makes
+    // through `Paykit::app_mut` can still take a renewal while a held withdrawal is untold
+    // (`Paykit::held_change_settled_before_read`). The client then signs Paykit's member as
+    // signed, the withdrawn endpoint still in it: the held change has no effect, stays held
+    // and untold, and is told once it can be (`PaykitProtocol::member_for`; Paykit spec 4,
+    // "Changes saved and not yet signed").
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _recorded) = load_untold(&w, &faulty, app_id).await;
+    let signed = signed_endpoints(&shop);
+    assert_eq!(
+        signed,
+        vec![(a().as_str().to_owned(), "lno1tips".to_owned())]
+    );
+    let old = shop.app().cert().clone();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    shop.app_mut().receive(None).await.unwrap();
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    shop.app_mut().receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), renewed.hash());
+    assert_eq!(super::held(&shop, w.bob_id()).cert().hash(), renewed.hash());
+    assert_eq!(signed_endpoints(&shop), signed);
+    assert_eq!(published_endpoints(&w, &shop), 1);
+    assert!(still_held(&mut shop).await);
+    assert!(told(&shop).await.is_none());
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
+    assert_eq!(signed_endpoints(&shop), signed);
+    let notice = told(&shop).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    withdraw_again(&mut shop).await;
+    assert!(shop.own_public_endpoints().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_own_record_receive_while_untold_leaves_an_entry_unread() {
     // While a held change can't be told, a receive ends on the store's failure before its
     // read: the inbox entry waiting stays before the cursor and nothing is sent. Once the
