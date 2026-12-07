@@ -3,9 +3,11 @@
 //!
 //! The Dispatch client checks the relay origin, the relay URL and the device token. It
 //! checks the URL's host against the relay origin, and the token's length and characters,
-//! only once the service has started the registration, which by then has replaced the one in
-//! place. So the bindings make those checks, by the client's own rules, before anything is
-//! sent. These bindings register through the reference relay's `POST /v1/register` only;
+//! only once the service has started the registration. A start for another relay URL, or a
+//! rotation, has by then replaced the registration in place. So the bindings make those
+//! checks, by the client's own rules, before anything is sent, wherever they can see the
+//! inputs: not for a registration that isn't set yet, whose saved inputs the client keeps
+//! to itself. These bindings register through the reference relay's `POST /v1/register` only;
 //! they bind no host-implemented relay, no read of the registration, and no sharing of
 //! handles between the app's devices.
 
@@ -94,9 +96,9 @@ impl NativeWallet {
 }
 
 /// Refuses, as `field`, a relay URL the relay at `host` would refuse: one that isn't `https`
-/// on port 443 without user info, or that names another host than the relay origin's
-/// (Dispatch wire 8.1). The relay refuses it only after the service has started the
-/// registration, which would replace the working one.
+/// on port 443 without user info (Dispatch wire 8.1), or that names another host than the
+/// relay origin's, as `HttpPushRelay` refuses it. The relay refuses it only after the service
+/// has started the registration.
 fn check_relay_url(host: &str, relay_url: &str, field: &str) -> Result<(), WalletError> {
     let url = check_url(relay_url, &UrlUse::Relay).map_err(|_| WalletError::invalid(field))?;
     if url.host != host {
@@ -105,8 +107,9 @@ fn check_relay_url(host: &str, relay_url: &str, field: &str) -> Result<(), Walle
     Ok(())
 }
 
-/// Refuses a device token the relay would refuse: empty, over
-/// [`MAX_DEVICE_TOKEN_BYTES`], or holding whitespace or a control character (Dispatch spec 9).
+/// Refuses a device token the Dispatch client's relay refuses for every platform: empty, over
+/// [`MAX_DEVICE_TOKEN_BYTES`] bytes, or holding ASCII whitespace or a Unicode control
+/// character. A relay may refuse other tokens too, such as by platform.
 fn check_device_token(device_token: &str) -> Result<(), WalletError> {
     if device_token.is_empty()
         || device_token.len() > MAX_DEVICE_TOKEN_BYTES
@@ -172,8 +175,10 @@ impl NativeWallet {
     /// and with the registration in place left as it is, with `InvalidInput` naming
     /// `push relay origin` for an origin that isn't a valid one, `relay_url` for a relay URL
     /// that isn't `https` on port 443 or names another host than the origin, and
-    /// `device_token` for a token that is empty, over 4096 bytes, or holds whitespace or a
-    /// control character.
+    /// `device_token` for a token that is empty, over 4096 bytes, or holds ASCII whitespace
+    /// or a Unicode control character. These are the Dispatch client's own checks: the relay
+    /// may refuse other tokens, such as by platform, and that refusal still comes as
+    /// `push_relay_refused` after the start.
     pub async fn register_push(
         &self,
         relay: WalletPushRelay,
@@ -204,7 +209,10 @@ impl NativeWallet {
     /// call makes it first, as `register_push` does. Refused as `client_not_now`
     /// when the registration kept changing, as for `register_push`. Fails with
     /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-    /// valid one, as for `register_push`.
+    /// valid one, as for `register_push`. The saved relay URL and device token it repeats
+    /// aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
+    /// another host than the saved relay URL is refused only after the start, as
+    /// `push_relay_refused`.
     pub async fn reregister_push(
         &self,
         relay: WalletPushRelay,
@@ -228,7 +236,9 @@ impl NativeWallet {
     /// read is owed, the call makes it first, as `register_push` does. Fails
     /// with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
     /// valid one, as for `register_push`, and, with the registration left as it is, for an
-    /// origin on another host than the relay URL the registration was made with.
+    /// origin on another host than the relay URL of a registration that is set. One that
+    /// isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
+    /// keeps its relay URL to itself until then.
     pub async fn rotate_push_key(
         &self,
         relay: WalletPushRelay,

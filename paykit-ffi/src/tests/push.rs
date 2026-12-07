@@ -10,6 +10,7 @@ use crate::{
     ApnsEnv, BackupDevice, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData,
     WalletPushRelay,
 };
+use pubky_dispatch_client::app::MAX_DEVICE_TOKEN_BYTES;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Header, Request, Response, Transport, TransportError,
 };
@@ -248,7 +249,9 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
 }
 
 /// A push call's contention comes as the Dispatch client's other text-only refusals do, as
-/// `client_not_now` under `NeedsUser`: the bindings can't tell it apart yet.
+/// `client_not_now` under `NeedsUser`: the bindings can't tell it apart yet. This checks the
+/// mapping of the client's refusal only, built here; the three starts that end in it are the
+/// client's own, and aren't driven here.
 #[test]
 fn test_push_contention_comes_as_the_client_refusal() {
     use paykit_sdk::PaykitError;
@@ -439,7 +442,6 @@ impl PushCall {
     async fn make(self, wallet: &NativeWallet) -> Result<(), crate::WalletError> {
         match self {
             Self::Reregister => {
-                // A restore carries no push setting.
                 let registration = wallet.reregister_push(relay()).await?;
                 assert!(registration.is_none(), "a push setting after a restore");
                 Ok(())
@@ -451,9 +453,11 @@ impl PushCall {
 }
 
 /// After a restore, `call` makes the restore's first read before anything else, as
-/// registering does (Dispatch spec 12.4), and fails as that read does while it can't be made.
-/// Once it is made, the call answers as for an app with no push setting, which a restored app
-/// is, and sends nothing to the service or the relay.
+/// registering does (Dispatch spec 12.4): while the read can't be made, it fails as the read
+/// does and sends nothing for push. A restore keeps no push setting, on a new device or in
+/// place, so once the read is made the call answers as for an app with no push setting and
+/// sends nothing for push either: the order of the read and a push request is observed by
+/// `registration_after_restore`.
 async fn push_call_after_restore(world: &World, call: PushCall) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
@@ -475,6 +479,8 @@ async fn push_call_after_restore(world: &World, call: PushCall) -> TestResult {
         "{call:?}"
     );
     assert!(scripted.first_sent("GET", "/feed").is_some(), "{call:?}");
+    assert_eq!(scripted.first_sent("PUT", "/push"), None, "{call:?}");
+    assert_eq!(scripted.calls(), 0, "{call:?}");
     assert!(restored.restore_state().await?.cursor.is_none(), "{call:?}");
 
     // Once it can, the call makes it, then answers as for an app with no push setting.
@@ -656,9 +662,10 @@ fn test_push_unregister_removes_the_setting_on_postgresql() {
     run(Backend::Service, unregistration);
 }
 
-/// A relay URL on another host than the relay origin, a device token the relay refuses, or a
-/// relay origin on another host than the registration's relay URL is refused before anything
-/// is sent: the working registration stays as it was (Dispatch wire 8.1, Dispatch spec 9).
+/// A relay URL on another host than the relay origin, a device token the Dispatch client's
+/// relay refuses for every platform, or a relay origin on another host than the relay URL of
+/// a registration that is set is refused before anything is sent: the working registration
+/// stays as it was (Dispatch wire 8.1, Dispatch spec 9).
 async fn invalid_inputs(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
@@ -693,7 +700,10 @@ async fn invalid_inputs(world: &World) -> TestResult {
             .await,
         "relay_url",
     );
-    for token in ["", "device token", "device\ttoken"] {
+    // Empty, one byte over the limit, ASCII whitespace, and a control character that isn't
+    // whitespace.
+    let too_long = "a".repeat(MAX_DEVICE_TOKEN_BYTES + 1);
+    for token in ["", too_long.as_str(), "device token", "a\u{0080}b"] {
         invalid(
             wallet
                 .register_push(relay(), RELAY_URL.into(), token.into())
@@ -716,6 +726,14 @@ async fn invalid_inputs(world: &World) -> TestResult {
         .ok_or("the registration is gone")?;
     assert_eq!((kept.relay_url.as_str(), kept.handles), (RELAY_URL, 1));
     assert_eq!(scripted.calls(), 1);
+
+    // A token of exactly the limit passes, and reaches the relay.
+    let longest = "a".repeat(MAX_DEVICE_TOKEN_BYTES);
+    let registered = wallet
+        .register_push(relay(), RELAY_URL.into(), longest)
+        .await?;
+    assert_eq!(registered.handles, 1);
+    assert_eq!(scripted.calls(), 2);
     wallet.shutdown().await?;
     Ok(())
 }
