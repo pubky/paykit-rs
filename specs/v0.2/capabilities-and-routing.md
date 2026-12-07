@@ -224,6 +224,8 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
 execute(confirmed_plan, ...):
   // Runs ONLY the single route confirmed by the user (or authorized by a standing same-asset
   // Section 8.3 Allowance whose counterparty and asset match the Payee's Request):
+  // 0. Check the route still fits the payment deadline with its whole `eta_s`
+  //    (solver-modes.md Section 3); if not, run nothing and plan again
   // 1. Write Paykit `attempt` with the route's `orphan_after` (Paykit spec 7.2 step 1)
   // 2. Commit with any provider (for example `swap.commit`) — does NOT release acceptance
   // 3. Run fresh pre-handoff checks (`final_payment_check`, `payment_fence`), then fund the
