@@ -326,3 +326,204 @@ async fn test_own_record_missing_copy_on_shared_keys_told_until_written_back() {
     assert_eq!(summary.app_record_owed, None, "{summary:?}");
     assert!(w.homeserver.file(alice, &path).is_some());
 }
+
+/// Alice's wallet's scopes with the scope `chat`, whose root no protocol of the wallet owns:
+/// the Dispatch client refuses a renewal carrying it (Dispatch spec 3.5).
+fn scopes_with_an_unowned_root() -> paykit_sdk::RequestedScopes {
+    let mut scopes = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    scopes.scopes.push("chat".into());
+    scopes
+}
+
+#[tokio::test]
+async fn test_own_record_listed_renewal_the_app_refused_leaves_the_receive_work_done() {
+    // Alice's newest `identity.json` lists a renewal of her wallet's certificate that the
+    // wallet refuses: the Dispatch would refuse a record under the certificate it presents, so
+    // the client signs and sends none (Dispatch spec 3.5, 4.2). The upkeep's record is owed,
+    // and the receive's other work goes on: bob's request is taken in the same receive.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let refused = crate::certificate::renew(&w, me, &scopes_with_an_unowned_root(), 1_000);
+    wallet.receive(None).await.unwrap();
+    crate::certificate::list(&w, me, &old, &refused);
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let summary = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), old.hash());
+    let owed = summary.app_record_owed.unwrap();
+    assert!(
+        owed.contains("refused the app record's update for now"),
+        "{owed}"
+    );
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Open
+    );
+    // Every later receive goes on too, while the listing stands.
+    let summary = wallet.receive(None).await.unwrap();
+    assert!(summary.app_record_owed.is_some(), "{summary:?}");
+    // An update of the record made on its own still returns the client's refusal itself.
+    let error = wallet.update_own_record().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
+                pubky_dispatch_client::app::Refusal::NotNow(_)
+            ))
+        ),
+        "{error:?}"
+    );
+    // A renewal the wallet runs with, listed in its place, is taken at a read, and the
+    // record goes again under it.
+    let fixed = crate::certificate::renew(
+        &w,
+        me,
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+        2_000,
+    );
+    wallet.receive(None).await.unwrap();
+    crate::certificate::list(&w, me, &refused, &fixed);
+    let mut owed = Some(String::new());
+    for _ in 0..3 {
+        owed = wallet.receive(None).await.unwrap().app_record_owed;
+        if owed.is_none() {
+            break;
+        }
+    }
+    assert_eq!(owed, None);
+    assert_eq!(wallet.app().cert().hash(), fixed.hash());
+}
+
+/// A protocol that owns the scope root `chat` and takes nothing, so an app registering it
+/// beside Paykit runs with a renewal carrying `chat`.
+struct Chat;
+
+impl pubky_dispatch_client::app::Protocol for Chat {
+    fn name(&self) -> String {
+        "chat".into()
+    }
+    fn has_keys(&self, _: &str) -> bool {
+        false
+    }
+    fn sent_between_own_apps(&self, _: &str) -> bool {
+        false
+    }
+    fn check_scopes(
+        &self,
+        _: &pubky_dispatch_core::message::Message,
+        _: &pubky_dispatch_core::records::AppCert,
+        _: &pubky_dispatch_core::records::AppCert,
+    ) -> Result<(), String> {
+        Err("chat takes nothing here".into())
+    }
+    fn accepts(&self, _: &pubky_dispatch_core::records::AppCert) -> Vec<String> {
+        Vec::new()
+    }
+    fn check_body(&self, _: &pubky_dispatch_client::app::ReceivedMessage) -> Result<(), String> {
+        Err("chat takes nothing here".into())
+    }
+    fn resend_needed(
+        &self,
+        _: &pubky_dispatch_client::app::ResendNeeded,
+    ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>, pubky_dispatch_client::app::StoreFailure>
+    {
+        Ok(Vec::new())
+    }
+    fn missed(
+        &self,
+        _: &pubky_dispatch_client::app::MissedEntries,
+    ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>, pubky_dispatch_client::app::StoreFailure>
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_restore_over_a_record_under_a_refused_renewal_leaves_the_receive_work_done(
+) {
+    // Alice's wallet is backed up. Another installation of it, restored from that backup
+    // beside a protocol owning `chat`, takes a listed renewal carrying `chat` and puts its
+    // record under it. A third installation, restored from the same backup with Paykit alone,
+    // refuses that renewal: its first read leaves the record the Dispatch holds unread as the
+    // base of its next one, and no record is signed or sent (Dispatch spec 4.2). The upkeep's
+    // record is owed at every receive, and the receive goes on.
+    use std::sync::Arc;
+
+    use pubky_dispatch_client::app::{AppEvent, ProtocolSet, RecordBaseCause};
+
+    let w = World::new();
+    let mut first = w.wallet("wallet").await;
+    let me = first.app_id();
+    let old = first.app().cert().clone();
+    first.receive(None).await.unwrap();
+    let backup = first.backup().await.unwrap();
+    drop(first);
+    let renewed = crate::certificate::renew(&w, me, &scopes_with_an_unowned_root(), 1_000);
+    crate::certificate::list(&w, me, &old, &renewed);
+    let mut second = Paykit::restore_with_protocols(
+        w.env(&w.alice, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+        |p| ProtocolSet::new(vec![p, Arc::new(Chat)]),
+    )
+    .await
+    .unwrap();
+    for _ in 0..4 {
+        second.receive(None).await.unwrap();
+        w.clock.advance_ms(1_000);
+    }
+    assert_eq!(second.app().cert().hash(), renewed.hash());
+    assert_eq!(
+        w.alice.dispatch().app(&me).record.as_ref(),
+        Some(second.app().record())
+    );
+    drop(second);
+    let mut third = Paykit::restore(
+        w.env(&w.alice, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let mut owed = None;
+    for _ in 0..4 {
+        owed = third.receive(None).await.unwrap().app_record_owed;
+        w.clock.advance_ms(1_000);
+    }
+    assert!(owed.is_some());
+    let unread: Vec<_> = third
+        .app_mut()
+        .unacknowledged_events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::RecordBaseUnread { cause, .. } => Some(cause),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unread, [RecordBaseCause::CertificateRefused]);
+    assert_eq!(third.app().cert().hash(), old.hash());
+    // The record at the Dispatch is still the one the other installation put.
+    assert_ne!(
+        w.alice.dispatch().app(&me).record.as_ref(),
+        Some(third.app().record())
+    );
+    // An update of the record made on its own still returns the client's refusal itself.
+    let error = third.update_own_record().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
+                pubky_dispatch_client::app::Refusal::NotNow(_)
+            ))
+        ),
+        "{error:?}"
+    );
+}

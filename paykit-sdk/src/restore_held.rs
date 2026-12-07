@@ -286,7 +286,7 @@ impl Paykit {
         };
         let held: Vec<String> = queued
             .iter()
-            .filter(|q| q.held && paykit_kind(&q.kind))
+            .filter(|q| q.restore_held && paykit_kind(&q.kind))
             .map(|q| q.msg_id.clone())
             .collect();
         // A stop's notice whose message is no longer held is shown, whether or not the
@@ -313,7 +313,10 @@ impl Paykit {
         let told = Box::pin(self.held_change_settled_before_read())
             .await
             .is_ok();
-        for q in queued.iter().filter(|q| q.held && paykit_kind(&q.kind)) {
+        for q in queued
+            .iter()
+            .filter(|q| q.restore_held && paykit_kind(&q.kind))
+        {
             // A held acceptance only ever ends withdrawn or given up, never released: its
             // payment is marked first, here, before every pass and flush that can end it,
             // so it is never replaced (`Paykit::acceptance_withdrawn_at_restore`).
@@ -363,7 +366,7 @@ impl Paykit {
         {
             // A list the installation and backup both owed isn't held: carried all the same
             // in the first pass, unless the host's choice since made it current.
-            let carried = q.held
+            let carried = q.restore_held
                 || (pass == HeldPass::CarriedLists && !self.list_has_current_choice(q).await?);
             if carried {
                 self.keep_list_withdrawal(&q.to).await?;
@@ -387,7 +390,7 @@ impl Paykit {
             Ok(queued) => {
                 let held = queued
                     .iter()
-                    .filter(|q| q.held && paykit_kind(&q.kind))
+                    .filter(|q| q.restore_held && paykit_kind(&q.kind))
                     .count();
                 Ok(Some(u32::try_from(held).unwrap_or(u32::MAX)))
             }
@@ -408,7 +411,7 @@ impl Paykit {
         let Some(pass) = self.local_get::<HeldPass>(key::HELD_MESSAGES_OWED).await? else {
             return Ok((0, 0));
         };
-        let ids = match self.app.held_messages(BACKUP_NAME).await {
+        let ids = match self.app.restore_held_messages(BACKUP_NAME).await {
             Ok(ids) => ids,
             Err(error) => {
                 crate::pay::unless_stop(error)?;
@@ -437,8 +440,8 @@ impl Paykit {
                 if !paykit_kind(&q.kind) {
                     continue;
                 }
-                let carried_list = !q.held && q.kind == Kind::PrivatePaymentList.as_str();
-                if !q.held {
+                let carried_list = !q.restore_held && q.kind == Kind::PrivatePaymentList.as_str();
+                if !q.restore_held {
                     if !carried_list || pass != HeldPass::CarriedLists {
                         continue;
                     }
@@ -467,7 +470,7 @@ impl Paykit {
         }
         // The withdrawals of this pass show their notices before the mark can go
         // (`mark_after`): the sweep runs only while the mark stands.
-        let swept = match self.app.held_messages(BACKUP_NAME).await {
+        let swept = match self.app.restore_held_messages(BACKUP_NAME).await {
             Ok(left) => {
                 on_heap(|| self.show_pending_stops(&left)).await?;
                 true
@@ -533,7 +536,7 @@ impl Paykit {
                 self.local_delete(&notice).await?;
                 // A carried stop adds no reply grant (Paykit spec 7.2).
                 self.app
-                    .release_message(BACKUP_NAME, &q.msg_id, ReplyGrantOnRelease::Withheld)
+                    .release_restore_hold(BACKUP_NAME, &q.msg_id, ReplyGrantOnRelease::Withheld)
                     .await?;
                 Ok(Outcome::Released)
             }
@@ -1341,14 +1344,14 @@ mod tests {
         assert!(wallet.local_holds(&key::queued_stop(&stop)).await.unwrap());
         assert!(wallet
             .app
-            .held_messages(BACKUP_NAME)
+            .restore_held_messages(BACKUP_NAME)
             .await
             .unwrap()
             .contains(&stop));
         Box::pin(wallet.give_up_expired_stops()).await.unwrap();
         assert!(wallet
             .app
-            .held_messages(BACKUP_NAME)
+            .restore_held_messages(BACKUP_NAME)
             .await
             .unwrap()
             .contains(&stop));
@@ -1356,7 +1359,7 @@ mod tests {
         // At the same clock reading the ordinary expiry does withdraw the released copy.
         wallet
             .app_mut()
-            .release_message(BACKUP_NAME, &stop, ReplyGrantOnRelease::Withheld)
+            .release_restore_hold(BACKUP_NAME, &stop, ReplyGrantOnRelease::Withheld)
             .await
             .unwrap();
         Box::pin(wallet.give_up_expired_stops()).await.unwrap();
