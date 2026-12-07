@@ -1131,12 +1131,13 @@ async fn test_notices_acknowledged_after_the_backup_stays_acknowledged_after_an_
 }
 
 #[tokio::test]
-async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_dropped_at_an_in_place_restore() {
+async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_kept_with_entry_and_dropped_without_one(
+) {
     let w = World::new();
     let storage = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
     let backup = wallet.backup().await.unwrap();
-    let (mut wallet, mut shop, _) = paid_after_failed_by(&w, wallet).await;
+    let (mut wallet, mut shop, attempt_id) = paid_after_failed_by(&w, wallet).await;
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
@@ -1146,8 +1147,26 @@ async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_dropped_at_an_i
     let raised = value["d"]["raised_at_ms"].as_u64().unwrap();
     put_notice(&mut wallet, &key, value, true, raised).await;
     drop(wallet);
-    // The backup from before the payment holds no journal entry for it: the acknowledged
-    // notice, which only that entry kept, isn't carried, and the restore goes through.
+    // An in-place restore keeps the installation's journal entry that the backup lacks
+    // (Paykit spec 7.2), so its acknowledged notice stays with that entry and stays hidden.
+    let wallet = restored_in_place(&w, Arc::clone(&storage), &backup).await;
+    assert!(wallet.notices().await.unwrap().is_empty());
+    let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
+    assert!(held.iter().any(|(k, _)| k == &key), "{held:?}");
+    let app_id = wallet.app().app_id();
+    drop(wallet);
+
+    // Once the journal entry is gone (for example already pruned), an orphan acknowledged
+    // notice for it is dropped at an in-place restore and the restore still goes through.
+    let ns = pubky_dispatch_client::store::client_namespace(&app_id);
+    let mut batch = pubky_dispatch_client::store::WriteBatch::new();
+    batch
+        .delete(&ns, format!("p/paykit/j/{}", attempt_id.to_text()))
+        .unwrap();
+    batch
+        .delete(&ns, format!("p/paykit/jf/{}", attempt_id.to_text()))
+        .unwrap();
+    storage.commit(batch).unwrap();
     let wallet = restored_in_place(&w, storage, &backup).await;
     let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
     assert!(held.iter().all(|(k, _)| k != &key), "{held:?}");

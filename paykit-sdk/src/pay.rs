@@ -29,7 +29,7 @@
 
 mod offline;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use paykit_lib::bodies::{
     PaymentProof, PaymentRequest, PaymentRequestAcceptance, PrivatePaymentListRequest,
@@ -1274,7 +1274,7 @@ impl EntryFacts {
                     proof: entry.rail_proof.is_some(),
                     proof_msg_id: entry.proof_msg_id.clone(),
                     method_failed: facts.method_failed || entry.failed_by_method,
-                    ask_again: entry.failed_by_method,
+                    ask_again: entry.failed_by_method || entry.ask_method,
                     failed_before_call: entry.failed_before_call,
                     user_resolved: entry.user_resolved,
                 })
@@ -2183,6 +2183,7 @@ impl Paykit {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: Some(KeptMessage::of(&stored)),
@@ -2445,6 +2446,7 @@ impl Paykit {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: None,
@@ -2818,6 +2820,17 @@ impl Paykit {
         entry: &mut JournalEntry,
         change: impl FnOnce(&mut AttemptFacts),
     ) -> Result<()> {
+        self.learn_with(entry, None, change).await
+    }
+
+    /// [`Paykit::learn`] with an optional extra local write committed atomically alongside the
+    /// journal entry and its [`AttemptFacts`].
+    async fn learn_with(
+        &mut self,
+        entry: &mut JournalEntry,
+        extra: Option<LocalWrite>,
+        change: impl FnOnce(&mut AttemptFacts),
+    ) -> Result<()> {
         let attempt = entry.attempt()?;
         let held = self
             .attempt_facts(&attempt)
@@ -2831,10 +2844,17 @@ impl Paykit {
         }
         *entry = entry.clone().with_facts(Some(&next))?;
         entry.check_bound(|input| self.app.blind(input))?;
-        let mut tx = state::Tx::default();
-        tx.put(&key::journal(&attempt), entry)?
-            .put(&key::attempt_facts(&attempt), &next)?;
-        self.local_commit(tx).await
+        let mut writes = vec![
+            state::local_put(&key::journal(&attempt), entry)?,
+            state::local_put(&key::attempt_facts(&attempt), &next)?,
+        ];
+        if let Some(extra) = extra {
+            writes.push(extra);
+        }
+        self.app
+            .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+            .await?;
+        Ok(())
     }
 
     /// [`Paykit::journal_entry`], bound to `obligation` as well, the claim the caller looks
@@ -4785,6 +4805,12 @@ impl Paykit {
             None | Some(RecordContent::Deleted) => None,
         };
         let mut finished = entry.clone();
+        let ask = entry.may_have_handed_off()
+            && finished.rail_proof.is_none()
+            && !finished.failed_by_method
+            && !finished.failed_before_call
+            && !finished.never_dispatched;
+        finished.ask_method = ask;
         finished.stage = Stage::Finished;
         let outcome_write = if finished.rail_proof.is_none() {
             self.outcome_write_for(&PayOutcome::Resolved {
@@ -4803,13 +4829,30 @@ impl Paykit {
                     batch = batch.local(outcome);
                 }
                 match self.submit(batch).await {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        if ask {
+                            self.learn(&mut finished, |facts| {
+                                if facts.proof.is_none() && !facts.method_failed {
+                                    facts.ask_again = true;
+                                }
+                            })
+                            .await?;
+                        }
+                    }
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                         self.app.read_record(&target.record_target()).await?;
                         return Ok(());
                     }
                     Err(error) => return Err(error.into()),
                 }
+            }
+            None if ask => {
+                self.learn_with(&mut finished, outcome_write, |facts| {
+                    if facts.proof.is_none() && !facts.method_failed {
+                        facts.ask_again = true;
+                    }
+                })
+                .await?;
             }
             None => {
                 let mut writes = vec![self.journal_write(&finished)?];
@@ -5784,7 +5827,8 @@ impl Paykit {
         // The method's history before any entry, which needs no dispatch: a payment it reports
         // made is journaled with its proof before anything an entry's step meets can end the
         // resume. It comes after the flush, so a kept batch's journal writes are in place.
-        on_heap(|| self.journal_method_answers(payer_waits)).await?;
+        let mut asked = HashSet::new();
+        on_heap(|| self.journal_method_answers(payer_waits, &mut asked)).await?;
         // Each entry's work stands alone. A wallet-wide stop ([`stops_resume`]) ends the
         // resume and is returned. Any other failure of one entry's step leaves that entry for
         // the next resume, told for it, and the next entry goes on, so a payment the method
@@ -5821,7 +5865,8 @@ impl Paykit {
                 }
             } else {
                 let mut told = Vec::new();
-                let step = on_heap(|| self.resume_entry(entry, payer_waits, &mut told)).await;
+                let step =
+                    on_heap(|| self.resume_entry(entry, payer_waits, &mut told, &mut asked)).await;
                 told.into_iter().for_each(|outcome| turns.tell(outcome));
                 if let Err(error) = step {
                     if stops_resume(&error) {
@@ -5844,7 +5889,7 @@ impl Paykit {
             }
         }
         if self.holds("paykit_pay") && !payer_waits {
-            let (rechecked, lookups) = on_heap(|| self.recheck_failed()).await?;
+            let (rechecked, lookups) = on_heap(|| self.recheck_failed(&mut asked)).await?;
             rechecked
                 .into_iter()
                 .for_each(|outcome| turns.tell(outcome));
@@ -5916,7 +5961,11 @@ impl Paykit {
     /// can't answer leaves that entry as it is, for its own step to ask again; a wallet-wide
     /// stop, such as a store failure, is returned. What it learns is kept beside the entry
     /// ([`Paykit::learn`]), where no batch kept from before can take it back.
-    async fn journal_method_answers(&mut self, payer_waits: bool) -> Result<()> {
+    async fn journal_method_answers(
+        &mut self,
+        payer_waits: bool,
+        asked: &mut HashSet<AttemptId>,
+    ) -> Result<()> {
         for listed in self.journal().await? {
             // As the journal holds it now: an acceptance released for an earlier entry may
             // have sent a batch kept for this one.
@@ -5931,6 +5980,7 @@ impl Paykit {
             if let Some(stop) = self.held_stop() {
                 return Err(stop);
             }
+            asked.insert(entry.attempt()?);
             if let Err(error) = self.journal_method_answer(&mut entry).await {
                 if stops_resume(&error) {
                     return Err(error);
@@ -5972,6 +6022,7 @@ impl Paykit {
         mut entry: JournalEntry,
         payer_waits: bool,
         out: &mut Vec<PayOutcome>,
+        asked: &mut HashSet<AttemptId>,
     ) -> Result<()> {
         let held = !self.holds("paykit_pay") || payer_waits;
         if !held {
@@ -5988,7 +6039,7 @@ impl Paykit {
         // ([`Paykit::final_payment_check`]): every open entry waits for an app holding
         // it, its proof kept if it has one, and the other entries go on.
         if held {
-            out.push(self.held_without_pay(&mut entry).await?);
+            out.push(self.held_without_pay(&mut entry, asked).await?);
             return Ok(());
         }
         match entry.stage {
@@ -5996,6 +6047,7 @@ impl Paykit {
                 if entry.stage == Stage::Recorded && !entry.restored {
                     self.set_stage(&mut entry, Stage::Abandoned).await?;
                 } else {
+                    asked.insert(attempt_id);
                     out.push(self.offline_method_outcome(&mut entry).await?);
                 }
             }
@@ -6006,7 +6058,7 @@ impl Paykit {
                     Some((step, Outcome::Open | Outcome::Unknown)) => {
                         entry.step = Some(step);
                         entry.stage = Stage::Paying;
-                        out.extend(on_heap(|| self.resolve_handed_off(entry)).await?);
+                        out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
                     }
                     Some((_, outcome)) => {
                         on_heap(|| self.finish_resolved(&mut entry, outcome)).await?
@@ -6023,7 +6075,7 @@ impl Paykit {
                     None => {
                         entry.step = None;
                         entry.stage = Stage::Paying;
-                        out.extend(on_heap(|| self.resolve_handed_off(entry)).await?);
+                        out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
                     }
                 }
             }
@@ -6043,7 +6095,7 @@ impl Paykit {
                 None => self.set_stage(&mut entry, Stage::Abandoned).await?,
             },
             Stage::Paying => {
-                out.extend(on_heap(|| self.resolve_handed_off(entry)).await?);
+                out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
             }
             Stage::RailPaid | Stage::RailFailed => {
                 out.push(self.resume_report(&mut entry).await?);
@@ -6061,7 +6113,16 @@ impl Paykit {
     /// not yet placed included; one that can't be now leaves the entry for the next resume.
     /// An entry known unsubmitted, or `failed`, finishes with none: a payee never sees an
     /// acceptance of a payment that never ran.
+    ///
+    /// When an entry that may have been handed off finishes without a proof or a failure from
+    /// the payment method, it records that the method's history is still to be asked
+    /// ([`JournalEntry::ask_method`], Paykit spec 7.2, "What a payment method declares").
     async fn finish_resolved(&mut self, entry: &mut JournalEntry, outcome: Outcome) -> Result<()> {
+        let ask = entry.may_have_handed_off()
+            && entry.rail_proof.is_none()
+            && !entry.failed_by_method
+            && !entry.failed_before_call
+            && !entry.never_dispatched;
         if entry.may_have_handed_off()
             && outcome == Outcome::Done
             && entry.may_place_acceptance()?
@@ -6079,15 +6140,26 @@ impl Paykit {
             attempt_id: entry.attempt()?,
         };
         entry.end_before_the_call();
+        entry.ask_method = ask;
         entry.stage = Stage::Finished;
-        let mut writes = vec![self.journal_write(entry)?];
-        if let Some(write) = self.outcome_write_for(&resolved).await? {
-            writes.push(write);
+        let outcome_write = self.outcome_write_for(&resolved).await?;
+        if ask {
+            self.learn_with(entry, outcome_write, |facts| {
+                if facts.proof.is_none() && !facts.method_failed {
+                    facts.ask_again = true;
+                }
+            })
+            .await
+        } else {
+            let mut writes = vec![self.journal_write(entry)?];
+            if let Some(write) = outcome_write {
+                writes.push(write);
+            }
+            self.app
+                .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                .await?;
+            Ok(())
         }
-        self.app
-            .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
-            .await?;
-        Ok(())
     }
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
@@ -6095,10 +6167,15 @@ impl Paykit {
     /// so a payment made is journaled with its proof (`RailPaid`) and one that failed as such
     /// (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is touched. The
     /// host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
-    async fn held_without_pay(&mut self, entry: &mut JournalEntry) -> Result<PayOutcome> {
+    async fn held_without_pay(
+        &mut self,
+        entry: &mut JournalEntry,
+        asked: &mut HashSet<AttemptId>,
+    ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         self.raise_notice(NoticeKind::HeldWithoutPay, entry).await?;
         if entry.stage == Stage::Paying || entry.restored && entry.may_have_handed_off() {
+            asked.insert(attempt_id);
             self.journal_method_answer(entry).await?;
         }
         Ok(if entry.rail_proof.is_some() {
@@ -6151,6 +6228,7 @@ impl Paykit {
         updated.rail_proof = Some(proof.clone());
         updated.paid_at_ms = paid_at_ms;
         updated.failed_by_method = false;
+        updated.ask_method = false;
         updated.stage = Stage::RailPaid;
         self.learn(&mut updated, |facts| {
             // A proof the facts hold already is this attempt's, and stays as it is; a
@@ -6179,6 +6257,7 @@ impl Paykit {
         if entry.rail_proof.is_none() {
             entry.stage = Stage::RailFailed;
         }
+        entry.ask_method = false;
         self.learn(entry, |facts| {
             facts.method_failed = true;
             facts.ask_again = ask_again && facts.proof.is_none();
@@ -6224,6 +6303,7 @@ impl Paykit {
             let Some(bound) = prune_bound(
                 entry.stage,
                 entry.failed_by_method
+                    || entry.ask_method
                     || entry.failed_on_claim
                     || (entry.never_dispatched && entry.stage == Stage::Finished),
                 entry.deadline,
@@ -6277,13 +6357,18 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Ask the payment method's history again about the hands off it reported failed, while
-    /// that history keeps them (Paykit spec 7.2, "What a payment method declares"): an owner
-    /// that finds a payment it reported failed completed after all sends its proof, and the
-    /// payee's receipt corrects the claim. Such a payment is reported as any other, its
-    /// activity record and its proof in one batch; a handoff the history no longer keeps
-    /// isn't asked about again.
-    async fn recheck_failed(&mut self) -> Result<(Vec<PayOutcome>, Vec<Pending>)> {
+    /// Ask the payment method's history about finished handoffs without a proof while that
+    /// history still covers them: both handoffs the method reported failed and handoffs that
+    /// finished without a method answer (Paykit spec 7.2, "What a payment method declares").
+    /// Each entry is asked at most once per resume (`asked`), within the method's history
+    /// retention from when it was journaled, and for a restored entry only when the method
+    /// declares its history survives a restore. A payment found made is reported with its
+    /// proof; asking continues after a failed or empty answer while the history window is
+    /// open, and stops only on a proof or when the history window closes.
+    async fn recheck_failed(
+        &mut self,
+        asked: &mut HashSet<AttemptId>,
+    ) -> Result<(Vec<PayOutcome>, Vec<Pending>)> {
         let declaration = self.rail.declaration();
         let mut out = Vec::new();
         let mut failures = Vec::new();
@@ -6293,7 +6378,7 @@ impl Paykit {
             let Some(mut entry) = on_heap(|| self.at_its_turn(listed)).await? else {
                 continue;
             };
-            if entry.stage != Stage::Finished || !entry.failed_by_method {
+            if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
                 continue;
             }
             let kept = declaration.history
@@ -6301,15 +6386,20 @@ impl Paykit {
                     declaration.history_retention_ms,
                     entry.journaled_at_ms,
                     self.now(),
-                );
+                )
+                && (!entry.restored || declaration.history_survives_restore);
             if !kept {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
+                entry.ask_method = false;
                 self.learn(&mut entry, |facts| facts.ask_again = false)
                     .await?;
                 continue;
             }
             let attempt_id = entry.attempt()?;
+            if !asked.insert(attempt_id) {
+                continue;
+            }
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
@@ -6330,29 +6420,56 @@ impl Paykit {
                     continue;
                 }
             };
-            let Some(RailOutcome::Paid(RailPaid {
-                proof, paid_at_ms, ..
-            })) = answer
-            else {
-                continue;
-            };
-            // The attempt is `failed` on the claim: no claim entry is written, and the
-            // payee's receipt settles it by evidence (Dispatch spec 10.2 row 3), or, once the
-            // claim is gone, tells the user it was paid.
-            // Unless the user's `done` or `unknown` resolved the claim instead, which no
-            // receipt finds failed.
-            entry.failed_on_claim = (entry.offline.is_none() || entry.step.is_some())
-                && !matches!(
-                    entry.user_resolved,
-                    Some(
-                        crate::journal::UserResolution::Done
-                            | crate::journal::UserResolution::Unknown
-                    )
-                );
-            entry.step = None;
-            // Opened again, so the outcome's batch is built afresh rather than taken as done.
-            self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-            out.push(self.report(&mut entry).await?);
+            match answer {
+                Some(RailOutcome::Paid(RailPaid {
+                    proof, paid_at_ms, ..
+                })) => {
+                    let was_method_failed = entry.failed_by_method;
+                    // The attempt is `failed` on the claim: no claim entry is written, and the
+                    // payee's receipt settles it by evidence (Dispatch spec 10.2 row 3), or,
+                    // once the claim is gone, tells the user it was paid. Unless the user's
+                    // `done` or `unknown` resolved the claim instead, which no receipt finds
+                    // failed.
+                    entry.failed_on_claim = if was_method_failed {
+                        (entry.offline.is_none() || entry.step.is_some())
+                            && !matches!(
+                                entry.user_resolved,
+                                Some(
+                                    crate::journal::UserResolution::Done
+                                        | crate::journal::UserResolution::Unknown
+                                )
+                            )
+                    } else {
+                        entry.user_resolved == Some(crate::journal::UserResolution::Failed)
+                            && (entry.offline.is_none() || entry.step.is_some())
+                    };
+                    entry.step = None;
+                    // Opened again, so the outcome's batch is built afresh rather than taken
+                    // as done.
+                    self.learn_paid(&mut entry, proof, paid_at_ms).await?;
+                    if !was_method_failed
+                        && !entry.failed_on_claim
+                        && entry.offline.is_none()
+                        && entry.user_resolved.is_none()
+                    {
+                        match self.attempt_state(&entry).await {
+                            Ok(Some((_, Outcome::Failed))) => {
+                                entry.failed_on_claim = true;
+                                self.save(&entry).await?;
+                            }
+                            Ok(_) => {}
+                            Err(error) if stops_resume(&error) => return Err(error),
+                            Err(_) => {}
+                        }
+                    }
+                    out.push(self.report(&mut entry).await?);
+                }
+                // Asking continues after a pending, failed or empty answer while the history
+                // window is open (Paykit spec 7.2, "What a payment method declares"); leaving
+                // an `ask_method` entry unconverted ensures a later proof still checks the
+                // claim's actual resolution before setting `failed_on_claim`.
+                Some(RailOutcome::Pending | RailOutcome::Failed) | None => {}
+            }
         }
         Ok((out, failures))
     }
@@ -6367,8 +6484,10 @@ impl Paykit {
     pub(crate) async fn resolve_handed_off(
         &mut self,
         mut entry: JournalEntry,
+        asked: &mut HashSet<AttemptId>,
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
+        asked.insert(attempt_id);
         if let Some(outcome) = self.rail.payment(attempt_id).await? {
             return self.take_outcome(&mut entry, outcome, None).await.map(Some);
         }
@@ -7536,11 +7655,12 @@ mod tests {
                                 if !crate::journal::members_hold(&crate::journal::EntryMembers {
                                     stage: Some(stage),
                                     proof,
-                                    failed_by_method: ask_again,
+                                    failed_by_method: ask_again && method_failed,
+                                    ask_method: ask_again && !method_failed,
                                     failed_before_call,
                                     user_resolved,
                                     ..Default::default()
-                                }) || ask_again && (!method_failed || proof)
+                                }) || ask_again && proof
                                     || failed_before_call && method_failed
                                 {
                                     continue;
@@ -7990,7 +8110,7 @@ mod tests {
             .merged(AttemptFacts::of(&AttemptId::from_bytes([8; 16])))
             .is_err());
         // Facts no write could leave are refused: of no attempt, a time or a `msg_id`
-        // without a proof, the recheck asking with no failure.
+        // without a proof, or the recheck asking beside a proof.
         for held in [
             AttemptFacts::default(),
             AttemptFacts {
@@ -8003,12 +8123,21 @@ mod tests {
             },
             AttemptFacts {
                 ask_again: true,
-                ..none.clone()
+                ..paid.clone()
             },
         ] {
             assert!(held.check().is_err(), "{held:?}");
         }
-        assert!(sent.check().is_ok() && asking.check().is_ok() && none.check().is_ok());
+        let asking_without_word = AttemptFacts {
+            ask_again: true,
+            ..none.clone()
+        };
+        assert!(
+            sent.check().is_ok()
+                && asking.check().is_ok()
+                && asking_without_word.check().is_ok()
+                && none.check().is_ok()
+        );
     }
 
     #[test]
