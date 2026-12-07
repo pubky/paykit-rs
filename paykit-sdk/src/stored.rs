@@ -81,8 +81,8 @@ use crate::notices::{KeptNotice, NoticeKind, StoredHandle};
 use crate::paykit::Paykit;
 use crate::publish::FirstDelivery;
 use crate::receive::{
-    failure_view, receipt_claim, receipt_deadline, receipt_on_record, receipt_settles,
-    DispatchClaim, FailureView, ReceiptClaim, ReceiptSettles,
+    failure_view, receipt_claim, receipt_deadline, receipt_on_record, receipt_repeats,
+    receipt_settles, DispatchClaim, FailureView, ReceiptClaim, ReceiptSettles,
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{RequestRef, RequestStatus, RequestView};
@@ -1583,9 +1583,9 @@ impl Paykit {
 
     /// A stored receipt's later write, into `record`, the payer's record at `target` it
     /// names, with the same effects as at its first read (`receive::receipt_effect`), in one
-    /// batch: beside the proof it names, the attempt settled by evidence, or once the claim
-    /// is gone the notice "marked failed, was paid", and the journal entry no longer waiting
-    /// for its receipt ([`crate::receive::receipt_settles`]). Done when the batch went, or
+    /// batch: beside the proof it names, the attempt settled by evidence, or where no `done`
+    /// can be written for it the notice "marked failed, was paid", and the journal entry no
+    /// longer waiting for its receipt ([`crate::receive::receipt_settles`]). Done when the batch went, or
     /// when the receipt does nothing here, as at its first read; a claim read or a batch
     /// that fails now is tried again at the next receive.
     async fn place_receipt(
@@ -1681,15 +1681,17 @@ impl Paykit {
                 writes = true;
             }
         }
-        if self.app.cert().has_permission(Permission::ClaimsWrite) {
-            // Read bound to its key and to the claim the receipt settles, as at the first read.
-            let obligation = receipt_claim(
-                &stored,
-                &attempt_id,
-                |request, start| self.obligation(&sender, request, start),
-                |attempt| self.payment_obligation(attempt),
-            );
-            let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
+        // Read bound to its key and to the claim the receipt settles, as at the first read.
+        let obligation = receipt_claim(
+            &stored,
+            &attempt_id,
+            |request, start| self.obligation(&sender, request, start),
+            |attempt| self.payment_obligation(attempt),
+        );
+        let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
+        if self.app.cert().has_permission(Permission::ClaimsWrite)
+            && !receipt_repeats(&found, journaled.as_ref())
+        {
             let deadline = receipt_deadline(
                 &stored,
                 terms.as_ref().unwrap_or(record),
@@ -1697,15 +1699,15 @@ impl Paykit {
             );
             // The claim views as the first read takes them, by the same rule
             // (`receive::failure_view`): the view the app keeps, or the Dispatch's read where
-            // it asks for it, with no view kept or past the window. A read the Dispatch
-            // refuses settles nothing.
+            // it asks for it, with no view kept, past the window or where the kept view can't
+            // decide. A read the Dispatch refuses for good writes nothing on the claim.
             let kept = self
                 .app
                 .claim_evidence(&obligation)
                 .await?
                 .map(|kept| kept.view);
             let service_time = self.service_time();
-            let mut view = failure_view(kept.clone(), None, service_time);
+            let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
                     .app
@@ -1716,8 +1718,10 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(kept, Some(read), service_time);
+                view = failure_view(kept, Some(read), service_time, &attempt_id);
             }
+            // The notice is raised at the service time the read verified, not before it.
+            let service_time = self.service_time();
             let settles = match view {
                 FailureView::View(views) => receipt_settles(&ReceiptClaim {
                     stored: &stored,
@@ -1730,7 +1734,7 @@ impl Paykit {
                     journaled,
                     first_receipt: found.first_receipt,
                 })?,
-                FailureView::Refused | FailureView::ReadDispatch => ReceiptSettles::default(),
+                FailureView::ReadDispatch => ReceiptSettles::default(),
             };
             if let Some((op, deadline)) = settles.claim {
                 batch = batch
