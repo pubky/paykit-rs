@@ -117,22 +117,22 @@ In every mode:
    routed candidate could rank above them, and a direct route has no provider commit to refuse.
    Nothing about the payment reaches a third party. If the time checks of Section 6 then drop every
    direct candidate, discovery opens as if none had passed.
-3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route's
-   delivered amount depends on rates that expire (a Request's conversion quote,
-   `specs/payment-conversion.md`, or Period details' rates, Paykit spec 8.2), whose expiry is
-   `rates_expire_at_ms`. A route that pays the requested asset 1:1 keeps only the payment deadline.
-   It must **fit** each that applies: `now_ms + eta_s * 1000 <= payment_deadline_ms`, and `now_ms +
-   eta_s * 1000 < rates_expire_at_ms`, since a payment verified after the rates expire isn't
-   credited at them. Sums are computed without overflow (a sum past `u64` misses). `now_ms` is the
-   later of the device clock and the highest service time the wallet has verified (Paykit spec 7.2),
-   read when the check runs. Stage A drops a candidate whose indicative `eta_s` misses its deadline
-   (Gate 4), and every candidate that `now_ms` alone already makes miss; Stage B drops one whose
-   `eta_s` is unknown or misses it (Gate 8). Before each RFQ, `plan` checks the candidate's Stage A
-   deadline fit again at the current `now_ms`. So a direct route too slow for the deadline never
-   stops discovery, and the walk in Section 4.3 never asks a provider that already says it is too
-   slow. `execute` checks the fit once more on entry, when the user confirms or an Allowance
-   authorizes the route, with its whole `eta_s`, before it writes an attempt or commits with a
-   provider: a route that no longer fits is not run, and the host plans again.
+3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route pays
+   at the rates of Period details (Paykit spec 8.2), whose `expires_at` is `rates_expire_at_ms`; a
+   Request's own fixed rates don't expire, and a route that pays the requested asset 1:1 keeps only
+   the payment deadline. It must **fit** each that applies: `now_ms + eta_s * 1000 <=
+   payment_deadline_ms`, and `now_ms + eta_s * 1000 <= rates_expire_at_ms`, since a payment verified
+   after the rates expire isn't credited at them; the payer also uses the rates only while `now_ms <
+   rates_expire_at_ms` (Paykit spec 8.2). Sums are computed without overflow (a sum past `u64`
+   misses). `now_ms` is the later of the device clock and the highest service time the wallet has
+   verified (Paykit spec 7.2), read when the check runs. Stage A drops a candidate whose indicative
+   `eta_s` misses its deadline (Gate 4), and every candidate that `now_ms` alone already makes miss;
+   Stage B drops one whose `eta_s` is unknown or misses it (Gate 8). Before each RFQ, `plan` checks
+   the candidate's Stage A deadline fit again at the current `now_ms`. So a direct route too slow
+   for the deadline never stops discovery, and the walk in Section 4.3 never asks a provider that
+   already says it is too slow. `execute` checks the fit once more on entry, when the user confirms
+   or an Allowance authorizes the route, with its whole `eta_s`, before it writes an attempt or
+   commits with a provider: a route that no longer fits is not run, and the host plans again.
 4. `plan` takes the `route_id`s of routes whose attempts already failed for this payment
    (`excluded_routes`) and leaves them out before Stage A. After a direct payment fails at
    `execute`, the host plans again without it, and discovery opens.
