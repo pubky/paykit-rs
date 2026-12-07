@@ -9,6 +9,9 @@ internal suspend fun checkPublic(fixture: CheckoutFixture, wallet: NativeWallet)
 
     check(wallet.setPublicEndpoint(endpoint.identifier, endpoint.payload) is PublicationState.Published)
     check(wallet.ownPublicEndpoints() == listOf(endpoint))
+    // No record base is left unread: the user's go-ahead changes nothing (Dispatch spec 4.2).
+    wallet.buildOnHeldRecord()
+    check(wallet.ownPublicEndpoints() == listOf(endpoint))
     check(wallet.removePublicEndpoint(endpoint.identifier) is PublicationState.Published)
     check(wallet.ownPublicEndpoints().isEmpty())
     check(wallet.setPublicEndpoints(emptyList(), fixture.nowMs()) is PublicationState.Published)
