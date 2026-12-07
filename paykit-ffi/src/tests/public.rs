@@ -2,13 +2,15 @@
 
 use super::{
     method::Account,
+    payee::refused,
     refusal::categorized,
     signer,
-    wallet::{enrolled_payer, host, run},
+    wallet::{configured_host, enrolled_payer, host, run},
     TestResult,
 };
 use crate::{
-    MessageDelivery, NativeWallet, PublicEndpoint, PublicationState, RuntimeTimer, WalletError,
+    AccountEvent, BackupDevice, MessageDelivery, NativeWallet, PublicEndpoint, PublicationState,
+    RuntimeTimer, WalletError, WalletEventData,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -121,6 +123,84 @@ async fn publish_endpoint(world: &World) -> TestResult {
 fn test_public_endpoint_publishes_lists_and_removes() {
     run(Backend::Scripted, publish_endpoint);
     run(Backend::Service, publish_endpoint);
+}
+
+/// Whether the wallet holds an unacknowledged report of a record base left unread.
+async fn base_unread_told(wallet: &NativeWallet) -> Result<bool, Box<dyn Error>> {
+    Ok(wallet.unacknowledged_events().await?.iter().any(|event| {
+        matches!(
+            event.data,
+            WalletEventData::Account {
+                event: AccountEvent::RecordBaseUnread { .. }
+            }
+        )
+    }))
+}
+
+/// Going on from the record held is the user's choice over an entry at the Dispatch that
+/// doesn't verify (Dispatch spec 4.2). With no base left unread the call changes nothing,
+/// and after a restore it waits for the first read, which here takes the base.
+async fn build_on_held_record(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fresh = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let scopes = crate::WalletScopes {
+        request: true,
+        ..Default::default()
+    };
+    let config = crate::WalletConfig {
+        publishes_record: Some(true),
+        ..Default::default()
+    };
+    let (_, wallet, app_id, _) = Box::pin(super::wallet::enrolled_wallet(
+        world,
+        root.path(),
+        account.clone(),
+        scopes,
+        Some(config.clone()),
+    ))
+    .await?;
+    // No restore: no base is unread, and nothing changes.
+    wallet.build_on_held_record().await?;
+    let offer = endpoint(IDENTIFIER, "lnbc1public");
+    assert_eq!(
+        wallet
+            .set_public_endpoint(offer.identifier.clone(), offer.payload.clone())
+            .await?,
+        PublicationState::Published
+    );
+    read_through(&wallet).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+
+    let restored = configured_host(world, fresh.path(), account, Some(config))
+        .restore(app_id, backup, BackupDevice::InPossession)
+        .await?;
+    // Before the restore's first read, that read comes first.
+    refused(
+        restored.build_on_held_record().await,
+        "needs_user",
+        "client_not_now",
+    )?;
+    // The read takes the record the Dispatch holds as the base: none is left unread, the
+    // call changes nothing, and the record changes as before.
+    read_through(&restored).await?;
+    assert!(!base_unread_told(&restored).await?);
+    restored.build_on_held_record().await?;
+    assert_eq!(restored.own_public_endpoints().await?, [offer]);
+    assert_eq!(
+        restored.remove_public_endpoint(IDENTIFIER.into()).await?,
+        PublicationState::Published
+    );
+    assert!(restored.own_public_endpoints().await?.is_empty());
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_build_on_held_record_waits_for_a_restore_first_read() {
+    run(Backend::Scripted, build_on_held_record);
+    run(Backend::Service, build_on_held_record);
 }
 
 /// Whether `notice` tells of a change of public endpoints that wasn't published.

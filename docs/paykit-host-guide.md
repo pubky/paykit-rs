@@ -228,10 +228,18 @@ certificate the app presents until the app takes one it runs with. Meanwhile
 `ReceiveSummary::app_record_owed`. Keep the change pending and make it again
 once the cause clears. Only for an entry that doesn't verify may the user
 choose to go on from the record this device holds, with the Dispatch
-client's `build_on_held_record` (in Rust, through `Paykit::app_mut`); the
-wallet never does so unasked (Dispatch spec 4.2). The bindings show
-`RecordBaseUnread` only as `WalletEventData::Other` and don't offer
-`build_on_held_record` yet; a later version adds both.
+client's `build_on_held_record` (in Rust, through `Paykit::app_mut`; in the
+bindings, `buildOnHeldRecord` on the wallet); the wallet never does so
+unasked (Dispatch spec 4.2). The next change of the record then replaces
+that entry, which may hold a record another build of the app signed later.
+The bindings report `RecordBaseUnread` as an `AccountEvent` with its cause
+(`RecordBaseCause`). The go-ahead is kept in memory only. It ends when a
+read finds the entry verifying or gone, when the app's provider changes,
+when the client loads its state again after a failed store write, and when
+the wallet is opened again. The event is then reported again while the base
+is still unread: ask the user again. For another cause `buildOnHeldRecord`
+is refused as `client_usage`, and before a restore's first read as
+`client_not_now`.
 
 When publication
 returns `Publication::AwaitingRecord`, the wallet still has a newer record

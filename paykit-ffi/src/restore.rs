@@ -195,4 +195,26 @@ impl NativeWallet {
         })
         .await
     }
+
+    /// Go on from the record this device holds, after a restore whose read found the app's
+    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`,
+    /// Dispatch spec 4.2): the next change of the app's record builds on the held one and
+    /// replaces that entry. Call it only when the user chose it. An entry this build can't
+    /// read may hold a record another build of the app signed later, and that change
+    /// replaces it.
+    ///
+    /// The choice is kept in memory only and sends nothing. It ends when a read finds the
+    /// entry verifying or gone, when the app's provider changes, when the client loads its
+    /// state again after a failed store write, and when the wallet is opened again.
+    /// `RecordBaseUnread` is then reported again while the base is still unread, and the
+    /// user is asked again. Nothing changes when no base is unread.
+    ///
+    /// Refused as `client_not_now` after a restore whose first read is still to be made, and
+    /// as `client_usage` when the base is unread for another cause.
+    pub async fn build_on_held_record(&self) -> Result<(), WalletError> {
+        self.with_wallet(|app| {
+            Box::pin(async move { Ok(app.app_mut().build_on_held_record().await?) })
+        })
+        .await
+    }
 }

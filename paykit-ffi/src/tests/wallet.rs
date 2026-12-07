@@ -48,7 +48,7 @@ pub(super) fn host(world: &World, root: &Path, account: Arc<Account>) -> Arc<Wal
     configured_host(world, root, account, None)
 }
 
-fn configured_host(
+pub(super) fn configured_host(
     world: &World,
     root: &Path,
     account: Arc<Account>,
