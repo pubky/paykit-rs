@@ -206,6 +206,7 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
     candidate_endpoints   : Vec<VerifiedPaymentEndpoint>   // Paykit spec 4, 7.2, 8.1, 8.4
     requested_amount      : PaymentAmount                  // Paykit wire 1.2
     conversion_rates      : Option<ConversionRates>        // Request fixed rates or Period details
+    reference_rates       : Option<ConversionRates>        // Host's current rates; only compare spends (solver-modes.md 2.1)
     payment_deadline_ms   : Option<u64>
     active_allowance      : Option<AllowanceContext>       // Terms, ceilings, allowed identifiers
   preference_mode:
@@ -283,7 +284,9 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    period, per-payment, and lifetime limits (Paykit spec 8.3). Cross-asset routed fills to another
    Payee are not covered by a V1 same-asset Allowance and require explicit user confirmation unless
    a future widened Allowance term version explicitly authorizes that Payee and target asset
-   (Paykit spec 16).
+   (Paykit spec 16). For `AllowanceAutoPay`, a route with a `provider_trusted` or `fiat_attested`
+   leg is ineligible until that leg can promise the exact delivered amount and produce a
+   `routed-fill-v1` proof bound to the delivered leg (`#733`); such routes stay payable by hand.
 
 #### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
 
@@ -301,15 +304,13 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
 
 ### 3.3 Preference Modes (`#430`, `#449`)
 
-Once Stage A gates filter the candidate set, `plan` pre-ranks edges, fans out RFQs up to
-`policy.fanout_budget` (default 3; reduced in `MostPrivate`), applies Stage B gates to the returned
-binding quotes, and selects one winner:
-
-| Mode | Primary Objective | Tie-Breakers (in order) | Fan-out / Discovery Policy |
-|---|---|---|---|
-| `Cheapest` | Minimize total effective cost in source units (`service_fee + onchain_fee + claim_fee_budget`, or maximize `credit_min / (debit + max_fee)` across priced endpoints) | 1. Stronger atomicity class<br>2. Direct > Contact provider > Public provider<br>3. Faster expected finality | Queries direct rails, local service adapters, Contact providers, and top `fanout_budget` public providers |
-| `Fastest` | Minimize expected time to Payee settlement evidence (`0` round-trip instant off-chain rails such as Lightning / Spark / Arkade VTXO transfer < fast single-step service legs < multi-confirmation HTLC swaps) within `policy.fast_mode_max_fee_bps` | 1. Lower total effective cost<br>2. Stronger atomicity class<br>3. Fewer external round trips | Skips multi-block lockup routes when an instant direct or fast service route is within the fee cap |
-| `MostPrivate` | Maximize privacy class (minimize chain linkability, third-party custody/KYC exposure, and RFQ metadata leakage):<br>1. Single-use Private Payment List endpoint / Payjoin / blinded or `point`-locked direct leg<br>2. Reusable direct off-chain endpoint<br>3. Admitted Contact swap provider<br>4. Public `hash`-locked swap provider<br>5. External `provider_trusted` gateway/bridge | 1. Stronger atomicity class<br>2. Lower total effective cost<br>3. Faster expected finality | Restricts RFQ fan-out (`fanout_budget = 1` sequential or Contact-only when possible) so non-winning providers do not learn payment amounts and timing |
+Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct candidates
+first and sends no RFQ when one passes. Otherwise it sends RFQs within `policy.fanout_budget`,
+applies Stage B gates to the returned binding quotes, and ranks the survivors in the user's
+preference mode. [`solver-modes.md`](solver-modes.md) (`#449`) specifies the three modes,
+`Cheapest`, `Fastest` and `MostPrivate`: the facts each candidate carries, direct-first ranking,
+each mode's keys and tie-breakers, how each mode sends RFQs, and the thresholds and their
+defaults.
 
 **Frozen selection and refused-commit invariant.** `plan` never writes an `attempt` or commits with
 a provider. `execute` always writes Paykit's `attempt` first (Section 4.2 step 1; Paykit spec 7.2)
