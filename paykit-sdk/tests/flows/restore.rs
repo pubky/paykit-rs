@@ -4508,6 +4508,129 @@ async fn test_restore_in_place_keeps_the_users_done_given_after_the_backup() {
 }
 
 #[tokio::test]
+async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
+    // The backup's entry holds the method's proof and the message that sent it, which the
+    // method's word doesn't hold yet; the installation's entry of the same attempt holds
+    // only the user's `done`. Restored in place, the payment stays finished with the proof
+    // it sent: the user's `done` never displaces a proof, and no second proof is sent
+    // (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Paid {
+        attempt_id,
+        proof_msg_id: Some(sent),
+        ..
+    } = paid
+    else {
+        panic!("paid, its proof sent: {paid:?}");
+    };
+    let entry_key = format!("j/{}", attempt_id.to_text()).into_bytes();
+    let facts_key = format!("jf/{}", attempt_id.to_text()).into_bytes();
+    let without_sent = |facts: &mut serde_json::Value| {
+        facts["d"].as_object_mut().unwrap().remove("proof_msg_id");
+    };
+    let taken: serde_json::Value =
+        serde_json::from_slice(&wallet.backup().await.unwrap().to_bytes().unwrap()).unwrap();
+    drop(wallet);
+    let mut layer = layer_of(&taken);
+    for (key, value) in &mut layer {
+        if *key == entry_key {
+            assert_eq!(value["d"]["proof_msg_id"], serde_json::json!(sent));
+        }
+        if *key == facts_key {
+            without_sent(value);
+        }
+    }
+    let backup =
+        PaykitBackup::from_bytes(&serde_json::to_vec(&with_layer(&taken, layer)).unwrap()).unwrap();
+    let storage = store();
+    let restore = async || {
+        let mut app = Paykit::restore(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        app.receive(None).await.unwrap();
+        app.reconcile().await.unwrap();
+        app.end_reconcile(UserConfirmed::new()).await.unwrap();
+        app
+    };
+    // The installation: the same attempt resolved by the user as paid, with no proof and no
+    // message that sent one.
+    let mut app = restore().await;
+    let read = async |app: &Paykit, key: &[u8]| -> serde_json::Value {
+        serde_json::from_slice(
+            &app.app()
+                .protocol_get("paykit", key)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let mut entry = read(&app, &entry_key).await;
+    let d = &mut entry["d"];
+    d["stage"] = serde_json::json!("finished");
+    d["restored"] = serde_json::json!(true);
+    d["user_paid"] = serde_json::json!(true);
+    d["user_resolved"] = serde_json::json!("done");
+    d["rail_proof"] = serde_json::Value::Null;
+    d["paid_at_ms"] = serde_json::Value::Null;
+    d["proof_msg_id"] = serde_json::Value::Null;
+    let mut facts = read(&app, &facts_key).await;
+    without_sent(&mut facts);
+    app.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: entry_key.clone(),
+                    value: serde_json::to_vec(&entry).unwrap(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: facts_key.clone(),
+                    value: serde_json::to_vec(&facts).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    drop(app);
+    let mut again = restore().await;
+    let outcomes = again.resume_payments().await.unwrap();
+    // Reported again at most with the proof it sent, never with another.
+    assert!(
+        outcomes.iter().all(|o| match o {
+            PayOutcome::Paid { proof_msg_id, .. } => proof_msg_id.as_deref() == Some(&*sent),
+            _ => true,
+        }),
+        "{outcomes:?}"
+    );
+    let payments = again.payments().await.unwrap();
+    let payment = payments
+        .iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(payment.stage, paykit_sdk::Stage::Finished, "{payments:?}");
+    assert!(payment.paid_by_method, "{payments:?}");
+    let kept = read(&again, &entry_key).await;
+    assert_eq!(kept["d"]["proof_msg_id"], serde_json::json!(sent), "{kept}");
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
 async fn test_restore_user_unknown_with_no_claim_refused() {
     // With no claim to mark it on, `unknown` is refused, and the payment stays open as
     // potentially paid (Paykit spec 7.3).

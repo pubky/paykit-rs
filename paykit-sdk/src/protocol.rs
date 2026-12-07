@@ -1758,17 +1758,28 @@ pub(crate) fn restore_paykit_layer(
             .as_ref()
             .is_some_and(|copy| copy.awaiting_recording() && copy.offline_uninterrupted())
             && !installed_recordings.contains(&attempt);
-        let (stored, installed) = match installed {
-            Some(copy) if copy.user_paid() && !stored.user_paid() => (copy, None),
-            other => (stored, other),
-        };
-        let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
+        let disagree = || {
             format!(
                 "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
                  it disagree (restore into an empty store, or from another backup)",
                 attempt.to_text()
             )
-        })?;
+        };
+        let backup = stored
+            .with_facts(facts.get(&attempt))
+            .map_err(|_| disagree())?;
+        // The user's `done` never displaces a proof: where the backup's entry, with the
+        // method's word, holds the attempt's proof, that proof shows the payment made, and the
+        // backup's entry is kept with the message that sent it (`proof_msg_id`), which the
+        // method's word may not hold yet, so no second proof is sent (Paykit spec 7.2).
+        let (mut entry, installed) = match installed {
+            Some(copy) if copy.user_paid() && !backup.user_paid && backup.rail_proof.is_none() => (
+                copy.with_facts(facts.get(&attempt))
+                    .map_err(|_| disagree())?,
+                None,
+            ),
+            other => (backup, other),
+        };
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
         // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
