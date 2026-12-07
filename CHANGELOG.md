@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-rc1] - 2026-12-07
+
+First published build of Paykit v0.2, for integration work. It is not a
+launch candidate.
+
+- Paykit v0.2 on the Pubky Dispatch, as `specs/v0.2/` describes: payment
+  requests, attempts on claims, Allowances, recurring requests, Private
+  Payment Lists, receipts, backup and restore, through the new Swift and
+  Kotlin surface (`WalletEnrollment`, `WalletHost`, `NativeWallet`, and the
+  host's `WalletStore`, `WalletHomeserver` and `PaymentMethod`).
+- No migration from v0.1: v0.1 state, Allowances and recurring requests do
+  not carry over (Paykit spec 16), and v0.1 and v0.2 apps cannot pay each
+  other.
+- Needs a Pubky Dispatch service to run against.
+- The Swift module, Kotlin package and native library keep the `paykit`
+  names, so an app links v0.1 or v0.2, not both.
+- The entries under Unreleased below belong to the v0.1 line on `master`.
+
 ## [Unreleased]
 
 ### Added
@@ -1234,6 +1252,7 @@ These notes describe the initial public development snapshot, not the final
 - Crate metadata, README documentation, and MIT licensing to prepare the crate for
   publication on crates.io and docs.rs.
 
+[0.2.0-rc1]: https://github.com/pubky/paykit-rs/releases/tag/v0.2.0-rc1
 [Unreleased]: https://github.com/pubky/paykit-rs/compare/v0.1.0...HEAD
 [0.1.0-rc56]: https://github.com/pubky/paykit-rs/releases/tag/v0.1.0-rc56
 [0.1.0-rc55]: https://github.com/pubky/paykit-rs/releases/tag/v0.1.0-rc55
