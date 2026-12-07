@@ -394,8 +394,8 @@ pub(crate) struct JournalEntry {
     /// may have been handed off: the method's history is still asked within its retention
     /// (and, for a restored entry, when history survives a restore), continuing after a failed
     /// or empty answer until a proof comes or the history window closes (Paykit spec 7.2,
-    /// "What a payment method declares").
-    #[serde(default)]
+    /// "What a payment method declares"). Always written: an entry without it is of an
+    /// earlier development format, which no load or restore reads (`state::LOCAL_VERSION`).
     pub(crate) ask_method: bool,
     /// This device ended the Allowance attempt before entering the payment method.
     /// Restore clears the evidence because the original device may have continued.

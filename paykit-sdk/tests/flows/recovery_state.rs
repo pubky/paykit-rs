@@ -836,7 +836,7 @@ async fn checkpoint_own_request(w: &World) -> (Paykit, Arc<dyn StateStore>, Stor
 async fn test_recovery_checkpoint_empty_waiting_after_reload_refused() {
     let w = World::new();
     let (mut shop, storage, original) = Box::pin(checkpoint_own_request(&w)).await;
-    let value = json!({"v": 1, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
+    let value = json!({"v": 2, "d": {"waiting": [], "restored_at_ms": w.clock.now_ms()}});
     let bad = checkpoint_put(&mut shop, b"ro", &value).await;
     let mut shop = checkpoint_reload(&w, shop, storage).await;
     let error = shop

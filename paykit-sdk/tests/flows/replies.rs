@@ -2817,7 +2817,7 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":1,"d":{
+        json!({"v":2,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
@@ -2833,7 +2833,7 @@ fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":1,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":2,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
     )
 }
 

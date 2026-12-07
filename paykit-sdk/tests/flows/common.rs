@@ -78,7 +78,7 @@ pub async fn keep_sighting(
     let key = format!("jf/{}", attempt.to_text());
     let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
-        _ => serde_json::json!({ "v": 1, "d": {
+        _ => serde_json::json!({ "v": 2, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
             "proof_msg_id": null, "method_failed": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
@@ -1361,7 +1361,7 @@ pub async fn seed_marks(app: &mut Paykit, prefix: &str, n: usize, latest: u64) -
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let at = latest + u64::try_from(i).unwrap();
         let value = serde_json::json!({
-            "v": 1,
+            "v": 2,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": at,

@@ -17,7 +17,7 @@
 //! protocol's other callbacks, a [`pubky_dispatch_client::app::LocalView`]. Only this module
 //! makes them, and it binds every value it reads to its key before any caller sees it
 //! ([`Stored`]), at a restore as at runtime.
-//! Paykit values are `{"v":1,"d":<record>}`. An outstanding list publication holds the
+//! Paykit values are `{"v":<LOCAL_VERSION>,"d":<record>}` ([`LOCAL_VERSION`]). An outstanding list publication holds the
 //! client's raw 16-byte batch ID, or the distinct IDs retained together by a restore.
 //!
 //! The whole of it is Paykit's layer in the app's backups ([`crate::PaykitBackup`]), which a
@@ -114,7 +114,7 @@ use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
 use crate::journal::JournalEntry;
-use pubky_dispatch_client::app::{LocalView, LocalWrite, ReceiveContext, RecordTarget};
+use pubky_dispatch_client::app::{AppError, LocalView, LocalWrite, ReceiveContext, RecordTarget};
 use pubky_dispatch_core::ident::record_key_from_blinded;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -140,8 +140,31 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records.
-pub(crate) const LOCAL_VERSION: u32 = 1;
+/// The schema version of Paykit's local records. Version 2 is the first this build reads:
+/// local state and backups of an earlier development format are refused whole, never
+/// read in part or converted ([`Paykit::check_local_format`], [`earlier_format`]).
+pub(crate) const LOCAL_VERSION: u32 = 2;
+
+/// The schema version a local record's bytes carry, read from its envelope alone without
+/// its value: `None` for bytes that don't read as an envelope.
+pub(crate) fn envelope_version(bytes: &[u8]) -> Option<u32> {
+    #[derive(Deserialize)]
+    struct Version {
+        v: u32,
+    }
+    serde_json::from_slice::<Version>(bytes)
+        .ok()
+        .map(|read| read.v)
+}
+
+/// Why local state or a backup of another schema version than [`LOCAL_VERSION`] is
+/// refused: it names the version, never the state.
+pub(crate) fn earlier_format() -> String {
+    format!(
+        "Paykit's local state is of an earlier development format; this build reads only \
+         version {LOCAL_VERSION}: start from an empty store, or from a backup this build made"
+    )
+}
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -329,6 +352,40 @@ impl Paykit {
     }
 
     /// Commit `tx` on its own, in one store commit.
+    /// Refuse local state of another schema version than [`LOCAL_VERSION`] before anything
+    /// reads or writes it: the first step of every load and join. A store checked once
+    /// holds the version at [`key::LOCAL_FORMAT`], so a later load reads that one value.
+    /// Without it, every value Paykit holds is looked at once: all of this version, or none,
+    /// and the mark is written; any other version and the store is refused as it is, with
+    /// nothing written or read in part.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::InvalidData`] naming the version ([`earlier_format`]); a store failure.
+    pub(crate) async fn check_local_format(&mut self) -> Result<()> {
+        let protocol = crate::protocol::BACKUP_NAME;
+        if let Some(mark) = self
+            .app
+            .protocol_get(protocol, key::LOCAL_FORMAT.as_bytes())
+            .await?
+        {
+            return match envelope_version(&mark) {
+                Some(LOCAL_VERSION) => Ok(()),
+                _ => Err(AppError::InvalidData(earlier_format()).into()),
+            };
+        }
+        let held = self.app.protocol_scan(protocol, b"").await?;
+        if held
+            .iter()
+            .any(|(_, value)| envelope_version(value) != Some(LOCAL_VERSION))
+        {
+            return Err(AppError::InvalidData(earlier_format()).into());
+        }
+        let mut tx = Tx::default();
+        tx.put(key::LOCAL_FORMAT, &LOCAL_VERSION)?;
+        self.local_commit(tx).await
+    }
+
     pub(crate) async fn local_commit(&mut self, tx: Tx) -> Result<()> {
         if tx.writes.is_empty() {
             return Ok(());
@@ -2314,6 +2371,9 @@ pub(crate) mod key {
     pub(crate) const HELD_MESSAGES_OWED: &str = "hm";
     pub(crate) const PAYER_PASS_OWED: &str = "pp";
     pub(crate) const OWN_RESEND_OWED: &str = "ro";
+    /// `fv`: the schema version this app's local state was checked to hold whole
+    /// ([`super::LOCAL_VERSION`]; `Paykit::check_local_format`).
+    pub(crate) const LOCAL_FORMAT: &str = "fv";
     pub(crate) const HELD_ANSWERS: &str = "ha/";
     /// `qs/<msg_id>`: the rejections and payer's cancellations this app queued.
     pub(crate) const QUEUED_STOPS: &str = "qs/";
@@ -2932,6 +2992,8 @@ pub(crate) enum StateKey {
     PayerPassOwed,
     /// `ro` marks a pending scan for this app's outgoing messages after restore.
     OwnResendOwed,
+    /// `fv`: the schema version the local state was checked to hold whole.
+    LocalFormat,
     /// `lc`: the certificate the shared records were last listed under.
     ListedCert,
     /// `ha/<payee>/<msg_id>`: an answer recorded while sends to its payee were held.
@@ -3226,6 +3288,7 @@ impl StateKey {
             "hm" => Self::HeldMessagesOwed,
             "pp" => Self::PayerPassOwed,
             "ro" => Self::OwnResendOwed,
+            "fv" => Self::LocalFormat,
             "lc" => Self::ListedCert,
             "lr" => Self::ListsRead,
             "lu" => Self::ListsReadUnder,
@@ -3762,7 +3825,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 1, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 2, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -3807,7 +3870,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":1,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":2,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4374,13 +4437,14 @@ mod tests {
     fn test_state_records_refuse_another_version() {
         let bytes = encode(&7u64).unwrap();
         assert_eq!(decode::<u64>(&bytes).unwrap(), 7);
-        assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":1,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":2,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4388,9 +4452,9 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":1}"#,
+            br#"{"v":2}"#,
             br#"{"v":null,"d":7}"#,
-            br#"{"v":2,"d":7}"#,
+            br#"{"v":1,"d":7}"#,
         ] {
             assert!(decode::<u64>(bytes).is_err());
         }
@@ -4558,6 +4622,7 @@ mod tests {
             (key::HELD_MESSAGES_OWED.into(), StateKey::HeldMessagesOwed),
             (key::PAYER_PASS_OWED.into(), StateKey::PayerPassOwed),
             (key::OWN_RESEND_OWED.into(), StateKey::OwnResendOwed),
+            (key::LOCAL_FORMAT.into(), StateKey::LocalFormat),
             (key::LISTED_CERT.into(), StateKey::ListedCert),
             (
                 key::hold_confirmed(&pubky, &crate::hold::HoldEpoch::from_bytes([4; 16])),
