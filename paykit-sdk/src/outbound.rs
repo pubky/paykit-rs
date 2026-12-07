@@ -129,7 +129,8 @@ impl Paykit {
             for _ in 0..reads {
                 let summary = Box::pin(self.receive(None)).await?;
                 let more = summary.report.more && !summary.report.stopped;
-                self.first_read_summary = Some(Box::new(summary));
+                // The receive took any summary kept before and holds it in this one.
+                self.remember_read(summary);
                 if !self.first_read_pending() || !more || !self.app.listing_owed().await? {
                     break;
                 }
