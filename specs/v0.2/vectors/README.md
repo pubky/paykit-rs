@@ -3,9 +3,9 @@
 Test vectors for Paykit's own wire format in `specs/v0.2/wire-format.md`: its amounts, derivations, the Paykit
 member of app records, the executor grant, messages and shared record values. Every file but the hand-written `encoding.json` and `allowance_usage.json` is computed from fixed
 keys and fixed randomness by `paykit-lib`'s vector tests on this repository's `v0.2` branch (How the files were generated, below), so any implementation can check
-them byte for byte. `allowance_usage.json`'s cases lead the implementation (Allowance usage conformance, below). The conformance scope is described below.
+them byte for byte. `allowance_usage.json`'s terms, ledgers, claims and times are written by hand, and the same tests compute its usage and verdicts (Allowance usage conformance, below). The conformance scope is described below.
 
-**This set builds on no vector of [the Dispatch's set](https://github.com/pubky/pubky-dispatch/tree/c2b19c95f5f60937df3995efda13e477e9b1ff47/spec/vectors), at pubky-dispatch commit `c2b19c95f5f60937df3995efda13e477e9b1ff47`, the commit Paykit pins, whose bytes this set uses**: its fixed keys, certificates and records are its own (`keys.json`, `documents.json` `certificates`), and its seeds, encodings and times follow that set's conventions. For wallet and service behavior, see the [implementation table](../implementation.md) and the [conformance cases](../conformance.md).
+**This set builds on no vector of [the Dispatch's set](https://github.com/pubky/pubky-dispatch/tree/c2b19c95f5f60937df3995efda13e477e9b1ff47/spec/vectors), at pubky-dispatch commit `c2b19c95f5f60937df3995efda13e477e9b1ff47`, this specification's Dispatch baseline, whose bytes this set uses; the `v0.2` branch now pins the Dispatch at `3770317a11d38cb4aa0a84c6320b826704af5195`, and its vector tests reproduce this set byte for byte there**: its fixed keys, certificates and records are its own (`keys.json`, `documents.json` `certificates`), and its seeds, encodings and times follow that set's conventions. For wallet and service behavior, see the [implementation table](../implementation.md) and the [conformance cases](../conformance.md).
 
 ## App-record format coverage
 
@@ -17,7 +17,7 @@ The `documents.json` `app_records` corpus has 13 accepted and 9 refused cases. T
 
 The `failure_evidence` cases supply already validated counting evidence to the pure library. Callers must bind that evidence to the attempt, obligation, Allowance, amount, asset and owner. These cases do not establish the SDK's authority to obtain or persist the evidence, reconstruct a ledger, release a reservation, or dispatch a payment. The generator checks exact expected lifetime amounts before regenerating the vectors.
 
-This file follows the release of failed attempts in spec 8.3, and its cases for that rule lead the implementation: `paykit-lib` on `v0.2` still counts a failed attempt as spent and does not yet reproduce this file. The statements that the `v0.2` library generates and reproduces it return when the implementing change is on `v0.2`.
+This file follows the release of failed attempts in spec 8.3. `paykit-lib` on `v0.2` reproduces it byte for byte: its generator rebuilds each case's usage and verdicts from the authored inputs, the `failure_evidence` cases included.
 
 The `allowance_proposals` cases in `sealed.json` give the pending record for a proposal sent or received and for two proposals that cross under one ID. Each case includes the record key and the signed messages in the value. The permanent `allowances` cases require the original signed proposal and its matching acceptance. The accepted Allowance and the ordinary pending proposal have distinct policy hashes and record keys. The signed `executor_notice` names the permanent key.
 
