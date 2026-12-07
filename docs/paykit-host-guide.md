@@ -137,7 +137,37 @@ answer of the service such as `dispatch_unavailable`. Call `receive` and read
 `own_public_endpoints` before trying again: sending the same map again changes
 nothing, while a different map replaces the saved edit.
 
-A reload or a restore before that holds the saved edit aside, and the wallet
+After a load, the first edit of the app record, and `update_own_record`, reads
+the feed before it signs, unless a `receive` since the load has read to the end
+of the feed. Another device of the app may have signed a newer record meanwhile,
+and the Dispatch keeps the later `updated_at`, so the edit builds on that record,
+not on the one this wallet held (Dispatch spec 4.2, Paykit spec 4). If that read
+fails, the call returns the read's error and the edit itself is not saved. Reads
+made before the failure may already have done what a `receive` does, and their
+events arrive with the next `receive`. Treat the read's error as a receive error:
+take the duties from `wallet.app_mut().unacknowledged_events()` and acknowledge
+them as "Notices and errors" says after a receive error. Until a read reaches
+the end of the feed, the call is refused with `NotNowReason::RecordReadOwed`.
+The call makes these reads itself, so call `receive` and make the edit again
+later. The refusal lasts while the feed has entries not read yet, a read stops,
+or a listing of the app's shared records is still owed or waits for a scope key.
+A read that stops under a certificate Paykit refuses returns
+`Refusal::CertificateRefused` instead, and one stopped for good, such as by the
+app's removal, returns the client's refusal: neither waits as
+`NotNowReason::RecordReadOwed`. The reads an edit makes
+hand their events and effects to the host only in the summary of the next
+`receive`, so after an edit of the app record, call `receive` before dropping
+the wallet.
+
+At an app that doesn't publish its record, or whose certificate lacks
+`paykit_request`, that read's upkeep can withdraw every public endpoint the
+record held before the edit is refused as an offer: with `Refusal::ScopeMissing`
+when the certificate lacks `paykit_request`, otherwise with `Refusal::Usage`.
+The withdrawal is signed though the call returned an error. Read
+`own_public_endpoints` to see the result.
+
+A reload or a restore before the next `receive` signs an edit saved after a
+failed time read holds that saved edit aside, and the wallet
 never signs it, a withdrawal included (Paykit spec 4, "Changes saved and not yet
 signed"). The load or the restore itself, before it returns and before any read,
 raises `NoticeKind::PublicEndpointChangeNotPublished` and clears the held edit,
@@ -157,7 +187,8 @@ host must:
   the user again: the user already asked. The read first brings the record other
   devices had signed since, so the call removes under the current record and
   doesn't sign this device's older copy of the other endpoints over theirs. After
-  a restore, the call makes that read itself first, and is refused with the
+  a load, the call makes that read itself when no `receive` has. After a
+  restore, the call makes that read itself first, and is refused with the
   Dispatch client's `NotNow` only when the read can't finish. If another
   device offered that endpoint again since, the user offers it again;
 - show the user `endpoints_offered`, `endpoints_changed` and the current
@@ -251,7 +282,10 @@ protocol set. Hand the App and that exact
 protocol instance to `Paykit::attach` immediately after `App::join` or
 `App::load`, before driving its feed or outbox. The wallet uses the same rail
 as the protocol and the clock, Homeserver reader and publication setting of
-the App. Other registered protocols stay with the App.
+the App. Other registered protocols stay with the App. As after a load, the
+first edit of the app record after `Paykit::attach`, right after `App::join`
+too, waits for a read to the end of the feed, as "Publish a public endpoint"
+says.
 
 ```rust
 use std::sync::Arc;
@@ -626,7 +660,7 @@ These three are not kept after the call returns. A crash before the host handles
 
 ### Withdrawing public endpoints and paying offline
 
-To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
+To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. After a load, a withdrawal waits for a read to the end of the feed, as "Publish a public endpoint" says: a removal signs the whole record too, so it builds on the record it reads afresh. While that read is owed, the call is refused with `NotNowReason::RecordReadOwed`: the call makes the reads itself, so call `receive` and withdraw again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a certificate Paykit refuses returns `Refusal::CertificateRefused` instead, and one stopped for good, such as by the app's removal, returns the client's refusal. While every read stops, the withdrawal can't go through this device. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
 
 With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and the endpoint named in the payment's options. It needs the app's own identity document confirmed within the last 60 seconds, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
 
@@ -934,6 +968,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `value_awaits_key` | `NotNowReason::ValueAwaitsKey` | `RetryLater` | The signer stores the record's keys when it is next online; call again then. |
 | `floor_unreadable` | `NotNowReason::FloorUnreadable` | `RetryLater` | The block floor can't be read now: the payer's records not listed yet, a key awaited, a kept floor write, or the Dispatch not answering. A later `receive` clears it with no one acting. |
 | `endpoint_change_untold` | `NotNowReason::EndpointChangeUntold` | `RetryLater` | A change of the public endpoints saved earlier and not signed couldn't be told yet, for a reason other than a store failure or an alarm, which come as themselves. Nothing of the app record is signed until it is; the next `receive`, or the next call that signs, tries again with no one acting. |
+| `record_read_owed` | `NotNowReason::RecordReadOwed` | `RetryLater` | The first edit of the app record after a load waits for a read to the end of the feed, since another device of the app may have signed a newer record (Dispatch spec 4.2, Paykit spec 4). The edit makes the reads itself: call `receive` and edit again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a refused certificate, or for good, such as at the app's removal, returns `certificate_refused` or the client's refusal, such as `gone`, instead. |
 | `floor_record_unreadable` | `HeldForUserReason::FloorRecordUnreadable` | `NeedsUser` | The block floor record doesn't read, and no later read clears it. This version has no call that repairs it: it reads again only once another of the user's wallets that holds a readable floor writes it. Until then an unblock is refused and the counterparty stays blocked, a block still takes effect, and one-time requests are paid by hand. Show that. |
 | `floor_raise_waiting` | `NotNowReason::FloorRaiseWaiting` | `RetryLater` | A block floor raise left unwritten waits before it is tried again: call again later. |
 | `no_service_time` | `NotNowReason::NoServiceTime` | `RetryLater` | `receive`, which verifies a service time, then call again. |

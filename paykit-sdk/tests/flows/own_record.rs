@@ -321,8 +321,9 @@ async fn test_own_record_disabling_publication_clears_only_the_held_endpoints() 
         .unwrap();
     let app_id = shop.app_id();
     drop(shop);
-    // Loaded again without publishing: adding is refused, removing isn't, and the next
-    // receive clears the held endpoints without changing the Homeserver copy.
+    // Loaded again without publishing: adding is refused, removing isn't, and the upkeep of
+    // the read the first edit makes after the load clears the held endpoints without
+    // changing the Homeserver copy (Dispatch spec 4.2, Paykit spec 4).
     let mut shop = w
         .load_with(
             &w.bob,
@@ -333,15 +334,12 @@ async fn test_own_record_disabling_publication_clears_only_the_held_endpoints() 
         )
         .await;
     let other = endpoint("btc-onchain-address");
-    let refused = shop
-        .set_public_endpoint(other, payload("bc1q"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(refused, PaykitError::Refused(Refusal::Usage(_))),
-        "{refused:?}"
+    not_publishing(
+        shop.set_public_endpoint(other, payload("bc1q"))
+            .await
+            .unwrap_err(),
     );
-    assert_eq!(shop.own_public_endpoints().unwrap().len(), 1);
+    assert!(shop.own_public_endpoints().unwrap().is_empty());
     shop.receive(None).await.unwrap();
     assert!(shop.own_public_endpoints().unwrap().is_empty());
     assert_eq!(held(&shop, w.bob_id()).expires_at(), None);
@@ -416,23 +414,38 @@ async fn test_own_record_removal_without_publishing_withdraws_every_endpoint() {
     assert_eq!(shop.app().record(), &record);
 }
 
+/// `refused` is the refusal of an endpoint offer at an app that doesn't publish its record
+/// (Paykit spec 4).
+fn not_publishing(refused: PaykitError) {
+    assert!(
+        matches!(refused, PaykitError::Refused(Refusal::Usage(_))),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_own_record_set_without_publishing_withdraws_every_endpoint() {
+    // The first edit after the load reads first, and that read's upkeep withdraws every
+    // endpoint: keeping one of them is then an offer, which an app that doesn't publish
+    // can't make (Dispatch spec 4.2, Paykit spec 4).
     let w = World::new();
     let mut shop = shop_no_longer_publishing(&w).await;
     let mut kept = BTreeMap::new();
     kept.insert(endpoint("btc-onchain-address"), payload("bc1q"));
-    shop.set_public_endpoints(kept, None).await.unwrap();
+    not_publishing(shop.set_public_endpoints(kept, None).await.unwrap_err());
     holds_none_published_two(&w, &shop);
 }
 
 #[tokio::test]
 async fn test_own_record_same_endpoint_without_publishing_withdraws_every_endpoint() {
+    // As above, for one endpoint set to the payload it held.
     let w = World::new();
     let mut shop = shop_no_longer_publishing(&w).await;
-    shop.set_public_endpoint(endpoint("btc-onchain-address"), payload("bc1q"))
-        .await
-        .unwrap();
+    not_publishing(
+        shop.set_public_endpoint(endpoint("btc-onchain-address"), payload("bc1q"))
+            .await
+            .unwrap_err(),
+    );
     holds_none_published_two(&w, &shop);
 }
 

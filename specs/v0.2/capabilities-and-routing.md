@@ -1,0 +1,707 @@
+# Paykit Capabilities, Swap Integration, and Route Solving (v0.2)
+
+**Status.** Draft architecture and specification breakdown for
+[pubky/paykit-rs#448](https://github.com/pubky/paykit-rs/issues/448) under
+[pubky/paykit-rs#430](https://github.com/pubky/paykit-rs/issues/430). Not frozen; no library, SDK,
+or solver code is implemented from this document yet. The `#229` design review settled the two core
+capability boundaries (opinions 1 and 5: App record as authoritative static capability manifest, and
+thin generic `paykit_ext:<prefix>` transport with profile adapters owning lifecycle outside
+`paykit-sdk`). Implementation is gated on four upstream items:
+
+1. **Paykit Inbox v0.2 core freeze** ([pubky/paykit-rs#426](https://github.com/pubky/paykit-rs/issues/426),
+   [pubky/paykit-rs#446](https://github.com/pubky/paykit-rs/issues/446)): freezes per-app keys,
+   signed Shared records, Envelopes, and the `paykit-lib` / `paykit-sdk` surface in `specs/v0.2/`.
+2. **Capabilities spec and Pubky Dispatch `swap` protocol sign-off** (this document,
+   [pubky/paykit-rs#302](https://github.com/pubky/paykit-rs/issues/302),
+   [coreyphillips/pubky-swap#142](https://github.com/coreyphillips/pubky-swap/pull/142)): settles
+   `paykit-features/1` and remaining capability profiles here, the sibling `swap` Protocol on Pubky
+   Dispatch, and the Paykit-side swap attempt link (Section 10 of `pubky-swap#142`).
+3. **Normative payment endpoint identifier table**
+   ([pubky/paykit-rs#733](https://github.com/pubky/paykit-rs/issues/733)): publishes versioned
+   normative asset, unit, network, and settling proof-profile facts per Payment Endpoint Identifier,
+   and binds route proofs (`routed-fill-v1`) to the delivered leg's settlement ID.
+4. **Route solver preference-mode specification**
+   ([pubky/paykit-rs#449](https://github.com/pubky/paykit-rs/issues/449)): defines exact scoring
+   weights, tie-breakers, and amount/fee thresholds for `cheapest`, `fastest`, and `most_private` in
+   `paykit-solver`.
+
+---
+
+## 1. Architectural Boundary and Repository Split
+
+Paykit never holds or moves funds and never executes a rail (Paykit spec 1, 7.2; Paykit wire 1.4;
+with per-identifier asset, unit, network, and proof facts published normatively per `#733`). Route
+solving, swap negotiation engines, bridge APIs, and chain or L2 settlement logic stay outside
+`paykit-lib` and `paykit-sdk`. They integrate with Paykit through three clean seams:
+
+1. **Paykit Protocol, Paykit Library (`paykit-lib`), and Paykit SDK (`paykit-sdk`) in
+   `pubky/paykit-rs`:**
+   - **Multi-protocol App certificates (`ProtocolSet`):** one wallet App ID holds Paykit scopes
+     beside sibling Pubky Dispatch protocol scopes such as `swap` (Paykit spec 3.2, "Several
+     protocols in one certificate" and "Own-app lifecycle"; Pubky Dispatch spec 3.2, 8.3).
+   - **Static Paykit capability discovery:** `protocols.paykit.capabilities` on an App record
+     advertises payable `endpoint_identifiers` for apps holding `paykit_pay` (Paykit spec 4; Paykit
+     wire 3.2), and static Payee feature declarations such as `paykit-features/1` are published per
+     the Slice 1 App record update in Section 2.2.
+   - **Normative identifier facts (`#733`):** versioned identifier table defining asset, unit,
+     network, and settling proof profiles, plus the normative `routed-fill-v1` delivered-leg
+     settlement-ID binding rule (enforced by the Payee's `Rail::verify` and `Rail::settlement_id`,
+     such as `pubky/paykit-server`).
+   - **Thin generic Extension kind transport:** `paykit_ext:<prefix>` and `<prefix>.<name>` carry
+     authenticated, non-payment capability negotiation between admitted Counterparties, with
+     outbound `paykit_contacts` and Deny list checks and a bounded 64-per-sender / 128-total unread
+     pool (Paykit spec 3.1, 3.3; Paykit wire 4.1, 4.3).
+   - **Paying order and Allowance coordination for routed fills:** Attempt lifetime (including
+     per-attempt `orphan_after` horizons), exact-delivery transfer checks, duplicate-payment
+     protection, staged commit/handoff coordination, and Executor coordination
+     (`paykit_allowance_execute`) across direct and routed payments (Paykit spec 7.2, 7.3, 8.1,
+     8.3).
+2. **Sibling Protocols on Pubky Dispatch (such as `swap` in `coreyphillips/pubky-swap`):**
+   - Extension kinds carry no Paykit payment semantics, name no destination, and may be evicted from
+     the bounded unread pool under best-effort recovery (Paykit spec 3.3). Swap commitments and
+     contracts carry invoices and HTLC lockup terms and require durable recovery records.
+   - Following `#302` and `pubky-swap#142`, hash-locked swaps run as their own `swap` Protocol on
+     Pubky Dispatch (`swap` and `swap_provide` scopes, `protocols.swap` App record member, `swap.*`
+     message kinds, and an owner-scoped ordinary `swaps` Collection, where commits carry a
+     `payment_hash` and edges are `atomicity: hash`; point-locked swaps are left for a future
+     protocol extension with their own commit and contract fields), while Paykit defines only how
+     a Paykit Attempt links to and settles through a swap (Section 4.2).
+3. **Shared Route Solver (`paykit-solver` in `pubky/paykit-rs`) and Wallet Route Adapters:**
+   - **Shared solver crate (`paykit-solver`):** a fourth crate in the `pubky/paykit-rs` workspace
+     beside `paykit-lib`, `paykit-sdk`, and `paykit-ffi`, shipping in the same release as
+     `paykit-ffi` (Kotlin/Swift) and the browser SDK (`#542`) so wallets get routing by upgrading
+     Paykit rather than tracking a separate dependency (pending workspace sign-off on `#448`).
+     `paykit-lib` and `paykit-sdk` do not depend on `paykit-solver`: they remain the protocol, and
+     routing stays a layer above them. `bitkit-core`'s `paykit_route` module migrates into
+     `paykit-solver`, and Bitkit consumes routing from Paykit like any other wallet.
+   - **Wallet rail and provider adapters (such as `synonymdev/bitkit-core`):** host-supplied
+     adapters for direct rails, Allowances, Pubky swaps, Orchestra swaps, Spark service legs, and
+     Arkade swaps plug into `paykit-solver`'s `plan` / `execute` flow and Paykit's `Rail`
+     (`paykit-sdk/src/rail.rs`), keeping each protocol's lifecycle in its own adapter rather than in
+     `paykit-sdk`.
+
+| Component | Normative / Code Home | Owns |
+|---|---|---|
+| Core payment coordination, Allowances, App record Paykit member, normative identifier table & `routed-fill-v1` leg-binding rules (`#733`), `paykit_ext:<prefix>` transport, swap-attempt link rules | `pubky/paykit-rs` (`specs/v0.2/`, `paykit-lib`, `paykit-sdk`) | Scopes, claims, `payer_activity` / `payee_activity` / `allowances` / `allowance_ledgers` / `settlements`, Paying order, `Rail` trait & SDK routing hooks |
+| Shared multi-rail route solver (`plan`, `execute`, preference modes `#449`) | `pubky/paykit-rs` (`paykit-solver`, exposed via `paykit-ffi` and browser SDK `#542`) | `cheapest` / `fastest` / `most_private` route planning, hard eligibility gates using `#733` identifier facts, quote ranking, single-route confirmed execution |
+| `swap` Protocol on Pubky Dispatch and HTLC engine | `coreyphillips/pubky-swap` | `protocols.swap` offers, direct RFQ/quote + one-use Invite code, `swap.*` messages, `swaps` Collection, claim/refund execution, seed restore |
+| Wallet rail and provider adapters | Host wallets (for example `synonymdev/bitkit-core`: `pubky_swaps`, `usdt`, `arkade`) | Local balances, rail execution, `swap` / Orchestra / Spark / Arkade provider adapters feeding `paykit-solver` |
+| Seller feature advertisement and Payee-side routed proof verification | `pubky/paykit-server` (and any Payee `Rail`) | Publishing `paykit-features/1` in seller App records, verifying `routed-fill-v1` proofs and extracting delivered-leg settlement IDs via `Rail::verify` / `Rail::settlement_id` |
+
+---
+
+## 2. Capability Discovery, Extension Transport, and Multi-Protocol Composition
+
+### 2.1 Join Once: One App Certificate Across Paykit and Sibling Protocols
+
+A wallet running Paykit, swaps, and capability profiles joins once: one signer approval produces one
+App ID and one App certificate listing every protocol's required scopes explicitly (Paykit spec 3.1,
+3.2; Pubky Dispatch spec 3.2):
+
+- Paykit scopes: `paykit_pay`, `paykit_request`, `paykit_settlements`, `paykit_contacts`,
+  `paykit_manage_contacts`, `paykit_allowance`, `paykit_allowance_execute`, and optional
+  `paykit_ext:paykit-cap` (up to 8 extension scopes).
+- Sibling protocol scopes: `swap` (requiring `claims.read`, `claims.write`, and `reply.add` on
+  Pubky Dispatch) for swap owners, or `swap_provide` (requiring `lists.read`, `lists.manage`, and
+  `reply.add`) for swap providers (`coreyphillips/pubky-swap#142`).
+
+`pubky-dispatch-client` already supports running multiple protocols under one App ID and
+certificate. On `v0.2`, `Paykit::join`, `Paykit::load`, and `Paykit::restore` register Paykit alone;
+multi-protocol hosts use `Paykit::join_with_protocols`, `Paykit::load_with_protocols`, and
+`Paykit::restore_with_protocols` (which take the registration callback to register sibling protocols
+into the `ProtocolSet`), or `Paykit::attach` for an already constructed Dispatch `App`. Paykit
+validates its own scope and permission rules while retaining every sibling protocol owner without
+granting foreign protocols authority over Paykit kinds, collections, or duties (Paykit spec,
+"Protocol ownership and lifecycle", and Section 3.2). `paykit-ffi` widens its enrollment from Paykit
+alone once a second protocol has a Rust implementation.
+
+### 2.2 Static and Dynamic Capability Discovery
+
+Paykit v0.2 replaces separate capability signing-key delegations and `/pub/paykit/ext/` Homeserver
+manifests with the certified App Signing key and App record
+(`/pub/pubky-dispatch/v1/apps/<app_id>.json` and Dispatch Directory; Pubky Dispatch spec 4.2, Paykit
+spec 4):
+
+1. **Public static Paykit declarations (`protocols.paykit.capabilities` and Payee features):**
+   - Today on `v0.2`, `protocols.paykit.capabilities` lists only `endpoint_identifiers` (the Payment
+     Endpoint Identifiers the app can pay to; Paykit wire 3.2), and `paykit-sdk` writes none unless
+     the app holds `paykit_pay` (`capabilities_for` in `paykit-sdk/src/own_record.rs`; Paykit spec 4,
+     "Renewing a certificate"). A labelled selling app such as `paykit-server` holds
+     `paykit_request:<label>` without `paykit_pay` or `public_endpoints`, and under spec 4 publishes
+     no Homeserver record at all.
+   - **Spec change required when this spec (`#448`) and `#733` freeze:** add static Payee feature
+     declarations (`paykit-features/1`: supported optional request members, rate selectors, and
+     accepted route proof profiles such as `routed-fill-v1` per `#733`) either as a dedicated
+     Payee-eligible member under `protocols.paykit` (for example `protocols.paykit.features`) or by
+     widening `protocols.paykit.capabilities` in `specs/v0.2/wire-format.md` Section 3.2 and lifting
+     the `paykit_pay`-only and Homeserver publication restrictions in Paykit spec 4 so selling apps
+     holding `paykit_request` or `paykit_request:<label>` can publish and advertise
+     `paykit-features/1`. For an App record with empty `public_endpoints`, Paykit requests no
+     deadline; the record's signed `expires_at` is the earliest finite deadline requested by any
+     sibling protocol on the app, or `null` when none requests one, and remains bounded by
+     `identity.json`'s `record_max_age` (Paykit wire 3.2).
+2. **Public swap provider offers (`protocols.swap`):**
+   - Published on the provider's App record and Homeserver under `protocols.swap` (`pubky-swap#142`
+     Section 3): network, direct `quote` endpoint member naming `https`, `iroh`, or both (framed as
+     `{message, sig, cert}` under `swap/frame/v1`), indicative `edges` (`offer_id`, `from` and `to`
+     as exact Payment Endpoint Identifiers, `min`, `max`, optional `indicative` fee formula,
+     `lock_profiles`, `atomicity: hash`), and supported features such as `swap-list-v1`. Timing and
+     settlement parameters (`fund_within_secs`, `htlc_timeout_blocks`, `required_confirmations`)
+     are carried in the signed `swap.quote`, not in `protocols.swap`.
+   - **Contacts-only swap providers:** omit public fees or omit Homeserver publication altogether;
+     admitted Contacts receive the App record through the Dispatch Directory and obtain
+     contact-scoped quotes directly.
+3. **Private dynamic capability offers (`paykit_ext:paykit-cap`):**
+   - Capabilities that must not be public (contact-specific pricing, `allowance-route/1` provider
+     availability, `payjoin/1`, `credit-route/1` headroom, and deferred `conditional/1`) are
+     exchanged only with admitted Counterparties as Extension kinds under `paykit_ext:paykit-cap`,
+     narrowed by each app's self-signed `accepts` list so adding a new profile kind requires no new
+     Signer approval (Paykit spec 3.1, 3.3).
+
+### 2.3 Thin Generic Extension Transport in `paykit-sdk`
+
+`paykit-lib` on `v0.2` implements `ExtensionPrefix`, `ExtensionKind`, Check 8 scope validation, and
+Check 10 `check_body_handling` (`paykit-lib/src/bodies.rs`). `paykit-sdk` on `v0.2` already ships
+`AppScopes::extension` (`paykit-sdk/src/approval.rs`), the thin, profile-agnostic extension API
+(`paykit-sdk/src/extensions.rs`), and multi-protocol composition (`join_with_protocols`,
+`load_with_protocols`, `restore_with_protocols`, `attach` in `paykit-sdk/src/paykit.rs`):
+
+- **Registration:** the host declares the exact `ExtensionKind`s this app accepts via
+  `PaykitConfig::with_extension_kinds`; `paykit-sdk` includes them in the App record's `accepts`
+  when the certificate holds matching `paykit_ext:<prefix>`.
+- **Outbound send:** `send_extension` requires `paykit_ext:<prefix>` and explicit
+  `paykit_contacts` in the sender's current App certificate, plus a complete Deny list copy showing
+  the recipient is not blocked (Paykit spec 3.1, "Outbound authorization"; Paykit wire 3.1, 4.1).
+  Missing `paykit_contacts` fails closed before signing or queueing with `Refusal::ScopeMissing`.
+- **Bounded intake and eviction:** unread extension messages sit in a local transactional pool
+  bounded at 64 per sender and 128 total (Paykit spec 3.3). Eviction atomically removes the oldest
+  eligible message, forgets its processed pair, and records a `DropMark` for best-effort
+  `paykit.resend_request` recovery; if the required victim has an uncertain effect, intake requests
+  the client admission wait instead of exceeding either bound.
+- **Adapter ownership:** profile adapters consume raw verified extension messages and keep their
+  own domain state, retries, and status machines outside Paykit's collections. `paykit_ext:paykit-cap`
+  carries no collections of its own (Paykit spec 3.1); the single exception is the
+  `allowance-route/1` flow reservation record, which lives in Paykit's permanent
+  `allowance_route_flows` Shared collection (Section 4.1.2, added to `specs/v0.2/spec.md` Section 6
+  and `specs/v0.2/wire-format.md` Section 5.1 in Slice 1) because its compare-and-swap anti-replay
+  guarantee couples directly to Section 8.3 Executor authorization.
+
+---
+
+## 3. Shared Route Solver (`paykit-solver`) Model
+
+The shared route solver lives in `paykit-solver` (a fourth crate in the `pubky/paykit-rs`
+workspace beside `paykit-lib`, `paykit-sdk`, and `paykit-ffi`, migrating `bitkit-core`'s
+`paykit_route` module and shipping alongside `paykit-ffi` and the browser SDK `#542`). It
+generalizes deterministic route selection across every rail and capability Paykit can use (`#430`,
+`#449`) without adding routing dependencies to `paykit-lib` or `paykit-sdk`.
+
+### 3.1 Solver Flow (`plan`, then `execute`) and Inputs
+
+```text
+plan(payment_target, preference_mode, wallet_state, identifier_table, policy) -> RoutePlan:
+  payment_target:
+    counterparty          : Identity
+    obligation_context    : OneTimeRequest | BillingPeriod | AllowanceAutoPay | Unrequested
+    candidate_endpoints   : Vec<VerifiedPaymentEndpoint>   // Paykit spec 4, 7.2, 8.1, 8.4
+    requested_amount      : PaymentAmount                  // Paykit wire 1.2
+    conversion_rates      : Option<ConversionRates>        // Request fixed rates or Period details
+    payment_deadline_ms   : Option<u64>
+    active_allowance      : Option<AllowanceContext>       // Terms, ceilings, allowed identifiers
+  preference_mode:
+    Cheapest | Fastest | MostPrivate
+  wallet_state:
+    spendable_balances    : Map<SourceBalanceId, Amount>   // Lightning, Spark, Bitcoin, USDT0, Arkade
+    contact_capabilities  : VerifiedContactOffers          // Contacts' swap records & private offers
+    public_swap_providers : VerifiedSwapRecords            // Public protocols.swap App records
+    provider_adapters     : [SparkAdapter, OrchestraAdapter, ArkadeAdapter, AllowanceRouteAdapter]
+    device_liveness       : ForegroundSession | BackgroundWake
+  identifier_table:
+    NormativeIdentifierTable                               // Versioned #733 table: asset, unit, network, proofs
+
+execute(confirmed_plan, ...):
+  // Runs ONLY the single route confirmed by the user (or authorized by a standing same-asset
+  // Section 8.3 Allowance whose counterparty and asset match the Payee's Request):
+  // 1. Write Paykit `attempt` with the route's `orphan_after` (Paykit spec 7.2 step 1)
+  // 2. Commit with any provider (for example `swap.commit`) — does NOT release acceptance
+  // 3. Run fresh pre-handoff checks (`final_payment_check`, `payment_fence`), then fund the
+  //    committed leg / hand off to the payment method
+```
+
+- **`plan`** resolves candidate endpoints against the versioned `#733` identifier table, fans out
+  RFQs to providers, and returns the winning route (with its unfunded quote and any other valid
+  ranked quotes) for the review screen. Nothing commits or pays during `plan`.
+- **`execute`** runs only the route the user confirmed: it writes the Paykit `attempt`, commits
+  with the chosen provider, and funds. Each protocol's lifecycle stays in its own adapter, not in
+  `paykit-sdk` (per `#229` opinion 5).
+- **Required `paykit-sdk` handoff seam (Slice 3):** on `origin/v0.2`, `Paykit::pay` writes
+  `attempt`, runs `final_payment_check` and `payment_fence`, and calls `Rail::pay` in one step —
+  releasing the Payee's acceptance if `Rail::pay` returns `Pending` or `Unavailable`
+  (`paykit-sdk/src/pay.rs`). Running a provider commit inside `Rail::pay` would release acceptance
+  on a lost commit answer (for a swap that may not exist, violating Paykit spec 7.2 step 2) and let
+  a delayed contract push funding past the freshness checks that authorized it. `paykit-sdk`
+  therefore needs a staged routed-execution seam (with per-attempt `orphan_after`) that writes and
+  verifies the `attempt`, allows the provider adapter to run its commit stage without releasing
+  acceptance, and runs fresh `final_payment_check` / `payment_fence` checks immediately before the
+  funding handoff.
+
+### 3.2 Hard Eligibility Gates (All Preference Modes)
+
+Eligibility checks run in two stages so providers that omit indicative pricing (Section 2.2 item 2;
+`pubky-swap#142` Section 3) are not excluded before quoting:
+
+#### Stage A — Pre-RFQ Discovery Gates (before sending any RFQ)
+
+1. **Verified destination:** the Payee's Payment Endpoint comes from a verified, unexpired source
+   whose publishing app is current in the Payee's `identity.json` with the scope required by Paykit
+   spec 4 and 7.2: plain `paykit_request` for `public_endpoints` and Private Payment Lists, and
+   plain `paykit_request` or a matching labelled `paykit_request:<label>` for Payment Requests and
+   Period details.
+2. **Normative identifier facts (`#733`) and network match:** the destination and source Payment
+   Endpoint Identifiers resolve in the versioned `#733` normative identifier table (asset, unit,
+   network where applicable, and settling proof profiles). An entry that is missing, or newer than
+   the reader's table version, makes that identifier ineligible for automatic routing (manual
+   payment still works). On-chain Bitcoin identifiers match the wallet's network (`bitcoin`,
+   `testnet`, `signet`, `regtest`), BOLT11 invoices match the network, unexpired expiry, and exact
+   or amountless value, and EVM/token identifiers match the exact chain and token contract.
+3. **Atomicity floor:** route atomicity (`min(leg.atomicity)`) meets `policy.atomicity_min` (with
+   stronger floors configurable above user amount thresholds). Ordering from strongest to weakest:
+   `direct` > `point` > `hash` > `escrow` > `attested` > `operator` > `credit_bounded` >
+   `provider_trusted` > `fiat_attested`. Unknown classes are rejected.
+4. **Liveness fit:** routes requiring background wake-ups (such as reverse HTLC claims) require
+   push wake support; background Allowance auto-pay (`BackgroundWake`) excludes routes that require
+   interactive foreground multi-step user confirmation.
+5. **Leg cap and indicative fee cap:** at most one leg initially (`allow_two_leg = false` until
+   single-leg real-device recovery metrics are established); if a provider advertises an indicative
+   fee, it must fit the profile cap (for example 5% on `swap`) and the host payment method /
+   `paykit-solver` fee policy (Paykit spec 7.2 leaves fee bounds to the payment method, which MUST
+   bound fees especially for unattended Executor payments; `Rail` itself carries no fee field).
+   Providers that omit indicative pricing proceed to quoting.
+6. **Allowance and Deny list compliance:** Counterparty and any intermediate provider are absent
+   from the Deny list; for `AllowanceAutoPay`, the Request comes from the Allowance's Counterparty,
+   is in the Allowance's Asset, uses an allowed Payment Endpoint Identifier, and fits remaining
+   period, per-payment, and lifetime limits (Paykit spec 8.3). Cross-asset routed fills to another
+   Payee are not covered by a V1 same-asset Allowance and require explicit user confirmation unless
+   a future widened Allowance term version explicitly authorizes that Payee and target asset
+   (Paykit spec 16).
+
+#### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
+
+7. **Exact Payee delivery:** the binding quote (or direct rail transfer) delivers the exact
+   `PaymentAmount` computed by Paykit spec 7.2 step 1 at the destination Payment Endpoint
+   Identifier's precision, net of all provider, network, and claim fees. Any fee bump on a reverse
+   swap claim transaction MUST come from the owner's change output / pre-reserved claim fee budget
+   and, if that budget is exhausted, from a CPFP child adding wallet coins — never out of the
+   Payee's output (`#302`, `pubky-swap#142` Section 7.1).
+8. **Quoted fee cap, freshness, and balance sufficiency:** the binding quote's total fee fits the
+   profile cap and the host payment method / `paykit-solver` fee policy, `valid_until` is at least
+   5 s ahead, and `debit + max_fee <= spendable_balance`. This fee cap gates **route selection
+   during `plan`**; it does NOT cap post-settlement reverse-swap claim recovery once the owner's
+   Lightning hold invoice has settled (Section 4.2 step 1).
+
+### 3.3 Preference Modes (`#430`, `#449`)
+
+Once Stage A gates filter the candidate set, `plan` pre-ranks edges, fans out RFQs up to
+`policy.fanout_budget` (default 3; reduced in `MostPrivate`), applies Stage B gates to the returned
+binding quotes, and selects one winner:
+
+| Mode | Primary Objective | Tie-Breakers (in order) | Fan-out / Discovery Policy |
+|---|---|---|---|
+| `Cheapest` | Minimize total effective cost in source units (`service_fee + onchain_fee + claim_fee_budget`, or maximize `credit_min / (debit + max_fee)` across priced endpoints) | 1. Stronger atomicity class<br>2. Direct > Contact provider > Public provider<br>3. Faster expected finality | Queries direct rails, local service adapters, Contact providers, and top `fanout_budget` public providers |
+| `Fastest` | Minimize expected time to Payee settlement evidence (`0` round-trip instant off-chain rails such as Lightning / Spark / Arkade VTXO transfer < fast single-step service legs < multi-confirmation HTLC swaps) within `policy.fast_mode_max_fee_bps` | 1. Lower total effective cost<br>2. Stronger atomicity class<br>3. Fewer external round trips | Skips multi-block lockup routes when an instant direct or fast service route is within the fee cap |
+| `MostPrivate` | Maximize privacy class (minimize chain linkability, third-party custody/KYC exposure, and RFQ metadata leakage):<br>1. Single-use Private Payment List endpoint / Payjoin / blinded or `point`-locked direct leg<br>2. Reusable direct off-chain endpoint<br>3. Admitted Contact swap provider<br>4. Public `hash`-locked swap provider<br>5. External `provider_trusted` gateway/bridge | 1. Stronger atomicity class<br>2. Lower total effective cost<br>3. Faster expected finality | Restricts RFQ fan-out (`fanout_budget = 1` sequential or Contact-only when possible) so non-winning providers do not learn payment amounts and timing |
+
+**Frozen selection and refused-commit invariant.** `plan` never writes an `attempt` or commits with
+a provider. `execute` always writes Paykit's `attempt` first (Section 4.2 step 1; Paykit spec 7.2)
+before sending `swap.commit` or any provider commit, and execution and Reconciliation never silently
+re-route to another leg or provider (Paykit spec 7.2, "No second execution"). If a provider
+explicitly refuses the commit with an error proving no swap exists (`liquidity_unavailable`,
+`rate_limited`, `access_denied`, `busy`), nothing has been funded: `execute` closes that `attempt`
+as `failed` and returns to review with a new `plan`, which may reuse the solve's other still-valid
+quotes. `execute` never commits a different quote under the same `attempt`, since the user confirmed
+one provider and one price. By contrast, `pending`, `internal_error`, and a lost answer do not prove
+no swap exists (`pubky-swap#142` Section 9.1): the `attempt` stays open (`ATTEMPTING`), the wallet
+queries with `swap.status_request` (closing as `failed` only on `not_found`) or replays the
+identical `swap.commit` body under a **fresh `msg_id`** (omitting `Dispatch-Invite-Code` on resend
+so the one-use invite is not re-presented, `pubky-swap#142` Sections 4 and 9.1), and takes no other
+quote meanwhile.
+
+---
+
+## 4. Capability Profiles and Route Mechanics
+
+### 4.1 Contacts Allowances
+
+Contacts Allowances cover two layers: native same-asset Paykit Allowances (`Paykit spec 8.3`) and
+allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
+
+#### 4.1.1 Direct Contact Allowances (Paykit v0.2 Native)
+
+- **Authorization and state:** managed entirely in `paykit-lib` and `paykit-sdk` through
+  `allowances` and `allowance_ledgers` Shared records, the Executor's signed `Executor grant`
+  (`paykit/v1/executor-grant`), its local durable `Consent list`, and `executor_notice` messages
+  between own apps (Paykit spec 8.3; Paykit wire 3.3, 4.15-4.17, 5.4, 5.5).
+- **Solver role during automatic execution:**
+  1. When the Executor receives a qualifying `paykit.payment_request` or Billing Period occurrence
+     from an Allowee Contact, `paykit-sdk` verifies every Section 8.3 precondition (active grant,
+     Consent list, complete non-blocking Deny list copy, `block_floor` check, non-divergent records,
+     no `manual_only` mark, complete authoritative ledger anchor, requested Asset == Allowance
+     Asset, within all ceilings).
+  2. `paykit-sdk` hands the allowed candidate Payment Endpoints (intersected with the Allowance
+     terms' `allowed_payment_endpoint_identifiers`, Paykit wire 4.15) to `Rail::select_endpoints` /
+     `Rail::transfer`. Because `Rail` on `origin/v0.2` receives no request metadata, counterparty,
+     Allowance ID, or automatic-versus-manual flag (`paykit-sdk/src/rail.rs`), Slice 3 adds an
+     additive Executor routing/authorization hook so `paykit-solver` receives the `AllowanceAutoPay`
+     and `BackgroundWake` context needed by Gates 4 and 6.
+  3. `paykit-solver` evaluates direct and background-safe single-leg routes under the user's
+     Allowance route preference (`Cheapest` by default) and enforces the host payment method's /
+     solver's automatic-payment fee policy (Paykit spec 7.2 step 1 leaves fee bounds to the payment
+     method, which MUST bound fees for unattended Executor payments; `Rail` carries no fee field).
+     Fees do not count against Allowance limits, which count the transferred `PaymentAmount` in the
+     requested Asset.
+  4. Manual override safety: if the user initiates a manual payment for the same request or Billing
+     Period (for example choosing a `Fastest` swap route by hand), step 1's batch atomically writes
+     `manual_only` on the occurrence record so no Executor can double-pay it (Paykit spec 8.3).
+- **Shipped on `v0.2` and remaining integration work:** `Paykit::accept_allowance`,
+  `Paykit::accept_executable_allowance`, and Section 8.3.1 initial ledger creation at zero already
+  ship on `v0.2` (`paykit-sdk/src/allowances.rs`). What remains for `#448` is adding the Executor
+  context/flow-binding hook in `paykit-sdk`, plugging `paykit-solver` and the host payment method's
+  fee policy into Executor execution, and any host-side ledger repair wiring.
+
+#### 4.1.2 Allowance-Funded Cross-Asset Routing (`allowance-route/1`)
+
+- **Purpose and authorization boundary:** lets a wallet fund a cross-asset payment (for example a
+  `usdt` invoice funded from a `btc` Allowance granted to provider `P`) without widening Allowance
+  terms V1 (`Paykit spec 16`). Because a V1 Allowance authorizes only requests from `P` in `btc`
+  and never covers another Payee's `usdt` request (Paykit spec 8.3; Gate 6), **the user confirms
+  each Payee-side routed payment during `execute`** (it is not unattended auto-pay on the Payee's
+  request). Any future unattended cross-asset auto-pay requires a new, explicitly widened Allowance
+  term version per Paykit spec 16 naming the authorized Payee (or Payee scope) and target asset so
+  older executors continue refusing it.
+- **Flow:**
+  1. The owner grants a standard same-asset Paykit Allowance (for example in `btc`) to a Contact or
+     designated provider `P`.
+  2. For a cross-asset payment, `paykit-solver` negotiates an RFQ and signed quote with `P` during
+     `plan` over `paykit_ext:paykit-cap` (`profile: "allowance-route/1"`), bounded by wallet policy
+     `max_cost_bps`. After user confirmation, `execute` writes the Payee's Paykit `attempt`,
+     creates a permanent **flow reservation Shared record** in Paykit's `allowance_route_flows`
+     collection (defined in `specs/v0.2/spec.md` Section 6 and `specs/v0.2/wire-format.md` Section
+     5.1 in Slice 1), keyed by `flow_id` at version `{0, 0}` in state `open`
+     (`{flow_id, contract_hash, quoted_debit, provider: P, payee_attempt_id, fund_by, state: "open"}`),
+     where `fund_by` is the signed quote's `valid_until` plus the provider commit window, and
+     commits with `P`. The `allowance_route_flows` collection uses a fixed Dispatch permanent
+     policy (Dispatch wire 6.2): `read_scope = "paykit_pay"` (held by both the app running
+     `execute` and the Executor, since `paykit_allowance_execute` requires `paykit_pay`, Paykit spec
+     3.1), `create_scope = "paykit_pay"` (so a `paykit_pay` holder creates the reservation as
+     `open`), `write_scopes = ["paykit_allowance_execute", "paykit_pay"]`, and
+     `"permanent": {"generation": null}` (so the service refuses deletion and a terminal or bound
+     flow can never be deleted or recreated at version `{0, 0}` as `open`, Paykit spec 6). Readers
+     and the Executor enforce a strictly monotonic state machine over those scopes:
+     - a plain `paykit_pay` writer (without `paykit_allowance_execute`) may only create the record
+       at `{0, 0}` as `open` (fixing immutable `{flow_id, contract_hash, quoted_debit, provider,
+       payee_attempt_id, fund_by}`) and compare-and-swap `open` -> `cancelled` (a terminal state,
+       written when `P` explicitly refuses the commit or the user cancels before funding); readers
+       ignore any other write from a plain `paykit_pay` writer;
+     - only an Executor (`paykit_allowance_execute`) may compare-and-swap `open` ->
+       `bound(funding_request_hash, funding_attempt_id)` -> `consumed`, or `open` -> `expired` (a
+       terminal state, written when verified service time reaches `fund_by` or `payee_attempt_id`
+       is no longer open) or `open` -> `cancelled`;
+     - no writer may revert `bound`, `consumed`, `cancelled`, or `expired` to `open` or change the
+       immutable flow fields.
+     Storing the reservation in `allowance_route_flows` ensures the Executor app can read it even
+     when another own app ran `execute`, and ensures it survives both Executor handoff and restore
+     into a fresh store (Paykit spec 7.2).
+  3. `P` sends a standard `paykit.payment_request` in `btc` carrying `{"paykit_cap": {"flow_id",
+     "contract_hash"}}` in its open `metadata` member.
+  4. **Flow-bound funding payment (via Slice 3 SDK hook):** on `origin/v0.2`, `Rail` receives no
+     request metadata, counterparty, or Allowance context (`paykit-sdk/src/rail.rs`), so Slice 3
+     adds an Executor pre-execution authorization hook that passes the verified request hash,
+     `metadata`, counterparty, and Allowance context to the host / `allowance-route/1` adapter
+     before writing a funding attempt. The hook allows automatic payment of a `btc` request from
+     `P` only when:
+     - `metadata.paykit_cap` matches an `allowance_route_flows` reservation record for `P` at the
+       exact `quoted_debit` whose state is `open` (or already `bound` to this exact
+       `funding_request_hash`);
+     - for an `open` reservation, verified service time is strictly before `fund_by` and the linked
+       Payee claim still shows `payee_attempt_id` open (`ATTEMPTING`). If `fund_by` has passed or
+       `payee_attempt_id` is no longer open, the Executor refuses to bind, transitions the
+       reservation `open` -> `expired` via compare-and-swap, and does not auto-pay `P`;
+     - before funding `P`, the Executor atomically transitions that permanent
+       `allowance_route_flows` record via compare-and-swap from `open` to
+       `bound(funding_request_hash, funding_attempt_id)` (and `consumed` once funded). Because the
+       record uses `"permanent": {"generation": null}` and monotonic transitions persisted before
+       funding, neither a delete/recreate nor a stale backup restored after funding can revert
+       `flow_id` to `open` or authorize a second Allowance debit on a fresh request hash from `P`;
+       and
+     - every Section 8.3 Allowance check still passes.
+     Any non-matching, `cancelled`, `expired`, or stale `open` request from `P` (missing
+     `paykit_cap`, mismatched amount, reused `flow_id` with a different `funding_request_hash`,
+     past `fund_by`, closed `payee_attempt_id`, or no matching open reservation) is never paid
+     automatically; such a `paykit_cap` request is offered to the user for manual payment instead
+     of being silently dropped. (Because Paykit wire 4.5 treats `metadata` as opaque to a plain
+     Section 8.3 Executor, any deployment without this SDK hook is bounded only by the Allowance's
+     own limits and must size the Allowance accordingly.)
+  5. `P` delivers the target Asset to the Payee and returns a `routed-fill-v1` proof (`contract_hash`,
+     delivered-leg settlement ID from its delivery reference per `#733`, provider signature, payer
+     signature) which the payer sends in `paykit.payment_proof`. A Payee's `Rail` (such as
+     `paykit-server`) accepts `routed-fill-v1` only if the Payee advertises that profile in
+     `paykit-features/1`, and binds the delivered leg's settlement ID in `Rail::settlement_id` so
+     one payment cannot be credited twice (`#733`).
+- **Atomicity:** `provider_trusted` (`P` holds value between funding and target delivery).
+
+### 4.2 Contacts Pubky Swaps (and Public `swap` Providers)
+
+Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions from interim iroh
+`direct/1` + delegated subkeys to the Pubky Dispatch `swap` protocol (`#302`,
+`coreyphillips/pubky-swap#142`).
+
+- **Contact vs. public providers:**
+  - **Contacts Pubky swaps:** a provider identity in the user's Contacts (`swap_provide`,
+    `pubky-swap#142` Section 1) is discovered through that provider's App record (`protocols.swap`).
+    Because the owner wallet authenticates on Pubky Dispatch with its real Pubky Identity (`swap`
+    scope under its wallet App ID, replacing `bitkit-core#182`'s unlinked seed-derived iroh key),
+    Contact providers can restrict service to their Dispatch Allowlist, omit public pricing, and
+    return contact-specific fees in `swap.quote`.
+  - **Public swap providers:** discovered via Homeserver App records (`protocols.swap`). `swap.rfq`
+    and `swap.quote` run over the provider's low-latency direct channel (HTTPS baseline, optional
+    `iroh` for home-node providers). On first contact, when the provider does not already admit the
+    owner (`pubky-swap#142` Section 4, step 3), `swap.quote` returns a short-lived, single-use
+    Dispatch `Invite code` (`Dispatch-Invite-Code`) so only quoted owners can append `swap.commit`
+    to the provider's Inbox (`Pubky Dispatch spec 7`).
+- **Directions and Atomicity (`hash`):**
+  - **Reverse swap (`btc-lightning-bolt11` -> `btc-{network}-{p2tr|p2wpkh|p2sh|p2pkh}`):** owner
+    pays the provider's Lightning hold invoice; provider locks on-chain HTLC (`taproot_boltz` or
+    `p2wsh`) within `fund_within_secs`; at `required_confirmations`, provider sends `swap.status`
+    (`claimable: true`, `notify: true`); owner wakes and broadcasts the preimage claim paying the
+    Payee's exact on-chain output. While the Lightning payment is unsettled, claims stop at
+    `CLAIM_ABORT_MARGIN` (6 blocks before timeout); once settled on the owner's node, claims MUST
+    keep bumping — lowering the change output within the pre-reserved claim fee budget first, then
+    adding wallet coins via a CPFP child transaction if that budget is exhausted, never taking fees
+    from the Payee's output — until either the claim or a provider refund confirms (`pubky-swap#142`
+    Section 7.1), with `orphan_after` sized past the timeout to cover the bumping window (step 1
+    below). Because stopping forfeits the already-settled Lightning principal, the `plan`-stage fee
+    cap (Gate 8) does not halt post-settlement claim recovery.
+  - **Submarine swap (`btc-{network}-*` -> `btc-lightning-bolt11`):** owner funds on-chain HTLC
+    lockup naming the Payee's BOLT11 invoice hash in `swap.commit`; after `required_confirmations`,
+    provider pays the Payee's BOLT11 invoice and claims the lockup, revealing the preimage.
+- **Paying order and recovery link (`Paykit spec 7.2, 7.3`; `pubky-swap#142` Section 10):**
+  1. **Write `attempt` before `swap.commit`:** `execute` writes Paykit's `attempt` first using the
+     per-attempt `orphan_after` override added in Slice 3 (on `origin/v0.2`, `pay.rs` currently
+     computes a single `orphan_after_s` per app from `PaykitConfig` / `Rail::declaration()`, which
+     cannot size short Lightning attempts separately from multi-day swap/VHTLC attempts). Set
+     `orphan_after` to cover the longest time the swap can still complete or fail (Paykit spec 7.2,
+     "Handoff window"): for a reverse swap, size `orphan_after` past the on-chain HTLC timeout to
+     cover the claim-bumping and handoff window, and keep the Attempt open while bumping continues
+     until either the claim or the provider's refund confirms (once the hold invoice has settled,
+     the adapter MUST NOT stop bumping — using CPFP with wallet coins once the pre-reserved claim
+     budget runs out — before one of those confirms, `pubky-swap#142` Section 7.1); for a submarine
+     swap, `timeout_block_height` plus claim and handoff margin. If the provider explicitly refuses
+     `swap.commit` with an error proving no swap exists (`liquidity_unavailable`, `rate_limited`,
+     `access_denied`, `busy`), nothing is funded, the `attempt` closes as `failed`, and control
+     returns to review for a new `plan`; on `pending`, `internal_error`, or a lost answer, the
+     `attempt` stays open without releasing acceptance, as in Sections 3.1 and 3.3.
+  2. **Persist swap state before sending `swap.commit`:** write the owner's ordinary `swaps` Shared
+     record (with a Dispatch claim keyed by the blinded `quote_id`; pruned 30 days after the swap
+     is final **only once the linked Paykit Attempt `paykit.attempt_id` is also resolved**, per
+     `pubky-swap#142` Section 6, so an open submarine Attempt under step 5 never loses its recovery
+     link) containing `{quote, commit, owner_ref, paykit: {attempt_id}}`, where `owner_ref` encodes
+     the 32-byte seed derivation index (`bitkit-swap-v4:<43-char base64url>`, 58 characters total).
+     Record `{attempt_id, quote_id, provider}` in the swap adapter's local durable store before
+     sending `swap.commit` (Paykit's own `JournalEntry` is `pub(crate)` with no host-data field,
+     and per `#229` opinion 5 the swap adapter owns its local state; the provider assigns `swap_id`
+     only in the later contract, whereas `quote_id` names the swap before `swap.commit` and is the
+     commit's idempotency key, `pubky-swap#142` Sections 6 and 10). Since the adapter's local store
+     is per app, another own app or a restored wallet links from the swap back to the Attempt
+     through the `swaps` record's `paykit.attempt_id`.
+  3. **Funding is not completion:** paying the hold invoice or confirming the on-chain lockup keeps
+     the Paykit Attempt open (`ATTEMPTING`) so no other own app can double-pay the Request.
+  4. **Completion evidence:** reverse swaps complete only when the claim transaction paying the
+     Payee's exact address and amount confirms (producing an ordinary on-chain `payment_proof`);
+     submarine swaps complete only when the preimage matching the Payee's BOLT11 payment hash is
+     verified (producing an ordinary Lightning `payment_proof`). The Payee needs no swap-specific
+     verification logic.
+  5. **Definitive failure (`#302` / `pubky-swap#142` Section 10):** mark the Attempt `failed`
+     automatically only when the wallet never funded its leg (never broadcast a submarine lockup or
+     never started paying a reverse hold invoice, Paykit spec 7.2, "Starting to pay", including an
+     explicitly refused `swap.commit`), or on a reverse swap once the owner's own Lightning node
+     confirms the hold invoice failed back with no claim broadcast, or the provider's refund has 6
+     confirmations so nothing can pay the Payee. On a submarine swap once the lockup is broadcast,
+     neither a provider's failure status nor a confirmed refund without a preimage proves the
+     Payee's invoice went unpaid, so the Attempt stays open (blocking automatic retries) until a
+     Payee receipt or explicit user confirmation resolves it.
+  6. **Seed restore:** a restored wallet reads its `swaps` Collection, re-derives per-commit keys
+     and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`. For a
+     swap whose `swaps` write never committed, the `swap.list_request` listing fallback rebuilds
+     reverse swaps only, since a submarine refund requires the invoice that only the `swaps` record
+     holds (`pubky-swap#142` Sections 9.2 and 9.3).
+
+### 4.3 Orchestra Swaps
+
+Integrates Flashnet Orchestra cross-chain / cross-layer conversion routes (building on
+`synonymdev/bitkit-core#165`, `modules/usdt/orchestra.rs`, and `bitkit-usdt-service`).
+
+- **Capabilities covered:** cross-asset and cross-chain routes (such as EVM/Tron USDT <-> Arbitrum
+  USDT0 and Bitcoin/Lightning/Spark <-> stablecoin corridors supported by Orchestra), modeled as a
+  wallet-local provider adapter or advertised by a provider under `cross-asset/1`.
+- **Atomicity and trust:** `provider_trusted` (funds are sent to a provider-bound deposit address
+  or bridge contract; Orchestra executes conversion/delivery or refunds to a verified source-chain
+  address).
+- **Protocol and solver rules:**
+  1. **Exact-out requirement for direct Payee delivery:** to pay a Payee's Payment Endpoint directly
+     in one leg, the Orchestra quote MUST guarantee an exact delivered `PaymentAmount` after
+     provider fees (such as fixed-output order modes). Standing-address deposit routes whose output
+     is only an indicative estimate (or batched) MUST NOT auto-pay a Payee Request directly unless
+     wrapped in an exact-out provider quote or confirmed as a wallet self-transfer first (Paykit
+     spec 7.2 step 1).
+  2. **Strict chain and token pinning:** source and destination addresses and unit scaling (such as
+     6-decimal Arbitrum USDT0 vs. 18-decimal BSC USDT, normalized to Paykit's exact decimal
+     `PaymentAmount` via the `#733` identifier table) are validated before `attempt`; an EVM
+     address is never reused on an unlisted chain.
+  3. **Paying order and completion evidence:** write `attempt` with `orphan_after` covering the
+     provider's maximum fill + refund SLA before funding the deposit. Provider order status (`in_transit`,
+     `completed`) is treated as a hint only: the Attempt is marked `done` only when destination-chain
+     settlement to the Payee's endpoint is verified (producing the v0.2 ERC-20 / chain proof or a
+     `routed-fill-v1` bound to the delivered leg's settlement ID per `#733`), and marked `failed`
+     only upon verified source-chain refund evidence proving non-delivery.
+
+### 4.4 Arkade Swaps
+
+> **Bitkit product note:** Bitkit parked its Arkade runtime in
+> [synonymdev/bitkit-core#185](https://github.com/synonymdev/bitkit-core/pull/185) and
+> [synonymdev/bitkit-android#1947](https://github.com/synonymdev/bitkit-android/issues/1947) after
+> selecting Spark for Lightning. Arkade remains specified in this capability and solver architecture
+> so `#448`'s full route matrix is covered and any Arkade-enabled Paykit wallet or provider adapter
+> can plug into `paykit-solver` without protocol changes.
+
+Arkade (`synonymdev/bitkit-core#183`, `#185`) contributes two distinct route shapes to the solver:
+
+1. **Arkade Collaborative Batch Offboard (VTXO -> On-Chain Bitcoin Payee Endpoint):**
+   - **Mechanics:** spends wallet Arkade VTXOs into the operator's next commitment batch paying
+     exact `amount_sat` to the Payee's `btc-{network}-*` address, with the operator's exit fee
+     charged on top (`debit_sat = amount_sat + exit_fee_sat`, matching `arkade_offboard_exact`).
+   - **Atomicity:** `operator` (requires the Ark operator's co-signature to include the offboard in
+     a batch; VTXOs retain unilateral on-chain exit if the operator stalls).
+   - **Completion evidence:** confirmed batch transaction containing the Payee's exact on-chain
+     output (ordinary Bitcoin `payment_proof`).
+2. **Arkade Intents / VHTLC Swaps (VTXO <-> Lightning BOLT11, or `swap` Protocol over Arkade):**
+   - **Mechanics:** quotes an Arkade provider (over Nostr NIP-44 kind 24859 today, or natively over
+     the Pubky Dispatch `swap` protocol), funds a VHTLC v2 covenant lockup from VTXOs, and settles
+     when the provider pays the Payee's BOLT11 invoice and reveals the preimage (or claims into
+     VTXOs on reverse receive).
+   - **Atomicity:** `hash` (VHTLC preimage lock with `refund_locktime`) or `point` (adaptor
+     transfers).
+   - **Attempt horizon and durable backup requirement:** if a send fails without cooperative
+     provider refund, VHTLC funds remain locked until `refund_locktime` (~7 days / 612,000 s),
+     during which the provider can still claim with the preimage or the wallet can refund. Because
+     invoice expiry can be much shorter than `refund_locktime`, Paykit's `attempt` `orphan_after`
+     for a VTXO -> BOLT11 VHTLC send MUST cover `refund_locktime` plus a claim and handoff margin
+     (Paykit spec 7.2, "Handoff window"). Once the VHTLC is funded, neither a provider failure
+     status nor a refund without a preimage proves the Payee's invoice went unpaid, so the Attempt
+     stays open (blocking automatic retries) until a Payee receipt or explicit user confirmation
+     resolves it (as in Section 4.2 step 5). The wallet MUST also persist the VHTLC swap record
+     (quote/RFQ IDs, preimage salt when non-HD, covenant scripts, `refund_locktime`, and linked
+     `attempt_id`) in its durable encrypted backup (`swaps` Shared record or Dispatch `AppBackup`)
+     *before* funding, because the Arkade indexer alone cannot reconstruct Lightning VHTLC swaps
+     from seed.
+
+### 4.5 Deferred / Future Capability Profiles (`conditional/1`, `payjoin/1`, `credit-route/1`)
+
+These sketched profiles from the settled `#229` design review are carried forward here as
+**deferred / out of scope for `#448`'s initial implementation slices**, so `paykit-solver` and the
+`paykit_ext:paykit-cap` boundary stay extensible without blocking `#448`:
+
+- **`conditional/1` (atomic / conditional settlement; candidate owner `pubky/locks`):** a payment
+  completes only if a declared condition holds (`preimage`, `adaptor`, `attestation:<attestor key>`,
+  or `locks:<criterion type>`) and refunds by timeout otherwise. Atomicity is `hash` or `point` for
+  secret-release conditions and `attested` for attestor release. The payer funds in one foreground
+  session with nothing further to do; release requires an online payee or attestor within the
+  declared maximum hold time.
+- **`payjoin/1`:** interactive receiver-assisted Bitcoin transaction batching / input contribution
+  for `MostPrivate` on-chain payments (1 round trip before sender broadcast).
+- **`credit-route/1`:** Atomicity credit-line routing across always-on neighbours
+  (`credit_bounded` atomicity, TTL-bounded holds).
+
+---
+
+## 5. Route Capability Matrix Across Solver Modes
+
+| Route / Capability | Source -> Payee Endpoint | Atomicity Class | Typical Finality | Privacy Profile | `Paykit` Completion Evidence | Attempt `orphan_after` Horizon |
+|---|---|---|---|---|---|---|
+| **Direct Off-Chain** (Lightning / Spark LN / Direct VTXO) | LN / Spark -> `btc-lightning-*` | `direct` | Seconds (1 foreground step) | High (especially single-use Private Payment List endpoint) | BOLT11 preimage / rail settlement ID | Minutes (invoice / payment timeout) |
+| **Direct On-Chain** (Bitcoin / Arbitrum USDT0) | BTC / USDT0 -> `btc-*` / `usdt-arbitrum-*` | `direct` | 10-60 min (BTC) / seconds (Arb) | Medium-High (highest with `payjoin/1` or single-use address) | Confirmed txid + output proof | Mempool / confirmation horizon |
+| **Contacts Allowance** (`paykit_allowance_execute`) | Allowed payer rail -> Allowee Request endpoint | Underlying rail's class | Background automatic (0 user prompts) | High (same Counterparty, no third party) | Underlying rail's `payment_proof` | Underlying rail's `orphan_after` |
+| **Allowance-Routed Provider** (`allowance-route/1`) | Payer Allowance Asset -> Provider -> Payee Asset | `provider_trusted` | Seconds to minutes (user-confirmed Payee execution; Allowance funds `P`) | Medium (provider learns Payee delivery) | `routed-fill-v1` (bound to delivered leg ID) in `payment_proof` | Provider quote + delivery SLA |
+| **Contacts Pubky Swap** (`swap` Protocol, Contact provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~30 min (+ wake) | Medium-High (trusted Contact, no public RFQ fan-out) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
+| **Public Pubky Swap** (`swap` Protocol, Public provider) | LN <-> `btc-{net}-*` | `hash` | Sub: ~20 min; Rev: ~30 min (+ wake) | Medium (RFQ reveals amount/timing to queried providers) | Confirmed claim txid (rev) or BOLT11 preimage (sub) | Rev: HTLC timeout + claim-bumping margin; Sub: timeout + margin |
+| **Orchestra Swap** (`cross-asset/1` / Provider leg) | Multi-chain USDT / BTC / LN -> target endpoint | `provider_trusted` | Seconds to minutes (chain-dependent) | Low-Medium (companion gateway + cross-chain footprint) | Verified destination transfer proof / `routed-fill-v1` | Provider fill + source refund SLA |
+| **Arkade Offboard** (`arkade_offboard_exact`) | Arkade VTXO -> `btc-{net}-*` | `operator` | Next Ark batch round (seconds to minutes) | Medium (operator co-signs batch) | Confirmed Ark batch txid + Payee output | Batch round timeout + margin |
+| **Arkade VHTLC Swap** (Intents / `swap` over Arkade) | Arkade VTXO <-> `btc-lightning-bolt11` | `hash` / `point` | Seconds (send) to minutes | Medium (provider sees invoice) | BOLT11 preimage (send) / claimed VTXO | Send: `refund_locktime` (~7d) + margin (invoice expiry is pre-funding / receive only) |
+
+---
+
+## 6. Implementation Order and Prerequisites
+
+Once `#426` (Inbox v0.2 freeze), this spec, `#302` (Pubky Dispatch `swap` spec and Section 10
+Paykit link), `#733` (normative identifier table), and `#449` (solver preference spec) settle,
+implementation proceeds in five PR-sized slices:
+
+1. **Slice 1 -- `paykit-rs` (`v0.2`) App Record Capabilities, Normative Identifier Table (`#733`) & Spec Vectors:**
+   - Extend `specs/v0.2/spec.md` (Sections 1, 4, 6, 7.2, 8.1, and 8.4) and `specs/v0.2/wire-format.md`
+     (Sections 1.5, 3.2, and 5.1) with the `#733` versioned normative identifier table, static Payee
+     `paykit-features/1` declarations (decoupled from `paykit_pay`-only `capabilities` and spec 4's
+     Homeserver publication rule so labelled selling apps such as `paykit-server` can publish them),
+     the permanent `allowance_route_flows` Shared record collection (`read_scope = "paykit_pay"`,
+     `create_scope = "paykit_pay"`, `write_scopes = ["paykit_allowance_execute", "paykit_pay"]`
+     with monotonic reader rules restricting plain `paykit_pay` updates to `open` -> `cancelled`,
+     and `"permanent": {"generation": null}`, Section 4.1.2), the `routed-fill-v1` delivered-leg
+     settlement-ID binding rule (updating `Rail::settlement_id`'s contract for Payee `Rail`s), and
+     Section 10 swap attempt rules from `#302` / `coreyphillips/pubky-swap#142`.
+   - Update `paykit-lib/src/app_record.rs`, `paykit-lib` Shared collection definitions, and
+     `paykit-sdk/src/own_record.rs`, and regenerate `specs/v0.2/vectors/documents.json` and
+     `specs/v0.2/vectors/identifiers.json` with positive and malformed capability/feature cases and
+     the `allowance_route_flows` policy hash.
+2. **Slice 2 -- `paykit-rs` (`v0.2`) Multi-Protocol FFI Enrollment & Extension Host Wiring:**
+   - `paykit-sdk` already ships `join_with_protocols` / `load_with_protocols` /
+     `restore_with_protocols` / `attach`, `PaykitConfig::with_extension_kinds`, `send_extension`
+     (`paykit_contacts` + Deny list gating returning `Refusal::ScopeMissing`), and the 64/128
+     bounded unread extension pool with `DropMark` eviction and admission-wait fallback
+     (`paykit-sdk/src/extensions.rs`, `paykit.rs`).
+   - Widen `paykit-ffi` enrollment from Paykit alone once a second protocol has a Rust
+     implementation, and surface any missing extension/multi-protocol bindings needed by mobile and
+     browser hosts.
+3. **Slice 3 -- `paykit-rs` (`v0.2`) SDK Routed-Execution Seams & `allowance-route/1` Flow Binding:**
+   - `Paykit::accept_allowance`, `Paykit::accept_executable_allowance`, and Section 8.3.1 initial
+     ledger creation already ship on `v0.2` (`paykit-sdk/src/allowances.rs`).
+   - Add three additive `paykit-sdk` seams required by routed execution:
+     1. **Per-attempt `orphan_after` override:** allows `paykit-solver` to set each route's
+        horizon (short Lightning vs. multi-day reverse swap or VHTLC) rather than sharing one
+        app-wide `orphan_after_s`.
+     2. **Staged commit / funding handoff seam:** writes and verifies the `attempt`, lets a
+        provider adapter run its commit stage without releasing the Payee's acceptance on `Pending`
+        or a lost answer, and runs fresh `final_payment_check` / `payment_fence` checks immediately
+        before funding (Section 3.1).
+     3. **Executor pre-execution context & authorization hook:** passes verified request hash,
+        `metadata`, counterparty, Allowance context, and execution mode to the host /
+        `paykit-solver` before an Executor attempt (enabling Gates 4 & 6, host payment-method fee
+        policy, and `allowance-route/1` compare-and-swap reservation binding on the permanent
+        `allowance_route_flows` collection with `fund_by`, open `payee_attempt_id`, and terminal
+        `cancelled` / `expired` checks against delete/recreate, abandoned-flow pull, and restore
+        replay in Section 4.1.2 step 4), with positive, mismatch, expired/cancelled/closed-attempt,
+        and stale-backup replay refusal tests.
+4. **Slice 4 -- `pubky-swap` & `bitkit-core` Pubky Dispatch `swap` Protocol + Contacts Pubky Swaps:**
+   - Implement the `swap` Pubky Dispatch `Protocol` (`protocols.swap`, `swap.*` messages, ordinary
+     `swaps` Collection, Invite-code first contact, exact-output reverse claim fee budgeting) and
+     migrate `bitkit-core/src/modules/pubky_swaps` onto the wallet's real Pubky Identity for
+     Contacts and public providers, including "phone disappeared" kill/restore tests.
+   - **Transition (`pubky-swap#142` Section 12):** swaps already funded on today's `direct/1` wire
+     finish there, `bitkit-core` keeps that client for its open swaps, and Bitkit moves to the
+     Pubky Dispatch `swap` protocol once `bitkit-core` can use `pubky-dispatch-client` and Bitkit's
+     signer knows the `swap` scopes.
+5. **Slice 5 -- `paykit-solver` Crate in `paykit-rs` (`cheapest`, `fastest`, `most_private`) + Wallet Adapters:**
+   - Add the `paykit-solver` crate to the `pubky/paykit-rs` workspace (migrating
+     `bitkit-core/src/modules/paykit_route`, exposing `plan` / `execute` alongside `paykit-ffi` and
+     the browser SDK `#542`, and implementing `#449`'s `cheapest` / `fastest` / `most_private` modes
+     over the `#733` identifier table).
+   - Wire Bitkit and host provider adapters (Contacts Allowances, Contacts/Public Pubky swaps,
+     Orchestra exact-out routes, Spark service legs, and the Arkade route trait adapter kept
+     feature-gated while parked in Bitkit per `bitkit-android#1947`) into `paykit-solver`.
