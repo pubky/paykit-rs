@@ -6696,7 +6696,9 @@ async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_
     assert!(Box::pin(payer.resume_payments()).await.unwrap().is_empty());
 
     // While pending at the method, the 60 attempt is still counted: a second 60 payment does
-    // not fit under the 100 lifetime limit.
+    // not fit under the 100 lifetime limit for now. It waits, rather than needing the user:
+    // the method's later word that the money did not move gives the room back with no one
+    // acting (Paykit spec 8.3, "Pending holds a failure").
     let second_req = Box::pin(request_from(
         &mut shop,
         payer.identity(),
@@ -6708,11 +6710,13 @@ async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::NotAutomatic(_))
-        ),
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::NotNow(
+            paykit_sdk::NotNowReason::AllowanceLimit {
+                limit: "lifetime".into()
+            }
+        )),
         "{refused:?}"
     );
     let usage_pending = Box::pin(payer.reconcile_allowance(&key))
