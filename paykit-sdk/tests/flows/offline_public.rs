@@ -437,6 +437,24 @@ async fn test_offline_public_applied_recording_with_lost_answer_finishes_after_e
 
 #[tokio::test]
 async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_records_on_claim() {
+    offline_payment_survives_an_in_place_restore(false).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_in_the_backup_keeps_its_uninterrupted_history_in_place() {
+    // The backup holds the offline payment too, as awaiting its recording. A backup never
+    // proves that no recording batch went after it was taken; the installation's own entry
+    // does, as no marker of a recording batch is beside it. Restored in place, the payment
+    // keeps that history and records its first attempt on the claim (Paykit spec 8.4,
+    // "Without the dispatch").
+    offline_payment_survives_an_in_place_restore(true).await;
+}
+
+/// An offline public payment made with its proof while the Dispatch is unreachable, then a
+/// backup taken before it (or after it, when `backup_after_payment`) restored in place over
+/// the same installation store: once the Dispatch is back, the payment is recorded on its
+/// claim and its proof reaches the payee, without paying twice (Paykit spec 7.2, 8.4).
+async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool) {
     use paykit_sdk::{Paykit, Rail};
     use std::sync::Arc;
     let world = World::new();
@@ -446,8 +464,7 @@ async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_
         .await;
     let mut shop = shop_with_endpoint(&world).await;
     wallet.receive(None).await.unwrap();
-    // Take a backup before the offline payment is made.
-    let backup = wallet.backup().await.unwrap();
+    let before = wallet.backup().await.unwrap();
 
     // Dispatch goes offline; wallet makes an offline public payment and gets its proof.
     world.router.remove(world.alice.origin());
@@ -458,9 +475,14 @@ async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_
         .unwrap()
         .attempt_id();
     let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = if backup_after_payment {
+        wallet.backup().await.unwrap()
+    } else {
+        before
+    };
     drop(wallet);
 
-    // Restore the older backup in place over the same installation store.
+    // Restore the backup in place over the same installation store.
     let mut restored = Paykit::restore(
         world.env(&world.alice, storage),
         PaykitConfig::default(),

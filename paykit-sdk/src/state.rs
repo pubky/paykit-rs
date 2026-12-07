@@ -1519,6 +1519,25 @@ impl StoredEntry {
             || self.0.offline
                 == Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted)
     }
+
+    /// Whether the entry holds an offline payment whose first attempt is not yet recorded
+    /// (Paykit spec 8.4): a mark the method's word never changes.
+    pub(crate) fn awaiting_recording(&self) -> bool {
+        matches!(
+            self.0.offline,
+            Some(
+                crate::journal::OfflineRecording::AwaitingRecording
+                    | crate::journal::OfflineRecording::AwaitingRecordingUninterrupted
+            )
+        )
+    }
+
+    /// Whether the user resolved this restored handoff as paid with no claim to show it
+    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    pub(crate) fn user_paid(&self) -> bool {
+        self.0.user_paid
+    }
+
     /// Whether the entry, as written, holds the acceptance at `msg_id` withdrawn: a mark the
     /// method's word never changes, so it is read without it.
     pub(crate) fn withdrew_acceptance(&self, msg_id: &str) -> bool {
