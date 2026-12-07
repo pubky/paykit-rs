@@ -3,7 +3,21 @@
 //! Paykit wire 3.2).
 //!
 //! After a restore, public mutations wait for the identity-confirmed first read, and
-//! scheduled upkeep runs only after a completed read (Dispatch spec 12.4).
+//! scheduled upkeep runs only after a completed read (Dispatch spec 12.4). After a load,
+//! the first edit of the record reads the feed to its end before it builds and signs:
+//! another device of the app may have signed a newer record while this one was closed, and
+//! the Dispatch keeps the later `updated_at`, so a record built on the one this handle held
+//! would replace it (Dispatch spec 4.2, Paykit spec 4). The read's events reach the host in
+//! its next receive summary. Until one of the reads `Paykit::read_before_record_edit` makes
+//! has reached the end of the feed, those reads run none of the record's upkeep, which would
+//! sign from the copy held: their upkeep, `accepts` included, waits for the read that gets
+//! there. A load of a store still in reconciliation resumes the restore's first read, and the
+//! reads `Paykit::first_read_before_writing` makes for it before the edit's own follow the
+//! restore's rule: `accepts` aligned before the read, and the upkeep after the completed first
+//! read, even one that didn't reach the end of the feed (Dispatch spec 12.4). A host's receive
+//! runs the upkeep as at any other time. Only the first edit after a load is covered: a handle
+//! that stays open without receiving builds its next edit on the record it holds, and
+//! another device's newer record signed meanwhile is replaced the same way.
 //!
 //! **Publishing.** Each public endpoint is one entry of the record's `public_endpoints`, by
 //! its Payment Endpoint Identifier; [`Paykit::set_public_endpoint`],
@@ -58,7 +72,8 @@ use serde::{Deserialize, Serialize};
 use paykit_lib::app_record::{PaykitMember, PROTOCOL_NAME};
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
 use pubky_dispatch_client::app::{
-    AppError, ProtocolRecord, Publication, RecordExpiry, Refusal as ClientRefusal,
+    AppError, AppEvent, ProtocolRecord, Publication, ReceiveReport, RecordExpiry,
+    Refusal as ClientRefusal,
 };
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::ops::{sign_batch, OpKind};
@@ -75,6 +90,10 @@ use crate::state::key;
 /// The most public endpoints the app publishes: a payer's read takes at most this many over
 /// all of a payee's apps, so a record with more would never be paid (Paykit spec 4).
 pub const MAX_OWN_PUBLIC_ENDPOINTS: usize = crate::app_records::MAX_PUBLIC_ENDPOINTS;
+
+/// The most reads the first edit of the record after a load makes to reach the end of the
+/// feed ([`Paykit::read_before_record_edit`]).
+const READS_BEFORE_RECORD_EDIT: usize = 4;
 
 impl Paykit {
     /// The public endpoints the app's record holds now, by Payment Endpoint Identifier: the
@@ -96,7 +115,8 @@ impl Paykit {
 
     /// Publish `payload` as the app's public endpoint `endpoint`, replacing the one it held
     /// there (module docs). The other public endpoints stay only while the app is eligible
-    /// to publish and its existing offer has not reached its cutoff.
+    /// to publish and its existing offer has not reached its cutoff. After a load, the edit
+    /// reads the feed to its end first, as [`Paykit::set_public_endpoints`] says.
     ///
     /// # Errors
     ///
@@ -114,7 +134,9 @@ impl Paykit {
     /// Stop publishing the app's public endpoint `endpoint`; one the record doesn't hold is
     /// removed already. A record is still signed when something else of it is owed: the
     /// capabilities the payment method pays changed, or a restored record the Dispatch never
-    /// accepted is signed anew ([`Paykit::set_public_endpoints`]).
+    /// accepted is signed anew ([`Paykit::set_public_endpoints`]). After a load, the removal
+    /// waits for a read to the end of the feed as any edit does, and its reads' events reach
+    /// the host with the next receive ([`Paykit::set_public_endpoints`]).
     ///
     /// # Errors
     ///
@@ -153,12 +175,34 @@ impl Paykit {
     /// Renewal, single-endpoint edits and reopen preserve an existing offer's cutoff.
     /// Other protocols can ask for an earlier deadline for the signed record.
     ///
+    /// After a load, the first edit reads the feed to its end before it signs (module docs),
+    /// a withdrawal included, since a removal signs the whole record too. The edit makes
+    /// these reads itself: while the read is owed, the host calls [`Paykit::receive`] and
+    /// makes the edit again later. The refusal lasts while the feed has entries not read yet,
+    /// a read stops, or a listing of the app's shared records is still owed or waits for a
+    /// scope key. While every read stops, a withdrawal can't go through this handle. The
+    /// reads an edit makes hand their events to the host only with the next
+    /// [`Paykit::receive`], so the host receives after an edit of the record before it drops
+    /// this handle. At an app that doesn't publish its record, or whose certificate lacks
+    /// `paykit_request`, the read's upkeep can withdraw every endpoint before an edit that
+    /// still offers one is refused, with [`Refusal::ScopeMissing`] when the certificate
+    /// lacks `paykit_request`, otherwise with [`Refusal::Usage`]: the host reads
+    /// [`Paykit::own_public_endpoints`] to see the result.
+    ///
     /// # Errors
     ///
     /// An unavailable first read after restore, a missing selling grant or publication
     /// setting, too many endpoints, a cutoff outside the writable time range, or a
     /// client error. A valid edit waiting for a sibling to renew its record is
-    /// reported as [`PaykitError::PublicEndpointChangePending`].
+    /// reported as [`PaykitError::PublicEndpointChangePending`]. The first edit after a
+    /// load reads the feed first (module docs): that read's error, with the edit not saved,
+    /// though reads made before it may have done what a receive does; a read stopped for
+    /// good, such as by the app's removal, as the client's refusal; or
+    /// [`crate::NotNowReason::RecordReadOwed`] when its reads don't reach the end of the
+    /// feed; the host receives, then edits again later. The host treats a read's error
+    /// returned here as a receive error: it takes the duty events from
+    /// [`pubky_dispatch_client::app::App::unacknowledged_events`] and acknowledges them only
+    /// as [`Paykit::receive`] says for an error.
     pub async fn set_public_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
@@ -174,10 +218,102 @@ impl Paykit {
     async fn publication_for_edit(&mut self) -> Result<ProtocolRecord> {
         self.own_record_known()?;
         on_heap(|| self.first_read_before_writing()).await?;
+        on_heap(|| self.read_before_record_edit()).await?;
         // Before this call's ask is kept over a held change's.
         Box::pin(self.held_change_settled()).await?;
         self.refresh_own()?;
         on_heap(|| self.desired_record()).await
+    }
+
+    /// Read the feed to its end before the first edit of the record after a load (module
+    /// docs): the edit then builds on the newest record of the app's, not on the one this
+    /// handle held (Dispatch spec 4.2, Paykit spec 4). The reads' summaries go to the host's
+    /// next receive. Nothing is signed here beyond what a receive does, and these reads sign
+    /// no record while the read is owed: their upkeep and `accepts` wait for the one that
+    /// reaches the end of the feed (`Paykit::read_for_record_edit`). Only these reads hold it
+    /// back: the reads `Paykit::first_read_before_writing` makes before them, for a store
+    /// still in reconciliation, follow the restore's rule, with `accepts` aligned before the
+    /// read and the upkeep after the completed first read (Dispatch spec 12.4).
+    ///
+    /// # Errors
+    ///
+    /// A read's error; a stopped read's own cause, as the edit meets it without the read: a
+    /// certificate Paykit refuses, then the client's refusal of an app stopped, left or gone;
+    /// [`crate::NotNowReason::RecordReadOwed`] for any other stop, or when the reads don't
+    /// reach the end of the feed; [`Refusal::HeldForUser`] when a read left the record held
+    /// unknown.
+    async fn read_before_record_edit(&mut self) -> Result<()> {
+        for _ in 0..READS_BEFORE_RECORD_EDIT {
+            if !self.own_record_read_owed {
+                break;
+            }
+            let only_edit_reads =
+                self.first_read_summary.is_none() || self.kept_reads_for_record_edit_only;
+            self.read_for_record_edit = true;
+            let read = Box::pin(self.receive(None)).await;
+            // The read takes the mark at its start; a read that returned before that leaves it
+            // to no other.
+            self.read_for_record_edit = false;
+            let summary = read?;
+            let stopped = summary.report.stopped;
+            let more = summary.report.more;
+            self.remember_read(summary);
+            self.kept_reads_for_record_edit_only = only_edit_reads;
+            if stopped {
+                // The edit's own checks of the app's standing, in its order: Paykit's of the
+                // certificate, then the client's. A stop for good, such as the app's removal,
+                // reaches the host as itself, not as a wait.
+                self.refresh_own()?;
+                let read = self.app.protocol_record(PROTOCOL_NAME).await;
+                self.note_own_record_write(&read);
+                read?;
+                break;
+            }
+            // A read that leaves nothing more for the next one gets no further when made
+            // again in this call.
+            if !more {
+                break;
+            }
+        }
+        // A record a read left held unknown waits for a load, not for another read.
+        self.own_record_known()?;
+        if self.own_record_read_owed {
+            return Err(Refusal::NotNow(crate::NotNowReason::RecordReadOwed).into());
+        }
+        Ok(())
+    }
+
+    /// Whether the client's read `report` took the feed to its end, as far as the client's
+    /// public report and its listing mark show: it neither stopped nor left more for the next
+    /// read, it read at least one feed page, and no listing of the collections is still owed
+    /// (Dispatch spec 8.2, 8.3). A listing that waits for a scope key keeps the read from
+    /// reading the feed, or ends its page walk at the item that owes it. When one protocol's
+    /// listing waits while the others can go on, the read walks the feed on for them, Paykit
+    /// included, yet reports the same `AppEvent::ListingWaitsForKey` and leaves the listing
+    /// owed: the client's report names neither the protocol that waits nor where the walk
+    /// ended, so no such read counts. While another protocol of the app waits for a key, the
+    /// first edit of the record waits for it too.
+    ///
+    /// It can't see the client's own proof that a read reached the feed's head under a clean
+    /// held cursor (Dispatch spec 8.3), which the client doesn't make public. So a read whose
+    /// held cursor is unknown or ahead, or one in which a protocol stays held at an earlier
+    /// call it failed while the read goes on for the others, counts as read to its end.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn read_to_feed_end(&self, report: &ReceiveReport) -> Result<bool> {
+        if report.stopped
+            || report.more
+            || report.held_cursor.is_none()
+            || report
+                .events
+                .iter()
+                .any(|event| matches!(event, AppEvent::ListingWaitsForKey))
+        {
+            return Ok(false);
+        }
+        Ok(!self.app.listing_owed().await?)
     }
 
     async fn desired_record(&mut self) -> Result<ProtocolRecord> {
@@ -240,12 +376,17 @@ impl Paykit {
     /// deferred endpoint withdrawal is reported as [`PaykitError::PublicEndpointChangePending`].
     /// A capabilities list the record can't carry leaves the signed record unchanged
     /// (module docs). A delivery that fails stays owed by the client and goes again at the
-    /// next read or update.
+    /// next read or update. The first update after a load reads the feed first, as
+    /// [`Paykit::set_public_endpoints`] says; those reads hand their events to the host only
+    /// with the next [`Paykit::receive`], so the host receives after the update before it
+    /// drops this handle. A read's error returned here is a receive error to the host, as
+    /// [`Paykit::set_public_endpoints`] says.
     pub async fn update_own_record(&mut self) -> Result<Publication> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.own_record_known()?;
         on_heap(|| self.first_read_before_writing()).await?;
+        on_heap(|| self.read_before_record_edit()).await?;
         Box::pin(self.held_change_settled()).await?;
         self.refresh_own()?;
         match on_heap(|| self.tend_own_record()).await? {
@@ -1105,7 +1246,15 @@ pub(crate) const OWED_UNTIL_LOADED: &str =
 /// - a change held aside that can't be told yet, which shuts the gate of every signing
 ///   ([`Paykit::held_change_settled`]) and is tried again at the next receive;
 /// - an own Dispatch that doesn't answer now, by the very rule the later steps use to tell a
-///   write to try again from one refused ([`crate::pay::dispatch_unavailable`]).
+///   write to try again from one refused ([`crate::pay::dispatch_unavailable`]);
+/// - the Dispatch client's `NotNow` refusal, which a later write takes as waiting
+///   ([`crate::stored::submitted`]). Among them is the client's gate on its own record: after a
+///   restore while a read leaves the record the Dispatch holds unread as the base, and while
+///   the own `identity.json` lists a renewal the app refused, no record is signed or sent
+///   (Dispatch spec 4.2). It holds every upkeep until a read settles it, and the client
+///   exposes no way to tell it from its other `NotNow` refusals but the text, which is never
+///   read here. A refusal that came with a change of the app's standing still ends the
+///   receive ([`upkeep_outcome`]).
 ///
 /// Everything else ends the receive: a wallet-wide stop, any other refusal or answer of the
 /// Dispatch, the store, an alarm, a held record or member that doesn't read.
@@ -1135,6 +1284,12 @@ pub(crate) fn own_record_left_owed(error: &PaykitError) -> Option<&'static str> 
         AppError::Refused(ClientRefusal::Usage(_)) => Some(
             "the app record's update was refused as one the record can't carry; it is tried \
              again at the next receive",
+        ),
+        AppError::Refused(ClientRefusal::NotNow(_)) => Some(
+            "the dispatch client refused the app record's update for now, for instance while \
+             a read after a restore leaves the record the dispatch holds unread or the own \
+             identity.json lists a renewal the app refused; it is tried again at the next \
+             receive",
         ),
         _ if crate::pay::dispatch_unavailable(client) => Some(
             "the own dispatch didn't answer for the app record's update; it is tried again at \
@@ -1475,7 +1630,7 @@ mod upkeep_tests {
     }
 
     #[test]
-    fn test_own_record_left_owed_takes_only_the_clients_usage_refusal() {
+    fn test_own_record_left_owed_takes_the_clients_usage_refusal() {
         let usage = || AppError::Refused(ClientRefusal::Usage("too large".into()));
         assert!(owed(usage()));
         // Kept, as the client keeps a batch it couldn't settle.
@@ -1484,13 +1639,30 @@ mod upkeep_tests {
         assert!(own_record_left_owed(&PaykitError::PublicEndpointChangePending(usage())).is_some());
         for refusal in [
             ClientRefusal::Stopped,
-            // The client took a later generation's identity.json: the wallet's view moved.
-            ClientRefusal::NotNow("a later generation".into()),
             ClientRefusal::NotJoined,
             ClientRefusal::RecoveryRequired { generation: 1 },
         ] {
             assert!(!owed(AppError::Refused(refusal.clone())), "{refusal:?}");
         }
+    }
+
+    /// The client's `NotNow`, its gate on the own record among them (Dispatch spec 4.2): a
+    /// later write waits on it ([`crate::stored::submitted`]), so the record is owed and the
+    /// receive goes on, unless it came with a change of the app's standing, a later
+    /// generation's identity.json taken among them.
+    #[test]
+    fn test_own_record_left_owed_takes_the_clients_not_now() {
+        let not_now = || AppError::Refused(ClientRefusal::NotNow("record gate".into()));
+        assert!(owed(not_now()));
+        assert!(owed(kept(not_now())));
+        assert!(
+            own_record_left_owed(&PaykitError::PublicEndpointChangePending(not_now())).is_some()
+        );
+        let before = standing(1, 1, None);
+        assert!(upkeep_outcome(not_now().into(), &before, &before)
+            .unwrap()
+            .is_some());
+        assert!(upkeep_outcome(not_now().into(), &before, &standing(1, 2, None)).is_err());
     }
 
     #[test]

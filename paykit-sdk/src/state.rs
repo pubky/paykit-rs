@@ -1412,17 +1412,6 @@ impl StoredEntry {
         self.0.obligation
     }
 
-    /// Whether the entry came from a restore.
-    pub(crate) fn restored(&self) -> bool {
-        self.0.restored
-    }
-
-    /// Whether the entry, as written, is a payment in progress: open, and holding no proof of
-    /// a payment made.
-    pub(crate) fn in_progress(&self) -> bool {
-        self.0.open() && self.0.rail_proof.is_none()
-    }
-
     /// Whether the entry, as written, holds the acceptance at `msg_id` withdrawn: a mark the
     /// method's word never changes, so it is read without it.
     pub(crate) fn withdrew_acceptance(&self, msg_id: &str) -> bool {

@@ -1793,9 +1793,9 @@ async fn test_resolved_outcome_survives_wallet_wide_stop_on_later_entry_in_resum
 
 #[tokio::test]
 async fn test_resume_float_proof_round_trip_returns_paid() {
-    // A method proof carrying a floating-point number that `serde_json` rounds on decode must
-    // still succeed in `pay_request` (`learn_paid` -> `learn_sent`) and not trip a corrupt
-    // store error on `AttemptFacts` comparison (Paykit spec 7.2).
+    // A method proof carrying a floating-point number must round-trip bit-identically through
+    // JSON (`serde_json/float_roundtrip`) so `learn_paid` -> `learn_sent` never trips a
+    // corrupt store error on `AttemptFacts` comparison (Paykit spec 7.2).
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1821,6 +1821,183 @@ async fn test_resume_float_proof_round_trip_returns_paid() {
         ),
         "{outcome:?}"
     );
+}
+
+#[tokio::test]
+async fn test_resume_float_proof_multi_round_trip_returns_paid() {
+    // `f64::from_bits(0x3dfe551483727b62)` drifts by 1 ULP on every decode without
+    // `serde_json/float_roundtrip`. Test both direct `Value` construction and JSON-decoded
+    // input (as bindings deliver it) (Paykit spec 7.2).
+    for proof in [
+        serde_json::json!({ "x": f64::from_bits(0x3dfe551483727b62) })
+            .as_object()
+            .unwrap()
+            .clone(),
+        serde_json::from_str::<serde_json::Value>(r#"{"x":4.413937023585404e-10}"#)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone(),
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        w.rail.set_next_proof(proof);
+        let outcome = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .expect("exact float round-trip must return Paid");
+        assert!(
+            matches!(
+                outcome,
+                PayOutcome::Paid {
+                    proof_msg_id: Some(_),
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// Build a reachable kept-batch state where attempt A's raw `j/<A>` was replayed back to
+/// `Paying` while `jf/<A>` durably holds A's proof, beside an open retry B at `Paying`.
+async fn stale_paid_entry_beside_open_retry(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (Paykit, AttemptId, AttemptId) {
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    // Attempt A starts in flight (`Paying`); capture that raw `j/<A>` copy before it settles.
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: first, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected attempt A in flight");
+    };
+    let first_key = format!("j/{}", first.to_text());
+    let stale_paying_a = wallet
+        .app()
+        .protocol_get("paykit", first_key.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    // Attempt A fails by method and finishes; retry B starts in flight (`Paying`).
+    w.rail.settle(&first, false);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    for outcome in &outcomes {
+        wallet.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected retry B in flight");
+    };
+    // Attempt A completes paid after failure so `jf/<A>` durably records its proof.
+    w.rail.complete_after_failure(&first);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Paid { attempt_id, .. } if *attempt_id == first)),
+        "{outcomes:?}"
+    );
+    // Simulate a replayed kept batch overwriting raw `j/<A>` back to its stale `Paying` copy
+    // while `jf/<A>` still holds A's proof beside open retry B.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: first_key.into_bytes(),
+                value: stale_paying_a,
+            }],
+        )
+        .await
+        .unwrap();
+    (wallet, first, retry)
+}
+
+#[tokio::test]
+async fn test_resume_restore_fresh_admits_stale_paying_entry_with_facts_proof_beside_open_retry() {
+    // Backup validation and fresh restore must count in-progress payments AFTER laying `jf/`
+    // over `j/`, so a stale raw `Paying` copy of paid attempt A beside open retry B is
+    // admitted and retry B is never repeated (Paykit spec 7.2, 8.3).
+    let w = World::new();
+    let (mut wallet, first, retry) = stale_paid_entry_beside_open_retry(&w, store()).await;
+    let backup = wallet
+        .backup()
+        .await
+        .expect("backup must admit stale raw Paying entry once jf/ holds its proof");
+    drop(wallet);
+    w.rail.forget_history(&retry);
+    w.rail.set_idempotent(true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("fresh restore must admit stale raw Paying entry once jf/ holds its proof");
+    crate::common::finish_listing(&mut restored).await;
+    let payments = restored.payments().await.unwrap();
+    let paid = payments.iter().find(|p| p.attempt_id == first).unwrap();
+    assert!(paid.paid_by_method, "{payments:?}");
+    restored.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.pay_calls(&first), 1);
+}
+
+#[tokio::test]
+async fn test_resume_restore_in_place_admits_stale_paying_entry_with_facts_proof_beside_open_retry()
+{
+    // In-place restore must likewise count in-progress payments AFTER laying merged `jf/`
+    // facts over `j/` (Paykit spec 7.2, 8.3).
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, first, retry) =
+        stale_paid_entry_beside_open_retry(&w, Arc::clone(&storage)).await;
+    let backup = wallet
+        .backup()
+        .await
+        .expect("backup must admit stale raw Paying entry once jf/ holds its proof");
+    drop(wallet);
+    w.rail.forget_history(&retry);
+    w.rail.set_idempotent(true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("in-place restore must admit stale raw Paying entry once jf/ holds its proof");
+    crate::common::finish_listing(&mut restored).await;
+    let payments = restored.payments().await.unwrap();
+    let paid = payments.iter().find(|p| p.attempt_id == first).unwrap();
+    assert!(paid.paid_by_method, "{payments:?}");
+    restored.resume_payments().await.unwrap();
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.pay_calls(&first), 1);
 }
 
 #[tokio::test]

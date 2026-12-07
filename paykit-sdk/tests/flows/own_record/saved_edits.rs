@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use paykit_lib::app_record::PaykitMember;
 use paykit_sdk::{AppScopes, Notice, NoticeKind, Paykit, PaykitConfig, Rail};
-use pubky_dispatch_client::app::AppEvent;
+use pubky_dispatch_client::app::{AppError, AppEvent, Publication, Refusal};
 use pubky_dispatch_client::store::StateStore;
 use pubky_dispatch_client::testing::Fault;
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
@@ -461,10 +461,10 @@ async fn test_own_record_endpoint_change_notice_survives_an_in_place_restore_of_
     assert!(told_not_published(&restored).await);
 }
 
-/// Bob's publishing shop on `kept`, and a second device of it restored from its backup,
-/// each having read once.
-async fn shop_on_two_devices(w: &World, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
-    let mut first = shop_on(w, false, kept).await;
+/// Bob's publishing shop on `kept`, with `paykit_pay` when `pay`, and a second device of it
+/// restored from its backup, each having read once.
+async fn shop_on_two_devices(w: &World, pay: bool, kept: Arc<dyn StateStore>) -> (Paykit, Paykit) {
+    let mut first = shop_on(w, pay, kept).await;
     first.receive(None).await.unwrap();
     let backup = first.backup().await.unwrap();
     let mut second = Paykit::restore(
@@ -497,9 +497,8 @@ fn signed_endpoints(shop: &Paykit) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `first` offers A and B, which `second` reads, then withdraws A while the service time
-/// can't be read: the withdrawal is saved, unsigned, and both devices still sign A.
-async fn offer_both_then_withdraw_a_unsigned(w: &World, first: &mut Paykit, second: &mut Paykit) {
+/// `first` offers A and B, which `second` reads.
+async fn offer_both(first: &mut Paykit, second: &mut Paykit) {
     first
         .set_public_endpoints(
             std::collections::BTreeMap::from([
@@ -512,6 +511,12 @@ async fn offer_both_then_withdraw_a_unsigned(w: &World, first: &mut Paykit, seco
         .unwrap();
     second.receive(None).await.unwrap();
     assert_eq!(second.own_public_endpoints().unwrap().len(), 2);
+}
+
+/// `first` offers A and B, which `second` reads, then withdraws A while the service time
+/// can't be read: the withdrawal is saved, unsigned, and both devices still sign A.
+async fn offer_both_then_withdraw_a_unsigned(w: &World, first: &mut Paykit, second: &mut Paykit) {
+    offer_both(first, second).await;
     time_read_fails(w, &w.bob);
     assert!(first.remove_public_endpoint(&a()).await.is_err());
     assert!(first.own_public_endpoints().unwrap().contains_key(&a()));
@@ -524,7 +529,7 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
     // to withdraw A again, which it does under the record it read.
     let w = World::new();
     let kept = store();
-    let (mut first, mut second) = shop_on_two_devices(&w, Arc::clone(&kept)).await;
+    let (mut first, mut second) = shop_on_two_devices(&w, false, Arc::clone(&kept)).await;
     offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
     let app_id = first.app_id();
     drop(first);
@@ -550,12 +555,286 @@ async fn test_own_record_reload_signs_nothing_and_tells_a_withdrawal_over_anothe
     assert!(!recorded.sent("bc1qold"));
 }
 
+/// Bob's shop holding `paykit_pay` on two devices: the first offers A and B, which the
+/// second reads, and the first closes. Returns the first's store and app ID, and the second.
+async fn first_closed_after_offering_both(w: &World) -> (Arc<dyn StateStore>, [u8; 16], Paykit) {
+    let kept = store();
+    let (mut first, mut second) = shop_on_two_devices(w, true, Arc::clone(&kept)).await;
+    offer_both(&mut first, &mut second).await;
+    (kept, first.app_id(), second)
+}
+
+/// With the first device closed, the second changes B. Returns the first's store and app ID.
+async fn b_changed_while_closed(w: &World) -> (Arc<dyn StateStore>, [u8; 16]) {
+    let (kept, app_id, mut second) = first_closed_after_offering_both(w).await;
+    second
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    (kept, app_id)
+}
+
+/// As [`b_changed_while_closed`], with the newer record only behind `unread` unrelated inbox
+/// entries: Alice's wallet sends the shop those entries before the second device changes B,
+/// and the second's Homeserver write of that change fails, so the published copy still holds
+/// the old B.
+async fn b_changed_behind_unread_entries(
+    w: &World,
+    unread: u32,
+) -> (Arc<dyn StateStore>, [u8; 16]) {
+    let (kept, app_id, mut second) = first_closed_after_offering_both(w).await;
+    w.join(
+        &w.alice,
+        "wallet",
+        AppScopes::new().request().build().unwrap(),
+    )
+    .await;
+    for _ in 0..unread {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[app_id],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    // The Dispatch accepts the change; only its Homeserver write is owed.
+    w.homeserver.fail_writes(1, false);
+    let publication = second
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(publication, Publication::Owed { .. }),
+        "{publication:?}"
+    );
+    let published = PaykitMember::read(&super::on_homeserver(w, &second).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qold")
+    );
+    (kept, app_id)
+}
+
+/// `first` offers A anew: it never sends the B it held, and signs the other device's newer B.
+async fn offers_a_over_the_newer_b(first: &mut Paykit, recorded: &Recorded) {
+    first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    let want = vec![
+        (a().as_str().to_owned(), "lno1new".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(first), want);
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_reads_another_devices_record_first() {
+    // Another device of the app changes B while this one is closed. The reload sends
+    // nothing; the first edit reads the feed before it builds and signs, so it keeps the
+    // newer B and never sends the B it held (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    assert_eq!(recorded.requests(), 0);
+    offers_a_over_the_newer_b(&mut first, &recorded).await;
+}
+
+#[tokio::test]
+async fn test_own_record_update_after_a_reload_reads_another_devices_record_first() {
+    // An update of the record after a reload reads the feed first too: the capabilities it
+    // signs go with the other device's newer B, never the B this device held (Dispatch spec
+    // 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    // The payment method now pays one more identifier, so the update signs a record.
+    let mut identifiers = w.rail.endpoint_identifiers();
+    identifiers.push(endpoint("btc-another-method"));
+    w.rail.set_endpoint_identifiers(identifiers.clone());
+    identifiers.sort();
+    first.update_own_record().await.unwrap();
+    assert!(!recorded.sent("bc1qold"));
+    let want = vec![
+        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(&first), want);
+    let published = PaykitMember::read(&super::on_homeserver(&w, &first).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qnew")
+    );
+    assert_eq!(published.endpoint_identifiers, identifiers);
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_signs_nothing_when_its_read_fails() {
+    // The read before the first edit after a reload fails: nothing is saved, sent or signed,
+    // and the record held is unchanged. The same edit, once the Dispatch answers, reads
+    // first and keeps the other device's newer B (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (kept, app_id) = b_changed_while_closed(&w).await;
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut first = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    let held = signed_endpoints(&first);
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    let error = first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Transport(_))
+        ),
+        "{error:?}"
+    );
+    assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+    assert!(
+        !first
+            .app_mut()
+            .protocol_record("paykit")
+            .await
+            .unwrap()
+            .pending
+    );
+    assert_eq!(signed_endpoints(&first), held);
+    offers_a_over_the_newer_b(&mut first, &recorded).await;
+}
+
+/// The first device reloaded, one inbox entry a page, after [`b_changed_behind_unread_entries`]
+/// put the other device's newer record behind more pages than the edit's reads take, with
+/// what it sends.
+async fn reloaded_behind_unread_entries(w: &World) -> (Paykit, Arc<Recorded>) {
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+
+    // Each unrelated inbox entry fills one page.
+    let (kept, app_id) = b_changed_behind_unread_entries(w, 8 * FEED_PAGES_PER_READ).await;
+    let config = PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let first = load_recorded(w, kept, app_id, config, &recorded).await;
+    (first, recorded)
+}
+
+/// `error` asks the host to receive, then edit again.
+fn receive_first(error: &paykit_sdk::PaykitError) {
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Refused(paykit_sdk::Refusal::NotNow(
+                paykit_sdk::NotNowReason::RecordReadOwed
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
+/// `first` receives until its read reaches the end of the feed.
+async fn read_to_the_end(first: &mut Paykit) {
+    let mut reads = 0;
+    while first.receive(None).await.unwrap().report.more {
+        reads += 1;
+        assert!(reads < 16, "the feed has an end");
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_waits_for_the_end_of_the_feed() {
+    // The other device's newer record is behind unrelated inbox entries that fill more pages
+    // than the edit's reads take, and its published copy lags, still holding the old B: the
+    // newer record is only behind the unread entries. The edit is refused for now and signs
+    // nothing. Once the host has read to the end of the feed, the same edit keeps the other
+    // device's newer B (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (mut first, recorded) = reloaded_behind_unread_entries(&w).await;
+    let error = first
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap_err();
+    receive_first(&error);
+    assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+    assert_eq!(
+        first.own_public_endpoints().unwrap().get(&a()),
+        Some(&payload("lno1tips"))
+    );
+    read_to_the_end(&mut first).await;
+    offers_a_over_the_newer_b(&mut first, &recorded).await;
+}
+
+/// The payment method of `w` now pays one more identifier, so the upkeep of a receive signs
+/// a record. Returns the identifiers it pays, sorted.
+fn upkeep_due(w: &World) -> Vec<paykit_lib::PaymentEndpointIdentifier> {
+    let mut identifiers = w.rail.endpoint_identifiers();
+    identifiers.push(endpoint("btc-another-method"));
+    w.rail.set_endpoint_identifiers(identifiers.clone());
+    identifiers.sort();
+    identifiers
+}
+
+/// `first`, having read to the end of the feed, signed and published A as `a_payload` and
+/// the other device's newer B with the `identifiers` its method pays: the upkeep left owed
+/// is done.
+fn upkeep_done_over_the_newer_b(
+    w: &World,
+    first: &Paykit,
+    a_payload: &str,
+    identifiers: &[paykit_lib::PaymentEndpointIdentifier],
+) {
+    let want = vec![
+        (a().as_str().to_owned(), a_payload.to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(first), want);
+    let published = PaykitMember::read(&super::on_homeserver(w, first).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qnew")
+    );
+    assert_eq!(published.endpoint_identifiers, identifiers);
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_signs_no_upkeep_in_its_read() {
+    // The upkeep would sign a record: the payment method pays one more identifier. The reads
+    // the first edit after the reload makes don't reach the other device's newer record yet,
+    // so their upkeep signs nothing, the old B is never sent, and the edit is refused for
+    // now. Made again, the edit reads on, and once its read reaches the end of the feed the
+    // upkeep and the edit sign over the newer B (Dispatch spec 4.2, Paykit spec 4).
+    let w = World::new();
+    let (mut first, recorded) = reloaded_behind_unread_entries(&w).await;
+    let identifiers = upkeep_due(&w);
+    let mut refused = 0;
+    while let Err(error) = first.set_public_endpoint(a(), payload("lno1new")).await {
+        receive_first(&error);
+        assert!(!recorded.sent("bc1qold") && !recorded.sent("lno1new"));
+        refused += 1;
+        assert!(refused < 8, "the feed has an end");
+    }
+    assert!(refused > 0, "the first edit waits for the rest of the feed");
+    assert!(!recorded.sent("bc1qold"));
+    upkeep_done_over_the_newer_b(&w, &first, "lno1new", &identifiers);
+}
+
 #[tokio::test]
 async fn test_own_record_restore_tells_a_withdrawal_over_another_devices_change() {
     // The backup carries A's withdrawal saved during an outage; another device then changes
     // B. Restored, the newer B stays and the host is told to withdraw A again.
     let w = World::new();
-    let (mut first, mut second) = shop_on_two_devices(&w, store()).await;
+    let (mut first, mut second) = shop_on_two_devices(&w, false, store()).await;
     offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
     let backup = first.backup().await.unwrap();
     drop(first);
@@ -1523,4 +1802,142 @@ async fn test_own_record_restore_refuses_an_endpoint_notice_under_another_tellin
         layer.sort();
     });
     assert!(restore(moved).await.is_err());
+}
+
+/// Bob's shop reloaded, with what it sends, after it took a certificate renewed to read
+/// `paykit_pay`'s records too, whose scope keys no bundle brings, so its listing waits for
+/// them. Returns the shop, its app ID and the renewed certificate.
+async fn reloaded_while_a_listing_waits_for_a_key(
+    w: &World,
+) -> (
+    Paykit,
+    Arc<Recorded>,
+    [u8; 16],
+    pubky_dispatch_core::records::AppCert,
+) {
+    let kept = store();
+    let mut shop = shop_on(w, false, Arc::clone(&kept)).await;
+    shop.receive(None).await.unwrap();
+    shop.set_public_endpoint(a(), payload("lno1tips"))
+        .await
+        .unwrap();
+    let app_id = shop.app_id();
+    let old = shop.app().cert().clone();
+    let wider = crate::certificate::renew_for(
+        w,
+        &w.bob,
+        "shop",
+        app_id,
+        &AppScopes::new().request().pay().build().unwrap(),
+        1_000,
+    );
+    shop.receive(None).await.unwrap();
+    crate::certificate::list_for(&w.bob, app_id, &old, &wider);
+    shop.receive(None).await.unwrap();
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.scope_keys_awaited, "{summary:?}");
+    assert_eq!(shop.app().cert().hash(), wider.hash());
+    drop(shop);
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let shop = load_recorded(w, kept, app_id, publishing(), &recorded).await;
+    (shop, recorded, app_id, wider)
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_waits_while_a_listing_waits_for_a_key() {
+    // Reloaded while its listing waits for scope keys, the first edit's read reads no feed,
+    // and neither stops nor says there is more: the edit is refused for now and signs
+    // nothing. Once the keys come, the same edit goes (Dispatch spec 4.2, 8.2; Paykit
+    // spec 4).
+    let w = World::new();
+    let (mut shop, recorded, app_id, wider) = reloaded_while_a_listing_waits_for_a_key(&w).await;
+    let error = shop
+        .set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap_err();
+    receive_first(&error);
+    assert!(!recorded.sent("lno1new"));
+    assert_eq!(
+        shop.own_public_endpoints().unwrap().get(&a()),
+        Some(&payload("lno1tips"))
+    );
+    crate::certificate::store_bundle_for(&w.bob, app_id, &wider);
+    let mut listed = false;
+    for _ in 0..3 {
+        if !shop.receive(None).await.unwrap().scope_keys_awaited {
+            listed = true;
+            break;
+        }
+    }
+    assert!(listed, "the keys come");
+    shop.set_public_endpoint(a(), payload("lno1new"))
+        .await
+        .unwrap();
+    assert!(recorded.sent("lno1new"));
+}
+
+#[tokio::test]
+async fn test_own_record_receive_after_a_reload_runs_the_upkeep_while_a_listing_waits_for_a_key() {
+    // The listing that waits for scope keys keeps the read before the first edit owed, and
+    // the edit is refused for now. The host's receive doesn't wait on that read: its upkeep
+    // signs and publishes the identifiers the payment method now pays, as before any load
+    // (Paykit spec 4).
+    let w = World::new();
+    let (mut shop, _, _, _) = reloaded_while_a_listing_waits_for_a_key(&w).await;
+    let identifiers = upkeep_due(&w);
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.scope_keys_awaited, "{summary:?}");
+    let published = PaykitMember::read(&super::on_homeserver(&w, &shop).unwrap()).unwrap();
+    assert_eq!(published.endpoint_identifiers, identifiers);
+    receive_first(
+        &shop
+            .set_public_endpoint(a(), payload("lno1new"))
+            .await
+            .unwrap_err(),
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_edit_after_a_reload_of_a_removed_app_is_refused_as_removed() {
+    // The shop is removed from bob's identity while it is closed. Reloaded, the host's
+    // receive stops on the removal, and so does the first edit's read: the edit returns the
+    // client's refusal of an app gone, as it does without that read, never a wait the host
+    // would retry (Dispatch spec 12.2, 12.3).
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    shop.receive(None).await.unwrap();
+    shop.set_public_endpoint(a(), payload("lno1tips"))
+        .await
+        .unwrap();
+    let app_id = shop.app_id();
+    drop(shop);
+    let now = pubky_dispatch_client::clock::Clock::now_ms(&*w.clock);
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut shop = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.report.stopped, "{summary:?}");
+    for _ in 0..2 {
+        let error = shop
+            .set_public_endpoint(a(), payload("lno1new"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Gone))
+            ),
+            "{error:?}"
+        );
+    }
+    assert!(!recorded.sent("lno1new"));
 }

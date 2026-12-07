@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 91 at N, 105 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 84 at N, 224 at 8N
   store bytes scanned: 536061 at N, 1828411 at 8N
   reads by key family (calls; entries; bytes):
@@ -20,7 +20,7 @@ axis: records
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
     cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
-    cert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1204 at 8N
     chain/: 2 at N, 2 at 8N; 22 at N, 50 at 8N; 1649 at N, 3679 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
@@ -29,7 +29,7 @@ axis: records
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -72,6 +72,7 @@ axis: records
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 528856 at N, 1819176 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
@@ -96,7 +97,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 91 at N, 105 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 90 at N, 272 at 8N
   store bytes scanned: 601661 at N, 2352827 at 8N
   reads by key family (calls; entries; bytes):
@@ -104,7 +105,7 @@ axis: messages
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
     cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
-    cert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1204 at 8N
     chain/: 2 at N, 2 at 8N; 26 at N, 82 at 8N; 1939 at N, 5999 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
@@ -113,7 +114,7 @@ axis: messages
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -156,6 +157,7 @@ axis: messages
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 592408 at N, 2327208 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
@@ -180,7 +182,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 91 at N, 105 at 8N
+  store calls: 94 at N, 108 at 8N
   entries read or scanned: 100 at N, 287 at 8N
   store bytes scanned: 701471 at N, 3145894 at 8N
   reads by key family (calls; entries; bytes):
@@ -188,7 +190,7 @@ axis: journal
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
     cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
-    cert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1216 at 8N
     chain/: 2 at N, 2 at 8N; 34 at N, 81 at 8N; 2573 at N, 5481 at 8N
     cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 113 at 8N
@@ -197,7 +199,7 @@ axis: journal
     departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
     display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    duty/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
     dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -240,6 +242,7 @@ axis: journal
     parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 689256 at N, 3102168 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N

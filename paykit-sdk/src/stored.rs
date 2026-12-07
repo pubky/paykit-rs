@@ -126,9 +126,9 @@ pub(crate) enum Placed {
 /// returned too: the write wasn't evaluated, and nothing is given up on it.
 ///
 /// The receive goes on past a failed upkeep of the app record only on answers that end
-/// nothing here: a Dispatch that doesn't answer, returned, or a refusal of the Dispatch client
-/// before anything is sent, which no later write meets
-/// ([`crate::own_record::own_record_left_owed`]).
+/// nothing here ([`crate::own_record::own_record_left_owed`]): a Dispatch that doesn't answer,
+/// returned; a refusal of the Dispatch client before anything is sent, which no later write
+/// meets; or the client's `NotNow`, which a later write takes as waiting ([`Placed::Waits`]).
 pub(crate) fn submitted<T>(result: std::result::Result<T, AppError>) -> Result<Placed> {
     let Err(error) = result else {
         return Ok(Placed::Done);

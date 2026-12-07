@@ -59,7 +59,7 @@ async fn unknown(app: &mut Paykit, id: &str) {
 
 async fn held(app: &Paykit, id: &str) -> bool {
     app.app()
-        .held_messages("paykit")
+        .restore_held_messages("paykit")
         .await
         .unwrap()
         .iter()
@@ -152,6 +152,51 @@ async fn test_restore_held_payee_cancellation_delivered_once() {
     assert!(sent
         .iter()
         .any(|s| s.msg_id == stop && s.resent_at_ms.is_empty()));
+}
+
+#[tokio::test]
+async fn test_restore_held_flush_decides_what_another_calls_first_read_left_held() {
+    // Another call makes the restore's first read, which stops before the payer's rejection
+    // and leaves the stop held. The flush that follows makes one more receive, which reads
+    // the rejection and withdraws the stop as every receive decides it (Paykit spec 7.2,
+    // Dispatch spec 12.4).
+    use pubky_dispatch_client::app::{AppConfig, FEED_PAGES_PER_READ};
+
+    let w = World::new();
+    let (mut wallet, request, stop, backup) = Box::pin(cancellation_backup(&w)).await;
+    let config = PaykitConfig::default().with_app(AppConfig {
+        page_size: 1,
+        ..AppConfig::default()
+    });
+    let mut shop = Box::pin(Paykit::restore(
+        w.env(&w.bob, store()),
+        config,
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    // Each unrelated inbox entry fills one page, so the first read ends before the rejection.
+    for _ in 0..FEED_PAGES_PER_READ / 2 {
+        w.inject(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            &[shop.app_id()],
+            "chat.item",
+            Vec::new(),
+            Default::default(),
+        );
+    }
+    wallet.reject_request(&request, None).await.unwrap();
+    wallet.flush().await.unwrap();
+    Box::pin(shop.allow_connect(&w.alice_id())).await.unwrap();
+    assert!(held(&shop, &stop).await);
+    Box::pin(shop.flush()).await.unwrap();
+    assert!(!held(&shop, &stop).await);
+    // The flush's receive is told with the next one.
+    withdrawn(&mut shop).await;
 }
 
 #[tokio::test]
@@ -474,7 +519,7 @@ async fn test_restore_held_payer_rejection_waits_while_payee_blocked() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && q.waits() && !q.held));
+        .any(|q| q.msg_id == stop && q.waits() && !q.held && !q.restore_held));
 }
 
 #[tokio::test]
@@ -515,7 +560,7 @@ async fn test_restore_held_permanent_allowance_end_reaches_counterparty() {
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == stop && !q.held));
+        .any(|q| q.msg_id == stop && !q.held && !q.restore_held));
     contacts.app_mut().undeny(&w.alice_id()).await.unwrap();
     w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
     shop.receive(None).await.unwrap();
@@ -2482,7 +2527,7 @@ async fn test_restore_held_stop_notice_shown_whichever_hold_listing_fails() {
         drop(wallet);
         let storage = Arc::new(FaultStore::new(store(), StoreFault::None));
         let mut wallet = Box::pin(restore(&w, &w.alice, storage.clone(), &backup)).await;
-        storage.fail_scan(b"outheld/", after);
+        storage.fail_scan(b"outrheld/", after);
         // The receive that meets the failed listing fails with it; the ones after go on.
         let mut failed = 0;
         for _ in 0..4 {
@@ -3146,7 +3191,7 @@ async fn test_restore_held_unheld_carried_list_owes_its_withdrawal_before_flush(
         .await
         .unwrap()
         .iter()
-        .any(|q| q.msg_id == original && !q.held));
+        .any(|q| q.msg_id == original && !q.held && !q.restore_held));
     let recipient = format!("lrec/{}", pubky_dispatch_core::enc::b64(&to));
     assert!(shop
         .app()
@@ -3318,7 +3363,7 @@ async fn test_restore_held_resent_accepted_list_gets_no_unknown_notice() {
         .into_iter()
         .find(|q| q.msg_id == original)
         .unwrap();
-    assert!(resend.resend && resend.held);
+    assert!(resend.resend && resend.restore_held);
     let at = format!("lres/{}", pubky_dispatch_core::enc::b64(&to));
     let reservation = shop
         .app()
