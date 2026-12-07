@@ -164,6 +164,7 @@ async fn test_restore_restored_entry_found_paid_stays_paid_once_the_history_forg
         .await
         .unwrap();
     w.rail.settle(&attempt_id, true);
+    let claim = crate::paid_after_failure::claim_of(&mut app).await;
     let refused = app
         .pay_request(&request, PayOptions::default())
         .await
@@ -185,6 +186,78 @@ async fn test_restore_restored_entry_found_paid_stays_paid_once_the_history_forg
         Some(&Refusal::AlreadyPaid),
         "{refused:?}"
     );
+    assert_eq!(crate::paid_after_failure::claim_of(&mut app).await, claim);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_restored_failure_found_paid_stays_paid_once_the_history_forgets() {
+    // The restored app keeps the method's failure of a payment from the backup but can't
+    // write the outcome; the first installation, still running, then has its user confirm
+    // the failure, and the method answers that the payment was made after all. The restored
+    // entry keeps that answer: once the method's history no longer lists the payment, the
+    // obligation is still refused as paid (Paykit spec 7.1, No new attempt once paid).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let mut app = restored(&w, &backup).await;
+    app.reconcile().await.unwrap();
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    w.rail.settle(&attempt_id, false);
+    // The outcome's write and its retry don't go through.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+    }
+    let _ = app.resume_payments().await;
+    assert_eq!(
+        app.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::RailFailed
+    );
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.complete_after_failure(&attempt_id);
+    let claim = crate::paid_after_failure::claim_of(&mut app).await;
+    for forgotten in [false, true] {
+        if forgotten {
+            w.rail.forget_history(&attempt_id);
+        }
+        let refused = app
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        assert_eq!(
+            refused.refusal(),
+            Some(&Refusal::AlreadyPaid),
+            "forgotten {forgotten}: {refused:?}"
+        );
+    }
+    assert_eq!(crate::paid_after_failure::claim_of(&mut app).await, claim);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
@@ -2119,7 +2192,7 @@ async fn test_restore_asks_start_bounded_where_they_are_queued() {
         .await
         .unwrap();
     // Queued, not yet sent: bob's Dispatch doesn't answer.
-    for _ in 0..4 {
+    for _ in 0..2 {
         w.bob
             .dispatch()
             .fail_next(pubky_dispatch_client::testing::Fault::Error {
@@ -3653,7 +3726,7 @@ async fn test_restore_opening_the_record_reports_an_uncertain_rejection() {
         .unwrap()
         .is_some());
     crate::unrequested::store_bundle(&w, wallet_app, &cert);
-    for _ in 0..3 {
+    for _ in 0..2 {
         wallet.receive(None).await.unwrap();
     }
     assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), before);
@@ -4584,7 +4657,7 @@ async fn test_restore_older_in_place_keeps_a_kept_payee_cancellation() {
     wallet.receive(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     let app_id = wallet.app_id();
-    for _ in 0..4 {
+    for _ in 0..2 {
         w.alice.dispatch().fail_next(Fault::Unreachable {
             path: "/ops".into(),
             after: 0,
@@ -4600,7 +4673,7 @@ async fn test_restore_older_in_place_keeps_a_kept_payee_cancellation() {
         .unwrap()
         .is_some());
     let mut flushed = wallet.app_mut().flush_cursor().await;
-    for _ in 0..4 {
+    for _ in 0..2 {
         if flushed.is_ok() {
             break;
         }

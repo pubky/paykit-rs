@@ -3148,10 +3148,17 @@ impl Paykit {
         if &entry.obligation != obligation {
             return Err(PaykitError::corrupt());
         }
-        // A finished entry, or a restored one that may have handed off; an ordinary open
-        // entry is a payment in progress, refused before this check.
-        let learns =
-            entry.stage == Stage::Finished || entry.restored && entry.may_have_handed_off();
+        // A finished entry, or a restored one the method may have been handed: its call
+        // may have been made, or the method answered it failed. An ordinary open entry is a
+        // payment in progress, refused before this check; one at `RailPaid` or
+        // `AcceptanceOwed` holds a proof, and an abandoned one was never attempted.
+        let learns = match entry.stage {
+            Stage::Finished => true,
+            Stage::Recorded | Stage::Attempted | Stage::Paying | Stage::RailFailed => {
+                entry.restored
+            }
+            Stage::RailPaid | Stage::AcceptanceOwed | Stage::Abandoned => false,
+        };
         if entry.rail_proof.is_some() || !learns {
             return Ok(());
         }

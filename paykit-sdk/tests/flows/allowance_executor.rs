@@ -3094,6 +3094,8 @@ async fn test_allowance_executor_makes_no_attempt_once_a_failed_one_is_paid() {
     .unwrap();
     world.rail.settle(&attempt, true);
     let claim = crate::paid_after_failure::claim_of(&mut payer).await;
+    let ledger = only_ledger(&payer).await;
+    let journal = payer.payments().await.unwrap().len();
     let held = Box::pin(payer.pay_under_allowance(&request, &key))
         .await
         .outcome
@@ -3103,7 +3105,10 @@ async fn test_allowance_executor_makes_no_attempt_once_a_failed_one_is_paid() {
         Some(&paykit_sdk::Refusal::AlreadyPaid),
         "{held:?}"
     );
+    // Nothing reserved, no attempt opened, no new entry.
     assert_eq!(crate::paid_after_failure::claim_of(&mut payer).await, claim);
+    assert_eq!(only_ledger(&payer).await, ledger);
+    assert_eq!(payer.payments().await.unwrap().len(), journal);
     assert_eq!(world.rail.executions(&attempt), 1);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
 }
@@ -3147,6 +3152,8 @@ async fn test_allowance_executor_makes_no_attempt_once_the_inventory_shows_a_fai
     assert!(world.rail.hold_lookup_outcome(&attempt));
     world.rail.complete_after_failure(&attempt);
     let claim = crate::paid_after_failure::claim_of(&mut payer).await;
+    let ledger = only_ledger(&payer).await;
+    let journal = payer.payments().await.unwrap().len();
     let held = Box::pin(payer.pay_under_allowance(&request, &key))
         .await
         .outcome
@@ -3156,7 +3163,67 @@ async fn test_allowance_executor_makes_no_attempt_once_the_inventory_shows_a_fai
         Some(&paykit_sdk::Refusal::AlreadyPaid),
         "{held:?}"
     );
+    // Nothing reserved, no attempt opened, no new entry.
     assert_eq!(crate::paid_after_failure::claim_of(&mut payer).await, claim);
+    assert_eq!(only_ledger(&payer).await, ledger);
+    assert_eq!(payer.payments().await.unwrap().len(), journal);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_makes_no_period_attempt_once_the_inventory_shows_a_failed_one_paid(
+) {
+    // The same for a Billing Period the executor pays under its Allowance: the method's
+    // lookup still answers failed while the account inventory shows the payment made.
+    use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
+
+    let (world, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(crate::common::store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let start = world.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("70", start).with_recurrence(schedule),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+        .await
+        .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let attempt = Box::pin(payer.pay_period_under_allowance(&request, &period))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    world.rail.settle(&attempt, false);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(world.rail.hold_lookup_outcome(&attempt));
+    world.rail.complete_after_failure(&attempt);
+    let claim = crate::paid_after_failure::claim_of(&mut payer).await;
+    let ledger = only_ledger(&payer).await;
+    let journal = payer.payments().await.unwrap().len();
+    let held = Box::pin(payer.pay_period_under_allowance(&request, &period))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        held.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{held:?}"
+    );
+    assert_eq!(crate::paid_after_failure::claim_of(&mut payer).await, claim);
+    assert_eq!(only_ledger(&payer).await, ledger);
+    assert_eq!(payer.payments().await.unwrap().len(), journal);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
 }
 

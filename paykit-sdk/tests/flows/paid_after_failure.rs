@@ -233,12 +233,14 @@ async fn test_paid_after_failure_resolved_unknown_then_failed_sends_the_proof() 
             .unwrap();
     }
     w.rail.settle(&attempt, true);
+    let claim = claim_of(&mut wallet).await;
     already_paid(
         wallet
             .pay_request(&request, PayOptions::default())
             .await
             .outcome,
     );
+    assert_eq!(claim_of(&mut wallet).await, claim);
     // The kept answer follows the claim, which shows the attempt failed: a receipt that
     // comes once the claim is gone tells the user a payment marked failed was paid.
     let entry =
