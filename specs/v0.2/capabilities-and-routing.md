@@ -291,9 +291,7 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    Payee are not covered by a V1 same-asset Allowance and require explicit user confirmation unless
    a future widened Allowance term version explicitly authorizes that Payee and target asset
    (Paykit spec 16). In this version, a route with a `provider_trusted` or `fiat_attested` leg is
-   ineligible for `AllowanceAutoPay` and stays payable by hand. Lifting this is a later spec
-   change, once such a leg can promise the exact delivered amount and produce a `routed-fill-v1`
-   proof the Payee advertises in `paykit-features/1` (`#733`).
+   ineligible for `AllowanceAutoPay` and stays payable by hand.
 
 #### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
 
@@ -318,7 +316,7 @@ Once Stage A gates filter the candidate set, `plan` applies Stage B to the direc
 first and sends no RFQ when one passes (a route that cannot settle by its deadline
 does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
 `policy.fanout_budget`, applies Stage B gates to the returned binding quotes, and ranks the
-survivors in the user's preference mode. [`solver-modes.md`](solver-modes.md) (`#449`)
+survivors in the user's preference mode. [`solver-modes.md`](../solver/solver-modes.md) (`#449`)
 specifies the three modes,
 `Cheapest`, `Fastest` and `MostPrivate`: the facts each candidate carries, direct-first ranking,
 each mode's keys and tie-breakers, how each mode sends RFQs, and the thresholds and their

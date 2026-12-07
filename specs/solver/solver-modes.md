@@ -1,14 +1,18 @@
-# Route Solver Preference Modes (v0.2)
+# Route Solver Preference Modes
 
 **Status.** Draft for [pubky/paykit-rs#449](https://github.com/pubky/paykit-rs/issues/449), under
 [pubky/paykit-rs#430](https://github.com/pubky/paykit-rs/issues/430). It specifies how
 `paykit-solver` ranks routes in its three preference modes, `cheapest`, `fastest` and
 `most_private`: what each mode compares, the order of its tie-breakers, and its amount and fee
 thresholds. It builds on the solver model in
-[`capabilities-and-routing.md`](capabilities-and-routing.md) Section 3 and replaces the sketch in
-its Section 3.3. Not frozen.
+[`capabilities-and-routing.md`](../v0.2/capabilities-and-routing.md) Section 3 and replaces the
+sketch in its Section 3.3. Not frozen.
 
-Everything else about a route stays where that document puts it: the hard eligibility gates
+**Outside Paykit conformance.** This document specifies the `paykit-solver` library, not Paykit.
+How a wallet ranks routes is its own choice: a wallet that ranks differently, or uses no solver,
+is still a conforming Paykit v0.2 implementation (`specs/v0.2/conformance.md`).
+
+Everything else about a route stays where `capabilities-and-routing.md` puts it: the hard eligibility gates
 (Section 3.2), `plan` and `execute` (Section 3.1), the refused-commit rule (Section 3.3), and each
 route's mechanics (Section 4). The identifier facts come from the normative identifier table
 ([pubky/paykit-rs#733](https://github.com/pubky/paykit-rs/issues/733)).
@@ -87,7 +91,9 @@ paid from `btc` balances), no rate is needed.
 
 `eta_s` sums the expected time of each step `execute` waits on, in order: the provider commit
 round trip, funding, the confirmations the route needs, and the provider's delivery or the claim.
-Planning and RFQs before the user confirms don't count. A Bitcoin confirmation counts as 600 s.
+Planning and RFQs before the user confirms don't count. The adapter supplies it from its own rail's
+timings (a Bitcoin adapter, for example, from the expected block interval); the solver knows no
+rail's times.
 Modes compare `eta_s` through these buckets, so small estimate differences do not outweigh cost:
 
 | Bucket | `eta_s` |
@@ -253,7 +259,6 @@ routes it may use is Gate 6's to decide: in this version, a route with a `provid
 | `rfq_timeout_s` | 10 | How long `plan` waits for one RFQ's answer (Section 4.4). |
 | `mode_premium_bps` | 100 | How much more than the cheapest route `fastest` may cost, in basis points of the requested amount. |
 | ETA buckets | 30 s, 900 s, 7,200 s | Section 2.2. |
-| Bitcoin confirmation | 600 s | Section 2.2. |
 
 The fee caps, quote freshness (5 s) and the atomicity floor stay as the gates of
 `capabilities-and-routing.md` Section 3.2 define them.
