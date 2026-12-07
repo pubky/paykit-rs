@@ -2751,8 +2751,8 @@ impl Paykit {
     /// The facts are read now and only grow ([`AttemptFacts::grows_to`]); `tx` goes in a
     /// local commit, never in a batch, whose kept copy could put an older snapshot back.
     /// Corrupt facts, an entry they don't bind to or a change that doesn't grow them, fail
-    /// the ledger read that would accept the drop, as the same record of an attempt the
-    /// ledger lists fails it ([`Paykit::paid_seen`]).
+    /// the ledger read that would accept the drop, as the same record of a listed attempt
+    /// whose sighting the read asks for fails it ([`Paykit::paid_seen`]).
     pub(crate) async fn ledger_dropped(
         &self,
         attempt: &AttemptId,

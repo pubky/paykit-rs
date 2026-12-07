@@ -106,7 +106,8 @@ struct Seen {
     /// record holds it, or its write isn't held.
     undated_proof: bool,
     /// This installation saw the payment made before, from any source, and keeps that
-    /// sighting ([`Paykit::paid_seen`]).
+    /// sighting ([`Paykit::paid_seen`]). A read asks for it only where it can change the
+    /// verdict.
     sighted: bool,
     method: MethodShows,
 }

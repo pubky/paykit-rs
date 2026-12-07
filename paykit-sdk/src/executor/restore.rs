@@ -125,14 +125,64 @@ pub(super) fn ledger_attempts(ledger: &Ledger) -> Vec<(paykit_lib::AttemptId, [u
         .collect()
 }
 
+/// The attempts of `ledger` whose sighting a read asks for, with their obligations: every
+/// compacted failure, and each entry `asks` picks.
+fn asked_attempts(
+    ledger: &Ledger,
+    asks: impl Fn(&LedgerEntry) -> bool,
+) -> Vec<(paykit_lib::AttemptId, [u8; 32])> {
+    ledger
+        .entries
+        .iter()
+        .filter(|entry| asks(entry))
+        .map(|entry| (entry.attempt_id, entry.obligation))
+        .chain(
+            ledger
+                .failed
+                .iter()
+                .map(|item| (item.attempt_id, item.obligation)),
+        )
+        .collect()
+}
+
+/// Whether a read with no claim read and no method history asks for `entry`'s sighting:
+/// only where the entry holds `failed`. There a sighting is the only paid evidence, and it
+/// changes only how a failure counts: an entry with no outcome and no claim read counts
+/// spent, and a `done` one counts spent, whatever was seen (Paykit spec 8.3, `failed`
+/// releases).
+fn asks_without_reads(entry: &LedgerEntry) -> bool {
+    entry.outcome == Some(EntryOutcome::Failed)
+}
+
+/// Whether a read with the claim reads and the method's history asks for `entry`'s
+/// sighting, given the claim state it verified (`claim`) and whether the history lists the
+/// attempt (`in_history`). Every entry without a `done` outcome is asked: one with no
+/// outcome can still read failed or open, and a sighting then counts it spent. A `done`
+/// entry counts spent and copies nothing whatever was seen, so it is asked only where the
+/// history lists it and no `done` claim is verified: the history pass accepts such a
+/// payment only once something shows it paid, and a sighting can be what shows it (Paykit
+/// spec 8.3, `failed` releases).
+fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: bool) -> bool {
+    match (entry.outcome, claim) {
+        (Some(EntryOutcome::Done), Some(ClaimState::Done)) => false,
+        (Some(EntryOutcome::Done), None) => in_history,
+        _ => true,
+    }
+}
+
 impl Paykit {
     /// The attempts `ledger` lists that this installation ever saw paid, for the obligation
-    /// the ledger holds ([`Paykit::paid_seen`]).
+    /// the ledger holds ([`Paykit::paid_seen`]), of those the read asks for
+    /// ([`asked_attempts`]): only where a sighting can change what the read counts or
+    /// writes, so a ledger of payments that went through costs no store read here. A
+    /// corrupt facts record of an attempt asked for fails the read; one of an attempt not
+    /// asked for isn't read, so it doesn't fail it.
     async fn sighted_of(
         &self,
         ledger: &Ledger,
+        asks: impl Fn(&LedgerEntry) -> bool,
     ) -> Result<std::collections::HashSet<paykit_lib::AttemptId>> {
-        let attempts = ledger_attempts(ledger);
+        let attempts = asked_attempts(ledger, asks);
         let ids: Vec<_> = attempts.iter().map(|(id, _)| *id).collect();
         let seen = self.paid_seen_of(&ids).await?;
         Ok(attempts
@@ -825,7 +875,7 @@ impl Paykit {
         if !needs_inventory {
             // Counted with no claim read, but never without a payment this installation saw.
             let seen: HashMap<_, _> = self
-                .sighted_of(&ledger)
+                .sighted_of(&ledger, asks_without_reads)
                 .await?
                 .into_iter()
                 .map(|id| {
@@ -1051,7 +1101,15 @@ impl Paykit {
                 self.saw_paid(&id, obligation, source).await?;
             }
         }
-        let sighted = self.sighted_of(&ledger).await?;
+        let sighted = self
+            .sighted_of(&ledger, |entry| {
+                asks_after_reads(
+                    entry,
+                    claims.get(&entry.attempt_id).map(|claim| claim.state),
+                    handed_off.contains_key(&entry.attempt_id),
+                )
+            })
+            .await?;
         let mut retired = if ledger.count == 0 {
             HashMap::new()
         } else {
@@ -1850,5 +1908,234 @@ mod tests {
         applied.count -= 1;
         applied.failed.clear();
         assert!(ledger_change(&held, &applied, &terms).unwrap().is_none());
+    }
+
+    /// Terms, a ledger with one attempt, and that attempt, for the sighting lookup tests:
+    /// `held` is the outcome of the attempt's entry, or `None` for a compacted failure.
+    fn sighting_ledger(held: Option<Option<EntryOutcome>>) -> (AllowanceTerms, Ledger, AttemptId) {
+        use paykit_lib::allowances::CompactedFailed;
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
+            "per_payment_amount":null,"active_from":null,"expires_at":null,
+            "allowed_payment_endpoint_identifiers":null
+        }))
+        .unwrap();
+        let mut ledger = Ledger::empty(
+            [7; 32],
+            AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
+            [8; 32],
+        );
+        let id = AttemptId::from_bytes([5; 16]);
+        let value = Decimal::new("70").unwrap();
+        match held {
+            Some(outcome) => ledger.entries.push(LedgerEntry {
+                obligation: [6; 32],
+                attempt_id: id,
+                value,
+                asset: terms.asset.clone(),
+                at: 1_000,
+                outcome,
+            }),
+            None => {
+                ledger.failed.push(CompactedFailed {
+                    obligation: [6; 32],
+                    attempt_id: id,
+                    value,
+                });
+                ledger.spent = Some(Decimal::new("0").unwrap());
+            }
+        }
+        (terms, ledger, id)
+    }
+
+    #[test]
+    fn test_sighting_lookup_asks_nothing_of_payments_that_went_through() {
+        let (_, mut ledger, _) = sighting_ledger(Some(Some(EntryOutcome::Done)));
+        let mut second = ledger.entries[0].clone();
+        second.attempt_id = AttemptId::from_bytes([9; 16]);
+        ledger.entries.push(second);
+        assert!(asked_attempts(&ledger, asks_without_reads).is_empty());
+        // Their `done` claims verified, listed paid in the method's history or not.
+        for in_history in [false, true] {
+            assert!(asked_attempts(&ledger, |entry| {
+                asks_after_reads(entry, Some(ClaimState::Done), in_history)
+            })
+            .is_empty());
+        }
+        // Gone from the claims and from the history.
+        assert!(asked_attempts(&ledger, |entry| asks_after_reads(entry, None, false)).is_empty());
+    }
+
+    #[test]
+    fn test_sighting_lookup_asks_every_failure_on_both_reads() {
+        let failed = ClaimState::Failed { by_owner: false };
+        let claims = [
+            None,
+            Some(failed),
+            Some(ClaimState::Open),
+            Some(ClaimState::Unknown),
+            Some(ClaimState::Done),
+        ];
+        // A recorded failure and a compacted one are asked on both reads.
+        for held in [Some(Some(EntryOutcome::Failed)), None] {
+            let (_, ledger, id) = sighting_ledger(held);
+            assert_eq!(
+                asked_attempts(&ledger, asks_without_reads),
+                vec![(id, [6; 32])]
+            );
+            for claim in claims {
+                for in_history in [false, true] {
+                    assert_eq!(
+                        asked_attempts(&ledger, |entry| asks_after_reads(entry, claim, in_history)),
+                        vec![(id, [6; 32])],
+                        "{held:?} {claim:?} {in_history}"
+                    );
+                }
+            }
+        }
+        // An entry with no outcome may read failed once its claim is read.
+        let (_, ledger, id) = sighting_ledger(Some(None));
+        for claim in claims {
+            for in_history in [false, true] {
+                assert_eq!(
+                    asked_attempts(&ledger, |entry| asks_after_reads(entry, claim, in_history)),
+                    vec![(id, [6; 32])],
+                    "{claim:?} {in_history}"
+                );
+            }
+        }
+    }
+
+    /// For every way an attempt can be held, read and shown, a sighting the lookup doesn't
+    /// ask for changes nothing: the read counts, holds and writes the same as if it had been
+    /// asked for (Paykit spec 8.3, `failed` releases).
+    #[test]
+    fn test_sighting_lookup_skips_only_sightings_that_change_nothing() {
+        use super::super::{reconciled_usage, ClaimShows, ReservationClaim};
+        use crate::rail::{AllowanceHandoff, RailOutcome, RailPaid};
+        use paykit_lib::allowances::AttemptEvidence;
+        use std::collections::HashSet;
+
+        let failed = ClaimState::Failed { by_owner: false };
+        let helds = [
+            Some(Some(EntryOutcome::Failed)),
+            Some(None),
+            Some(Some(EntryOutcome::Done)),
+            None,
+        ];
+        for held in helds {
+            let (terms, ledger, id) = sighting_ledger(held);
+            let paid = AttemptEvidence {
+                paid: true,
+                ..Default::default()
+            };
+            // Without claim reads or the method's history.
+            let narrowed: HashMap<_, _> = asked_attempts(&ledger, asks_without_reads)
+                .into_iter()
+                .map(|(id, _)| (id, paid))
+                .collect();
+            assert_eq!(
+                usage(&terms, &ledger, &HashMap::from([(id, paid)]), 1_000_000).ok(),
+                usage(&terms, &ledger, &narrowed, 1_000_000).ok(),
+                "{held:?}"
+            );
+            // With them.
+            let claims_of = [
+                (None, None),
+                (Some(failed), None),
+                (Some(ClaimState::Done), None),
+                (Some(ClaimState::Open), None),
+                (Some(ClaimState::Unknown), None),
+                (None, Some(ClaimShows::SignedDone)),
+                (None, Some(ClaimShows::ShownDone)),
+            ];
+            let methods = [
+                None,
+                Some(RailOutcome::Failed),
+                Some(RailOutcome::Pending),
+                Some(RailOutcome::Paid(RailPaid {
+                    proof: serde_json::Map::new(),
+                    paid_at_ms: None,
+                })),
+            ];
+            for (state, shown) in claims_of {
+                for method in &methods {
+                    for (dated, undated) in [(false, false), (true, false), (false, true)] {
+                        let claims: HashMap<_, _> = state
+                            .map(|state| {
+                                (
+                                    id,
+                                    ReservationClaim {
+                                        obligation: [6; 32],
+                                        state,
+                                    },
+                                )
+                            })
+                            .into_iter()
+                            .collect();
+                        let unverified: HashMap<_, _> =
+                            shown.map(|shown| (id, shown)).into_iter().collect();
+                        let inventory: Vec<_> = method
+                            .clone()
+                            .map(|outcome| AllowanceHandoff {
+                                attempt_id: id,
+                                amount: PaymentAmount {
+                                    asset: terms.asset.clone(),
+                                    value: Decimal::new("70").unwrap(),
+                                },
+                                outcome,
+                            })
+                            .into_iter()
+                            .collect();
+                        let asked: HashSet<_> = asked_attempts(&ledger, |entry| {
+                            asks_after_reads(
+                                entry,
+                                claims.get(&entry.attempt_id).map(|claim| claim.state),
+                                inventory
+                                    .iter()
+                                    .any(|handoff| handoff.attempt_id == entry.attempt_id),
+                            )
+                        })
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                        let read = |sighted: &HashSet<AttemptId>| {
+                            reconciled_usage(
+                                inventory.clone(),
+                                &terms,
+                                &ledger,
+                                &claims,
+                                &unverified,
+                                &mut HashMap::new(),
+                                if dated {
+                                    HashMap::from([(id, paid)])
+                                } else {
+                                    HashMap::new()
+                                },
+                                &if undated {
+                                    HashSet::from([id])
+                                } else {
+                                    HashSet::new()
+                                },
+                                sighted,
+                                1_000_000,
+                            )
+                            .map(|accounting| {
+                                (
+                                    accounting.counted,
+                                    accounting.writes,
+                                    accounting.unclassified,
+                                )
+                            })
+                        };
+                        assert_eq!(
+                            read(&HashSet::from([id])),
+                            read(&asked),
+                            "{held:?} {state:?} {shown:?} {method:?} {dated} {undated}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
