@@ -22,12 +22,25 @@ func checkPush(wallet: NativeWallet) async throws {
     } catch WalletError.NeedsUser(let failure) {
         precondition(failure.code() == "push_relay_refused")
     }
+    let again = try await wallet.registerPush(relay: relay, relayUrl: relayUrl, deviceToken: "apns-token-3")
+    precondition(again.handles == 1)
+    // Inputs the relay would refuse are refused before anything is sent, and the registration
+    // in place stays.
     do {
         _ = try await wallet.registerPush(relay: relay, relayUrl: relayUrl, deviceToken: "")
         preconditionFailure("registered an empty device token")
-    } catch WalletError.NotSent(let failure) {
-        precondition(failure.code() == "client_usage")
+    } catch WalletError.InvalidInput(let field) {
+        precondition(field == "device_token")
     }
+    do {
+        _ = try await wallet.registerPush(
+            relay: relay, relayUrl: "https://other.example/v1/hook", deviceToken: "apns-token-3")
+        preconditionFailure("registered a relay URL on another host than the relay")
+    } catch WalletError.InvalidInput(let field) {
+        precondition(field == "relay_url")
+    }
+    let unchanged = try await wallet.reregisterPush(relay: relay)
+    precondition(unchanged?.relayUrl == relayUrl)
     try await wallet.unregisterPush()
     let removed = try await wallet.reregisterPush(relay: relay)
     precondition(removed == nil)

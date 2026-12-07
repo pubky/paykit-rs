@@ -247,6 +247,21 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
     }
 }
 
+/// A push call's contention comes as the Dispatch client's other text-only refusals do, as
+/// `client_not_now` under `NeedsUser`: the bindings can't tell it apart yet.
+#[test]
+fn test_push_contention_comes_as_the_client_refusal() {
+    use paykit_sdk::PaykitError;
+    use pubky_dispatch_client::app::{AppError, Refusal};
+    let contention = AppError::Refused(Refusal::NotNow("kept changing".into()));
+    let (case, failure) =
+        categorized(PaykitError::Client(contention).into()).expect("a categorized refusal");
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("needs_user", "client_not_now")
+    );
+}
+
 async fn registration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
@@ -412,6 +427,117 @@ async fn registration_after_restore(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A push call other than registering.
+#[derive(Clone, Copy, Debug)]
+enum PushCall {
+    Reregister,
+    Rotate,
+    Unregister,
+}
+
+impl PushCall {
+    async fn make(self, wallet: &NativeWallet) -> Result<(), crate::WalletError> {
+        match self {
+            Self::Reregister => {
+                // A restore carries no push setting.
+                let registration = wallet.reregister_push(relay()).await?;
+                assert!(registration.is_none(), "a push setting after a restore");
+                Ok(())
+            }
+            Self::Rotate => wallet.rotate_push_key(relay()).await.map(drop),
+            Self::Unregister => wallet.unregister_push().await,
+        }
+    }
+}
+
+/// After a restore, `call` makes the restore's first read before anything else, as
+/// registering does (Dispatch spec 12.4), and fails as that read does while it can't be made.
+/// Once it is made, the call answers as for an app with no push setting, which a restored app
+/// is, and sends nothing to the service or the relay.
+async fn push_call_after_restore(world: &World, call: PushCall) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fresh = tempfile::tempdir()?;
+    let (restored, scripted) =
+        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
+
+    // While the first read can't be made, the call fails as that read does.
+    scripted.feed_down.store(true, Ordering::SeqCst);
+    scripted.forget_sent();
+    let error = call
+        .make(&restored)
+        .await
+        .err()
+        .ok_or(format!("{call:?} before the first read"))?;
+    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("retry_later", "transport"),
+        "{call:?}"
+    );
+    assert!(scripted.first_sent("GET", "/feed").is_some(), "{call:?}");
+    assert!(restored.restore_state().await?.cursor.is_none(), "{call:?}");
+
+    // Once it can, the call makes it, then answers as for an app with no push setting.
+    scripted.feed_down.store(false, Ordering::SeqCst);
+    scripted.forget_sent();
+    let answer = call.make(&restored).await;
+    match call {
+        // Without a registration at the current service, as `rotate_push_key` says.
+        PushCall::Rotate => {
+            let error = answer.err().ok_or("a rotation with no registration")?;
+            let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+            assert_eq!(
+                (case, failure.code().as_str()),
+                ("needs_user", "client_not_now")
+            );
+        }
+        PushCall::Reregister | PushCall::Unregister => answer?,
+    }
+    assert!(scripted.first_sent("GET", "/feed").is_some(), "{call:?}");
+    assert!(restored.restore_state().await?.cursor.is_some(), "{call:?}");
+    assert_eq!(scripted.first_sent("PUT", "/push"), None, "{call:?}");
+    assert_eq!(scripted.calls(), 0, "{call:?}");
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_reregister_reads_first_after_a_restore_on_scripted() {
+    run(Backend::Scripted, async |world| {
+        push_call_after_restore(world, PushCall::Reregister).await
+    });
+}
+#[test]
+fn test_push_reregister_reads_first_after_a_restore_on_postgresql() {
+    run(Backend::Service, async |world| {
+        push_call_after_restore(world, PushCall::Reregister).await
+    });
+}
+#[test]
+fn test_push_rotate_reads_first_after_a_restore_on_scripted() {
+    run(Backend::Scripted, async |world| {
+        push_call_after_restore(world, PushCall::Rotate).await
+    });
+}
+#[test]
+fn test_push_rotate_reads_first_after_a_restore_on_postgresql() {
+    run(Backend::Service, async |world| {
+        push_call_after_restore(world, PushCall::Rotate).await
+    });
+}
+#[test]
+fn test_push_unregister_reads_first_after_a_restore_on_scripted() {
+    run(Backend::Scripted, async |world| {
+        push_call_after_restore(world, PushCall::Unregister).await
+    });
+}
+#[test]
+fn test_push_unregister_reads_first_after_a_restore_on_postgresql() {
+    run(Backend::Service, async |world| {
+        push_call_after_restore(world, PushCall::Unregister).await
+    });
+}
+
 #[test]
 fn test_push_register_reads_first_after_a_restore_on_scripted() {
     run(Backend::Scripted, registration_after_restore);
@@ -530,19 +656,24 @@ fn test_push_unregister_removes_the_setting_on_postgresql() {
     run(Backend::Service, unregistration);
 }
 
+/// A relay URL on another host than the relay origin, a device token the relay refuses, or a
+/// relay origin on another host than the registration's relay URL is refused before anything
+/// is sent: the working registration stays as it was (Dispatch wire 8.1, Dispatch spec 9).
 async fn invalid_inputs(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
-    // The Dispatch client refuses an empty token before any call.
-    refused(
-        wallet
-            .register_push(relay(), RELAY_URL.into(), String::new())
-            .await,
-        "not_sent",
-        "client_usage",
-    )?;
-    // The relay object refuses a relay URL outside its origin, sending nothing there.
-    refused(
+    let registered = wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(
+        (registered.relay_url.as_str(), registered.handles),
+        (RELAY_URL, 1)
+    );
+    let keys = scripted.push_keys();
+    assert_eq!(keys.len(), 1);
+
+    scripted.forget_sent();
+    invalid(
         wallet
             .register_push(
                 relay(),
@@ -550,16 +681,41 @@ async fn invalid_inputs(world: &World) -> TestResult {
                 "device-token".into(),
             )
             .await,
-        "needs_user",
-        "push_relay_refused",
-    )?;
-    assert_eq!(scripted.calls(), 0);
-    // The right relay URL then replaces what the refused one started.
-    let registered = wallet
-        .register_push(relay(), RELAY_URL.into(), "device-token".into())
-        .await?;
-    assert_eq!(registered.relay_url, RELAY_URL);
-    assert_eq!(registered.handles, 1);
+        "relay_url",
+    );
+    invalid(
+        wallet
+            .register_push(
+                relay(),
+                "http://push.example/v1/hook".into(),
+                "device-token".into(),
+            )
+            .await,
+        "relay_url",
+    );
+    for token in ["", "device token", "device\ttoken"] {
+        invalid(
+            wallet
+                .register_push(relay(), RELAY_URL.into(), token.into())
+                .await,
+            "device_token",
+        );
+    }
+    let elsewhere = WalletPushRelay {
+        origin: "https://other.example".into(),
+        platform: PushPlatform::Fcm,
+    };
+    invalid(wallet.rotate_push_key(elsewhere).await, "push relay origin");
+    // Nothing reached the service or the relay: the registration and its push key stand.
+    assert_eq!(scripted.first_sent("PUT", "/push"), None);
+    assert_eq!(scripted.calls(), 1);
+    assert_eq!(scripted.push_keys(), keys);
+    let kept = wallet
+        .reregister_push(relay())
+        .await?
+        .ok_or("the registration is gone")?;
+    assert_eq!((kept.relay_url.as_str(), kept.handles), (RELAY_URL, 1));
+    assert_eq!(scripted.calls(), 1);
     wallet.shutdown().await?;
     Ok(())
 }
