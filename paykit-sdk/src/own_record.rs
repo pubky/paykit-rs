@@ -1246,7 +1246,15 @@ pub(crate) const OWED_UNTIL_LOADED: &str =
 /// - a change held aside that can't be told yet, which shuts the gate of every signing
 ///   ([`Paykit::held_change_settled`]) and is tried again at the next receive;
 /// - an own Dispatch that doesn't answer now, by the very rule the later steps use to tell a
-///   write to try again from one refused ([`crate::pay::dispatch_unavailable`]).
+///   write to try again from one refused ([`crate::pay::dispatch_unavailable`]);
+/// - the Dispatch client's `NotNow` refusal, which a later write takes as waiting
+///   ([`crate::stored::submitted`]). Among them is the client's gate on its own record: after a
+///   restore while a read leaves the record the Dispatch holds unread as the base, and while
+///   the own `identity.json` lists a renewal the app refused, no record is signed or sent
+///   (Dispatch spec 4.2). It holds every upkeep until a read settles it, and the client
+///   exposes no way to tell it from its other `NotNow` refusals but the text, which is never
+///   read here. A refusal that came with a change of the app's standing still ends the
+///   receive ([`upkeep_outcome`]).
 ///
 /// Everything else ends the receive: a wallet-wide stop, any other refusal or answer of the
 /// Dispatch, the store, an alarm, a held record or member that doesn't read.
@@ -1276,6 +1284,12 @@ pub(crate) fn own_record_left_owed(error: &PaykitError) -> Option<&'static str> 
         AppError::Refused(ClientRefusal::Usage(_)) => Some(
             "the app record's update was refused as one the record can't carry; it is tried \
              again at the next receive",
+        ),
+        AppError::Refused(ClientRefusal::NotNow(_)) => Some(
+            "the dispatch client refused the app record's update for now, for instance while \
+             a read after a restore leaves the record the dispatch holds unread or the own \
+             identity.json lists a renewal the app refused; it is tried again at the next \
+             receive",
         ),
         _ if crate::pay::dispatch_unavailable(client) => Some(
             "the own dispatch didn't answer for the app record's update; it is tried again at \
@@ -1616,7 +1630,7 @@ mod upkeep_tests {
     }
 
     #[test]
-    fn test_own_record_left_owed_takes_only_the_clients_usage_refusal() {
+    fn test_own_record_left_owed_takes_the_clients_usage_refusal() {
         let usage = || AppError::Refused(ClientRefusal::Usage("too large".into()));
         assert!(owed(usage()));
         // Kept, as the client keeps a batch it couldn't settle.
@@ -1625,13 +1639,30 @@ mod upkeep_tests {
         assert!(own_record_left_owed(&PaykitError::PublicEndpointChangePending(usage())).is_some());
         for refusal in [
             ClientRefusal::Stopped,
-            // The client took a later generation's identity.json: the wallet's view moved.
-            ClientRefusal::NotNow("a later generation".into()),
             ClientRefusal::NotJoined,
             ClientRefusal::RecoveryRequired { generation: 1 },
         ] {
             assert!(!owed(AppError::Refused(refusal.clone())), "{refusal:?}");
         }
+    }
+
+    /// The client's `NotNow`, its gate on the own record among them (Dispatch spec 4.2): a
+    /// later write waits on it ([`crate::stored::submitted`]), so the record is owed and the
+    /// receive goes on, unless it came with a change of the app's standing, a later
+    /// generation's identity.json taken among them.
+    #[test]
+    fn test_own_record_left_owed_takes_the_clients_not_now() {
+        let not_now = || AppError::Refused(ClientRefusal::NotNow("record gate".into()));
+        assert!(owed(not_now()));
+        assert!(owed(kept(not_now())));
+        assert!(
+            own_record_left_owed(&PaykitError::PublicEndpointChangePending(not_now())).is_some()
+        );
+        let before = standing(1, 1, None);
+        assert!(upkeep_outcome(not_now().into(), &before, &before)
+            .unwrap()
+            .is_some());
+        assert!(upkeep_outcome(not_now().into(), &before, &standing(1, 2, None)).is_err());
     }
 
     #[test]

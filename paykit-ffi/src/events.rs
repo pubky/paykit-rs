@@ -1227,8 +1227,8 @@ project_event_families! {
         /// A restore holds messages until their protocol releases or withdraws each.
         MessagesHeldAtRestore {
             /// How many it holds.
-            held: u64,
-        },
+            held: u64 => u64::try_from(msg_ids.len()).unwrap_or(u64::MAX),
+        } as (Source::MessagesHeldAtRestore { msg_ids, .. }),
         /// The identity selected another provider.
         ProviderChanged {
             /// The new generation.
