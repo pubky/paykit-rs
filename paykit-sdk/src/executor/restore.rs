@@ -171,8 +171,8 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 }
 
 impl Paykit {
-    /// The attempts `ledger` lists that this installation ever saw paid, for the obligation
-    /// the ledger holds ([`Paykit::paid_seen`]), of those the read asks for
+    /// The attempts `ledger` lists that this installation ever saw paid by a strong source,
+    /// for the obligation the ledger holds ([`Paykit::paid_seen`]), of those the read asks for
     /// ([`asked_attempts`]): only where a sighting can change what the read counts or
     /// writes, so a ledger of payments that went through costs no store read here. A
     /// corrupt facts record of an attempt asked for fails the read; one of an attempt not
@@ -805,7 +805,6 @@ impl Paykit {
                             &current,
                             &ledger,
                             &exact_grant,
-                            &reads,
                         ))
                         .await?)
                 {
@@ -1072,23 +1071,21 @@ impl Paykit {
         let (facts, undated) =
             Box::pin(self.allowance_outcomes(&ledger, &claims, &handed_off)).await?;
         let undated: std::collections::HashSet<_> = undated.into_iter().collect();
-        // Every payment seen made, from any source, is kept the moment it is seen, and the
+        // Every payment seen made by a strong source is kept the moment it is seen, and the
         // count reads first what was ever seen: a later read, an expired claim or a deleted
-        // record can't take it back (Paykit spec 8.3, `failed` releases).
+        // record can't take it back (Paykit spec 8.3, `failed` releases). A weak source, an
+        // undated proof or a claim read showing `done` unsigned, counts while a read shows
+        // it and is not kept ([`crate::journal::PaidSource::is_strong`]).
         for (id, obligation) in ledger_attempts(&ledger) {
             use crate::journal::PaidSource;
             let source = if facts.get(&id).is_some_and(|fact| fact.paid) {
                 Some(PaidSource::PayerProof { dated: true })
-            } else if undated.contains(&id) {
-                Some(PaidSource::PayerProof { dated: false })
             } else if claims
                 .get(&id)
                 .is_some_and(|claim| claim.state == ClaimState::Done)
                 || unverified.get(&id) == Some(&super::ClaimShows::SignedDone)
             {
                 Some(PaidSource::SignedDone)
-            } else if unverified.get(&id) == Some(&super::ClaimShows::ShownDone) {
-                Some(PaidSource::ClaimShowsDone)
             } else if handed_off
                 .get(&id)
                 .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_)))

@@ -1,16 +1,19 @@
 //! What this installation keeps of an attempt beside its journal entry (`jf/`) once the
 //! Allowance ledger stops listing it: the facts only grow, whenever the write that drops the
 //! attempt lands, and go only once a ledger this installation accepts no longer lists the
-//! attempt (Paykit spec 7.2, 8.3).
+//! attempt (Paykit spec 7.2, 8.3). And which sightings of a payment stand against its
+//! failure: only a strong one keeps a failed attempt counted (Paykit spec 7.2, "Failed means
+//! definitively not paid"; 8.3, `failed` releases).
 
+use paykit_lib::allowances::EntryOutcome;
 use paykit_sdk::{PayOutcome, Paykit};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
 use serde_json::{json, Value};
 
-use super::{first_grant_in, only_ledger, terms};
-use crate::common::{draft, request_from, store};
+use super::{first_grant, first_grant_in, only_ledger, open_funded_request, terms};
+use crate::common::{draft, keep_sighting, request_from, store};
 
 /// The JSON Paykit keeps at `key`, `None` where nothing is.
 async fn held(wallet: &Paykit, key: &str) -> Option<Value> {
@@ -237,4 +240,165 @@ async fn test_attempt_facts_are_marked_once_another_installation_drops_the_attem
         assert_eq!(held(&payer, &facts_key).await, Some(expected));
     })
     .await;
+}
+
+/// Record `failed` for `attempt` on its claim, as any own app may.
+async fn fail_on_claim(wallet: &mut Paykit, attempt: paykit_lib::AttemptId, obligation: [u8; 32]) {
+    use pubky_dispatch_client::app::{ClaimOp, OpBatch};
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    let op = ClaimOp::failed(obligation, claim.view.step, attempt.to_bytes());
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(op.kind()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_allowance_release_gives_back_a_failure_only_a_weak_sighting_showed_paid() {
+    for source in [
+        json!({ "kind": "claim_shows_done" }),
+        json!({ "kind": "payer_proof", "dated": false }),
+    ] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        world.rail.set_history_payer(payer.identity());
+        let attempt = Box::pin(open_funded_request(
+            &world, &mut payer, &mut shop, &key, "7",
+        ))
+        .await;
+        let obligation = only_ledger(&payer).await.0.entries[0].obligation;
+        keep_sighting(
+            &mut payer,
+            attempt,
+            obligation,
+            source.clone(),
+            world.clock.now_ms(),
+        )
+        .await;
+        // The method answers for good that the payment failed: the weak sighting doesn't
+        // stand against it. The failure is recorded and the reservation comes back.
+        world.rail.settle(&attempt, false);
+        let resumed = Box::pin(payer.resume_payments()).await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == attempt),
+            "{source}: {resumed:?}"
+        );
+        let (ledger, _) = only_ledger(&payer).await;
+        assert_eq!(
+            ledger.entries[0].outcome,
+            Some(EntryOutcome::Failed),
+            "{source}"
+        );
+        let usage = Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (usage.lifetime().as_str(), usage.released()),
+            ("0", 1),
+            "{source}"
+        );
+        assert_eq!(world.rail.executions(&attempt), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_release_holds_a_failure_pending_at_the_method_over_a_weak_sighting() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (reserved, revision) = only_ledger(&payer).await;
+    let obligation = reserved.entries[0].obligation;
+    keep_sighting(
+        &mut payer,
+        attempt,
+        obligation,
+        json!({ "kind": "claim_shows_done" }),
+        world.clock.now_ms(),
+    )
+    .await;
+    // A failure is recorded on the claim while the method still reports the payment
+    // pending: the weak sighting changes nothing, the 7 stay reserved and nothing is copied
+    // into the ledger (Paykit spec 8.3, Pending holds a failure).
+    Box::pin(fail_on_claim(&mut payer, attempt, obligation)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.resume_payments()).await.unwrap();
+    let (held_ledger, held_revision) = only_ledger(&payer).await;
+    assert_eq!(held_revision, revision, "nothing is copied while pending");
+    assert_eq!(held_ledger.entries[0].outcome, None);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            usage.lifetime().as_str(),
+            usage.reserved_amount().as_str(),
+            usage.released()
+        ),
+        ("7", "7", 0)
+    );
+    assert_eq!(world.rail.executions(&attempt), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_sighting_of_a_strong_source_replaces_a_weak_one_kept_before() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (reserved, revision) = only_ledger(&payer).await;
+    let obligation = reserved.entries[0].obligation;
+    let facts_key = format!("jf/{}", attempt.to_text());
+    // A weak sighting is held first, as a record kept from before holds one.
+    keep_sighting(
+        &mut payer,
+        attempt,
+        obligation,
+        json!({ "kind": "claim_shows_done" }),
+        world.clock.now_ms(),
+    )
+    .await;
+    let weak = held(&payer, &facts_key).await.unwrap()["d"]["paid_seen"].clone();
+    // The method's history then shows the payment made: that strong sighting takes the weak
+    // one's place, so it stands against a failure once the history no longer shows it
+    // (Paykit spec 7.2, "Failed means definitively not paid"; 8.3, `failed` releases).
+    world.clock.advance_ms(1_000);
+    world.rail.settle(&attempt, true);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    let strong = held(&payer, &facts_key).await.unwrap()["d"]["paid_seen"].clone();
+    assert_eq!(strong["source"], json!({ "kind": "paid_history" }));
+    assert_eq!(strong["obligation"], weak["obligation"]);
+    assert_ne!(strong["first_seen_ms"], weak["first_seen_ms"]);
+    // A failure then recorded on the claim is not copied over it, and the 7 stay counted.
+    Box::pin(fail_on_claim(&mut payer, attempt, obligation)).await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let (ledger, ledger_revision) = only_ledger(&payer).await;
+    assert_eq!(ledger_revision, revision, "no failure is copied");
+    assert_eq!(ledger.entries[0].outcome, None);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((usage.lifetime().as_str(), usage.released()), ("7", 0));
+    assert_eq!(
+        held(&payer, &facts_key).await.unwrap()["d"]["paid_seen"],
+        strong,
+        "a strong sighting is never replaced"
+    );
+    assert_eq!(world.rail.executions(&attempt), 1);
 }

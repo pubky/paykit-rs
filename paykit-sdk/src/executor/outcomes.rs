@@ -255,9 +255,8 @@ impl Paykit {
     /// Reconstruct one copied successor from an already accepted predecessor. A
     /// restored wallet may lack the live wallet's preparation. Only independently
     /// proved outcomes already present before the signed successor can explain it.
-    /// `first` holds the claim reads the restore already made, by obligation; this reads
-    /// each changed attempt's claim again, and [`successor_from_reads`] decides from both
-    /// reads. A payment either read shows made is kept, whatever the answer.
+    /// This reads each changed attempt's claim again, and [`successor_from_reads`] decides
+    /// from that read.
     pub(super) async fn copied_successor(
         &mut self,
         accepted: &super::checkpoint::AcceptedLedger,
@@ -265,7 +264,6 @@ impl Paykit {
         current: &AppliedRecord,
         ledger: &Ledger,
         grant: &Condition,
-        first: &HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
     ) -> Result<bool> {
         let before = &accepted.ledger;
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
@@ -308,13 +306,12 @@ impl Paykit {
             current,
         );
         let copied: Vec<_> = copied.into_iter().map(|(attempt, _)| attempt).collect();
-        let decided = successor_from_reads(
+        successor_from_reads(
             &SuccessorReads {
                 terms: &proposed.terms,
                 before,
                 successor: &current.value,
                 copied: &copied,
-                first,
                 second: &second,
                 dated: &dated,
             },
@@ -333,12 +330,7 @@ impl Paykit {
                 })
             },
             |id, claim, opened| results.confirms(id, claim, opened, Some(current)),
-        )?;
-        for (id, obligation) in decided.sightings {
-            self.saw_paid(&id, obligation, crate::journal::PaidSource::ClaimShowsDone)
-                .await?;
-        }
-        Ok(decided.explained)
+        )
     }
 
     /// The verified evidence for each attempt the ledger counts (Paykit spec 8.3): its
@@ -443,8 +435,6 @@ pub(super) struct SuccessorReads<'a> {
     /// The successor's value as written.
     pub(super) successor: &'a [u8],
     pub(super) copied: &'a [Copied],
-    /// The claim reads made before the successor was checked, by obligation.
-    pub(super) first: &'a HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
     /// The claim reads made to check it, by obligation; a claim that couldn't be read is
     /// absent.
     pub(super) second: &'a HashMap<[u8; 32], pubky_dispatch_client::app::ClaimRead>,
@@ -452,28 +442,16 @@ pub(super) struct SuccessorReads<'a> {
     pub(super) dated: &'a HashSet<AttemptId>,
 }
 
-/// What a copied successor's reads decide.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct SuccessorDecision {
-    /// The successor is the copy the proved outcomes give.
-    pub(super) explained: bool,
-    /// The copied attempts a read shows `done`, by attempt and obligation: payments seen
-    /// made, kept whatever the answer.
-    pub(super) sightings: Vec<(AttemptId, [u8; 32])>,
-}
-
-/// Decide a copied successor from both reads of each claim it changes (Paykit spec 8.3).
-/// The second read verifies the copy: `opened` finds an attempt's opening in it, and
-/// `confirms` checks a claim state against the signed outcomes from that opening. Either
-/// read showing `done` is a sighting, so a later read that shows the payment made is never
-/// discarded for an earlier one that showed it failed, nor the other way round (`failed`
-/// releases).
+/// Whether a copied successor is the copy the proved outcomes give, decided from the read
+/// of each claim it changes made to check it (Paykit spec 8.3): `opened` finds an attempt's
+/// opening in it, and `confirms` checks a claim state against the signed outcomes from that
+/// opening. A read showing `done` that nothing signed verifies is not kept: it is weak, and
+/// counts only while a read shows it ([`crate::journal::PaidSource::is_strong`]).
 pub(super) fn successor_from_reads(
     reads: &SuccessorReads<'_>,
     opened: impl Fn(&Copied, &pubky_dispatch_client::app::ClaimRead) -> Option<u64>,
     confirms: impl Fn(AttemptId, ReservationClaim, u64) -> bool,
-) -> Result<SuccessorDecision> {
-    use pubky_dispatch_core::claims::Outcome;
+) -> Result<bool> {
     let mut facts = HashMap::new();
     let mut payments: HashSet<_> = reads
         .copied
@@ -526,34 +504,9 @@ pub(super) fn successor_from_reads(
             facts.entry(id).or_default().paid = true;
         }
     }
-    let explained = match record_outcomes(reads.terms, reads.before, &facts)? {
+    Ok(match record_outcomes(reads.terms, reads.before, &facts)? {
         Some(expected) => expected.to_json()? == reads.successor,
         None => false,
-    };
-    let mut sightings = Vec::new();
-    for attempt in reads.copied {
-        let first = reads
-            .first
-            .get(&attempt.obligation)
-            .and_then(Option::as_ref);
-        let second = reads.second.get(&attempt.obligation);
-        let shows_done = first.into_iter().chain(second).any(|read| {
-            match read
-                .view
-                .attempt(&attempt.id.to_bytes())
-                .map(|shown| shown.outcome)
-            {
-                Some(Outcome::Done) => true,
-                Some(Outcome::Open | Outcome::Unknown | Outcome::Failed) | None => false,
-            }
-        });
-        if shows_done && !sightings.contains(&(attempt.id, attempt.obligation)) {
-            sightings.push((attempt.id, attempt.obligation));
-        }
-    }
-    Ok(SuccessorDecision {
-        explained,
-        sightings,
     })
 }
 
@@ -566,7 +519,7 @@ mod tests {
     use pubky_dispatch_client::app::ClaimRead;
     use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
 
-    use super::{successor_from_reads, Copied, SuccessorDecision, SuccessorReads};
+    use super::{successor_from_reads, Copied, SuccessorReads};
 
     const ATTEMPT: [u8; 16] = [4; 16];
     const OBLIGATION: [u8; 32] = [6; 32];
@@ -600,14 +553,10 @@ mod tests {
         }
     }
 
-    /// The decision on a successor that copies the attempt's `failed`, where the signed
-    /// failure verifies, given the restore's first read and the check's second read; with
-    /// what the count of the copied ledger then gives.
-    fn decide(
-        first: Option<Outcome>,
-        second: Option<Outcome>,
-        signed_failure: bool,
-    ) -> (SuccessorDecision, String) {
+    /// Whether a successor that copies the attempt's `failed` is explained, where the signed
+    /// failure verifies, given the check's read; with what the count of the copied ledger
+    /// then gives, the claim gone.
+    fn decide(second: Option<Outcome>, signed_failure: bool) -> (bool, String) {
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
             "per_payment_amount":null,"active_from":null,"expires_at":null,
@@ -636,15 +585,13 @@ mod tests {
             at: 1_000,
             outcome: EntryOutcome::Failed,
         }];
-        let first = HashMap::from([(OBLIGATION, first.map(read))]);
         let second: HashMap<_, _> = second.map(|s| (OBLIGATION, read(s))).into_iter().collect();
-        let decided = successor_from_reads(
+        let explained = successor_from_reads(
             &SuccessorReads {
                 terms: &terms,
                 before: &before,
                 successor: &successor.to_json().unwrap(),
                 copied: &copied,
-                first: &first,
                 second: &second,
                 dated: &HashSet::new(),
             },
@@ -655,8 +602,7 @@ mod tests {
             },
         )
         .unwrap();
-        // The count of the copied ledger, the claim gone, with the sightings kept.
-        let sighted: HashSet<_> = decided.sightings.iter().map(|(id, _)| *id).collect();
+        // The count of the copied ledger, the claim gone: no read's unsigned `done` is kept.
         let counted = super::super::reconciled_usage(
             Vec::new(),
             &terms,
@@ -666,93 +612,44 @@ mod tests {
             &mut HashMap::new(),
             HashMap::new(),
             &HashSet::new(),
-            &sighted,
+            &HashSet::new(),
             1_000_000,
         )
         .unwrap()
         .counted;
-        (decided, counted.lifetime().as_str().to_owned())
-    }
-
-    fn kept() -> Vec<(AttemptId, [u8; 32])> {
-        vec![(AttemptId::from_bytes(ATTEMPT), OBLIGATION)]
+        (explained, counted.lifetime().as_str().to_owned())
     }
 
     #[test]
-    fn test_outcomes_successor_keeps_a_done_the_second_read_shows_after_a_failed_first() {
-        let (decided, lifetime) = decide(Some(Outcome::Failed), Some(Outcome::Done), true);
+    fn test_outcomes_successor_releases_a_failure_only_an_unsigned_done_shows() {
+        // The read shows `done`, but nothing signed verifies it: the signed failure explains
+        // the copy, and the weak `done` isn't kept, so the failure releases once the claim is
+        // gone (Paykit spec 7.2, "Failed means definitively not paid"; 8.3, `failed`
+        // releases).
         assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: true,
-                sightings: kept()
-            }
+            decide(Some(Outcome::Done), true),
+            (true, "0".to_owned()),
+            "a failure only an unsigned read showed paid releases"
         );
-        assert_eq!(lifetime, "70", "a payment a read showed made stays counted");
     }
 
     #[test]
-    fn test_outcomes_successor_keeps_a_done_the_first_read_shows_before_a_failed_second() {
-        let (decided, lifetime) = decide(Some(Outcome::Done), Some(Outcome::Failed), true);
+    fn test_outcomes_successor_failed_read_releases() {
         assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: true,
-                sightings: kept()
-            }
-        );
-        assert_eq!(lifetime, "70");
-    }
-
-    #[test]
-    fn test_outcomes_successor_failed_in_both_reads_releases() {
-        let (decided, lifetime) = decide(Some(Outcome::Failed), Some(Outcome::Failed), true);
-        assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: true,
-                sightings: Vec::new()
-            }
-        );
-        assert_eq!(
-            lifetime, "0",
+            decide(Some(Outcome::Failed), true),
+            (true, "0".to_owned()),
             "a recorded failure nothing shows paid releases"
         );
     }
 
     #[test]
-    fn test_outcomes_successor_unexplained_when_the_second_read_cant_be_made() {
-        let (decided, lifetime) = decide(Some(Outcome::Failed), None, true);
-        assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: false,
-                sightings: Vec::new()
-            }
-        );
-        assert_eq!(lifetime, "0");
-        // The first read's `done` is still kept when the second can't be made.
-        let (decided, lifetime) = decide(Some(Outcome::Done), None, true);
-        assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: false,
-                sightings: kept()
-            }
-        );
-        assert_eq!(lifetime, "70");
+    fn test_outcomes_successor_unexplained_when_the_read_cant_be_made() {
+        assert!(!decide(None, true).0);
     }
 
     #[test]
     fn test_outcomes_successor_unexplained_when_the_failure_doesnt_verify() {
-        let (decided, lifetime) = decide(Some(Outcome::Failed), Some(Outcome::Failed), false);
-        assert_eq!(
-            decided,
-            SuccessorDecision {
-                explained: false,
-                sightings: Vec::new()
-            }
-        );
-        assert_eq!(lifetime, "0");
+        assert!(!decide(Some(Outcome::Failed), false).0);
+        assert!(!decide(Some(Outcome::Done), false).0);
     }
 }

@@ -64,6 +64,44 @@ pub async fn finish_listing(wallet: &mut Paykit) {
     panic!("the test wallet's listing did not finish");
 }
 
+/// Keep beside `attempt` a sighting of its payment made from `source` (a `PaidSource` as its
+/// record spells it), for `obligation`, first seen at `at_ms`, as a record kept from before
+/// may hold one.
+pub async fn keep_sighting(
+    wallet: &mut Paykit,
+    attempt: paykit_lib::AttemptId,
+    obligation: [u8; 32],
+    source: Value,
+    at_ms: u64,
+) {
+    use pubky_dispatch_client::app::LocalWrite;
+    let key = format!("jf/{}", attempt.to_text());
+    let mut facts = match wallet.app().protocol_get("paykit", key.as_bytes()).await {
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
+        _ => serde_json::json!({ "v": 1, "d": {
+            "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
+            "proof_msg_id": null, "method_failed": false, "ask_again": false,
+            "paid_seen": null, "ledger_dropped": false,
+        }}),
+    };
+    facts["d"]["paid_seen"] = serde_json::json!({
+        "source": source,
+        "obligation": pubky_dispatch_core::enc::b64(&obligation),
+        "first_seen_ms": at_ms,
+    });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: key.into_bytes(),
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
 /// Enroll a wallet with its own identity, Dispatch and signer, using the given app store.
 pub async fn enrolled_wallet(
     world: &pubky_dispatch_harness::World,

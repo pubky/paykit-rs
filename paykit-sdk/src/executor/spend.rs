@@ -675,8 +675,8 @@ impl Paykit {
         let Some(under) = &entry.allowance else {
             return Ok(batch);
         };
-        // No `failed` goes into the ledger for a payment this installation saw made (Paykit
-        // spec 8.3, `failed` releases).
+        // No `failed` goes into the ledger for a payment this installation saw made by a
+        // strong source (Paykit spec 8.3, `failed` releases; [`Paykit::paid_seen`]).
         if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
             return Ok(batch);
         }

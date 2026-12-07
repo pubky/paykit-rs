@@ -361,7 +361,7 @@ current store.
 | `Stage::Abandoned` | The journal entry ended before the attempt was written or money could move. |
 | `Resolution::Done` | The user confirms the attempt was paid. |
 | `Resolution::Unknown` | The user leaves the attempt unresolved. A later attempt carries possible-duplicate risk. |
-| `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. |
+| `Resolution::Failed` | The user or the wallet confirms the attempt definitively did not pay: the money did not move and can't settle later. Under an Allowance it gives the attempt's reservation back, unless the wallet's payment-method history still reports the payment pending. A timeout, a missing receipt or an unreadable history is no such confirmation. Refused with `Refusal::AlreadyPaid` once the wallet has seen the payment made by the method's proof or paid history, a signed `done` on the claim, or a payer proof on a dated write of the record; a claim read showing `done` without a signature, or a copy of a proof held without a dated write, doesn't refuse it. |
 | `MessageDelivery::Kept` | Track the existing batch. Let a read or write retry its signed bytes. |
 | `MessageDelivery::Queued` | Keep the same message ID while the outbox retries. |
 | `MessageDelivery::WaitingForAdmission` | Tell the user the recipient needs to admit this identity. |

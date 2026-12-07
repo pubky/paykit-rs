@@ -1580,10 +1580,10 @@ pub(crate) enum Written {
     /// The outcome waits for the user's confirmation of the payer's activity record, which is
     /// divergent (Paykit spec 6): nothing was written.
     Divergent([u8; 32]),
-    /// The method answered that the payment failed, but this installation saw it made
-    /// ([`Paykit::paid_seen`]): nothing was written, so no `failed` goes over a payment that
-    /// may have been made; the method's history or the user settles it (Paykit spec 7.2,
-    /// "Failed means definitively not paid").
+    /// The method answered that the payment failed, but this installation saw it made, by a
+    /// strong source ([`Paykit::paid_seen`]): nothing was written, so no `failed` goes over a
+    /// payment that may have been made; the method's history or the user settles it (Paykit
+    /// spec 7.2, "Failed means definitively not paid").
     PaidSeen,
 }
 
@@ -2662,29 +2662,37 @@ impl Paykit {
 
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
-    /// the attempt or not: one local commit, never touching a journal entry. The first
-    /// sighting stays; a later one changes nothing.
+    /// the attempt or not: one local commit, never touching a journal entry. Only a strong
+    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. The first
+    /// strong sighting stays, and replaces a weak one a record kept from before holds; a
+    /// later one changes nothing.
     ///
     /// # Errors
     ///
     /// A store failure; a corrupt store for a sighting of another obligation than the one
     /// held.
+    ///
+    /// [`PaidSource::is_strong`]: crate::journal::PaidSource::is_strong
     pub(crate) async fn saw_paid(
         &mut self,
         attempt: &AttemptId,
         obligation: [u8; 32],
         source: crate::journal::PaidSource,
     ) -> Result<()> {
+        if !source.is_strong() {
+            return Ok(());
+        }
         let held = self
             .attempt_facts(attempt)
             .await?
             .unwrap_or_else(|| AttemptFacts::of(attempt));
         if let Some(seen) = &held.paid_seen {
-            return if seen.obligation == obligation {
-                Ok(())
-            } else {
-                Err(PaykitError::corrupt())
-            };
+            if seen.obligation != obligation {
+                return Err(PaykitError::corrupt());
+            }
+            if seen.source.is_strong() {
+                return Ok(());
+            }
         }
         let next = AttemptFacts {
             paid_seen: Some(crate::journal::PaidSeen {
@@ -2703,8 +2711,14 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Where `attempt`'s payment was first seen made, `None` where nothing showed it: the
-    /// sighting kept ([`Paykit::saw_paid`]), or the method's proof its journal entry holds.
+    /// Where `attempt`'s payment was first seen made by a strong source, `None` where none
+    /// showed it: the sighting kept ([`Paykit::saw_paid`]), or the method's proof its journal
+    /// entry holds. A weak sighting a record kept from before holds reads as none
+    /// ([`PaidSource::is_strong`]): it neither stops a `failed` nor keeps a failed attempt
+    /// counted (Paykit spec 7.2, "Failed means definitively not paid"; 8.3, `failed`
+    /// releases).
+    ///
+    /// [`PaidSource::is_strong`]: crate::journal::PaidSource::is_strong
     pub(crate) async fn paid_seen(
         &self,
         attempt: &AttemptId,
@@ -2714,7 +2728,11 @@ impl Paykit {
         let stored = self
             .local_get::<state::StoredFacts>(&key::attempt_facts(attempt))
             .await?;
-        if let Some(seen) = stored.as_ref().and_then(|facts| facts.facts().paid_seen) {
+        if let Some(seen) = stored
+            .as_ref()
+            .and_then(|facts| facts.facts().paid_seen)
+            .filter(|seen| seen.source.is_strong())
+        {
             return Ok(Some(seen));
         }
         Ok(self
@@ -5016,8 +5034,9 @@ impl Paykit {
             Ok(Written::Divergent(record)) => {
                 return Ok(PayOutcome::RecordDivergent { attempt_id, record })
             }
-            // The method's failure over a payment this installation saw made: it may have
-            // been paid, and stays open for the history or the user to settle.
+            // The method's failure over a payment this installation saw made, by a strong
+            // source: it may have been paid, and stays open for the history or the user to
+            // settle.
             Ok(Written::PaidSeen) => return Ok(PayOutcome::Uncertain { attempt_id }),
             // A batch the client kept, refused about the caller before it was sent, still goes
             // once the app is current again: the entry stays, as for any outcome unwritten,
@@ -6157,8 +6176,8 @@ impl Paykit {
             if bound_passed(bound, service, now) {
                 tx.delete(&key::journal(&attempt))
                     .delete(&key::offline_batch(&attempt));
-                // The facts go with the entry, but a sighting of the payment stays until the
-                // Allowance ledger no longer lists the attempt (`Paykit::ledger_dropped`).
+                // The facts go with the entry, but a strong sighting of the payment stays until
+                // the Allowance ledger no longer lists the attempt (`Paykit::ledger_dropped`).
                 // An attempt with no facts kept reads as `AttemptFacts::of`: no sighting.
                 if !facts.keeps_sighting() {
                     tx.delete(&key::attempt_facts(&attempt));
@@ -7975,6 +7994,59 @@ mod tests {
         // Two sightings of different obligations are a corrupt store.
         assert!(signed
             .merged(seen(PaidSource::PayerProof { dated: true }, [2; 32], 1))
+            .is_err());
+    }
+
+    #[test]
+    fn test_attempt_facts_replace_a_weak_sighting_only_by_a_strong_one() {
+        use crate::journal::{AttemptFacts, PaidSeen, PaidSource};
+        let none = AttemptFacts::of(&AttemptId::from_bytes([7; 16]));
+        let seen = |source, obligation, first_seen_ms| AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source,
+                obligation,
+                first_seen_ms,
+            }),
+            ..none.clone()
+        };
+        // Strong and weak sources (Paykit spec 7.2, "Failed means definitively not paid").
+        for strong in [
+            PaidSource::MethodProof,
+            PaidSource::PaidHistory,
+            PaidSource::SignedDone,
+            PaidSource::PayerProof { dated: true },
+        ] {
+            assert!(strong.is_strong(), "{strong:?}");
+        }
+        for weak in [
+            PaidSource::ClaimShowsDone,
+            PaidSource::PayerProof { dated: false },
+        ] {
+            assert!(!weak.is_strong(), "{weak:?}");
+        }
+        let shown = seen(PaidSource::ClaimShowsDone, [1; 32], 5);
+        let undated = seen(PaidSource::PayerProof { dated: false }, [1; 32], 3);
+        let history = seen(PaidSource::PaidHistory, [1; 32], 10);
+        // A weak sighting a record kept from before holds gives way to the first strong one of
+        // the same obligation, and to nothing else; a strong one never goes back to weak.
+        assert!(shown.grows_to(&history));
+        assert!(!shown.grows_to(&undated) && !shown.grows_to(&none));
+        assert!(!shown.grows_to(&seen(PaidSource::PaidHistory, [2; 32], 10)));
+        assert!(!history.grows_to(&shown));
+        // Only a strong sighting outlives its journal entry.
+        assert!(history.keeps_sighting() && !shown.keeps_sighting());
+        // A restore keeps the strong sighting over a weak one, in either order, and both
+        // copies grow to it; of two weak ones, the earlier.
+        for (a, b) in [(&shown, &history), (&history, &shown)] {
+            let merged = a.clone().merged(b.clone()).unwrap();
+            assert_eq!(merged.paid_seen, history.paid_seen);
+            assert!(a.grows_to(&merged) && b.grows_to(&merged));
+        }
+        let merged = shown.clone().merged(undated.clone()).unwrap();
+        assert_eq!(merged.paid_seen, undated.paid_seen);
+        // A weak sighting of another obligation is a corrupt store too.
+        assert!(shown
+            .merged(seen(PaidSource::SignedDone, [2; 32], 1))
             .is_err());
     }
 

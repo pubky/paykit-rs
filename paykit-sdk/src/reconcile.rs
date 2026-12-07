@@ -770,9 +770,10 @@ impl Paykit {
         {
             return Err(Refusal::AlreadyPaid.into());
         }
-        // A payment this installation saw made, from any source and whichever app made the
+        // A payment this installation saw made by a strong source, whichever app made the
         // attempt, is never confirmed `failed` (Paykit spec 7.2, "Failed means definitively
-        // not paid"; 8.3, `failed` releases).
+        // not paid"; 8.3, `failed` releases). A weak sighting doesn't refuse it
+        // ([`Paykit::paid_seen`]).
         if resolution == Resolution::Failed && self.paid_seen(&attempt).await?.is_some() {
             return Err(Refusal::AlreadyPaid.into());
         }

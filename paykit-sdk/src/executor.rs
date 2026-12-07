@@ -105,9 +105,9 @@ struct Seen {
     /// A payer proof of the attempt that can't be dated now: only this app's copy of the
     /// record holds it, or its write isn't held.
     undated_proof: bool,
-    /// This installation saw the payment made before, from any source, and keeps that
-    /// sighting ([`Paykit::paid_seen`]). A read asks for it only where it can change the
-    /// verdict.
+    /// This installation saw the payment made before, by a strong source, and keeps that
+    /// sighting ([`Paykit::paid_seen`]); a weak one is none (Paykit spec 7.2, "Failed means
+    /// definitively not paid"). A read asks for it only where it can change the verdict.
     sighted: bool,
     method: MethodShows,
 }
@@ -126,14 +126,17 @@ struct Verdict {
 /// or a payer record holding a proof of this attempt naming this Allowance, counts it as
 /// spent again"). Anything this app holds that says the money moved counts the attempt
 /// spent: a proof, dated or not, a claim showing `done`, signed or only read, or the
-/// method's history showing it paid; counting a payment that may have been made is the
-/// safe answer. Only what another installation can check is written: a dated proof or a
-/// signed `done`. A payment counted spent on anything else writes nothing, so no ledger
-/// write ever records `failed` for an attempt this app counts paid. Without such evidence,
-/// the failure the wallet recorded releases, as the spec says the wallet decides, unless
-/// this executor's own method still reports the attempt pending: then it stays reserved and
-/// no `failed` is copied until the method answers (Paykit spec 8.3, Pending holds a
-/// failure).
+/// method's history showing it paid, and a strong sighting this installation keeps of an
+/// earlier one ([`crate::journal::PaidSource::is_strong`]); counting a payment that may have
+/// been made is the safe answer. Only what another installation can check is written: a
+/// dated proof or a signed `done`. A payment counted spent on anything else writes nothing,
+/// so no ledger write ever records `failed` for an attempt this app counts paid. Without
+/// such evidence, the failure the wallet recorded releases, as the spec says the wallet
+/// decides, unless this executor's own method still reports the attempt pending: then it
+/// stays reserved and no `failed` is copied until the method answers (Paykit spec 8.3,
+/// Pending holds a failure). A weak sighting kept from before is no such evidence: it
+/// neither counts the attempt nor stops its `failed` (Paykit spec 7.2, "Failed means
+/// definitively not paid").
 fn attempt_verdict(seen: Seen) -> Verdict {
     let claim = match seen.claim {
         ClaimShows::Verified(state) => Some(state),
@@ -359,6 +362,7 @@ mod tests {
     }
     #[test]
     fn test_allowance_verdict_counts_and_writes_as_the_table_says() {
+        use crate::journal::PaidSource;
         use paykit_lib::allowances::{record_outcomes, CompactedFailed, EntryOutcome, LedgerEntry};
         use Claim::*;
         use Held::*;
@@ -407,147 +411,201 @@ mod tests {
         }
         /// The whole ledger holds: no usage.
         const HOLD: Option<(&str, &str, Written)> = None;
+        // The sighting this installation keeps of the payment, as it was first seen made
+        // ([`Paykit::paid_seen`]): none, a strong source, or a weak one a record kept from
+        // before holds.
+        const UNSEEN: Option<PaidSource> = None;
+        const S_PROOF: Option<PaidSource> = Some(PaidSource::MethodProof);
+        const S_HISTORY: Option<PaidSource> = Some(PaidSource::PaidHistory);
+        const S_SIGNED: Option<PaidSource> = Some(PaidSource::SignedDone);
+        const S_DATED: Option<PaidSource> = Some(PaidSource::PayerProof { dated: true });
+        const W_SHOWN: Option<PaidSource> = Some(PaidSource::ClaimShowsDone);
+        const W_UNDATED: Option<PaidSource> = Some(PaidSource::PayerProof { dated: false });
 
-        // (held, method, claim, proof, sighted) => (lifetime, reserved amount, written)
-        type Row = (Held, Method, Claim, Proof, bool);
+        // (held, method, claim, proof, sighting) => (lifetime, reserved amount, written)
+        type Row = (Held, Method, Claim, Proof, Option<PaidSource>);
         type Expected = Option<(&'static str, &'static str, Written)>;
         let rows: &[(Row, Expected)] = &[
             // An entry's own `failed`: it releases unless something says the money moved.
             (
-                (Recorded, NotListed, Gone, Absent, false),
+                (Recorded, NotListed, Gone, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
             ),
             (
-                (Recorded, HistFailed, Gone, Absent, false),
+                (Recorded, HistFailed, Gone, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
             ),
             // The method still reports it pending: the failure stays reserved, and nothing
             // more is written, until the method answers (Paykit spec 8.3, Pending holds a
             // failure).
             (
-                (Recorded, HistPending, VFailed, Absent, false),
+                (Recorded, HistPending, VFailed, Absent, UNSEEN),
                 Some(("70", "70", Failed_)),
             ),
             (
-                (Recorded, HistPaid, VFailed, Absent, false),
+                (Recorded, HistPaid, VFailed, Absent, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Recorded, NotListed, VFailed, Dated, false),
+                (Recorded, NotListed, VFailed, Dated, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             (
-                (Recorded, NotListed, VFailed, Undated, false),
+                (Recorded, NotListed, VFailed, Undated, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Recorded, NotListed, SignedDone, Absent, false),
+                (Recorded, NotListed, SignedDone, Absent, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             // A restore holds the ledger before it gets here: of an entry, a read showing
             // `done` without its bound opening holds it.
             (
-                (Recorded, NotListed, ShownDone, Absent, false),
+                (Recorded, NotListed, ShownDone, Absent, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Recorded, NotListed, VDone, Absent, false),
+                (Recorded, NotListed, VDone, Absent, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
-            // The read shows `failed`, but a sighting is held: a later read (the copied
-            // successor's) showed `done`. It ends counted, never released.
+            // The read shows `failed`, but a strong sighting is held: something once showed
+            // the payment made, and no longer does. It ends counted, never released.
             (
-                (Recorded, HistFailed, VFailed, Absent, true),
+                (Recorded, HistFailed, VFailed, Absent, S_PROOF),
                 Some(("70", "0", Failed_)),
             ),
-            // No outcome yet: a verified failed claim writes `failed` only when nothing says paid.
             (
-                (Unset, NotListed, VFailed, Absent, false),
+                (Recorded, HistFailed, VFailed, Absent, S_HISTORY),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Recorded, HistFailed, VFailed, Absent, S_SIGNED),
+                Some(("70", "0", Failed_)),
+            ),
+            (
+                (Recorded, HistFailed, VFailed, Absent, S_DATED),
+                Some(("70", "0", Failed_)),
+            ),
+            // A weak sighting, an unsigned `done` or an undated proof once seen, counts for
+            // nothing: the failure releases (Paykit spec 7.2, "Failed means definitively not
+            // paid"; 8.3, `failed` releases).
+            (
+                (Recorded, HistFailed, VFailed, Absent, W_SHOWN),
                 Some(("0", "0", Failed_)),
             ),
             (
-                (Unset, HistPending, VFailed, Absent, false),
+                (Recorded, HistFailed, VFailed, Absent, W_UNDATED),
+                Some(("0", "0", Failed_)),
+            ),
+            // But the method still reporting it pending holds it, as without one (Paykit spec
+            // 8.3, Pending holds a failure).
+            (
+                (Recorded, HistPending, VFailed, Absent, W_SHOWN),
+                Some(("70", "70", Failed_)),
+            ),
+            // No outcome yet: a verified failed claim writes `failed` only when nothing says paid.
+            (
+                (Unset, NotListed, VFailed, Absent, UNSEEN),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Unset, HistPending, VFailed, Absent, UNSEEN),
                 Some(("70", "70", Unset_)),
             ),
             (
-                (Unset, NotListed, VFailed, Undated, false),
+                (Unset, NotListed, VFailed, Undated, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
             (
-                (Unset, HistPaid, VFailed, Absent, false),
+                (Unset, HistPaid, VFailed, Absent, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
             (
-                (Unset, NotListed, VFailed, Absent, true),
+                (Unset, NotListed, VFailed, Absent, S_SIGNED),
                 Some(("70", "0", Unset_)),
             ),
+            // A weak sighting doesn't stop the verified failure from being written.
             (
-                (Unset, NotListed, VFailed, Dated, false),
+                (Unset, NotListed, VFailed, Absent, W_SHOWN),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Unset, HistPending, VFailed, Absent, W_UNDATED),
+                Some(("70", "70", Unset_)),
+            ),
+            (
+                (Unset, NotListed, VFailed, Dated, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             (
-                (Unset, NotListed, VOpen, Absent, false),
+                (Unset, NotListed, VOpen, Absent, UNSEEN),
                 Some(("70", "70", Unset_)),
             ),
             (
-                (Unset, NotListed, VUnknown, Absent, false),
+                (Unset, NotListed, VUnknown, Absent, UNSEEN),
                 Some(("70", "70", Unset_)),
             ),
             (
-                (Unset, NotListed, Gone, Absent, false),
+                (Unset, NotListed, Gone, Absent, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
-            ((Unset, HistFailed, Gone, Absent, false), HOLD),
+            ((Unset, HistFailed, Gone, Absent, UNSEEN), HOLD),
             (
-                (Unset, NotListed, SignedDone, Absent, false),
+                (Unset, NotListed, SignedDone, Absent, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             // A restore holds the ledger before it gets here: of an entry, a read showing
             // `done` without its bound opening holds it.
             (
-                (Unset, NotListed, ShownDone, Absent, false),
+                (Unset, NotListed, ShownDone, Absent, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
             // A compacted failure: v0.2's holds kept; a proven payment moves into the totals.
             (
-                (Compacted, NotListed, Gone, Absent, false),
+                (Compacted, NotListed, Gone, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
             ),
             (
-                (Compacted, HistFailed, VFailed, Absent, false),
+                (Compacted, HistFailed, VFailed, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
             ),
-            ((Compacted, HistFailed, Gone, Absent, false), HOLD),
-            ((Compacted, HistPending, VFailed, Absent, false), HOLD),
-            ((Compacted, HistPaid, Gone, Absent, false), HOLD),
+            ((Compacted, HistFailed, Gone, Absent, UNSEEN), HOLD),
+            ((Compacted, HistPending, VFailed, Absent, UNSEEN), HOLD),
+            ((Compacted, HistPaid, Gone, Absent, UNSEEN), HOLD),
             // The method's history showing it paid counts it spent, with nothing to write.
             (
-                (Compacted, HistPaid, VFailed, Absent, false),
+                (Compacted, HistPaid, VFailed, Absent, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Compacted, HistPaid, Gone, Absent, true),
+                (Compacted, HistPaid, Gone, Absent, S_HISTORY),
                 Some(("70", "0", Failed_)),
             ),
+            // A weak sighting settles nothing: v0.2's hold stands.
+            ((Compacted, HistPaid, Gone, Absent, W_SHOWN), HOLD),
             (
-                (Compacted, NotListed, VFailed, Dated, false),
+                (Compacted, NotListed, VFailed, Dated, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             (
-                (Compacted, NotListed, SignedDone, Absent, false),
+                (Compacted, NotListed, SignedDone, Absent, UNSEEN),
                 Some(("70", "0", Done_)),
             ),
             (
-                (Compacted, NotListed, ShownDone, Absent, false),
+                (Compacted, NotListed, ShownDone, Absent, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Compacted, NotListed, VFailed, Undated, false),
+                (Compacted, NotListed, VFailed, Undated, UNSEEN),
                 Some(("70", "0", Failed_)),
             ),
             (
-                (Compacted, NotListed, VFailed, Absent, true),
+                (Compacted, NotListed, VFailed, Absent, S_DATED),
                 Some(("70", "0", Failed_)),
+            ),
+            (
+                (Compacted, NotListed, VFailed, Absent, W_UNDATED),
+                Some(("0", "0", Failed_)),
             ),
         ];
 
@@ -560,8 +618,8 @@ mod tests {
         let id = AttemptId::from_bytes([5; 16]);
         let obligation = [6; 32];
         let value = Decimal::new("70").unwrap();
-        for &((held, method, claim, proof, sighted), expected) in rows {
-            let case = format!("{held:?} {method:?} {claim:?} {proof:?} sighted {sighted}");
+        for &((held, method, claim, proof, sighting), expected) in rows {
+            let case = format!("{held:?} {method:?} {claim:?} {proof:?} {sighting:?}");
             let mut ledger = Ledger::empty(
                 [7; 32],
                 AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
@@ -635,10 +693,12 @@ mod tests {
                 Undated => HashSet::from([id]),
                 Absent | Dated => HashSet::new(),
             };
-            let seen = match sighted {
-                true => HashSet::from([id]),
-                false => HashSet::new(),
-            };
+            // As [`Paykit::paid_seen`] reads a kept sighting: a strong one only.
+            let seen: HashSet<_> = sighting
+                .filter(|source| source.is_strong())
+                .map(|_| id)
+                .into_iter()
+                .collect();
             let accounting = reconciled_usage(
                 inventory,
                 &terms,
@@ -751,8 +811,8 @@ mod tests {
         assert!(read(different, &claims).is_none());
         // The method's history showing it paid counts it spent, once, and nothing waits for
         // the payer's own proof (Paykit spec 8.3, `failed` releases and Pending holds a
-        // failure). A restore keeps a sighting of every payment it sees made, that history's
-        // paid answer included, as here.
+        // failure). A restore keeps a sighting of every payment a strong source shows made,
+        // that history's paid answer included, as here.
         let read_sighted = |handoff: AllowanceHandoff, claims: &HashMap<_, _>| {
             reconciled_usage(
                 vec![handoff],
@@ -781,8 +841,8 @@ mod tests {
             assert_eq!(accounting.counted.lifetime().as_str(), "70");
             assert!(accounting.unclassified.is_empty());
         }
-        // A history that showed it paid before and shows it failed now: the sighting stays,
-        // so the failure isn't released.
+        // A history that showed it paid before and shows it failed now: the strong sighting
+        // stays, so the failure isn't released.
         let accounting = read_sighted(handoff.clone(), &claims).unwrap();
         assert_eq!(accounting.counted.lifetime().as_str(), "70");
         assert!(accounting.unclassified.is_empty());

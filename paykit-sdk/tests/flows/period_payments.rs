@@ -1227,6 +1227,71 @@ async fn check_period_resolution(with_details: bool) {
 }
 
 #[tokio::test]
+async fn test_period_payments_failure_over_a_weak_sighting_resolves_the_period() {
+    // A period's attempt whose payment only a claim read without a signature once showed
+    // made, and which the method then reports failed. Its `done` needs the attempt's signed
+    // proof, which nothing holds (Paykit spec 8.2), so only a `failed` can resolve it: the
+    // weak sighting doesn't stand against it (Paykit spec 7.2, "Failed means definitively
+    // not paid"), and the period can be paid again.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let attempt = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap()
+        .attempt_id();
+    let obligation = period_obligation(&wallet, january()).await;
+    crate::common::keep_sighting(
+        &mut wallet,
+        attempt,
+        obligation,
+        serde_json::json!({ "kind": "claim_shows_done" }),
+        w.clock.now_ms(),
+    )
+    .await;
+    w.rail.settle(&attempt, false);
+    let done = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(done.refusal(), Some(Refusal::RecordHeld(_))),
+        "{done:?}"
+    );
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.view.attempts[0].outcome,
+        pubky_dispatch_core::claims::Outcome::Failed
+    );
+    let again = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1);
+}
+
+#[tokio::test]
 async fn test_period_payments_restore_an_orphan_then_confirm_the_owners_paid_proof() {
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();

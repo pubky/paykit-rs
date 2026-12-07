@@ -1743,8 +1743,9 @@ pub(crate) fn restore_paykit_layer(
     )
     .map_err(|_| "the pending Allowance replies cannot be retained")?;
     for (attempt, kept) in facts {
-        // Facts go with their entry, as pruning deletes them with it; a sighting of the
-        // payment goes without one too, as the Allowance ledger may still list the attempt.
+        // Facts go with their entry, as pruning deletes them with it; a strong sighting of
+        // the payment goes without one too, as the Allowance ledger may still list the
+        // attempt.
         if journaled.contains(&attempt) || kept.facts().keeps_sighting() {
             writes.push(
                 state::local_put(&key::attempt_facts(&attempt), kept.facts())
