@@ -140,9 +140,10 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records. A record of another version, such as one
-/// an earlier development build wrote, is refused where it is read, as a value that
-/// doesn't read: no earlier format is read or converted.
+/// The schema version of Paykit's local records: 2. A record of another version, such as
+/// state an earlier development build wrote, is refused where it is read, as a stored value
+/// that doesn't read; no earlier format is read or converted. Such state is not used: start
+/// from an empty store, or from a backup this build made.
 pub(crate) const LOCAL_VERSION: u32 = 2;
 
 #[derive(Serialize)]
