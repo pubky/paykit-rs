@@ -40,9 +40,9 @@ Gate 3).
 | `route_id` | Text unique within one `plan` and built only from facts known before quoting, so the same inputs give the same RFQ order: `<adapter>:<source>:<provider>:<offer>:<payee app>:<destination>`. `<source>` is the wallet balance that funds the delivered amount (the `SourceBalanceId`); `<provider>` the provider's stable identifier in that adapter (its Pubky identity and the App ID of the record that published the offer, joined by `/`, where it has them, else the adapter's own name for it), empty for `direct`; `<offer>` the offer or edge ID the provider published, empty when none; `<payee app>` the App ID that published the Payee's endpoint; `<destination>` its Payment Endpoint Identifier. Each segment percent-encodes `%` and `:` with uppercase hex (`%3A`). Never a quote ID. The final tie-break, compared bytewise, lowest first. |
 | `group` | `direct` or `routed` (Section 3). |
 | `spend` | What the wallet must have available for this route, gross: the delivered amount plus every fee and reserve the wallet commits (service, network, and any claim fee budget), with nothing subtracted for what may come back. It is one Payment Amount per asset spent, since a route can pay a fee in another asset (gas on an EVM chain); per asset it is the sum of Gate 8's `debit + max_fee` over the balances in that asset, which Gate 8 still checks one balance at a time. Before quoting it is the indicative value, or absent when the provider publishes none. |
-| `eta_s` | Expected seconds from the start of funding to the Payee's settlement evidence (the completion evidence of `capabilities-and-routing.md` Section 4.2 step 4). `null` when unknown. |
+| `eta_s` | Expected seconds from the start of `execute`, once the user confirms, to the Payee's settlement evidence (the completion evidence of `capabilities-and-routing.md` Section 4.2 step 4), counting every step `execute` waits on (Section 2.2). `null` when unknown. |
 | `atomicity` | The route's class, `min(leg.atomicity)` in the ordering of Gate 3. |
-| `custodial` | `true` when any leg's atomicity is weaker than `hash` (`escrow` and below): someone other than the payer and Payee can hold the funds mid-route. |
+| `custodial` | `true` when someone other than the payer and Payee can hold the funds mid-route and the payer cannot get them back on its own. The adapter supplies it per leg, apart from atomicity: a leg with a unilateral exit the payer can take alone is not custodial (an Arkade offboard is `operator` but not custodial). A `provider_trusted` or `fiat_attested` leg is always custodial and a `hash` or stronger leg never: the solver sets those itself, whatever the adapter says. |
 | `new_party` | `true` when the route involves a third party that is neither one of the payer's Contacts nor a service the wallet already holds a balance with. Always `false` for `direct`. |
 | `onchain_txs` | The number of on-chain transactions the route publishes that spend the payer's coins or pay the Payee's endpoint. |
 | `reusable_endpoint` | `false` when the Payee gave the endpoint for one payment: a Private Payment List entry with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's per-period endpoint (`per_period_endpoints: true`, from the Request for its first period and from Period details after). `true` otherwise, including a recurring Request's `payment_endpoints` without `per_period_endpoints`, which serve every period (Paykit spec 8.2). |
@@ -85,9 +85,10 @@ paid from `btc` balances), no rate is needed.
 
 ### 2.2 Expected Time
 
-`eta_s` sums the expected time of each step: provider round trips, funding windows and
-confirmations. A Bitcoin confirmation counts as 600 s. Modes compare `eta_s` through these buckets,
-so small estimate differences do not outweigh cost:
+`eta_s` sums the expected time of each step `execute` waits on, in order: the provider commit
+round trip, funding, the confirmations the route needs, and the provider's delivery or the claim.
+Planning and RFQs before the user confirms don't count. A Bitcoin confirmation counts as 600 s.
+Modes compare `eta_s` through these buckets, so small estimate differences do not outweigh cost:
 
 | Bucket | `eta_s` |
 |---|---|
@@ -114,16 +115,17 @@ In every mode:
 2. `plan` applies Stage B to the `direct` candidates before any RFQ. When at least one passes,
    `plan` sends no RFQ to any provider and returns only the `direct` candidates that passed: no
    routed candidate could rank above them, and a direct route has no provider commit to refuse.
-   Nothing about the payment reaches a third party.
+   Nothing about the payment reaches a third party. If the time checks of Section 6 then drop every
+   direct candidate, discovery opens as if none had passed.
 3. When the plan has a `payment_deadline_ms`, a candidate must **fit the deadline**:
    `now_ms + eta_s * 1000 <= payment_deadline_ms`, computed without overflow (a sum past `u64`
-   misses). `now_ms` is the later of the device clock and the highest service time the wallet has verified (Paykit spec
-   7.2), read when the check runs. Stage A drops a candidate whose indicative `eta_s` misses the
-   deadline (Gate 4), and every candidate once `now_ms` has passed the deadline; Stage B drops one
-   whose `eta_s` is unknown or misses it (Gate 8). Before each RFQ, `plan` checks the candidate's
-   Stage A deadline fit again at the current `now_ms`. So a direct route too slow for the deadline
-   never stops discovery, and the walk in Section 4.3 never asks a provider that already says it is
-   too slow.
+   misses). `now_ms` is the later of the device clock and the highest service time the wallet has
+   verified (Paykit spec 7.2), read when the check runs. Stage A drops a candidate whose indicative
+   `eta_s` misses the deadline (Gate 4), and every candidate once `now_ms` has passed the deadline;
+   Stage B drops one whose `eta_s` is unknown or misses it (Gate 8). Before each RFQ, `plan` checks
+   the candidate's Stage A deadline fit again at the current `now_ms`. So a direct route too slow
+   for the deadline never stops discovery, and the walk in Section 4.3 never asks a provider that
+   already says it is too slow.
 4. `plan` takes the `route_id`s of routes whose attempts already failed for this payment
    (`excluded_routes`) and leaves them out before Stage A. After a direct payment fails at
    `execute`, the host plans again without it, and discovery opens.
@@ -189,14 +191,17 @@ the route wins. So `most_private` decides whom to ask before it ranks anything:
 
 1. It pre-ranks the routed candidates that passed Stage A by the keys above, on indicative values.
    This list includes locally quoted candidates (Section 4.4).
-2. It walks the list in order. A locally quoted candidate needs no RFQ; any other gets one RFQ, and
-   the walk waits for its answer for at most `rfq_timeout_s`.
+2. It walks the list in order. A locally quoted candidate needs no RFQ and goes through Stage B
+   when the walk reaches it; any other gets one RFQ, and the walk waits for its answer for at most
+   `rfq_timeout_s`.
 3. The first candidate whose binding quote passes Stage B ends the walk: candidates further down
    that need an RFQ are never asked. No answer within `rfq_timeout_s`, a refused quote, or one that
    fails Stage B moves the walk to the next candidate.
 4. Once one kind's cap is reached (Section 4.4: `fanout_budget` RFQs to providers that are not new
    parties, and as many to new parties), the walk skips the remaining candidates of that kind that
    need an RFQ and goes on over the others.
+5. If the time checks of Section 6 then drop the candidate that ended the walk, the walk goes on
+   from the next candidate.
 
 The walk only decides whom to ask, not who wins. Every locally quoted candidate goes through
 Stage B, wherever it sits in the list, since checking it tells no one anything. `plan` then returns
@@ -252,6 +257,11 @@ The fee caps, quote freshness (5 s) and the atomicity floor stay as the gates of
 is the route the review screen shows; the rest are the "other still-valid ranked quotes" that a new
 `plan` may reuse after a refused commit (`capabilities-and-routing.md` Section 3.3). The review
 screen can show each route's cost, ETA and atomicity from its facts.
+
+Once quoting ends and before it ranks, `plan` runs Gate 8's time checks again on every candidate
+(`valid_until` at least 5 s ahead, and the deadline fit of Section 3 item 3) and drops the ones
+that no longer pass. It then ranks only the rest, so a locally quoted route that went stale while
+RFQs were in flight neither comes first nor sets `cheapest_spend` in `fastest`.
 
 ## 7. Worked Examples
 
