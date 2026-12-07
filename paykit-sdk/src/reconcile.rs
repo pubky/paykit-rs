@@ -295,6 +295,11 @@ impl Paykit {
     /// certificate's scope keys are missing. Call again to continue the listing. The payer
     /// pass needs the keys to read every obligation. [`Paykit::resume_payments`] can still
     /// finish payments already handed off. Client and rail errors propagate to the caller.
+    /// The listing first tells a change of the public endpoints saved earlier and not
+    /// signed: while it can't, the call ends before it lists, with the store's failure, an
+    /// alarm or [`crate::Refusal::HeldForUser`] as itself, or otherwise with
+    /// [`crate::Refusal::NotNow`] ([`crate::NotNowReason::EndpointChangeUntold`]) (Paykit
+    /// spec 4, "Changes saved and not yet signed").
     pub async fn reconcile(&mut self) -> Result<ReconcileReport> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1023,7 +1028,11 @@ impl Paykit {
     /// # Errors
     ///
     /// The client's errors, such as the restore question still open; nothing ends while the
-    /// asks can't be queued.
+    /// asks can't be queued. Before the asks are queued the records are listed, as
+    /// [`Paykit::reconcile`] lists them: while a change of the public endpoints saved earlier
+    /// can't be told, the call ends there with the store's failure, an alarm or
+    /// [`crate::Refusal::HeldForUser`] as itself, or otherwise with [`crate::Refusal::NotNow`]
+    /// ([`crate::NotNowReason::EndpointChangeUntold`]).
     pub async fn end_reconcile(&mut self, confirmed: UserConfirmed) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();

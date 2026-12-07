@@ -740,6 +740,18 @@ impl Paykit {
 
     /// Set the reusable Private Payment List. Each chosen contact is owed the changed
     /// list until its conditional publication applies (Paykit spec 8.4).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ScopeMissing`] without `paykit_request`; a store or client failure. The
+    /// call makes a restore's first read while it is pending, and lists this app's earlier
+    /// publications while a restore's search for them is owed (Paykit spec 8.4.1). Each
+    /// first tells a change of the public endpoints saved earlier and not signed: while it
+    /// can't, the call ends with the store's failure, an alarm or [`Refusal::HeldForUser`] as
+    /// itself, or otherwise with [`Refusal::NotNow`]
+    /// ([`crate::NotNowReason::EndpointChangeUntold`]), before the list is set when the
+    /// first read waits for the telling, and with the list kept as set when the listing does
+    /// (Paykit spec 4, "Changes saved and not yet signed").
     pub async fn set_list_endpoints(
         &mut self,
         endpoints: BTreeMap<PaymentEndpointIdentifier, PaymentEndpointPayload>,
@@ -1013,6 +1025,9 @@ impl Paykit {
             .await?
             .unwrap_or(false)
         {
+            // The listing can take a renewed certificate, which signs Paykit's member: a held
+            // change is told first (`Paykit::held_change_settled_before_read`).
+            Box::pin(self.held_change_settled_before_read()).await?;
             let page = self.app.list_collection(&collection()).await?;
             let mut undiscovered = page.more;
             for held in self.app.records_of(COLLECTION).await? {

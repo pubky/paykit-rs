@@ -1164,6 +1164,13 @@ impl Paykit {
     /// A `missed` item's listing is made inside the client's read, before any later entry is
     /// handed over (Dispatch spec 8.2): a listing that fails there fails the read, and this
     /// call returns its error; the next receive lists first.
+    ///
+    /// A change of the app's public endpoints held aside and not yet told is told before the
+    /// client reads, since the read can take a renewed certificate and sign the record (Paykit
+    /// spec 4, "Changes saved and not yet signed"): while it can't be told, the receive ends
+    /// before it reads, on an alarm, a store failure or [`Refusal::HeldForUser`] as itself,
+    /// or with [`crate::NotNowReason::EndpointChangeUntold`]. An app the client stopped, left
+    /// or gone reads on, and its read reports that itself.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         let _delivery = self.delivery_operation();
         // The read's future goes on the heap: the client's read nests deep, and a host
@@ -1188,7 +1195,9 @@ impl Paykit {
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
         // and told before the read, whatever it finds (Paykit spec 7.2, Dispatch spec 12.4). A
-        // stop of the wallet is left for the read, which returns it typed.
+        // stop of the wallet is left for the read, which returns it typed. The giving up is
+        // local; the step's flushes can reach the own Dispatch, and wait for a held change to
+        // be told (`Paykit::give_up_expired_held`).
         if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
             if !crate::pay::stops_resume(&error) {
                 return Err(error);
@@ -1197,6 +1206,12 @@ impl Paykit {
         // Each step's future goes on the heap: built in this future's poll, every one of them
         // would otherwise take its size of the stack there, beside the client's read, and a
         // host thread of 2 MiB would not hold a deep read in a debug build.
+        // From here the steps and the read reach the own Dispatch. The identity refresh and
+        // the read can take a renewal or adopt a certificate, which signs the record, and so
+        // can any answer that names a later generation, which the client follows (Dispatch
+        // wire 7.1): a held change is told first
+        // (`Paykit::held_change_settled_before_read`).
+        on_heap(|| self.held_change_settled_before_read()).await?;
         // Confirm the newest own identity before the restore's first page. A read that
         // cannot be made leaves the first read owed (Dispatch spec 12.4, "The held cursor").
         let first_read = self.first_read_pending();

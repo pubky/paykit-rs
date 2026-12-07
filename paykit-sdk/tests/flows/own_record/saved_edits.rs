@@ -1249,12 +1249,13 @@ async fn test_own_record_each_held_change_is_told_and_acknowledged_apart() {
 }
 
 /// Load `app_id` of bob's shop from `faulty`, whose puts of an endpoint change notice are
-/// all refused: the open can't tell the held change, so it stays held and untold.
+/// all refused, sending through a recorder: the open can't tell the held change, so it stays
+/// held and untold.
 async fn load_untold(
     w: &World,
     faulty: &Arc<pubky_dispatch_client::store::FaultStore>,
     app_id: [u8; 16],
-) -> Paykit {
+) -> (Paykit, Arc<Recorded>) {
     load_untold_with(w, faulty, app_id, publishing()).await
 }
 
@@ -1264,48 +1265,90 @@ async fn load_untold_with(
     faulty: &Arc<pubky_dispatch_client::store::FaultStore>,
     app_id: [u8; 16],
     config: PaykitConfig,
-) -> Paykit {
+) -> (Paykit, Arc<Recorded>) {
     faulty.refuse_puts_as_too_large(Some(b"p/paykit/nt/endpoint_change_not_published/"));
-    let mut shop = Paykit::load(
-        w.env(&w.bob, Arc::clone(faulty) as Arc<dyn StateStore>),
-        config,
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut shop = load_recorded(
+        w,
+        Arc::clone(faulty) as Arc<dyn StateStore>,
         app_id,
-        w.rail.clone(),
-        w.timer(),
+        config,
+        &recorded,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(told(&shop).await.is_none());
-    assert!(shop
-        .app_mut()
-        .held_record_edit("paykit")
-        .await
-        .unwrap()
-        .is_some());
-    shop
+    assert!(still_held(&mut shop).await);
+    (shop, recorded)
 }
 
-/// Bob's signer renews `shop`'s certificate for the scopes it holds; the shop takes the
-/// renewal at a receive, then the `identity.json` that lists it at the next.
-async fn renew_and_adopt(w: &World, shop: &mut Paykit) -> pubky_dispatch_core::records::AppCert {
+/// `shop` receives while its held change can't be told: the receive ends on the store's
+/// failure before it reads, so nothing is sent, and the certificate presented and the record
+/// held stay the earlier ones. The change stays held.
+async fn receive_untold(shop: &mut Paykit, recorded: &Recorded) {
+    let cert = shop.app().cert().hash();
+    let record = shop.app().record().clone();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Store(
+                pubky_dispatch_client::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(recorded.requests(), 0);
+    assert_eq!(shop.app().cert().hash(), cert);
+    assert_eq!(shop.app().record(), &record);
+    assert!(still_held(shop).await);
+}
+
+/// Bob's signer renews `shop`'s certificate for the scopes it holds, then lists the renewal
+/// in its next `identity.json`, while the held change of `shop` can't be told: `shop` takes
+/// neither. Returns the renewal.
+async fn renew_while_untold(
+    w: &World,
+    shop: &mut Paykit,
+    recorded: &Recorded,
+) -> pubky_dispatch_core::records::AppCert {
     let old = shop.app().cert().clone();
     let scopes = AppScopes::new().request().build().unwrap();
     let renewed = crate::certificate::renew_for(w, &w.bob, "shop", shop.app_id(), &scopes, 1_000);
-    // A receive takes the renewal at its read; while the held change can't be told, its
-    // upkeep then ends on the store's failure.
-    let _ = shop.receive(None).await;
+    receive_untold(shop, recorded).await;
     crate::certificate::list_for(&w.bob, shop.app_id(), &old, &renewed);
-    let _ = shop.receive(None).await;
-    assert_eq!(shop.app().cert().hash(), renewed.hash());
+    receive_untold(shop, recorded).await;
     renewed
 }
 
+/// Once `faulty` writes the notice again, `shop` receives until it presents `renewed`: the
+/// first receive tells the held change before it reads, and the record `shop` holds is then
+/// signed under `renewed`.
+async fn told_then_renewed(
+    w: &World,
+    faulty: &pubky_dispatch_client::store::FaultStore,
+    shop: &mut Paykit,
+    renewed: &pubky_dispatch_core::records::AppCert,
+) {
+    faulty.refuse_puts_as_too_large(None);
+    for _ in 0..3 {
+        shop.receive(None).await.unwrap();
+        if shop.app().cert().hash() == renewed.hash() {
+            break;
+        }
+    }
+    assert_eq!(shop.app().cert().hash(), renewed.hash());
+    assert!(told(shop).await.is_some());
+    assert!(!still_held(shop).await);
+    assert_eq!(super::held(shop, w.bob_id()).cert().hash(), renewed.hash());
+}
+
 #[tokio::test]
-async fn test_own_record_renewal_while_a_withdrawal_is_untold_signs_the_signed_member() {
-    // The renewal callback is the one signing outside the gate (`PaykitProtocol::member_for`):
-    // while a held withdrawal is untold, a renewal and the adoption of the certificate sign
-    // the member as signed, the withdrawn endpoint still in it. The held change has no effect,
-    // stays held, and is told once it can be.
+async fn test_own_record_renewal_waits_for_an_untold_withdrawal_then_signs_the_signed_member() {
+    // The client signs Paykit's member when it takes a renewal or adopts a certificate
+    // (`PaykitProtocol::member_for`), so a receive tells a held change before it reads: while
+    // the held withdrawal can't be told, no receive reads, and neither is taken. Once it is
+    // told, the renewal signs the member as signed, the withdrawn endpoint still in it, and
+    // the host withdraws again (Paykit spec 4, "Changes saved and not yet signed").
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();
     let kept = store();
@@ -1314,30 +1357,16 @@ async fn test_own_record_renewal_while_a_withdrawal_is_untold_signs_the_signed_m
     let app_id = shop.app_id();
     drop(shop);
     let faulty = Arc::new(FaultStore::new(kept, Fault::None));
-    let mut shop = load_untold(&w, &faulty, app_id).await;
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
     let signed = signed_endpoints(&shop);
     assert_eq!(
         signed,
         vec![(a().as_str().to_owned(), "lno1tips".to_owned())]
     );
-    let renewed = renew_and_adopt(&w, &mut shop).await;
-    let record = PaykitMember::read(&super::on_homeserver(&w, &shop).unwrap()).unwrap();
+    let renewed = renew_while_untold(&w, &mut shop, &recorded).await;
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
     assert_eq!(signed_endpoints(&shop), signed);
-    assert_eq!(record.public_endpoints.len(), 1);
-    assert_eq!(
-        pubky_dispatch_core::records::AppRecord::verify(
-            shop.app().record(),
-            &w.bob.identity().public()
-        )
-        .unwrap()
-        .cert()
-        .hash(),
-        renewed.hash()
-    );
-    assert!(still_held(&mut shop).await);
-    // Told once the notice can be written; the host withdraws again.
-    faulty.refuse_puts_as_too_large(None);
-    shop.receive(None).await.unwrap();
+    assert_eq!(published_endpoints(&w, &shop), 1);
     let notice = told(&shop).await.unwrap();
     assert_eq!(
         ids(&notice.endpoints_withdrawn),
@@ -1348,9 +1377,9 @@ async fn test_own_record_renewal_while_a_withdrawal_is_untold_signs_the_signed_m
 }
 
 #[tokio::test]
-async fn test_own_record_renewal_while_an_offer_is_untold_signs_the_signed_member() {
-    // As above for a held offer: the renewal and the adoption sign the member as signed, the
-    // offered endpoint still absent from it.
+async fn test_own_record_renewal_waits_for_an_untold_offer_then_signs_the_signed_member() {
+    // As above for a held offer: nothing is read or taken while it can't be told, then the
+    // renewal signs the member as signed, the offered endpoint still absent from it.
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();
     let kept = store();
@@ -1366,30 +1395,29 @@ async fn test_own_record_renewal_while_an_offer_is_untold_signs_the_signed_membe
     let app_id = shop.app_id();
     drop(shop);
     let faulty = Arc::new(FaultStore::new(kept, Fault::None));
-    let mut shop = load_untold(&w, &faulty, app_id).await;
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
     let signed = signed_endpoints(&shop);
     assert_eq!(
         signed,
         vec![(a().as_str().to_owned(), "lno1tips".to_owned())]
     );
-    renew_and_adopt(&w, &mut shop).await;
+    let renewed = renew_while_untold(&w, &mut shop, &recorded).await;
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
     assert_eq!(signed_endpoints(&shop), signed);
     assert_eq!(published_endpoints(&w, &shop), 1);
-    assert!(still_held(&mut shop).await);
-    faulty.refuse_puts_as_too_large(None);
-    shop.receive(None).await.unwrap();
     let notice = told(&shop).await.unwrap();
     assert_eq!(
         ids(&notice.endpoints_offered),
         vec![b().as_str().to_owned()]
     );
+    assert!(!recorded.sent("bc1qnew"));
 }
 
 #[tokio::test]
 async fn test_own_record_renewal_after_publishing_stops_signs_no_endpoint() {
     // The renewal callback builds the member for what the app does now: loaded without
-    // publishing its record, a renewal taken while a held change is untold signs no public
-    // endpoint, as every other signing would.
+    // publishing its record, a renewal taken once the held change is told signs no public
+    // endpoint, as every other signing would. Nothing is taken before.
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();
     let kept = store();
@@ -1405,11 +1433,281 @@ async fn test_own_record_renewal_after_publishing_stops_signs_no_endpoint() {
     let app_id = shop.app_id();
     drop(shop);
     let faulty = Arc::new(FaultStore::new(kept, Fault::None));
-    let mut shop = load_untold_with(&w, &faulty, app_id, PaykitConfig::default()).await;
+    let (mut shop, recorded) = load_untold_with(&w, &faulty, app_id, PaykitConfig::default()).await;
     assert!(!signed_endpoints(&shop).is_empty());
-    renew_and_adopt(&w, &mut shop).await;
+    let renewed = renew_while_untold(&w, &mut shop, &recorded).await;
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
     assert!(signed_endpoints(&shop).is_empty());
+}
+
+#[tokio::test]
+async fn test_own_record_renewal_while_untold_on_two_installations_waits_for_the_telling() {
+    // A is withdrawn during an outage on the first installation, which closes; the second
+    // changes B, and the certificate is renewed and listed. Loaded while the withdrawal can't
+    // be told, the first reads nothing, sends nothing and takes no certificate. Once told, its
+    // read takes the second's newer record before the renewal signs it: B stays the newer
+    // one, and the B the first held is never sent (Dispatch spec 3.2, 4.2; Paykit spec 4).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let (mut first, mut second) = shop_on_two_devices(&w, false, Arc::clone(&kept)).await;
+    offer_both_then_withdraw_a_unsigned(&w, &mut first, &mut second).await;
+    let app_id = first.app_id();
+    let old = first.app().cert().clone();
+    drop(first);
+    second
+        .set_public_endpoint(b(), payload("bc1qnew"))
+        .await
+        .unwrap();
+    drop(second);
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut first, recorded) = load_untold(&w, &faulty, app_id).await;
+    receive_untold(&mut first, &recorded).await;
+    told_then_renewed(&w, &faulty, &mut first, &renewed).await;
+    let notice = told(&first).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    let want = vec![
+        (a().as_str().to_owned(), "lno1tips".to_owned()),
+        (b().as_str().to_owned(), "bc1qnew".to_owned()),
+    ];
+    assert_eq!(signed_endpoints(&first), want);
+    let published = PaykitMember::read(&super::on_homeserver(&w, &first).unwrap()).unwrap();
+    assert_eq!(
+        published.public_endpoints.get(&b()).map(|p| p.as_str()),
+        Some("bc1qnew")
+    );
+    assert!(!recorded.sent("bc1qold"));
+}
+
+#[tokio::test]
+async fn test_own_record_reconcile_while_untold_lists_nothing_and_takes_no_renewal() {
+    // A listing of the records reads the own directory, which can adopt a kept renewal the
+    // new `identity.json` lists, and the client then signs Paykit's member (Dispatch spec
+    // 3.2, 4.2). The shop keeps the renewal, saves a withdrawal it can't sign and closes;
+    // the renewal is listed. Loaded while the withdrawal can't be told, its reconcile ends
+    // on the store's failure before it lists: nothing is sent and the certificate stays the
+    // earlier one. Once told, the renewal is taken (Paykit spec 4, "Changes saved and not
+    // yet signed").
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    let old = shop.app().cert().clone();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", shop.app_id(), &scopes, 1_000);
+    shop.receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), old.hash());
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
+    let record = shop.app().record().clone();
+    let error = shop.reconcile().await.unwrap_err();
+    assert_eq!(shop.app().cert().hash(), old.hash());
+    assert_eq!(shop.app().record(), &record);
+    assert_eq!(recorded.requests(), 0);
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Store(
+                pubky_dispatch_client::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
     assert!(still_held(&mut shop).await);
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
+}
+
+#[tokio::test]
+async fn test_own_record_renewal_through_the_clients_own_read_while_untold_signs_the_signed_member_and_keeps_the_change_held(
+) {
+    // Paykit gates only the reads it makes in the ordinary course; a read the host makes
+    // through `Paykit::app_mut` can still take a renewal while a held withdrawal is untold
+    // (`Paykit::held_change_settled_before_read`). The client then signs Paykit's member as
+    // signed, the withdrawn endpoint still in it: the held change has no effect, stays held
+    // and untold, and is told once it can be (`PaykitProtocol::member_for`; Paykit spec 4,
+    // "Changes saved and not yet signed").
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _recorded) = load_untold(&w, &faulty, app_id).await;
+    let signed = signed_endpoints(&shop);
+    assert_eq!(
+        signed,
+        vec![(a().as_str().to_owned(), "lno1tips".to_owned())]
+    );
+    let old = shop.app().cert().clone();
+    let scopes = AppScopes::new().request().build().unwrap();
+    let renewed = crate::certificate::renew_for(&w, &w.bob, "shop", app_id, &scopes, 1_000);
+    shop.app_mut().receive(None).await.unwrap();
+    crate::certificate::list_for(&w.bob, app_id, &old, &renewed);
+    shop.app_mut().receive(None).await.unwrap();
+    assert_eq!(shop.app().cert().hash(), renewed.hash());
+    assert_eq!(super::held(&shop, w.bob_id()).cert().hash(), renewed.hash());
+    assert_eq!(signed_endpoints(&shop), signed);
+    assert_eq!(published_endpoints(&w, &shop), 1);
+    assert!(still_held(&mut shop).await);
+    assert!(told(&shop).await.is_none());
+    told_then_renewed(&w, &faulty, &mut shop, &renewed).await;
+    assert_eq!(signed_endpoints(&shop), signed);
+    let notice = told(&shop).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    withdraw_again(&mut shop).await;
+    assert!(shop.own_public_endpoints().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_own_record_receive_while_untold_leaves_an_entry_unread() {
+    // While a held change can't be told, a receive ends on the store's failure before its
+    // read: the inbox entry waiting stays before the cursor and nothing is sent. Once the
+    // notice can be written, the next receive tells the change and reads the entry.
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    w.join(
+        &w.alice,
+        "wallet",
+        AppScopes::new().request().build().unwrap(),
+    )
+    .await;
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, recorded) = load_untold(&w, &faulty, app_id).await;
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[app_id],
+        "chat.item",
+        Vec::new(),
+        Default::default(),
+    );
+    let cursor = shop.app().cursor();
+    receive_untold(&mut shop, &recorded).await;
+    assert_eq!(shop.app().cursor(), cursor);
+    faulty.refuse_puts_as_too_large(None);
+    shop.receive(None).await.unwrap();
+    assert!(shop.app().cursor().seq > cursor.seq);
+    let notice = told(&shop).await.unwrap();
+    assert_eq!(
+        ids(&notice.endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    assert!(!still_held(&mut shop).await);
+}
+
+#[tokio::test]
+async fn test_own_record_receive_of_an_app_that_leaves_while_untold_returns_the_clients_refusal() {
+    // An app that left can't tell a held change: the client refuses its local calls. Its
+    // receive goes on to the client's read, which refuses the same way and takes no
+    // certificate, so the host gets the client's refusal, never a wait for the telling.
+    use pubky_dispatch_client::app::{LeaveMode, UserConfirmed};
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    shop.app_mut()
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Left))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_receive_of_an_app_stopped_on_an_alarm_while_untold_returns_the_clients_refusal(
+) {
+    // An app stopped on an alarm can't tell a held change: the client refuses its local
+    // calls as stopped. Its receive goes on to the client's read, which refuses the same
+    // way, so the host gets the client's refusal, never a wait for the telling.
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    shop.app_mut()
+        .raise_rollback("paykit", "test rollback")
+        .await
+        .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Refused(Refusal::Stopped))
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_receive_of_a_removed_app_while_untold_reports_it_stopped() {
+    // The shop is removed from bob's identity while it is closed with a held change, and
+    // the client learns it through a read the host makes on the client itself. A removed
+    // app can't tell the change: the client refuses its local calls as gone. Its receive
+    // goes on to the client's read, which reports the app stopped without asking the
+    // service, never a wait for the telling the host would retry (Dispatch spec 12.2).
+    use pubky_dispatch_client::store::{Fault, FaultStore};
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let now = pubky_dispatch_client::clock::Clock::now_ms(&*w.clock);
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    let faulty = Arc::new(FaultStore::new(kept, Fault::None));
+    let (mut shop, _) = load_untold(&w, &faulty, app_id).await;
+    assert!(shop.app_mut().receive(None).await.unwrap().stopped);
+    // The client now refuses the telling's local calls as gone.
+    assert!(matches!(
+        shop.app_mut().held_record_edit("paykit").await,
+        Err(AppError::Refused(Refusal::Gone))
+    ));
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.report.stopped, "{summary:?}");
 }
 
 #[tokio::test]

@@ -1006,7 +1006,8 @@ impl Paykit {
     /// so while either holds they are listed first. A listing the network or the Dispatch couldn't
     /// answer now refuses the call as not now: a record's absence then decides nothing,
     /// never "gone". Any other failure (a store failure, an alarm, the Dispatch's refusal for
-    /// good) is that error: the call is refused all the same.
+    /// good, or the held change the listing must tell first and can't) is that error: the
+    /// call is refused all the same.
     pub(crate) async fn records_known(&mut self) -> Result<()> {
         self.refuse_while_scope_keys_missing().await?;
         if self.unlisted().await?.is_none() {
@@ -1038,10 +1039,15 @@ impl Paykit {
     /// commit: a crash before it leaves the records to be listed again. Refused while a wider certificate's scope
     /// keys are missing ([`Paykit::refuse_while_scope_keys_missing`]): a listing before them
     /// keeps values the app can't open, and keeping the certificate then would mark them
-    /// listed for good. Every listing of Paykit's comes here. Only a receive takes a
-    /// certificate, so none is taken during the listing.
+    /// listed for good. Every listing of the shared collections comes here, except the
+    /// discovery of the Private Payment List records in `Paykit::tend_private_lists`, which
+    /// tells a held change itself. The listing reads the own
+    /// directory, which can take a renewed certificate, and the client then signs Paykit's
+    /// member (Dispatch spec 3.2, 4.2), so a held change is told first, as before a
+    /// receive's read ([`Paykit::held_change_settled_before_read`]).
     pub(crate) async fn list_records(&mut self, retry: crate::ListingRetry) -> Result<()> {
         self.refuse_while_scope_keys_missing().await?;
+        Box::pin(self.held_change_settled_before_read()).await?;
         // A certificate change or missed feed requires a new pass. The client's owed
         // listing shares its continuation with list_collections and finishes on receive.
         if self.app.listing_owed().await?
