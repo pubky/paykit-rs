@@ -4,7 +4,7 @@ use crate::{
 };
 use paykit_sdk::{PaykitError, RailError, Refusal};
 use pubky_dispatch_client::{
-    app::{AppError, Refusal as AppRefusal},
+    app::{AppError, PushRelayError, Refusal as AppRefusal},
     error::ClientError,
     transport::TransportError,
 };
@@ -721,6 +721,22 @@ fn every_other_failure() -> Vec<WalletError> {
         ))),
         AppError::NotAnsweringAsAccount { since_ms: 0 },
         AppError::Alarm(pubky_dispatch_client::app::Alarm::Rollback { reason: reason() }),
+        AppError::PushRelay(PushRelayError::Refused {
+            status: Some(400),
+            reason: reason(),
+        }),
+        AppError::PushRelay(PushRelayError::Refused {
+            status: Some(429),
+            reason: reason(),
+        }),
+        AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after: Some(2),
+            reason: reason(),
+        }),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::Timeout)),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::Refused(reason()))),
+        AppError::PushRelay(PushRelayError::Transport(TransportError::TooLarge(1))),
     ];
     errors.extend(app.into_iter().map(PaykitError::Client));
     // A store failure behind a kept batch may have applied; bare, it keeps its own case.
@@ -1199,6 +1215,28 @@ fn test_wallet_errors_context_carries_no_outside_text() {
         PaykitError::Lib(paykit_lib::Error::Invalid(text())),
         PaykitError::Conflict(text()),
         PaykitError::Homeserver(TransportError::Connect(text())),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Refused {
+            status: Some(400),
+            reason: text(),
+        })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Refused {
+            status: Some(429),
+            reason: text(),
+        })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after: Some(2),
+            reason: text(),
+        })),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::Connect(text()),
+        ))),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::Refused(text()),
+        ))),
+        PaykitError::Client(AppError::PushRelay(PushRelayError::Transport(
+            TransportError::TooLarge(1),
+        ))),
     ];
     for error in errors {
         let error = WalletError::from(error);
@@ -1229,6 +1267,90 @@ fn test_wallet_errors_context_carries_no_outside_text() {
             assert!(!text.contains(sentinel), "{code}: {text}");
         }
     }
+}
+
+#[test]
+fn test_wallet_errors_push_relay_retry_after() {
+    let unavailable = |retry_after| {
+        AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after,
+            reason: String::from("reason"),
+        })
+    };
+    // A wait up to an hour passes unchanged; the relay's longer wait is capped at an hour.
+    for (retry_after, expected) in [
+        (Some(2), Some(2_000)),
+        (Some(3_600), Some(3_600_000)),
+        (Some(3_601), Some(3_600_000)),
+        (Some(u64::MAX), Some(3_600_000)),
+        (None, None),
+    ] {
+        let (case, failure) =
+            categorized(unavailable(retry_after).into()).expect("a categorized failure");
+        assert_eq!(
+            (case, failure.code.as_str(), failure.retry_after_ms),
+            ("retry_later", "push_relay_unavailable", expected)
+        );
+    }
+}
+
+#[test]
+fn test_wallet_errors_push_relay_quota_comes_as_its_own_code() {
+    let refused = |status| {
+        AppError::PushRelay(PushRelayError::Refused {
+            status,
+            reason: String::from("reason"),
+        })
+    };
+    // The relay's `429 quota_exceeded` frees only with a rotated push key.
+    let (case, failure) = categorized(refused(Some(429)).into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str(), failure.retry_after_ms),
+        ("needs_user", "push_relay_quota_exceeded", None)
+    );
+    // Any other refusal, or a `429` that may pass, keeps its own code.
+    for (error, case, code) in [
+        (refused(Some(400)), "needs_user", "push_relay_refused"),
+        (refused(None), "needs_user", "push_relay_refused"),
+        (
+            AppError::PushRelay(PushRelayError::Transport(TransportError::InvalidRequest(
+                String::from("reason"),
+            ))),
+            "needs_user",
+            "push_relay_refused",
+        ),
+        (
+            AppError::PushRelay(PushRelayError::Unavailable {
+                status: Some(429),
+                retry_after: None,
+                reason: String::from("reason"),
+            }),
+            "retry_later",
+            "push_relay_unavailable",
+        ),
+    ] {
+        let (found, failure) = categorized(error.into()).expect("a categorized failure");
+        assert_eq!((found, failure.code.as_str()), (case, code));
+    }
+}
+
+#[test]
+fn test_wallet_errors_push_relay_answer_too_large_comes_as_the_transport_code() {
+    // The relay's answer over the transport's cap is the same on every try: it is no wait.
+    let too_large = AppError::PushRelay(PushRelayError::Transport(TransportError::TooLarge(1)));
+    let (case, failure) = categorized(too_large.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str(), failure.retry_after_ms),
+        ("outcome_unknown", "transport_answer_too_large", None)
+    );
+    // Another transport failure on the way to the relay may pass.
+    let timeout = AppError::PushRelay(PushRelayError::Transport(TransportError::Timeout));
+    let (case, failure) = categorized(timeout.into()).expect("a categorized failure");
+    assert_eq!(
+        (case, failure.code.as_str()),
+        ("retry_later", "push_relay_unavailable")
+    );
 }
 
 /// What each case tells the host, as `context` and `reason()` spell it.

@@ -1,0 +1,684 @@
+//! Push registration through the wallet bindings (Dispatch spec 9; Dispatch wire 8.1, 8.3).
+
+use super::{
+    method::Account,
+    payee::{invalid, refused},
+    refusal::categorized,
+    wallet::{enrolled_payer, run},
+};
+use crate::{
+    ApnsEnv, BackupDevice, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData,
+    WalletPushRelay,
+};
+use pubky_dispatch_client::transport::{
+    BoxFuture, FirstSend, Header, Request, Response, Transport, TransportError,
+};
+use pubky_dispatch_harness::{Backend, World};
+use serde_json::{json, Value};
+use std::{
+    error::Error,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// The relay's origin, and the URL the service sends pushes to there: one relay host both
+/// harness backends accept.
+const RELAY_ORIGIN: &str = "https://push.example";
+const RELAY_URL: &str = "https://push.example/v1/hook";
+/// What the scripted relay answers, in seconds, with its `503`.
+const RETRY_AFTER_S: u64 = 7;
+
+/// How the scripted relay answers its next registrations.
+#[derive(Clone, Copy)]
+enum Answer {
+    Accept,
+    /// `400 bad_request`: a lasting refusal.
+    Refuse,
+    /// `503 unavailable` with a `retry-after`: a failure that may pass.
+    Unavailable,
+    /// `429 quota_exceeded`: the push key holds all the handles the relay keeps.
+    QuotaExceeded,
+}
+
+/// A push relay's `POST /v1/register` (Dispatch wire 8.3) on top of the test world's
+/// transport, which carries every other request. Its answers never echo the device token.
+struct ScriptedRelay {
+    world: Arc<dyn Transport>,
+    answer: Mutex<Answer>,
+    calls: AtomicUsize,
+    push_keys: Mutex<Vec<String>>,
+    /// Each request's method and path, without the query, in the order they were sent.
+    sent: Mutex<Vec<String>>,
+    /// Whether the own feed's reads fail to connect.
+    feed_down: AtomicBool,
+}
+
+impl ScriptedRelay {
+    fn over(world: Arc<dyn Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            world,
+            answer: Mutex::new(Answer::Accept),
+            calls: AtomicUsize::new(0),
+            push_keys: Mutex::default(),
+            sent: Mutex::default(),
+            feed_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Note `request`; `false` when it is a feed read the transport fails.
+    fn note(&self, request: &Request) -> bool {
+        let path = request.path_and_query.split('?').next().unwrap_or_default();
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("{} {path}", request.method));
+        !(request.method == "GET"
+            && path.ends_with("/feed")
+            && self.feed_down.load(Ordering::SeqCst))
+    }
+
+    /// Where the first request with `method` and a path ending in `suffix` was sent.
+    fn first_sent(&self, method: &str, suffix: &str) -> Option<usize> {
+        self.sent.lock().unwrap().iter().position(|sent| {
+            sent.strip_prefix(method)
+                .is_some_and(|path| path.starts_with(' ') && path.ends_with(suffix))
+        })
+    }
+
+    fn forget_sent(&self) {
+        self.sent.lock().unwrap().clear();
+    }
+
+    fn answer(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn push_keys(&self) -> Vec<String> {
+        self.push_keys.lock().unwrap().clone()
+    }
+
+    fn register(&self, request: &Request) -> Response {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+        if let Some(key) = body["push_key"].as_str() {
+            self.push_keys.lock().unwrap().push(key.into());
+        }
+        let (status, headers, body) = match *self.answer.lock().unwrap() {
+            Answer::Accept => (200, vec![], json!({ "handle": format!("handle-{n}") })),
+            Answer::Refuse => (400, vec![], json!({ "code": "bad_request" })),
+            Answer::Unavailable => (
+                503,
+                vec![Header::new("retry-after", &RETRY_AFTER_S.to_string())],
+                json!({ "code": "unavailable" }),
+            ),
+            Answer::QuotaExceeded => (429, vec![], json!({ "code": "quota_exceeded" })),
+        };
+        Response {
+            status,
+            headers,
+            body: body.to_string().into_bytes(),
+        }
+    }
+}
+
+impl Transport for ScriptedRelay {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if !self.note(&request) {
+            return Box::pin(async { Err(TransportError::Connect("feed down".into())) });
+        }
+        if request.method == "POST" && request.url() == format!("{RELAY_ORIGIN}/v1/register") {
+            let response = self.register(&request);
+            return Box::pin(async move { Ok(response) });
+        }
+        self.world.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        if !self.note(&request) {
+            return Box::pin(async { Err(TransportError::Connect("feed down".into())) });
+        }
+        self.world.send_before(request, first)
+    }
+}
+
+/// The push relay the host passes to the push calls: the scripted relay's origin, for FCM.
+fn relay() -> WalletPushRelay {
+    WalletPushRelay {
+        origin: RELAY_ORIGIN.into(),
+        platform: PushPlatform::Fcm,
+    }
+}
+
+/// An enrolled payer, reopened on a host whose transport is a scripted relay on top of the
+/// test world's, with that relay, on `root`.
+async fn pushing_wallet(
+    world: &World,
+    root: &std::path::Path,
+) -> TestResult<(Arc<NativeWallet>, Arc<ScriptedRelay>)> {
+    let account = Arc::new(Account::open(root, world.clock().clone()));
+    let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account)).await?;
+    wallet.shutdown().await?;
+    let scripted = ScriptedRelay::over(host.transport.clone());
+    let mut relayed = (*host).clone();
+    relayed.transport = scripted.clone();
+    let wallet = relayed.load(app_id).await?;
+    Ok((wallet, scripted))
+}
+
+/// An enrolled payer backed up on `root` and restored on `fresh`, on a host whose transport is
+/// a scripted relay on top of the test world's, with that relay. The restore's first read is
+/// still to be made.
+async fn restored_pushing_wallet(
+    world: &World,
+    root: &std::path::Path,
+    fresh: &std::path::Path,
+) -> TestResult<(Arc<NativeWallet>, Arc<ScriptedRelay>)> {
+    let account = Arc::new(Account::open(root, world.clock().clone()));
+    let (_, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account.clone())).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let host = super::wallet::host(world, fresh, account);
+    let scripted = ScriptedRelay::over(host.transport.clone());
+    let mut relayed = (*host).clone();
+    relayed.transport = scripted.clone();
+    let restored = relayed
+        .restore(app_id, backup, BackupDevice::InPossession)
+        .await?;
+    assert!(restored.restore_state().await?.cursor.is_none());
+    Ok((restored, scripted))
+}
+
+/// The delivery events of the wallet's next receive pages.
+async fn delivery_events(wallet: &NativeWallet) -> TestResult<Vec<DeliveryEvent>> {
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        let report = wallet.receive().await?;
+        events.extend(report.events.into_iter().filter_map(|e| match e.data {
+            WalletEventData::Delivery { event } => Some(event),
+            _ => None,
+        }));
+        if !report.more {
+            return Ok(events);
+        }
+    }
+    Err("wallet did not finish its pages".into())
+}
+
+#[test]
+fn test_push_platform_maps_to_the_dispatch_platform() {
+    use pubky_dispatch_client::app;
+    let cases = [
+        (PushPlatform::Fcm, app::PushPlatform::Fcm),
+        (
+            PushPlatform::Apns { env: None },
+            app::PushPlatform::Apns { env: None },
+        ),
+        (
+            PushPlatform::Apns {
+                env: Some(ApnsEnv::Production),
+            },
+            app::PushPlatform::Apns {
+                env: Some(app::ApnsEnv::Production),
+            },
+        ),
+        (
+            PushPlatform::Apns {
+                env: Some(ApnsEnv::Sandbox),
+            },
+            app::PushPlatform::Apns {
+                env: Some(app::ApnsEnv::Sandbox),
+            },
+        ),
+    ];
+    for (platform, expected) in cases {
+        assert_eq!(app::PushPlatform::from(platform), expected);
+    }
+}
+
+async fn registration(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    scripted.forget_sent();
+    let registered = wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.relay_url, RELAY_URL);
+    assert_eq!(registered.handles, 1);
+    assert_eq!(scripted.calls(), 1);
+    // With no restore under way, the call reads neither the feed nor the lists.
+    assert_eq!(scripted.first_sent("GET", "/feed"), None);
+    assert_eq!(scripted.first_sent("GET", "/allow"), None);
+    let events = delivery_events(&wallet).await?;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, DeliveryEvent::PushRegistered { handles: 1 })),
+        "the next receive reports the registration"
+    );
+    // Nothing was registered again, so the following receive reports none.
+    assert!(!delivery_events(&wallet)
+        .await?
+        .iter()
+        .any(|e| matches!(e, DeliveryEvent::PushRegistered { .. })));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_register_reports_the_registration_on_scripted() {
+    run(Backend::Scripted, registration);
+}
+#[test]
+fn test_push_register_reports_the_registration_on_postgresql() {
+    run(Backend::Service, registration);
+}
+
+async fn rotation(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    // Without a registration at the current service there is no push key to replace.
+    refused(
+        wallet.rotate_push_key(relay()).await,
+        "needs_user",
+        "client_not_now",
+    )?;
+    assert_eq!(scripted.calls(), 0);
+
+    wallet
+        .register_push(relay(), RELAY_URL.into(), "first-token".into())
+        .await?;
+    let again = wallet
+        .register_push(relay(), RELAY_URL.into(), "second-token".into())
+        .await?;
+    assert_eq!(again.handles, 1);
+    let rotated = wallet.rotate_push_key(relay()).await?;
+    assert_eq!(rotated.relay_url, RELAY_URL);
+    assert_eq!(rotated.handles, 1);
+    // The same relay URL keeps the push key; the rotation binds the token to a new one.
+    let keys = scripted.push_keys();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_rotate_key_binds_a_new_push_key_on_scripted() {
+    run(Backend::Scripted, rotation);
+}
+#[test]
+fn test_push_rotate_key_binds_a_new_push_key_on_postgresql() {
+    run(Backend::Service, rotation);
+}
+
+async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    scripted.answer(Answer::Refuse);
+    refused(
+        wallet
+            .register_push(relay(), RELAY_URL.into(), "device-token".into())
+            .await,
+        "needs_user",
+        "push_relay_refused",
+    )?;
+    // A relay's refusal keeps the setting with the refused inputs, and the push key the
+    // service minted: `reregister_push` sends those same inputs again under that push key,
+    // with no call naming the token. Here the relay takes them the second time.
+    scripted.answer(Answer::Accept);
+    let again = wallet
+        .reregister_push(relay())
+        .await?
+        .ok_or("the setting the refused registration left")?;
+    assert_eq!(again.relay_url, RELAY_URL);
+    assert_eq!(again.handles, 1);
+    let keys = scripted.push_keys();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+    // Once set, it answers the registration as it stands, without the relay.
+    let set = wallet
+        .reregister_push(relay())
+        .await?
+        .ok_or("the set one")?;
+    assert_eq!(set.handles, 1);
+    assert_eq!(scripted.calls(), 2);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_refusal_keeps_the_refused_setting_on_scripted() {
+    run(Backend::Scripted, relay_refusal_keeps_setting);
+}
+#[test]
+fn test_push_relay_refusal_keeps_the_refused_setting_on_postgresql() {
+    run(Backend::Service, relay_refusal_keeps_setting);
+}
+
+/// After a restore, a push registration makes the restore's first read before it writes
+/// (Dispatch spec 12.4), and is refused while that read can't be made.
+async fn registration_after_restore(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fresh = tempfile::tempdir()?;
+    let (restored, scripted) =
+        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
+
+    // While the first read can't be made, the call fails as that read does, and nothing is
+    // registered.
+    scripted.feed_down.store(true, Ordering::SeqCst);
+    scripted.forget_sent();
+    let error = restored
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await
+        .err()
+        .ok_or("a registration before the first read")?;
+    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+    // The read's own failure, which may pass.
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("retry_later", "transport")
+    );
+    assert!(scripted.first_sent("GET", "/feed").is_some());
+    assert_eq!(scripted.first_sent("PUT", "/push"), None);
+    assert_eq!(scripted.calls(), 0);
+
+    // Once it can, the first read comes before the service starts the registration.
+    scripted.feed_down.store(false, Ordering::SeqCst);
+    scripted.forget_sent();
+    let registered = restored
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    let read = scripted.first_sent("GET", "/feed").ok_or("no first read")?;
+    let start = scripted
+        .first_sent("PUT", "/push")
+        .ok_or("no registration")?;
+    assert!(read < start, "the first read comes first");
+    assert!(restored.restore_state().await?.cursor.is_some());
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_register_reads_first_after_a_restore_on_scripted() {
+    run(Backend::Scripted, registration_after_restore);
+}
+#[test]
+fn test_push_register_reads_first_after_a_restore_on_postgresql() {
+    run(Backend::Service, registration_after_restore);
+}
+
+async fn relay_unavailable(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    scripted.answer(Answer::Unavailable);
+    let error = wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await
+        .err()
+        .ok_or("a registration the relay couldn't take")?;
+    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+    assert_eq!(
+        (case, failure.code().as_str(), failure.retry_after_ms()),
+        (
+            "retry_later",
+            "push_relay_unavailable",
+            Some(RETRY_AFTER_S * 1000)
+        )
+    );
+    scripted.answer(Answer::Accept);
+    let resumed = wallet
+        .reregister_push(relay())
+        .await?
+        .ok_or("the setting the failed registration left")?;
+    assert_eq!(resumed.handles, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_unavailable_retries_later_on_scripted() {
+    run(Backend::Scripted, relay_unavailable);
+}
+#[test]
+fn test_push_relay_unavailable_retries_later_on_postgresql() {
+    run(Backend::Service, relay_unavailable);
+}
+
+async fn relay_quota(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    wallet
+        .register_push(relay(), RELAY_URL.into(), "first-token".into())
+        .await?;
+    scripted.answer(Answer::QuotaExceeded);
+    refused(
+        wallet
+            .register_push(relay(), RELAY_URL.into(), "second-token".into())
+            .await,
+        "needs_user",
+        "push_relay_quota_exceeded",
+    )?;
+    // A rotation binds the token to a new push key, which the quota doesn't hold.
+    scripted.answer(Answer::Accept);
+    let rotated = wallet.rotate_push_key(relay()).await?;
+    assert_eq!(rotated.relay_url, RELAY_URL);
+    assert_eq!(rotated.handles, 1);
+    let keys = scripted.push_keys();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_quota_asks_for_a_rotation_on_scripted() {
+    run(Backend::Scripted, relay_quota);
+}
+#[test]
+fn test_push_relay_quota_asks_for_a_rotation_on_postgresql() {
+    run(Backend::Service, relay_quota);
+}
+
+async fn unregistration(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    // Without a setting there is nothing to remove, and nothing is reported.
+    wallet.unregister_push().await?;
+    assert!(!delivery_events(&wallet)
+        .await?
+        .iter()
+        .any(|e| matches!(e, DeliveryEvent::PushRemoved)));
+
+    wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    wallet.unregister_push().await?;
+    assert!(
+        delivery_events(&wallet)
+            .await?
+            .iter()
+            .any(|e| matches!(e, DeliveryEvent::PushRemoved)),
+        "the next receive reports the removal"
+    );
+    assert!(wallet.reregister_push(relay()).await?.is_none());
+    assert_eq!(scripted.calls(), 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_unregister_removes_the_setting_on_scripted() {
+    run(Backend::Scripted, unregistration);
+}
+#[test]
+fn test_push_unregister_removes_the_setting_on_postgresql() {
+    run(Backend::Service, unregistration);
+}
+
+async fn invalid_inputs(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    // The Dispatch client refuses an empty token before any call.
+    refused(
+        wallet
+            .register_push(relay(), RELAY_URL.into(), String::new())
+            .await,
+        "not_sent",
+        "client_usage",
+    )?;
+    // The relay object refuses a relay URL outside its origin, sending nothing there.
+    refused(
+        wallet
+            .register_push(
+                relay(),
+                "https://other.example/v1/hook".into(),
+                "device-token".into(),
+            )
+            .await,
+        "needs_user",
+        "push_relay_refused",
+    )?;
+    assert_eq!(scripted.calls(), 0);
+    // The right relay URL then replaces what the refused one started.
+    let registered = wallet
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.relay_url, RELAY_URL);
+    assert_eq!(registered.handles, 1);
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_register_refuses_invalid_inputs_on_scripted() {
+    run(Backend::Scripted, invalid_inputs);
+}
+#[test]
+fn test_push_register_refuses_invalid_inputs_on_postgresql() {
+    run(Backend::Service, invalid_inputs);
+}
+
+/// The relay is a plain value: the same one, passed to two wallets with different transports,
+/// sends through each calling wallet's own transport.
+async fn relay_of_two_wallets(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    wallet.shutdown().await?;
+    // The same app, opened once through each of two scripted relays.
+    let open = async |scripted: &Arc<ScriptedRelay>| {
+        let mut relayed = (*host).clone();
+        relayed.transport = scripted.clone();
+        relayed.load(app_id.clone()).await
+    };
+    let first_scripted = ScriptedRelay::over(host.transport.clone());
+    let second_scripted = ScriptedRelay::over(host.transport.clone());
+    let first = open(&first_scripted).await?;
+    let registered = first
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    assert_eq!(first_scripted.calls(), 1);
+    first.shutdown().await?;
+    let second = open(&second_scripted).await?;
+    let registered = second
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    let rotated = second.rotate_push_key(relay()).await?;
+    assert_eq!(rotated.relay_url, RELAY_URL);
+    // Each call reached the relay through the calling wallet's transport only.
+    assert_eq!(second_scripted.calls(), 2);
+    assert_eq!(first_scripted.calls(), 1);
+    second.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_sends_through_the_calling_wallet_on_scripted() {
+    run(Backend::Scripted, relay_of_two_wallets);
+}
+
+/// A push call refuses a relay origin other than `https` on port 443 with no path, before any
+/// call: neither the relay nor the service hears of it, and a restore's first read isn't made.
+async fn relay_origin(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let fresh = tempfile::tempdir()?;
+    let (restored, scripted) =
+        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
+    scripted.forget_sent();
+    for origin in [
+        "http://push.example",
+        "https://push.example:8443",
+        "https://push.example/v1",
+    ] {
+        let relay = || WalletPushRelay {
+            origin: origin.into(),
+            platform: PushPlatform::Apns { env: None },
+        };
+        invalid(
+            restored
+                .register_push(relay(), RELAY_URL.into(), "device-token".into())
+                .await,
+            "push relay origin",
+        );
+        invalid(restored.reregister_push(relay()).await, "push relay origin");
+        invalid(restored.rotate_push_key(relay()).await, "push relay origin");
+    }
+    assert_eq!(scripted.calls(), 0);
+    assert!(scripted.sent.lock().unwrap().is_empty());
+    assert!(restored.restore_state().await?.cursor.is_none());
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_refuses_an_origin_other_than_https_on_scripted() {
+    run(Backend::Scripted, relay_origin);
+}
+
+async fn token_redaction(world: &World) -> TestResult {
+    const SENTINEL: &str = "sentinel-device-token-5f2a";
+    let root = tempfile::tempdir()?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
+    scripted.answer(Answer::Refuse);
+    let error = wallet
+        .register_push(relay(), RELAY_URL.into(), SENTINEL.into())
+        .await
+        .err()
+        .ok_or("a refused registration")?;
+    let shown = [format!("{error:?}"), error.to_string()];
+    let (case, failure) = categorized(error).ok_or("expected a categorized failure")?;
+    assert_eq!(
+        (case, failure.code().as_str()),
+        ("needs_user", "push_relay_refused")
+    );
+    for text in shown
+        .iter()
+        .chain([&format!("{failure:?}"), &failure.context()])
+    {
+        assert!(!text.contains(SENTINEL), "{text}");
+    }
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_errors_never_show_the_device_token_on_scripted() {
+    run(Backend::Scripted, token_redaction);
+}
