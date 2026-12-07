@@ -7,11 +7,7 @@
 //! registration, and no sharing of handles between the app's devices.
 
 use crate::{NativeWallet, WalletError};
-use pubky_dispatch_client::{
-    app::{self, HttpPushRelay, PushRegistration},
-    transport::Transport,
-};
-use std::sync::Arc;
+use pubky_dispatch_client::app::{self, HttpPushRelay, PushRegistration};
 
 /// The APNs gateway an iOS device token belongs to.
 #[derive(uniffi::Enum)]
@@ -54,34 +50,24 @@ impl From<PushPlatform> for app::PushPlatform {
     }
 }
 
-/// The vendor's push relay, reached at its `https://` origin through the wallet's transport.
-/// The device token and push key go only to that origin. Build it with
-/// `NativeWallet::push_relay`, and pass it only to the wallet that built it.
-#[derive(uniffi::Object)]
+/// The vendor's push relay, reached at its `https://` origin through the calling wallet's
+/// transport. The host makes this value itself and passes it to the push calls.
+#[derive(uniffi::Record)]
 pub struct WalletPushRelay {
-    relay: HttpPushRelay,
-    /// The transport of the wallet that built it, which `relay` sends through: a wallet with
-    /// another transport refuses this relay.
-    transport: Arc<dyn Transport>,
-}
-
-impl std::fmt::Debug for WalletPushRelay {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WalletPushRelay")
-            .field("relay", &self.relay)
-            .finish_non_exhaustive()
-    }
+    /// The relay's origin: an `https://<host>` origin on port 443 with no path, query,
+    /// fragment or user info. The device token and push key go only to that origin.
+    pub origin: String,
+    /// The push platform the device registers for.
+    pub platform: PushPlatform,
 }
 
 impl NativeWallet {
-    /// Refuse, before any call, a relay that sends through another transport than this
-    /// wallet's: one built by a wallet of another host.
-    fn check_own_relay(&self, relay: &WalletPushRelay) -> Result<(), WalletError> {
-        if Arc::ptr_eq(&relay.transport, &self.transport) {
-            Ok(())
-        } else {
-            Err(WalletError::invalid("push relay"))
-        }
+    /// The relay at `relay`'s origin, sending through this wallet's transport. Fails with
+    /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
+    /// valid one.
+    fn http_push_relay(&self, relay: WalletPushRelay) -> Result<HttpPushRelay, WalletError> {
+        HttpPushRelay::new(&relay.origin, relay.platform.into(), self.transport.clone())
+            .map_err(|_| WalletError::invalid("push relay origin"))
     }
 }
 
@@ -106,27 +92,6 @@ impl From<PushRegistration> for WalletPushRegistration {
 
 #[uniffi::export]
 impl NativeWallet {
-    /// The push relay at `origin`, an `https://<host>` origin on port 443 with no path, query,
-    /// fragment or user info, for devices of `platform`, reached through this wallet's
-    /// transport.
-    ///
-    /// Fails with `InvalidInput` (`push relay origin`) for any other origin. Pass the relay
-    /// only to this wallet's push calls: a wallet opened with another host's transport
-    /// refuses it with `InvalidInput` (`push relay`), so a relay never sends through a
-    /// transport other than the calling wallet's.
-    pub fn push_relay(
-        &self,
-        origin: String,
-        platform: PushPlatform,
-    ) -> Result<Arc<WalletPushRelay>, WalletError> {
-        let relay = HttpPushRelay::new(&origin, platform.into(), self.transport.clone())
-            .map_err(|_| WalletError::invalid("push relay origin"))?;
-        Ok(Arc::new(WalletPushRelay {
-            relay,
-            transport: self.transport.clone(),
-        }))
-    }
-
     /// Register this device for pushes at the app's current service: the service mints a
     /// push key, `relay` binds `device_token` to it, and the service keeps the relay's handle
     /// for `relay_url` (Dispatch spec 9 steps 1 to 3). Registering again at the same relay URL
@@ -154,21 +119,22 @@ impl NativeWallet {
     /// of the same App ID registers or a rotation runs at the same time. This needs no user:
     /// make the same push call again.
     ///
-    /// Fails with `InvalidInput` (`push relay`), before any call, when `relay` was built by a
-    /// wallet with another transport, such as one opened by another host.
+    /// The relay's requests go through this wallet's own transport. Fails with
+    /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
+    /// valid one.
     pub async fn register_push(
         &self,
-        relay: Arc<WalletPushRelay>,
+        relay: WalletPushRelay,
         relay_url: String,
         device_token: String,
     ) -> Result<WalletPushRegistration, WalletError> {
-        self.check_own_relay(&relay)?;
+        let relay = self.http_push_relay(relay)?;
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.read_first_after_restore().await?;
                 Ok(app
                     .app_mut()
-                    .register_push(&relay.relay, &relay_url, &device_token)
+                    .register_push(&relay, &relay_url, &device_token)
                     .await?
                     .into())
             })
@@ -181,22 +147,18 @@ impl NativeWallet {
     /// registration a failure left half done. The registration as it stands when it is set
     /// already; `None` when the app keeps no push setting. After a restore, the call makes
     /// the restore's first read first, as `register_push` does. Refused as `client_not_now`
-    /// when the registration kept changing, as for `register_push`. A relay built by a wallet
-    /// with another transport fails with `InvalidInput` (`push relay`), as for
-    /// `register_push`.
+    /// when the registration kept changing, as for `register_push`. Fails with
+    /// `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
+    /// valid one, as for `register_push`.
     pub async fn reregister_push(
         &self,
-        relay: Arc<WalletPushRelay>,
+        relay: WalletPushRelay,
     ) -> Result<Option<WalletPushRegistration>, WalletError> {
-        self.check_own_relay(&relay)?;
+        let relay = self.http_push_relay(relay)?;
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.read_first_after_restore().await?;
-                Ok(app
-                    .app_mut()
-                    .reregister_push(&relay.relay)
-                    .await?
-                    .map(Into::into))
+                Ok(app.app_mut().reregister_push(&relay).await?.map(Into::into))
             })
         })
         .await
@@ -208,18 +170,18 @@ impl NativeWallet {
     /// registration kept changing, as for `register_push`. After a
     /// `push_relay_refused` the old push key may no longer be active and the saved setting
     /// holds the refused inputs: call `register_push` again with correct ones. After a
-    /// restore, the call makes the restore's first read first, as `register_push` does. A
-    /// relay built by a wallet with another transport fails with `InvalidInput`
-    /// (`push relay`), as for `register_push`.
+    /// restore, the call makes the restore's first read first, as `register_push` does. Fails
+    /// with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
+    /// valid one, as for `register_push`.
     pub async fn rotate_push_key(
         &self,
-        relay: Arc<WalletPushRelay>,
+        relay: WalletPushRelay,
     ) -> Result<WalletPushRegistration, WalletError> {
-        self.check_own_relay(&relay)?;
+        let relay = self.http_push_relay(relay)?;
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.read_first_after_restore().await?;
-                Ok(app.app_mut().rotate_push_key(&relay.relay).await?.into())
+                Ok(app.app_mut().rotate_push_key(&relay).await?.into())
             })
         })
         .await

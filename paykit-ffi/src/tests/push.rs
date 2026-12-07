@@ -153,12 +153,20 @@ impl Transport for ScriptedRelay {
     }
 }
 
+/// The push relay the host passes to the push calls: the scripted relay's origin, for FCM.
+fn relay() -> WalletPushRelay {
+    WalletPushRelay {
+        origin: RELAY_ORIGIN.into(),
+        platform: PushPlatform::Fcm,
+    }
+}
+
 /// An enrolled payer, reopened on a host whose transport is a scripted relay on top of the
-/// test world's, with that relay and the wallet's relay object, on `root`.
+/// test world's, with that relay, on `root`.
 async fn pushing_wallet(
     world: &World,
     root: &std::path::Path,
-) -> TestResult<(Arc<NativeWallet>, Arc<ScriptedRelay>, Arc<WalletPushRelay>)> {
+) -> TestResult<(Arc<NativeWallet>, Arc<ScriptedRelay>)> {
     let account = Arc::new(Account::open(root, world.clock().clone()));
     let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account)).await?;
     wallet.shutdown().await?;
@@ -166,8 +174,30 @@ async fn pushing_wallet(
     let mut relayed = (*host).clone();
     relayed.transport = scripted.clone();
     let wallet = relayed.load(app_id).await?;
-    let relay = wallet.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
-    Ok((wallet, scripted, relay))
+    Ok((wallet, scripted))
+}
+
+/// An enrolled payer backed up on `root` and restored on `fresh`, on a host whose transport is
+/// a scripted relay on top of the test world's, with that relay. The restore's first read is
+/// still to be made.
+async fn restored_pushing_wallet(
+    world: &World,
+    root: &std::path::Path,
+    fresh: &std::path::Path,
+) -> TestResult<(Arc<NativeWallet>, Arc<ScriptedRelay>)> {
+    let account = Arc::new(Account::open(root, world.clock().clone()));
+    let (_, wallet, app_id, _) = Box::pin(enrolled_payer(world, root, account.clone())).await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let host = super::wallet::host(world, fresh, account);
+    let scripted = ScriptedRelay::over(host.transport.clone());
+    let mut relayed = (*host).clone();
+    relayed.transport = scripted.clone();
+    let restored = relayed
+        .restore(app_id, backup, BackupDevice::InPossession)
+        .await?;
+    assert!(restored.restore_state().await?.cursor.is_none());
+    Ok((restored, scripted))
 }
 
 /// The delivery events of the wallet's next receive pages.
@@ -219,10 +249,10 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
 
 async fn registration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.forget_sent();
     let registered = wallet
-        .register_push(relay, RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.relay_url, RELAY_URL);
     assert_eq!(registered.handles, 1);
@@ -257,23 +287,23 @@ fn test_push_register_reports_the_registration_on_postgresql() {
 
 async fn rotation(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     // Without a registration at the current service there is no push key to replace.
     refused(
-        wallet.rotate_push_key(relay.clone()).await,
+        wallet.rotate_push_key(relay()).await,
         "needs_user",
         "client_not_now",
     )?;
     assert_eq!(scripted.calls(), 0);
 
     wallet
-        .register_push(relay.clone(), RELAY_URL.into(), "first-token".into())
+        .register_push(relay(), RELAY_URL.into(), "first-token".into())
         .await?;
     let again = wallet
-        .register_push(relay.clone(), RELAY_URL.into(), "second-token".into())
+        .register_push(relay(), RELAY_URL.into(), "second-token".into())
         .await?;
     assert_eq!(again.handles, 1);
-    let rotated = wallet.rotate_push_key(relay).await?;
+    let rotated = wallet.rotate_push_key(relay()).await?;
     assert_eq!(rotated.relay_url, RELAY_URL);
     assert_eq!(rotated.handles, 1);
     // The same relay URL keeps the push key; the rotation binds the token to a new one.
@@ -296,11 +326,11 @@ fn test_push_rotate_key_binds_a_new_push_key_on_postgresql() {
 
 async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Refuse);
     refused(
         wallet
-            .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
+            .register_push(relay(), RELAY_URL.into(), "device-token".into())
             .await,
         "needs_user",
         "push_relay_refused",
@@ -310,7 +340,7 @@ async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     // with no call naming the token. Here the relay takes them the second time.
     scripted.answer(Answer::Accept);
     let again = wallet
-        .reregister_push(relay.clone())
+        .reregister_push(relay())
         .await?
         .ok_or("the setting the refused registration left")?;
     assert_eq!(again.relay_url, RELAY_URL);
@@ -319,7 +349,10 @@ async fn relay_refusal_keeps_setting(world: &World) -> TestResult {
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], keys[1]);
     // Once set, it answers the registration as it stands, without the relay.
-    let set = wallet.reregister_push(relay).await?.ok_or("the set one")?;
+    let set = wallet
+        .reregister_push(relay())
+        .await?
+        .ok_or("the set one")?;
     assert_eq!(set.handles, 1);
     assert_eq!(scripted.calls(), 2);
     wallet.shutdown().await?;
@@ -339,28 +372,16 @@ fn test_push_relay_refusal_keeps_the_refused_setting_on_postgresql() {
 /// (Dispatch spec 12.4), and is refused while that read can't be made.
 async fn registration_after_restore(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
-    let (_, wallet, app_id, _) =
-        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
-    let backup = wallet.backup().await?;
-    wallet.shutdown().await?;
     let fresh = tempfile::tempdir()?;
-    let host = super::wallet::host(world, fresh.path(), account);
-    let scripted = ScriptedRelay::over(host.transport.clone());
-    let mut relayed = (*host).clone();
-    relayed.transport = scripted.clone();
-    let restored = relayed
-        .restore(app_id, backup, BackupDevice::InPossession)
-        .await?;
-    let relay = restored.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
-    assert!(restored.restore_state().await?.cursor.is_none());
+    let (restored, scripted) =
+        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
 
     // While the first read can't be made, the call fails as that read does, and nothing is
     // registered.
     scripted.feed_down.store(true, Ordering::SeqCst);
     scripted.forget_sent();
     let error = restored
-        .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await
         .err()
         .ok_or("a registration before the first read")?;
@@ -378,7 +399,7 @@ async fn registration_after_restore(world: &World) -> TestResult {
     scripted.feed_down.store(false, Ordering::SeqCst);
     scripted.forget_sent();
     let registered = restored
-        .register_push(relay, RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
     let read = scripted.first_sent("GET", "/feed").ok_or("no first read")?;
@@ -402,10 +423,10 @@ fn test_push_register_reads_first_after_a_restore_on_postgresql() {
 
 async fn relay_unavailable(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Unavailable);
     let error = wallet
-        .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await
         .err()
         .ok_or("a registration the relay couldn't take")?;
@@ -420,7 +441,7 @@ async fn relay_unavailable(world: &World) -> TestResult {
     );
     scripted.answer(Answer::Accept);
     let resumed = wallet
-        .reregister_push(relay)
+        .reregister_push(relay())
         .await?
         .ok_or("the setting the failed registration left")?;
     assert_eq!(resumed.handles, 1);
@@ -439,21 +460,21 @@ fn test_push_relay_unavailable_retries_later_on_postgresql() {
 
 async fn relay_quota(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     wallet
-        .register_push(relay.clone(), RELAY_URL.into(), "first-token".into())
+        .register_push(relay(), RELAY_URL.into(), "first-token".into())
         .await?;
     scripted.answer(Answer::QuotaExceeded);
     refused(
         wallet
-            .register_push(relay.clone(), RELAY_URL.into(), "second-token".into())
+            .register_push(relay(), RELAY_URL.into(), "second-token".into())
             .await,
         "needs_user",
         "push_relay_quota_exceeded",
     )?;
     // A rotation binds the token to a new push key, which the quota doesn't hold.
     scripted.answer(Answer::Accept);
-    let rotated = wallet.rotate_push_key(relay).await?;
+    let rotated = wallet.rotate_push_key(relay()).await?;
     assert_eq!(rotated.relay_url, RELAY_URL);
     assert_eq!(rotated.handles, 1);
     let keys = scripted.push_keys();
@@ -475,7 +496,7 @@ fn test_push_relay_quota_asks_for_a_rotation_on_postgresql() {
 
 async fn unregistration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     // Without a setting there is nothing to remove, and nothing is reported.
     wallet.unregister_push().await?;
     assert!(!delivery_events(&wallet)
@@ -484,7 +505,7 @@ async fn unregistration(world: &World) -> TestResult {
         .any(|e| matches!(e, DeliveryEvent::PushRemoved)));
 
     wallet
-        .register_push(relay.clone(), RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     wallet.unregister_push().await?;
     assert!(
@@ -494,7 +515,7 @@ async fn unregistration(world: &World) -> TestResult {
             .any(|e| matches!(e, DeliveryEvent::PushRemoved)),
         "the next receive reports the removal"
     );
-    assert!(wallet.reregister_push(relay).await?.is_none());
+    assert!(wallet.reregister_push(relay()).await?.is_none());
     assert_eq!(scripted.calls(), 1);
     wallet.shutdown().await?;
     Ok(())
@@ -511,11 +532,11 @@ fn test_push_unregister_removes_the_setting_on_postgresql() {
 
 async fn invalid_inputs(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     // The Dispatch client refuses an empty token before any call.
     refused(
         wallet
-            .register_push(relay.clone(), RELAY_URL.into(), String::new())
+            .register_push(relay(), RELAY_URL.into(), String::new())
             .await,
         "not_sent",
         "client_usage",
@@ -524,7 +545,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     refused(
         wallet
             .register_push(
-                relay.clone(),
+                relay(),
                 "https://other.example/v1/hook".into(),
                 "device-token".into(),
             )
@@ -535,7 +556,7 @@ async fn invalid_inputs(world: &World) -> TestResult {
     assert_eq!(scripted.calls(), 0);
     // The right relay URL then replaces what the refused one started.
     let registered = wallet
-        .register_push(relay, RELAY_URL.into(), "device-token".into())
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.relay_url, RELAY_URL);
     assert_eq!(registered.handles, 1);
@@ -552,9 +573,9 @@ fn test_push_register_refuses_invalid_inputs_on_postgresql() {
     run(Backend::Service, invalid_inputs);
 }
 
-/// A relay sends through the transport of the wallet that built it: a wallet with another
-/// transport refuses it before any call, at the relay or the service.
-async fn relay_of_another_wallet(world: &World) -> TestResult {
+/// The relay is a plain value: the same one, passed to two wallets with different transports,
+/// sends through each calling wallet's own transport.
+async fn relay_of_two_wallets(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
@@ -566,60 +587,63 @@ async fn relay_of_another_wallet(world: &World) -> TestResult {
         relayed.load(app_id.clone()).await
     };
     let first_scripted = ScriptedRelay::over(host.transport.clone());
-    let first = open(&first_scripted).await?;
-    let first_relay = first.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
-    first.shutdown().await?;
     let second_scripted = ScriptedRelay::over(host.transport.clone());
-    let second = open(&second_scripted).await?;
-    let second_relay = second.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
-    first_scripted.forget_sent();
-    second_scripted.forget_sent();
-    invalid(
-        second
-            .register_push(first_relay.clone(), RELAY_URL.into(), "device-token".into())
-            .await,
-        "push relay",
-    );
-    invalid(
-        second.reregister_push(first_relay.clone()).await,
-        "push relay",
-    );
-    invalid(second.rotate_push_key(first_relay).await, "push relay");
-    for scripted in [&first_scripted, &second_scripted] {
-        assert_eq!(scripted.calls(), 0);
-        assert!(scripted.sent.lock().unwrap().is_empty());
-    }
-    // The wallet's own relay registers.
-    let registered = second
-        .register_push(second_relay, RELAY_URL.into(), "device-token".into())
+    let first = open(&first_scripted).await?;
+    let registered = first
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.handles, 1);
-    assert_eq!(second_scripted.calls(), 1);
-    assert_eq!(first_scripted.calls(), 0);
+    assert_eq!(first_scripted.calls(), 1);
+    first.shutdown().await?;
+    let second = open(&second_scripted).await?;
+    let registered = second
+        .register_push(relay(), RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    let rotated = second.rotate_push_key(relay()).await?;
+    assert_eq!(rotated.relay_url, RELAY_URL);
+    // Each call reached the relay through the calling wallet's transport only.
+    assert_eq!(second_scripted.calls(), 2);
+    assert_eq!(first_scripted.calls(), 1);
     second.shutdown().await?;
     Ok(())
 }
 
 #[test]
-fn test_push_relay_of_another_wallet_is_refused_on_scripted() {
-    run(Backend::Scripted, relay_of_another_wallet);
+fn test_push_relay_sends_through_the_calling_wallet_on_scripted() {
+    run(Backend::Scripted, relay_of_two_wallets);
 }
 
+/// A push call refuses a relay origin other than `https` on port 443 with no path, before any
+/// call: neither the relay nor the service hears of it, and a restore's first read isn't made.
 async fn relay_origin(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
-    let (wallet, _, _) = Box::pin(pushing_wallet(world, root.path())).await?;
-    wallet.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
+    let fresh = tempfile::tempdir()?;
+    let (restored, scripted) =
+        Box::pin(restored_pushing_wallet(world, root.path(), fresh.path())).await?;
+    scripted.forget_sent();
     for origin in [
         "http://push.example",
         "https://push.example:8443",
         "https://push.example/v1",
     ] {
+        let relay = || WalletPushRelay {
+            origin: origin.into(),
+            platform: PushPlatform::Apns { env: None },
+        };
         invalid(
-            wallet.push_relay(origin.into(), PushPlatform::Apns { env: None }),
+            restored
+                .register_push(relay(), RELAY_URL.into(), "device-token".into())
+                .await,
             "push relay origin",
         );
+        invalid(restored.reregister_push(relay()).await, "push relay origin");
+        invalid(restored.rotate_push_key(relay()).await, "push relay origin");
     }
-    wallet.shutdown().await?;
+    assert_eq!(scripted.calls(), 0);
+    assert!(scripted.sent.lock().unwrap().is_empty());
+    assert!(restored.restore_state().await?.cursor.is_none());
+    restored.shutdown().await?;
     Ok(())
 }
 
@@ -631,11 +655,10 @@ fn test_push_relay_refuses_an_origin_other_than_https_on_scripted() {
 async fn token_redaction(world: &World) -> TestResult {
     const SENTINEL: &str = "sentinel-device-token-5f2a";
     let root = tempfile::tempdir()?;
-    let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
-    assert!(!format!("{relay:?}").contains("push.example"));
+    let (wallet, scripted) = Box::pin(pushing_wallet(world, root.path())).await?;
     scripted.answer(Answer::Refuse);
     let error = wallet
-        .register_push(relay.clone(), RELAY_URL.into(), SENTINEL.into())
+        .register_push(relay(), RELAY_URL.into(), SENTINEL.into())
         .await
         .err()
         .ok_or("a refused registration")?;

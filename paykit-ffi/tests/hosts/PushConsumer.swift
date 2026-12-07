@@ -6,7 +6,7 @@ private let relayUrl = "https://push.example/v1/hook"
 /// The device registers for pushes through the reference relay, which the test service answers
 /// itself (Dispatch spec 9; Dispatch wire 8.1, 8.3).
 func checkPush(wallet: NativeWallet) async throws {
-    let relay = try wallet.pushRelay(origin: "https://push.example", platform: .apns(env: .sandbox))
+    let relay = WalletPushRelay(origin: "https://push.example", platform: .apns(env: .sandbox))
     let first = try await wallet.registerPush(relay: relay, relayUrl: relayUrl, deviceToken: "apns-token-1")
     // The same relay URL keeps the registration and its push key.
     let second = try await wallet.registerPush(relay: relay, relayUrl: relayUrl, deviceToken: "apns-token-2")
