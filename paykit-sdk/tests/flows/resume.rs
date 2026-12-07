@@ -2131,9 +2131,11 @@ async fn test_resume_finished_handoff_without_proof_found_paid_reported_once() {
 }
 
 #[tokio::test]
-async fn test_resume_finished_handoff_stops_asking_on_method_failed_and_at_history_window() {
+async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops_at_history_window()
+{
     // Subcase 1: a restored handoff whose claim was already resolved finishes without a method
-    // answer, then the method reports it failed -> asking stops.
+    // answer, then the method reports it failed; per Paykit spec 7.2 asking continues after a
+    // failed answer while the history window is open, so a later completion still sends proof.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -2170,8 +2172,8 @@ async fn test_resume_finished_handoff_stops_asking_on_method_failed_and_at_histo
     .await
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
-    // Method reports failed: the restored entry finishes via `finish_resolved` and asks once
-    // in the same resume, stopping on `RailOutcome::Failed`.
+    // Method reports failed: the restored entry finishes via `finish_resolved`, learns the
+    // method's failed word, and keeps asking while the history window is open.
     w.rail.settle(&attempt_id, false);
     let outcomes = restored.resume_payments().await.unwrap();
     assert!(
@@ -2184,11 +2186,179 @@ async fn test_resume_finished_handoff_stops_asking_on_method_failed_and_at_histo
     for outcome in &outcomes {
         restored.acknowledge_payment_outcome(outcome).await.unwrap();
     }
-    // Asking stopped on the method's failed answer: a later flip in the fake rail is never read.
+    // If the payment completes later inside the history window, the next resume still learns
+    // the proof and sends it to the payee (Paykit spec 7.2).
     w.rail.complete_after_failure(&attempt_id);
+    let late = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            late.as_slice(),
+            [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{late:?}"
+    );
+    for outcome in &late {
+        restored.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
     assert!(restored.resume_payments().await.unwrap().is_empty());
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, paykit_sdk::PayeeStatus::ProofReceived);
 
-    // Subcase 2: history window closes while the payment is still pending -> asking stops.
+    // Subcase 2: a finished handoff whose history initially answers `None` also keeps asking
+    // while the history window is open.
+    struct HideLookupRail {
+        inner: Arc<paykit_sdk::rail::FakeRail>,
+        hide: std::sync::atomic::AtomicBool,
+    }
+    impl Rail for HideLookupRail {
+        fn declaration(&self) -> paykit_sdk::RailDeclaration {
+            self.inner.declaration()
+        }
+        fn select_endpoints(
+            &self,
+            candidates: &[paykit_sdk::PaymentEndpointCandidate],
+            amount: Option<&paykit_lib::PaymentAmount>,
+        ) -> Result<paykit_sdk::EndpointSelection, paykit_sdk::RailError> {
+            self.inner.select_endpoints(candidates, amount)
+        }
+        fn endpoint_identifiers(&self) -> Vec<paykit_lib::PaymentEndpointIdentifier> {
+            self.inner.endpoint_identifiers()
+        }
+        fn transfer(
+            &self,
+            endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
+            payload: &paykit_lib::PaymentEndpointPayload,
+            amount: &paykit_lib::PaymentAmount,
+        ) -> paykit_sdk::Transfer {
+            self.inner.transfer(endpoint_id, payload, amount)
+        }
+        fn fraction_digits(
+            &self,
+            endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
+        ) -> Option<u32> {
+            self.inner.fraction_digits(endpoint_id)
+        }
+        fn pay<'a>(
+            &'a self,
+            payment: paykit_sdk::RailPayment,
+        ) -> pubky_dispatch_client::transport::BoxFuture<
+            'a,
+            Result<paykit_sdk::RailOutcome, paykit_sdk::RailError>,
+        > {
+            self.inner.pay(payment)
+        }
+        fn payment<'a>(
+            &'a self,
+            idempotency_key: paykit_lib::AttemptId,
+        ) -> pubky_dispatch_client::transport::BoxFuture<
+            'a,
+            Result<Option<paykit_sdk::RailOutcome>, paykit_sdk::RailError>,
+        > {
+            if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
+                Box::pin(async { Ok(None) })
+            } else {
+                self.inner.payment(idempotency_key)
+            }
+        }
+        fn verify<'a>(
+            &'a self,
+            check: paykit_sdk::rail::ProofCheck,
+        ) -> pubky_dispatch_client::transport::BoxFuture<
+            'a,
+            Result<Option<u64>, paykit_sdk::RailError>,
+        > {
+            self.inner.verify(check)
+        }
+        fn settlement_id(
+            &self,
+            endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
+            proof: &serde_json::Map<String, serde_json::Value>,
+        ) -> Option<Vec<u8>> {
+            self.inner.settlement_id(endpoint_id, proof)
+        }
+    }
+
+    let w_none = World::new();
+    let mut wallet_n = w_none.wallet("wallet").await;
+    let mut shop_n = w_none.shop().await;
+    let req_n = request_from(
+        &mut shop_n,
+        w_none.alice_id(),
+        draft("1", w_none.clock.now_ms()),
+    )
+    .await;
+    wallet_n.receive(None).await.unwrap();
+    w_none.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: attempt_n,
+        ..
+    } = wallet_n
+        .pay_request(&req_n, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obl_n = wallet_n.payments().await.unwrap()[0].obligation;
+    let backup_n = wallet_n.backup().await.unwrap();
+    wallet_n
+        .resolve_attempt(
+            &obl_n,
+            attempt_n,
+            paykit_sdk::Resolution::Failed,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let wrapped = Arc::new(HideLookupRail {
+        inner: Arc::clone(&w_none.rail),
+        hide: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut restored_n = Paykit::restore(
+        w_none.env(&w_none.alice, store()),
+        PaykitConfig::default(),
+        &backup_n,
+        Arc::clone(&wrapped) as Arc<dyn Rail>,
+        w_none.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored_n).await;
+    // First resume sees `None` from the method's history; entry finishes resolved and keeps asking.
+    let first_n = restored_n.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            first_n.as_slice(),
+            [PayOutcome::Resolved { attempt_id: id, .. }] if *id == attempt_n
+        ),
+        "{first_n:?}"
+    );
+    for outcome in &first_n {
+        restored_n
+            .acknowledge_payment_outcome(outcome)
+            .await
+            .unwrap();
+    }
+    // Second resume also gets `None` and must still not stop asking.
+    assert!(restored_n.resume_payments().await.unwrap().is_empty());
+    // When the payment later appears paid in history inside the window, resume picks it up.
+    wrapped
+        .hide
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    w_none.rail.settle(&attempt_n, true);
+    let found = restored_n.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            found.as_slice(),
+            [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_n
+        ),
+        "{found:?}"
+    );
+
+    // Subcase 3: history window closes while the payment is still pending -> asking stops.
     let w2 = World::new();
     w2.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(

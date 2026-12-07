@@ -6082,8 +6082,8 @@ impl Paykit {
     /// Each entry is asked at most once per resume (`asked`), within the method's history
     /// retention from when it was journaled, and for a restored entry only when the method
     /// declares its history survives a restore. A payment found made is reported with its
-    /// proof; asking stops on a proof, on a failed/absent answer for an entry finished
-    /// without a method word, or when the history window closes.
+    /// proof; asking continues after a failed or empty answer while the history window is
+    /// open, and stops only on a proof or when the history window closes.
     async fn recheck_failed(
         &mut self,
         asked: &mut HashSet<AttemptId>,
@@ -6183,10 +6183,17 @@ impl Paykit {
                     }
                     out.push(self.report(&mut entry).await?);
                 }
-                Some(RailOutcome::Failed) | None if entry.ask_method => {
+                Some(RailOutcome::Failed) if entry.ask_method => {
+                    // Record the method's failed word while keeping the entry in recheck:
+                    // asking continues after a failed answer until a proof arrives or the
+                    // history window closes (Paykit spec 7.2, "What a payment method declares").
                     entry.ask_method = false;
-                    self.learn(&mut entry, |facts| facts.ask_again = false)
-                        .await?;
+                    entry.failed_by_method = true;
+                    self.learn(&mut entry, |facts| {
+                        facts.method_failed = true;
+                        facts.ask_again = facts.proof.is_none();
+                    })
+                    .await?;
                 }
                 Some(RailOutcome::Pending | RailOutcome::Failed) | None => {}
             }
