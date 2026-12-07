@@ -125,6 +125,70 @@ async fn test_restore_resolves_a_restored_journal_entry_and_sends_its_proof() {
 }
 
 #[tokio::test]
+async fn test_restore_restored_entry_found_paid_stays_paid_once_the_history_forgets() {
+    // The backup holds a payment in flight. The restored app's entry stays open while the
+    // method still reports the payment pending; the first installation, still running,
+    // then has its user confirm the failure, and the method answers that it was paid. The restored entry keeps
+    // that answer, so once the method's history no longer lists the payment, the obligation
+    // is still refused as paid, not shown as a doubt the user may pay over (Paykit spec 7.1,
+    // No new attempt once paid).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let backup = wallet.backup().await.unwrap();
+    // The device is restored from the backup while the payment is still pending at the
+    // method: the restored entry stays open as a doubt.
+    let mut app = restored(&w, &backup).await;
+    app.reconcile().await.unwrap();
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    // The first installation, still running, then has its user confirm the failure.
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt_id, true);
+    let refused = app
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    w.rail.forget_history(&attempt_id);
+    let refused = app
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn test_restore_unresolvable_attempt_stays_doubtful() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

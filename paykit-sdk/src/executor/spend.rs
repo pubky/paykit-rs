@@ -501,6 +501,33 @@ impl AllowanceReservation {
             .is_some_and(|t| self.checked.at >= t.ms())
     }
 
+    /// Refused as already paid when this Allowance's ledger lists an attempt of
+    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]). Reading the
+    /// account inventory to build the reservation keeps a payment it shows made
+    /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
+    /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
+    /// failed may still complete").
+    pub(crate) async fn refuse_seen_paid(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
+        let ledger = &self.checked.ledger;
+        let attempts: Vec<_> = ledger
+            .entries
+            .iter()
+            .filter(|entry| &entry.obligation == obligation)
+            .map(|entry| entry.attempt_id)
+            .chain(
+                ledger
+                    .failed
+                    .iter()
+                    .filter(|item| &item.obligation == obligation)
+                    .map(|item| item.attempt_id),
+            )
+            .collect();
+        if attempts.is_empty() || app.paid_seen_of(&attempts).await?.is_empty() {
+            return Ok(());
+        }
+        Err(crate::Refusal::AlreadyPaid.into())
+    }
+
     pub(crate) fn active_window(&self) -> Option<Condition> {
         let terms = &self.checked.terms;
         let start = terms.active_from.as_ref().map(|t| t.ms());

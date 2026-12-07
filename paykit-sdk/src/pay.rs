@@ -2072,6 +2072,7 @@ impl Paykit {
                 return Err(Refusal::ManualOnly.into());
             }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
+            reservation.refuse_seen_paid(self, &obligation).await?;
             reservation.request(&record, claim.as_ref(), None)?;
             let hold = if blocked {
                 Some(AutomaticHold::Blocked)
@@ -3121,12 +3122,14 @@ impl Paykit {
 
     /// Keep the method's answer that the failed `attempt` was paid, as the follow-up of
     /// Paykit spec 7.2 would ("An owner that finds a payment it reported failed completed
-    /// after all sends its proof"): an attempt this installation journaled, finished without
-    /// a proof, is learned paid with the method's proof and opened again, so the next resume
-    /// writes its outcome and sends the proof, the payee's receipt correcting the claim
-    /// ([`Paykit::learn_paid`]); an entry still open or holding a proof is the resume's to
-    /// report, as it is. Any other attempt, another own app's, is kept as a sighting of its
-    /// payment ([`Paykit::saw_paid`]), which stops the next call without asking again.
+    /// after all sends its proof"): an attempt this installation journaled without a proof,
+    /// finished or restored and possibly handed off, is learned paid with the method's proof
+    /// and opened again, so the next resume writes its outcome and sends the proof, the
+    /// payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a restored one is
+    /// refused as paid from that proof from then on; an entry holding a proof is the
+    /// resume's to report, as it is. Any other attempt, another own app's, is kept as a
+    /// sighting of its payment ([`Paykit::saw_paid`]), which stops the next call without
+    /// asking again.
     pub(crate) async fn keep_paid_answer(
         &mut self,
         obligation: &[u8; 32],
@@ -3145,19 +3148,16 @@ impl Paykit {
         if &entry.obligation != obligation {
             return Err(PaykitError::corrupt());
         }
-        if entry.stage != Stage::Finished || entry.rail_proof.is_some() {
+        // A finished entry, or a restored one that may have handed off; an ordinary open
+        // entry is a payment in progress, refused before this check.
+        let learns =
+            entry.stage == Stage::Finished || entry.restored && entry.may_have_handed_off();
+        if entry.rail_proof.is_some() || !learns {
             return Ok(());
         }
-        // As the recheck does: the attempt is `failed` on the claim, so no claim entry is
-        // written, and the payee's receipt settles it by evidence (Dispatch spec 10.2 row
-        // 3); unless the user's `done` or `unknown` resolved the claim instead.
-        entry.failed_on_claim = (entry.offline.is_none() || entry.step.is_some())
-            && !matches!(
-                entry.user_resolved,
-                Some(
-                    crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown
-                )
-            );
+        // The claim just read shows the attempt `failed`, so no claim entry is written, and
+        // the payee's receipt settles it by evidence (Dispatch spec 10.2 row 3).
+        entry.failed_on_claim = true;
         entry.step = None;
         self.learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
             .await

@@ -3093,6 +3093,7 @@ async fn test_allowance_executor_makes_no_attempt_once_a_failed_one_is_paid() {
     .await
     .unwrap();
     world.rail.settle(&attempt, true);
+    let claim = crate::paid_after_failure::claim_of(&mut payer).await;
     let held = Box::pin(payer.pay_under_allowance(&request, &key))
         .await
         .outcome
@@ -3102,8 +3103,76 @@ async fn test_allowance_executor_makes_no_attempt_once_a_failed_one_is_paid() {
         Some(&paykit_sdk::Refusal::AlreadyPaid),
         "{held:?}"
     );
+    assert_eq!(crate::paid_after_failure::claim_of(&mut payer).await, claim);
     assert_eq!(world.rail.executions(&attempt), 1);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+/// The executor's payment of a 7-unit request, which its method reports failed, the failure
+/// written; returns the request and the attempt.
+async fn executor_payment_failed(
+    world: &World,
+    payer: &mut paykit_sdk::Paykit,
+    shop: &mut paykit_sdk::Paykit,
+    key: &[u8; 32],
+) -> (paykit_sdk::RequestRef, paykit_lib::AttemptId) {
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let first = Box::pin(payer.pay_under_allowance(&request, key))
+        .await
+        .outcome
+        .unwrap();
+    let attempt = first.attempt_id();
+    world.rail.settle(&attempt, false);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    (request, attempt)
+}
+
+#[tokio::test]
+async fn test_allowance_executor_makes_no_attempt_once_the_inventory_shows_a_failed_one_paid() {
+    // The method's lookup of the failed attempt still answers failed, but the account
+    // inventory the reservation reads already shows the payment made: the reservation keeps
+    // that sighting, and the executor doesn't pay the obligation again (Paykit spec 7.1, No
+    // new attempt once paid).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let (request, attempt) =
+        Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+    assert!(world.rail.hold_lookup_outcome(&attempt));
+    world.rail.complete_after_failure(&attempt);
+    let claim = crate::paid_after_failure::claim_of(&mut payer).await;
+    let held = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        held.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{held:?}"
+    );
+    assert_eq!(crate::paid_after_failure::claim_of(&mut payer).await, claim);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_pays_again_after_a_failure_the_inventory_confirms() {
+    // A failure the lookup and the inventory both show: nothing shows the payment made, so
+    // the executor pays the obligation again, once.
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let (request, attempt) =
+        Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert_ne!(paid.attempt_id(), attempt);
+    assert_eq!(world.rail.all_pay_calls().len(), 2);
 }
 
 #[tokio::test]

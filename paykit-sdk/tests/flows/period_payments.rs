@@ -2360,10 +2360,15 @@ async fn test_period_payments_paid_after_failure_no_second_payment_by_policy_or_
         .await
         .unwrap();
     w.rail.settle(&attempt, true);
+    let claim = crate::paid_after_failure::claim_of(&mut wallet).await;
     let automatic = by_policy(&mut wallet, &request, january())
         .await
         .unwrap_err();
     assert_eq!(refusal(&automatic), Refusal::AlreadyPaid);
+    assert_eq!(
+        crate::paid_after_failure::claim_of(&mut wallet).await,
+        claim
+    );
     // The answer is kept, so a payment by hand is refused before the method is asked again.
     let manual = by_user(&mut wallet, &request, january(), PayOptions::default())
         .await
