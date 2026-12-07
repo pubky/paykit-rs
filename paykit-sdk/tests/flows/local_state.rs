@@ -590,11 +590,21 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
         .await
         .unwrap();
     let key = journal(&attempt_id);
-    let mut entry = held_json(&wallet, &key).await;
+    let entry = held_json(&wallet, &key).await;
     assert_eq!(entry["d"]["stage"], json!("finished"), "{entry}");
     assert_eq!(entry["d"]["user_resolved"], json!("failed"), "{entry}");
-    entry["d"]["failed_by_method"] = json!(true);
-    put(&mut wallet, &key, &entry).await;
+    // The method's failure, kept beside the entry, still asked about.
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let mut facts = entry.clone();
+    facts["d"] = json!({
+        "attempt_id": attempt_id.to_text(),
+        "proof": null,
+        "paid_at_ms": null,
+        "proof_msg_id": null,
+        "method_failed": true,
+        "ask_again": true,
+    });
+    put(&mut wallet, &facts_key, &facts).await;
     w.rail.settle(&attempt_id, false);
     w.rail.complete_after_failure(&attempt_id);
     // The outcome's write and its retry on the last flush go unanswered.
@@ -641,6 +651,73 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
         "{resumed:?}"
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_local_state_refuses_journal_and_facts_disagreement() {
+    // A journal entry and its AttemptFacts record that disagree on the proof or payment time
+    // are refused as a corrupt store on read, while a differing proof_msg_id with equal proof
+    // and time (from two healthy stores) and compatible missing metadata are accepted (Paykit
+    // spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected paid");
+    };
+    let entry_key = journal(&attempt_id);
+    let facts_key = format!("jf/{}", attempt_id.to_text());
+    let orig_entry = held_json(&wallet, &entry_key).await;
+    let orig_facts = held_json(&wallet, &facts_key).await;
+    let paid_at_ms = orig_facts["d"]["paid_at_ms"]
+        .as_u64()
+        .expect("paid_at_ms present");
+
+    for (what, mutate) in [
+        (
+            "different proof",
+            Box::new(|d: &mut Value| {
+                d["proof"] = json!({"ref": "corrupted-proof"});
+            }) as Box<dyn Fn(&mut Value)>,
+        ),
+        (
+            "different paid_at_ms",
+            Box::new(move |d: &mut Value| {
+                d["paid_at_ms"] = json!(paid_at_ms + 1);
+            }),
+        ),
+    ] {
+        let mut bad_facts = orig_facts.clone();
+        mutate(&mut bad_facts["d"]);
+        put(&mut wallet, &facts_key, &bad_facts).await;
+        let err = wallet.payments().await.unwrap_err();
+        assert!(corrupt(&err), "{what}: {err:?}");
+    }
+
+    // Equal proof and payment time with a differing proof_msg_id reads cleanly.
+    let mut other_msg_facts = orig_facts.clone();
+    other_msg_facts["d"]["proof_msg_id"] = json!("other-store-msg-id");
+    put(&mut wallet, &facts_key, &other_msg_facts).await;
+    let views = wallet.payments().await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views[0].paid_by_method);
+
+    // Restoring compatible facts with missing metadata on the journal entry succeeds.
+    put(&mut wallet, &facts_key, &orig_facts).await;
+    let mut missing_meta = orig_entry;
+    missing_meta["d"]["paid_at_ms"] = Value::Null;
+    missing_meta["d"]["proof_msg_id"] = Value::Null;
+    put(&mut wallet, &entry_key, &missing_meta).await;
+    let views = wallet.payments().await.unwrap();
+    assert_eq!(views.len(), 1);
+    assert!(views[0].paid_by_method);
 }
 
 #[tokio::test]

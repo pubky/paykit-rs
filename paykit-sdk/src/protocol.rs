@@ -57,7 +57,6 @@ use serde_json::{Map, Value};
 use crate::activity::{self, KeptSide, SideTag};
 use crate::allowances::ConsentEntry;
 use crate::hold::RestoreHold;
-use crate::journal::JournalEntry;
 use crate::marks::{DropMark, KeyWaitMark, QueuedRequest};
 use crate::notices::KeptNotice;
 use crate::pay::ListAsk;
@@ -551,9 +550,9 @@ fn previous_floor_kept(
 /// its entries marked restored (Paykit spec 7.2). The journal's checks are
 /// [`JournalEntry::check_restored`]'s, as every runtime read checks an entry, its claim
 /// keys blinded under the backup's naming key, each entry at its own attempt's key, and at
-/// most one open entry not restored before for one obligation, since a payment in progress
-/// blocks any other; an entry an earlier restore left open beside it is that payment's
-/// doubt, never handed off again. `Err` names the rule,
+/// most one open entry holding no proof not restored before for one obligation, since a
+/// payment in progress blocks any other; an entry an earlier restore left open beside it is
+/// that payment's doubt, never handed off again. `Err` names the rule,
 /// without content: nothing is written. Pure: it is called at backup time too.
 ///
 /// The layer's schema is closed (`state::StateKey`): a key no builder of the SDK writes is
@@ -572,6 +571,12 @@ fn previous_floor_kept(
 /// and those owed `bl/`, the consent list `ac/`, each entry marked to be confirmed again): a
 /// backup carries the app's signing keys, so whoever can write one can sign anything the
 /// app can, and a check of what the app signed guards against corruption only.
+///
+/// Each journal entry is checked again with what the method said of its attempt laid over
+/// it, before anything is written: an entry and a record that don't hold together, which only
+/// a damaged backup or installation can give, refuse the whole restore, writing nothing, so
+/// the installation is left as it was and can be restored from another backup. The error
+/// names the attempt and the rule, never the entry's content.
 ///
 /// The families whose size the runtime bounds at every write are counted, and a layer
 /// past a bound is refused: the notices of lost messages owed (`bl/`, at most
@@ -902,6 +907,57 @@ pub(crate) fn restore_paykit_layer(
             notices.insert(k, notice);
         }
     }
+    // What the method said of each attempt (`AttemptFacts`): the backup's, merged with the installation's where an in-place
+    // restore replaces one, by the same rule that only lets them grow, so a backup taken
+    // before the method's word never drops it. Laid over each restored entry as every read
+    // lays it, and written for the attempts the restored journal holds.
+    let mut facts: std::collections::BTreeMap<paykit_lib::AttemptId, state::StoredFacts> =
+        std::collections::BTreeMap::new();
+    for (key, value) in state.iter() {
+        if let Some(StateKey::AttemptFacts(attempt)) = StateKey::parse(key) {
+            let kept =
+                state::restored::<state::StoredFacts>(key, value, &binder).map_err(|_| {
+                    format!(
+                    "Paykit spec 7.2: what the method said of attempt {} in the backup doesn't \
+                     read{}",
+                    attempt.to_text(),
+                    " (restore into an empty store, or from another backup)"
+                )
+                })?;
+            facts.insert(attempt, kept);
+        }
+    }
+    for (key, value) in restoring
+        .previous_local_scan(key::ATTEMPT_FACTS.as_bytes())
+        .map_err(|_| {
+            "the installation's payment method facts cannot be read (restore into an empty \
+             store, or from another backup)"
+        })?
+    {
+        let invalid = || {
+            String::from(
+                "the installation holds an invalid payment method fact (restore into an empty \
+                 store, or from another backup)",
+            )
+        };
+        let Some(StateKey::AttemptFacts(attempt)) = StateKey::parse(&key) else {
+            return Err(invalid());
+        };
+        let kept =
+            state::restored::<state::StoredFacts>(&key, &value, &binder).map_err(|_| invalid())?;
+        let merged = match facts.remove(&attempt) {
+            Some(backup) => backup.merged(kept).map_err(|_| {
+                format!(
+                    "Paykit spec 7.2: what the method said of attempt {} differs between the \
+                     backup and the installation{}",
+                    attempt.to_text(),
+                    " (restore into an empty store, or from another backup)"
+                )
+            })?,
+            None => kept,
+        };
+        facts.insert(attempt, merged);
+    }
     // An in-place restore keeps payment outcomes already recorded or acknowledged by the
     // running installation, merged with the backup's outcomes (Paykit spec 7.2).
     let mut payment_outcomes: std::collections::BTreeMap<
@@ -1091,6 +1147,8 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::Journal(attempt) => attempt,
+            // Taken above, and written with the journal below.
+            StateKey::AttemptFacts(_) => continue,
             StateKey::PaymentOutcome(_) => {
                 let incoming =
                     state::restored::<crate::outcomes::KeptPaymentOutcome>(&key, &value, &binder)
@@ -1613,13 +1671,27 @@ pub(crate) fn restore_paykit_layer(
         // restore context gives (Paykit spec 7.1, Paykit wire 1.5), its record the one its
         // request or attempt names, and every message it keeps verified for this app
         // ([`JournalEntry::check_restored`]): checked here, before anything is written.
-        let mut entry =
-            state::restored::<JournalEntry>(&key, &value, &binder).map_err(|_| bad())?;
+        let stored =
+            state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
+        let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
+            format!(
+                "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
+                 it disagree (restore into an empty store, or from another backup)",
+                attempt.to_text()
+            )
+        })?;
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
-        // is never handed off again (Paykit spec 7.2, 12.4).
-        if entry.open() && !entry.restored && !open.insert(entry.obligation) {
-            return Err("Paykit spec 7.2: two open journal entries for one obligation".into());
+        // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
+        // method facts over each entry, counting only entries still open and holding no proof:
+        // a paid attempt, even if a replayed batch left raw `j/` at `Paying` while `jf/` holds
+        // its proof, is no second payment in progress.
+        if entry.open()
+            && entry.rail_proof.is_none()
+            && !entry.restored
+            && !open.insert(entry.obligation)
+        {
+            return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
         }
         if entry.offline == Some(crate::journal::OfflineRecording::AwaitingRecording)
             && entry.rail_proof.is_some()
@@ -1637,12 +1709,8 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the installation's journal cannot be read")?
             {
                 let withdrawn = name == key
-                    && state::restored::<JournalEntry>(&name, &installed, &binder).is_ok_and(
-                        |installed| {
-                            installed.acceptance_withdrawn
-                                && installed.acceptance_msg_id.as_deref() == Some(&acceptance)
-                        },
-                    );
+                    && state::restored::<state::StoredEntry>(&name, &installed, &binder)
+                        .is_ok_and(|installed| installed.withdrew_acceptance(&acceptance));
                 if withdrawn {
                     entry.acceptance_released = true;
                     entry.acceptance_withdrawn = true;
@@ -1651,6 +1719,19 @@ pub(crate) fn restore_paykit_layer(
         }
         entry.restored = true;
         entry.never_dispatched = false;
+        // What the restore writes holds as the journal's writers leave an entry, the
+        // method's word laid over it included: a state the journal refuses is never written.
+        // The overlay keeps the journal's rules by construction, so only a damaged backup or
+        // installation meets this; the restore then writes nothing, and the installation is
+        // left as it was.
+        entry.check().map_err(|_| {
+            format!(
+                "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
+                 it don't hold together as the journal's rules require (restore into an empty \
+                 store, or from another backup)",
+                attempt.to_text()
+            )
+        })?;
         let value = state::encode(&entry).map_err(|_| bad())?;
         writes.push(LocalWrite::Put { key, value });
     }
@@ -1666,6 +1747,15 @@ pub(crate) fn restore_paykit_layer(
         &mut writes,
     )
     .map_err(|_| "the pending Allowance replies cannot be retained")?;
+    for (attempt, kept) in facts {
+        // Facts go only with their entry, as pruning deletes them only with it.
+        if journaled.contains(&attempt) {
+            writes.push(
+                state::local_put(&key::attempt_facts(&attempt), kept.facts())
+                    .map_err(|_| "a payment's method facts cannot be written")?,
+            );
+        }
+    }
     if let Some(recorded) = loss_recorded {
         writes.push(
             state::local_put(key::LOSS_RECORDED, &recorded)
