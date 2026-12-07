@@ -5871,12 +5871,6 @@ impl Paykit {
         proof: serde_json::Map<String, serde_json::Value>,
         paid_at_ms: Option<u64>,
     ) -> Result<()> {
-        // Normalize the proof through one JSON encode/decode round trip so the in-memory copy
-        // matches the stored form in `jf/` (for example, floats that `serde_json` rounds on
-        // decode; a second round trip is stable) (Paykit spec 7.2).
-        let proof: serde_json::Map<String, serde_json::Value> = serde_json::to_vec(&proof)
-            .and_then(|bytes| serde_json::from_slice(&bytes))
-            .map_err(|_| PaykitError::corrupt())?;
         let mut updated = entry.clone();
         updated.rail_proof = Some(proof.clone());
         updated.paid_at_ms = paid_at_ms;

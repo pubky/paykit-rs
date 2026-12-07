@@ -1673,14 +1673,6 @@ pub(crate) fn restore_paykit_layer(
         // ([`JournalEntry::check_restored`]): checked here, before anything is written.
         let stored =
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
-        // An app has one payment of an obligation in progress at a time; an entry an earlier
-        // restore left open beside it is that payment's doubt, which the user paid over, and
-        // is never handed off again (Paykit spec 7.2, 12.4). Judged on the backup's entries as
-        // written, counting only those holding no proof: a paid attempt, its outcome to write
-        // or learned since by the installation, is no second payment in progress.
-        if stored.in_progress() && !stored.restored() && !open.insert(stored.obligation()) {
-            return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
-        }
         let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
             format!(
                 "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
@@ -1688,6 +1680,19 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
+        // An app has one payment of an obligation in progress at a time; an entry an earlier
+        // restore left open beside it is that payment's doubt, which the user paid over, and
+        // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
+        // method facts over each entry, counting only entries still open and holding no proof:
+        // a paid attempt, even if a replayed batch left raw `j/` at `Paying` while `jf/` holds
+        // its proof, is no second payment in progress.
+        if entry.open()
+            && entry.rail_proof.is_none()
+            && !entry.restored
+            && !open.insert(entry.obligation)
+        {
+            return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
+        }
         if entry.offline == Some(crate::journal::OfflineRecording::AwaitingRecording)
             && entry.rail_proof.is_some()
         {
