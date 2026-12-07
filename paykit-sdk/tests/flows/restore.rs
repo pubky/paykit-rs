@@ -1784,7 +1784,7 @@ async fn test_restore_released_acceptance_never_delivered_is_withdrawn_not_repla
     let mut app = Box::pin(crate::restore_held::restore(&w, &w.alice, store(), &backup)).await;
     assert!(app
         .app()
-        .held_messages("paykit")
+        .restore_held_messages("paykit")
         .await
         .unwrap()
         .contains(&original));

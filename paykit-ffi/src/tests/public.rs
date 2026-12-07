@@ -634,7 +634,7 @@ fn test_bindings_expose_no_hold_of_one_message() {
     );
     assert!(!files.is_empty());
     for (path, text) in files {
-        for call in ["hold_message(", "release_message("] {
+        for call in ["hold_message(", "release_message(", "release_restore_hold("] {
             assert!(!text.contains(call), "{path}: the bindings call `{call}`");
         }
     }
