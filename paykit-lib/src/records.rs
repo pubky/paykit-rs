@@ -2562,14 +2562,16 @@ impl PaymentListRecord {
 
     /// The held-to-later rule of a `payment_lists` record (Paykit wire 4.13, 5.4, Dispatch spec
     /// 8.2): a reader that holds `self` ignores, and shows with its writer, a later write of
-    /// the record whose list is older than the one it holds, or of the same `version` but
-    /// another message, by hash; and one that drops a single-use endpoint it saw used, at any
-    /// version, which could then be paid twice; and one that drops a `lost_to_delete` it saw
-    /// (Paykit wire 5). A later write holding the same list, its `used` grown, or a list of a
-    /// greater `version`, is taken, and so is one that changes `lost_to_delete`.
+    /// another payee app or recipient, or one whose list is older than the one it holds, or of
+    /// the same `version` but another message, by hash; and one that drops a single-use
+    /// endpoint it saw used, at any version, which could then be paid twice; and one that drops
+    /// a `lost_to_delete` it saw (Paykit wire 5). A later write holding the same list, its
+    /// `used` grown, or a list of a greater `version`, is taken, and so is one that changes
+    /// `lost_to_delete`.
     ///
-    /// Security: a publishing app's versions only grow (Paykit wire 4.13), so two lists of one
-    /// version with other content are an equivocation; neither replaces the one held.
+    /// Security: a publishing app's versions only grow per recipient (Paykit wire 4.13), so two
+    /// lists of one version with other content are an equivocation; neither replaces the one
+    /// held.
     ///
     /// # Errors
     ///
@@ -2581,6 +2583,12 @@ impl PaymentListRecord {
         ensure(
             self.payee == later.payee && self.app_id == later.app_id,
             "Paykit wire 5.4: a later write is another payee app's list record",
+        )?;
+        // List versions and `used` entries are scoped to one publishing app and recipient
+        // (Paykit wire 4.13, 5.4).
+        ensure(
+            later.list.message().to == self.list.message().to,
+            "Paykit wire 5.4: a later write is addressed to another recipient",
         )?;
         let version = |r: &PaymentListRecord| match r.list.body() {
             Body::PrivatePaymentList(l) => Ok(l.version),

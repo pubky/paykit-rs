@@ -12,13 +12,13 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 171 at N, 171 at 8N
+  store calls: 173 at N, 173 at 8N
   entries read or scanned: 85 at N, 85 at 8N
   store bytes scanned: 53057 at N, 53057 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    claim/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
@@ -46,6 +46,7 @@ axis: records
     p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pp: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 307987 at 8N
@@ -56,13 +57,13 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 171 at N, 171 at 8N
+  store calls: 173 at N, 173 at 8N
   entries read or scanned: 95 at N, 165 at 8N
   store bytes scanned: 61847 at N, 123379 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    claim/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 464 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1221 at 8N
@@ -90,6 +91,7 @@ axis: messages
     p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pp: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 307987 at 8N
@@ -100,13 +102,13 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 6 at N, 6 at 8N
   rounds: 6 at N, 6 at 8N
-  store calls: 171 at N, 171 at 8N
+  store calls: 173 at N, 173 at 8N
   entries read or scanned: 107 at N, 261 at 8N
   store bytes scanned: 88843 at N, 339409 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    claim/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    claim/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clwrite/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 464 at N, 472 at 8N
     cursor: 11 at N, 11 at 8N; 11 at N, 11 at 8N; 1221 at N, 1243 at 8N
@@ -134,6 +136,7 @@ axis: journal
     p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pp: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 308245 at 8N
