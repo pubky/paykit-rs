@@ -145,16 +145,27 @@ use crate::stored::{BoundNote, StoredNote};
 /// read in part or converted ([`Paykit::check_local_format`], [`earlier_format`]).
 pub(crate) const LOCAL_VERSION: u32 = 2;
 
-/// The schema version a local record's bytes carry, read from its envelope alone without
-/// its value: `None` for bytes that don't read as an envelope.
+/// The schema version a local record's bytes carry, read from its envelope, exactly `v` and
+/// `d`, without reading its value: `None` for bytes of another shape, such as a raw batch ID
+/// or a shared record's bytes kept as they came, whose own `v` is the wire format's.
 pub(crate) fn envelope_version(bytes: &[u8]) -> Option<u32> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Version {
         v: u32,
+        #[serde(rename = "d")]
+        _value: serde::de::IgnoredAny,
     }
     serde_json::from_slice::<Version>(bytes)
         .ok()
         .map(|read| read.v)
+}
+
+/// Whether `bytes` read as a local record of another schema version than [`LOCAL_VERSION`]:
+/// what an earlier development build wrote. Values that aren't records, a raw batch ID, are
+/// left to the reads that know their family, which refuse one that doesn't read.
+pub(crate) fn of_another_version(bytes: &[u8]) -> bool {
+    envelope_version(bytes).is_some_and(|version| version != LOCAL_VERSION)
 }
 
 /// Why local state or a backup of another schema version than [`LOCAL_VERSION`] is
@@ -351,13 +362,12 @@ impl Paykit {
         Ok(())
     }
 
-    /// Commit `tx` on its own, in one store commit.
     /// Refuse local state of another schema version than [`LOCAL_VERSION`] before anything
     /// reads or writes it: the first step of every load and join. A store checked once
     /// holds the version at [`key::LOCAL_FORMAT`], so a later load reads that one value.
     /// Without it, every value Paykit holds is looked at once: all of this version, or none,
-    /// and the mark is written; any other version and the store is refused as it is, with
-    /// nothing written or read in part.
+    /// and the mark is written; any record of another version and the store is refused as
+    /// it is, with nothing written or read in part ([`of_another_version`]).
     ///
     /// # Errors
     ///
@@ -375,10 +385,7 @@ impl Paykit {
             };
         }
         let held = self.app.protocol_scan(protocol, b"").await?;
-        if held
-            .iter()
-            .any(|(_, value)| envelope_version(value) != Some(LOCAL_VERSION))
-        {
+        if held.iter().any(|(_, value)| of_another_version(value)) {
             return Err(AppError::InvalidData(earlier_format()).into());
         }
         let mut tx = Tx::default();
@@ -386,6 +393,7 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
+    /// Commit `tx` on its own, in one store commit.
     pub(crate) async fn local_commit(&mut self, tx: Tx) -> Result<()> {
         if tx.writes.is_empty() {
             return Ok(());
@@ -4440,6 +4448,22 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
+    }
+
+    #[test]
+    fn test_state_earlier_version_told_only_from_an_exact_envelope() {
+        assert!(of_another_version(br#"{"v":1,"d":7}"#));
+        assert!(of_another_version(br#"{"v":3,"d":{"x":1}}"#));
+        assert!(!of_another_version(&encode(&7u64).unwrap()));
+        // A raw batch ID, and a shared record kept as it came with its wire format's own
+        // `v`, aren't local records: their families' reads judge them.
+        assert!(!of_another_version(&[7u8; 16]));
+        assert!(!of_another_version(br#"{"v":1,"marks":"AA"}"#));
+        assert!(!of_another_version(br#"{"v":1}"#));
+        assert_eq!(
+            envelope_version(&encode(&7u64).unwrap()),
+            Some(LOCAL_VERSION)
+        );
     }
 
     #[test]

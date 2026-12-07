@@ -1069,7 +1069,7 @@ async fn wallet_with_block_mark(
     let marks = wallet.app().protocol_scan("paykit", b"bk/").await.unwrap();
     assert_eq!(marks.len(), 1);
     let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
-    assert_eq!(mark["v"], 1);
+    assert_eq!(mark["v"], 2);
     assert_eq!(
         mark["d"]["blocked"],
         !matches!(value, BlockMarkValue::KeptUnblock)

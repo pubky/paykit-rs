@@ -595,7 +595,7 @@ pub(crate) fn restore_paykit_layer(
     let earlier = |state: &[pubky_dispatch_client::store::KeyValue]| {
         state
             .iter()
-            .any(|(_, value)| state::envelope_version(value) != Some(state::LOCAL_VERSION))
+            .any(|(_, value)| state::of_another_version(value))
     };
     if let Some(layer) = layer {
         let state = decode_local_state(&layer.data)
