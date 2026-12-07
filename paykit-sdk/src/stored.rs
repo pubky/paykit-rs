@@ -1695,15 +1695,17 @@ impl Paykit {
                 terms.as_ref().unwrap_or(record),
                 journaled.as_ref(),
             );
-            // The claim view as the first read takes it, by the same rule
-            // (`receive::failure_view`): the view the app keeps, or the Dispatch's read only
-            // when it asks for it. A read the Dispatch refuses settles nothing.
+            // The claim views as the first read takes them, by the same rule
+            // (`receive::failure_view`): the view the app keeps, or the Dispatch's read where
+            // it asks for it, with no view kept or past the window. A read the Dispatch
+            // refuses settles nothing.
             let kept = self
                 .app
                 .claim_evidence(&obligation)
                 .await?
                 .map(|kept| kept.view);
-            let mut view = failure_view(kept, None);
+            let service_time = self.service_time();
+            let mut view = failure_view(kept.clone(), None, service_time);
             if matches!(view, FailureView::ReadDispatch) {
                 let read = self
                     .app
@@ -1714,16 +1716,17 @@ impl Paykit {
                     Ok(read) => read,
                     Err(placed) => return Ok(placed),
                 };
-                view = failure_view(None, Some(read));
+                view = failure_view(kept, Some(read), service_time);
             }
             let settles = match view {
-                FailureView::View(view) => receipt_settles(&ReceiptClaim {
+                FailureView::View(views) => receipt_settles(&ReceiptClaim {
                     stored: &stored,
                     attempt_id,
                     obligation,
                     deadline,
-                    view: view.as_ref(),
-                    service_time: self.service_time(),
+                    view: views.current.as_ref(),
+                    kept: views.kept.as_ref(),
+                    service_time,
                     journaled,
                     first_receipt: found.first_receipt,
                 })?,
