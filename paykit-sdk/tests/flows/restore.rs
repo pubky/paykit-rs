@@ -4508,6 +4508,84 @@ async fn test_restore_in_place_keeps_the_users_done_given_after_the_backup() {
 }
 
 #[tokio::test]
+async fn test_restore_in_place_keeps_the_users_done_the_backup_holds() {
+    // The backup holds the user's `done`: a backup newer than an installation that lacks it,
+    // and one taken after it over the installation that holds it too. The restore keeps it
+    // either way, and the request is refused as already paid (Paykit spec 7.2, 8.4).
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    let _ = wallet.pay_request(&request, PayOptions::default()).await;
+    let payment = wallet.payments().await.unwrap().remove(0);
+    let lost = wallet.backup().await.unwrap();
+    drop(wallet);
+    let restore =
+        async |backup: &PaykitBackup,
+               storage: &Arc<dyn pubky_dispatch_client::store::StateStore>| {
+            let mut app = Paykit::restore(
+                w.env(&w.alice, Arc::clone(storage)),
+                PaykitConfig::default(),
+                backup,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            )
+            .await
+            .unwrap();
+            app.receive(None).await.unwrap();
+            app.reconcile().await.unwrap();
+            app.end_reconcile(UserConfirmed::new()).await.unwrap();
+            app
+        };
+    let refused_as_paid = async |app: &mut Paykit| {
+        let options = crate::common::over_hold(app, &request).await;
+        let refused = app.pay_request(&request, options).await.outcome;
+        assert_eq!(
+            refused
+                .as_ref()
+                .err()
+                .and_then(paykit_sdk::PaykitError::refusal),
+            Some(&Refusal::AlreadyPaid),
+            "{refused:?}"
+        );
+    };
+    let held = store();
+    let mut app = restore(&lost, &held).await;
+    let before_done = app.backup().await.unwrap();
+    app.resolve_attempt(
+        &payment.obligation,
+        payment.attempt_id,
+        paykit_sdk::Resolution::Done,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    let after_done = app.backup().await.unwrap();
+    drop(app);
+    // Both copies hold it.
+    refused_as_paid(&mut restore(&after_done, &held).await).await;
+    // Only the newer backup holds it.
+    let lacking = store();
+    drop(restore(&before_done, &lacking).await);
+    refused_as_paid(&mut restore(&after_done, &lacking).await).await;
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
 async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
     // The backup's entry holds the method's proof and the message that sent it, which the
     // method's word doesn't hold yet; the installation's entry of the same attempt holds
