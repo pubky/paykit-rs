@@ -220,12 +220,16 @@ fn test_push_platform_maps_to_the_dispatch_platform() {
 async fn registration(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let (wallet, scripted, relay) = Box::pin(pushing_wallet(world, root.path())).await?;
+    scripted.forget_sent();
     let registered = wallet
         .register_push(relay, RELAY_URL.into(), "device-token".into())
         .await?;
     assert_eq!(registered.relay_url, RELAY_URL);
     assert_eq!(registered.handles, 1);
     assert_eq!(scripted.calls(), 1);
+    // With no restore under way, the call reads neither the feed nor the lists.
+    assert_eq!(scripted.first_sent("GET", "/feed"), None);
+    assert_eq!(scripted.first_sent("GET", "/allow"), None);
     let events = delivery_events(&wallet).await?;
     assert!(
         events
@@ -546,6 +550,59 @@ fn test_push_register_refuses_invalid_inputs_on_scripted() {
 #[test]
 fn test_push_register_refuses_invalid_inputs_on_postgresql() {
     run(Backend::Service, invalid_inputs);
+}
+
+/// A relay sends through the transport of the wallet that built it: a wallet with another
+/// transport refuses it before any call, at the relay or the service.
+async fn relay_of_another_wallet(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, wallet, app_id, _) = Box::pin(enrolled_payer(world, root.path(), account)).await?;
+    wallet.shutdown().await?;
+    // The same app, opened once through each of two scripted relays.
+    let open = async |scripted: &Arc<ScriptedRelay>| {
+        let mut relayed = (*host).clone();
+        relayed.transport = scripted.clone();
+        relayed.load(app_id.clone()).await
+    };
+    let first_scripted = ScriptedRelay::over(host.transport.clone());
+    let first = open(&first_scripted).await?;
+    let first_relay = first.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
+    first.shutdown().await?;
+    let second_scripted = ScriptedRelay::over(host.transport.clone());
+    let second = open(&second_scripted).await?;
+    let second_relay = second.push_relay(RELAY_ORIGIN.into(), PushPlatform::Fcm)?;
+    first_scripted.forget_sent();
+    second_scripted.forget_sent();
+    invalid(
+        second
+            .register_push(first_relay.clone(), RELAY_URL.into(), "device-token".into())
+            .await,
+        "push relay",
+    );
+    invalid(
+        second.reregister_push(first_relay.clone()).await,
+        "push relay",
+    );
+    invalid(second.rotate_push_key(first_relay).await, "push relay");
+    for scripted in [&first_scripted, &second_scripted] {
+        assert_eq!(scripted.calls(), 0);
+        assert!(scripted.sent.lock().unwrap().is_empty());
+    }
+    // The wallet's own relay registers.
+    let registered = second
+        .register_push(second_relay, RELAY_URL.into(), "device-token".into())
+        .await?;
+    assert_eq!(registered.handles, 1);
+    assert_eq!(second_scripted.calls(), 1);
+    assert_eq!(first_scripted.calls(), 0);
+    second.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_push_relay_of_another_wallet_is_refused_on_scripted() {
+    run(Backend::Scripted, relay_of_another_wallet);
 }
 
 async fn relay_origin(world: &World) -> TestResult {

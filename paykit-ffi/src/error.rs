@@ -639,6 +639,12 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
     }
 }
 
+/// The longest wait a push relay's `retry_after` asks for that the bindings pass on: one
+/// hour. The relay is the vendor's, a party trusted less than the wallet's Dispatch
+/// service, whose wait passes uncapped: a host that waited a huge one from the relay before
+/// `reregister_push` would stop getting pushes, with nothing telling the user.
+const PUSH_RELAY_RETRY_AFTER_MAX_MS: u64 = 3_600_000;
+
 /// The action, code and Dispatch details of a failure of the Dispatch client.
 fn client_failure(e: &AppError) -> (Category, WalletFailure) {
     use pubky_dispatch_client::error::ClientError;
@@ -695,7 +701,10 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             failure(NeedsUser, "push_relay_refused")
         }
         // The request reached the relay and its answer was larger than the transport takes:
-        // the same call gets the same answer, so it comes as such an answer from the Dispatch.
+        // the same call gets the same answer, so it comes as such an answer from the Dispatch,
+        // though for push the setting is kept and reconcile doesn't apply: the host registers
+        // with another relay. A smaller answer still over the Dispatch client's own cap
+        // (`MAX_RELAY_RESPONSE_BYTES`) comes from it as `Unavailable`, below.
         AppError::PushRelay(PushRelayError::Transport(
             transport @ pubky_dispatch_client::error::TransportError::TooLarge(_),
         )) => {
@@ -703,10 +712,12 @@ fn client_failure(e: &AppError) -> (Category, WalletFailure) {
             failure(category, code)
         }
         // Any other failure may pass: the relay may come back, and `reregister_push` resumes
-        // from the saved setting.
+        // from the saved setting. The relay's wait is capped (`PUSH_RELAY_RETRY_AFTER_MAX_MS`).
         AppError::PushRelay(relay) => {
             let (category, mut failure) = failure(RetryLater, "push_relay_unavailable");
-            failure.retry_after_ms = relay.retry_after().map(|s| s.saturating_mul(1000));
+            failure.retry_after_ms = relay
+                .retry_after()
+                .map(|s| s.saturating_mul(1000).min(PUSH_RELAY_RETRY_AFTER_MAX_MS));
             (category, failure)
         }
         _ => failure(CLIENT_UNCLASSIFIED.0, CLIENT_UNCLASSIFIED.1),

@@ -1269,16 +1269,28 @@ fn test_wallet_errors_context_carries_no_outside_text() {
 
 #[test]
 fn test_wallet_errors_push_relay_retry_after() {
-    let unavailable = AppError::PushRelay(PushRelayError::Unavailable {
-        status: Some(503),
-        retry_after: Some(2),
-        reason: String::from("reason"),
-    });
-    let (case, failure) = categorized(unavailable.into()).expect("a categorized failure");
-    assert_eq!(
-        (case, failure.code.as_str(), failure.retry_after_ms),
-        ("retry_later", "push_relay_unavailable", Some(2000))
-    );
+    let unavailable = |retry_after| {
+        AppError::PushRelay(PushRelayError::Unavailable {
+            status: Some(503),
+            retry_after,
+            reason: String::from("reason"),
+        })
+    };
+    // A wait up to an hour passes unchanged; the relay's longer wait is capped at an hour.
+    for (retry_after, expected) in [
+        (Some(2), Some(2_000)),
+        (Some(3_600), Some(3_600_000)),
+        (Some(3_601), Some(3_600_000)),
+        (Some(u64::MAX), Some(3_600_000)),
+        (None, None),
+    ] {
+        let (case, failure) =
+            categorized(unavailable(retry_after).into()).expect("a categorized failure");
+        assert_eq!(
+            (case, failure.code.as_str(), failure.retry_after_ms),
+            ("retry_later", "push_relay_unavailable", expected)
+        );
+    }
 }
 
 #[test]

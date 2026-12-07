@@ -55,19 +55,17 @@ impl Paykit {
         Ok(self.app.allow_connect(payee).await?)
     }
 
-    /// Make the restore's first read when it is still owed, and do nothing otherwise
-    /// (Dispatch spec 12.4). Paykit's own outgoing methods make that read themselves; run
-    /// this before a call through [`Paykit::app_mut`] that writes to the service, such as a
-    /// push registration. The next [`Paykit::receive`] reports what the read found.
+    /// Make the restore's first read when it is still owed, and apply the restore's verdict
+    /// once that read settles it, as Paykit's own outgoing methods do before they write
+    /// (Dispatch spec 12.4). With no restore under way it does nothing. Run this before a
+    /// call through [`Paykit::app_mut`] that writes to the service, such as a push
+    /// registration. The next [`Paykit::receive`] reports what the read found.
     ///
     /// # Errors
     ///
-    /// The first read's failure, or the Dispatch client's `NotNow` refusal while the read
-    /// can't settle the restore yet.
+    /// The first read's failure, the Dispatch client's `NotNow` refusal while the read
+    /// can't settle the restore yet, or a store failure or alarm while applying the verdict.
     pub async fn read_first_after_restore(&mut self) -> Result<()> {
-        if !self.first_read_pending() {
-            return Ok(());
-        }
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         Box::pin(self.first_read_before_writing()).await
