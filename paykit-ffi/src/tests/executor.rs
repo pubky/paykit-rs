@@ -235,32 +235,6 @@ async fn payments(world: &World) -> TestResult {
         .await?;
     assert!(p.payer.allowance(record.clone()).await?.consented);
 
-    let attempt = AttemptId::from_bytes([0; 16]).to_text();
-    assert!(p
-        .payer
-        .reserved_by_other_apps(record.clone())
-        .await?
-        .is_empty());
-    invalid(
-        p.payer
-            .release_allowance_attempt(record.clone(), attempt.clone(), false)
-            .await,
-        "user_confirmed",
-    );
-    invalid(
-        p.payer
-            .release_allowance_attempt(record.clone(), "invalid".into(), true)
-            .await,
-        "attempt_id",
-    );
-    refusal(
-        p.payer
-            .release_allowance_attempt(record.clone(), attempt, true)
-            .await,
-        "not_sent",
-        "usage",
-    )?;
-
     let inside = Box::pin(p.checkout("2.00")).await?;
     let result = p.payer.pay_under_allowance(inside, record.clone()).await?;
     let PaymentOutcome::Paid { attempt_id, .. } = decision(result)? else {
@@ -386,7 +360,6 @@ async fn scopes(world: &World) -> TestResult {
     receive(&wallet).await?;
     let hold = wallet.allowance(record.clone()).await?.hold;
     let result = wallet.pay_under_allowance(request, record.clone()).await?;
-    let attempt = AttemptId::from_bytes([0; 16]).to_text();
     let missing = [
         refusal(decision(result), "needs_user", "scope_missing")?,
         refusal(
@@ -396,18 +369,6 @@ async fn scopes(world: &World) -> TestResult {
         )?,
         refusal(
             wallet.confirm_allowance_executor(hold, true).await,
-            "needs_user",
-            "scope_missing",
-        )?,
-        refusal(
-            wallet.reserved_by_other_apps(record.clone()).await,
-            "needs_user",
-            "scope_missing",
-        )?,
-        refusal(
-            wallet
-                .release_allowance_attempt(record, attempt, true)
-                .await,
             "needs_user",
             "scope_missing",
         )?,
@@ -483,32 +444,10 @@ async fn release(world: &World) -> TestResult {
     ))
     .await?;
     p.signer.renew(app_id, CertChange::default()).await?;
+    // The executor copies the other app's confirmed failure with no one acting, and the
+    // reservation comes back (Paykit spec 8.3, `failed` releases).
     receive(&p.payer).await?;
-    let reserved = p.payer.reserved_by_other_apps(record.clone()).await?;
-    let [reservation] = reserved.as_slice() else {
-        return Err("expected one reservation".into());
-    };
-    assert!(reservation.attempt_id == entry.attempt_id);
-    assert_eq!(reservation.value, "1.25");
-
-    // Record the local pre-handoff stop before releasing the other app's failure (Paykit spec 8.3).
     p.payer.resume_payments().await?;
-    invalid(
-        p.payer
-            .release_allowance_attempt(record.clone(), reservation.attempt_id.clone(), false)
-            .await,
-        "user_confirmed",
-    );
-    let remaining = p.payer.reserved_by_other_apps(record.clone()).await?;
-    assert!(matches!(remaining.as_slice(), [held] if held.attempt_id == reservation.attempt_id));
-    p.payer
-        .release_allowance_attempt(record.clone(), reservation.attempt_id.clone(), true)
-        .await?;
-    assert!(p
-        .payer
-        .reserved_by_other_apps(record.clone())
-        .await?
-        .is_empty());
     let usage = p
         .payer
         .reconcile_allowance(record)
@@ -524,7 +463,7 @@ async fn release(world: &World) -> TestResult {
 }
 
 #[test]
-fn test_allowance_reservation_releases_a_confirmed_foreign_failure() {
+fn test_allowance_reservation_comes_back_on_another_apps_confirmed_failure() {
     run(Backend::Scripted, release);
     run(Backend::Service, release);
 }

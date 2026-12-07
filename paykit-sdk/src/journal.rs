@@ -456,16 +456,94 @@ pub(crate) enum UserResolution {
     Failed,
 }
 
+/// Where this installation first saw an attempt's payment made, of its own journal or not:
+/// read first wherever whether the attempt was paid is decided, and never taken back by a
+/// later read that no longer shows it (Paykit spec 7.2, 8.3). Only a strong source is kept
+/// ([`PaidSource::is_strong`]); the weak ones still read, as records kept before hold them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", deny_unknown_fields)]
+pub(crate) enum PaidSource {
+    /// The payment method's proof, journaled with the entry.
+    MethodProof,
+    /// The method's account history lists it paid.
+    PaidHistory,
+    /// A payer proof: on a dated write of the current payer record, or a copy held without
+    /// one. Only a dated one is still kept; an undated one reads from records kept before,
+    /// and counts for nothing.
+    PayerProof {
+        /// The proof was on a dated write of the current record.
+        dated: bool,
+    },
+    /// A signed `done` on the claim, verified.
+    SignedDone,
+    /// A claim read showing `done`, unsigned. No longer kept: it reads from records kept
+    /// before, and counts for nothing.
+    ClaimShowsDone,
+}
+
+impl PaidSource {
+    /// Whether this source shows the payment made strongly enough to stand against a
+    /// failure: the method's proof, its history listing the attempt paid, a signed `done`,
+    /// or a payer proof on a dated write of the current record. Only a strong sighting
+    /// stops a `failed` from being written, refuses the user's `failed` and keeps a failed
+    /// attempt counted once its evidence is gone (Paykit spec 7.2, "Failed means
+    /// definitively not paid"; 8.3, `failed` releases). A claim read showing `done` without a
+    /// signature, which a faulty, divergent or rebuilt view can show, and a copy of a proof
+    /// held without a dated write, are weak: what they show counts while a read shows it,
+    /// and nothing of them is kept.
+    pub(crate) fn is_strong(self) -> bool {
+        match self {
+            Self::MethodProof
+            | Self::PaidHistory
+            | Self::SignedDone
+            | Self::PayerProof { dated: true } => true,
+            Self::ClaimShowsDone | Self::PayerProof { dated: false } => false,
+        }
+    }
+}
+
+/// The first sighting of an attempt's payment made ([`AttemptFacts::paid_seen`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PaidSeen {
+    /// Where it was seen.
+    pub(crate) source: PaidSource,
+    /// The obligation the sighting was for.
+    #[serde(with = "serde_b64")]
+    pub(crate) obligation: [u8; 32],
+    /// When, on the device clock.
+    pub(crate) first_seen_ms: u64,
+}
+
+impl PaidSeen {
+    /// Whether `next` may stand where this sighting is: the same one, or a strong sighting
+    /// of the same obligation in place of a weak one a record kept from before holds
+    /// ([`PaidSource::is_strong`]). A strong sighting is never replaced.
+    fn grows_to(&self, next: &Self) -> bool {
+        self == next
+            || (!self.source.is_strong()
+                && next.source.is_strong()
+                && next.obligation == self.obligation)
+    }
+}
+
 /// What this app knows of one attempt beside its journal entry (`jf/<attempt_id>`): what the
 /// payment method said of it. No batch carries it. A batch kept from before carries the
 /// entry's journal copy as it was when the batch was built, and applying it replaces the
-/// entry, so the method's word could not survive in the entry alone; here nothing but the
-/// writers of [`Paykit::learn`] touches it, and it only grows ([`AttemptFacts::grows_to`]).
-/// Every read of an entry lays it over the entry ([`JournalEntry::with_facts`]). It names its
-/// attempt, as the entry does, and is read only at that attempt's key. Deleted only with its
-/// entry (Paykit spec 7.2).
+/// entry, so the method's word could not survive in the entry alone. Here only local commits
+/// that read the facts first write them, and they only grow ([`AttemptFacts::grows_to`]):
+/// [`Paykit::learn`], beside the entry; [`Paykit::saw_paid`], with or without one; and
+/// [`Paykit::ledger_dropped`], in the commit that accepts an Allowance ledger read that no
+/// longer lists the attempt. Every read of an entry lays it over the entry
+/// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
+/// at that attempt's key. It also keeps where the payment was first seen made, which an
+/// attempt this installation didn't journal can hold too, and which outlives the entry.
+/// Deleted with its entry; holding a strong sighting, once the entry is gone and the
+/// Allowance ledger no longer lists the attempt (Paykit spec 7.2, 8.3).
 ///
 /// [`Paykit::learn`]: crate::Paykit
+/// [`Paykit::saw_paid`]: crate::Paykit
+/// [`Paykit::ledger_dropped`]: crate::Paykit
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttemptFacts {
@@ -486,6 +564,14 @@ pub(crate) struct AttemptFacts {
     /// The recheck asks the method's history about that failure again, while the history
     /// keeps it. Only the recheck clears it.
     pub(crate) ask_again: bool,
+    /// Where the payment was first seen made. Never changed once set, but for a weak
+    /// sighting a record kept from before holds, which the first strong one replaces
+    /// ([`PaidSource::is_strong`]).
+    pub(crate) paid_seen: Option<PaidSeen>,
+    /// An Allowance ledger read this installation accepted no longer lists the attempt: the
+    /// sighting is needed no more once the entry goes. Set in the commit that accepts that
+    /// read, never by a batch. Never cleared.
+    pub(crate) ledger_dropped: bool,
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -507,26 +593,43 @@ impl AttemptFacts {
         }
     }
 
+    /// Whether these facts outlive their journal entry: they hold a strong sighting of the
+    /// payment ([`PaidSource::is_strong`]), and the Allowance ledger may still list the
+    /// attempt (Paykit spec 8.3). A weak one counts for nothing, so it is kept no longer.
+    pub(crate) fn keeps_sighting(&self) -> bool {
+        self.paid_seen.is_some_and(|seen| seen.source.is_strong()) && !self.ledger_dropped
+    }
+
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its
     /// time and the `msg_id` it was sent under once each is held, and the method's failure
-    /// once said. Only the recheck's own flag may go. A write that would lose any of them is
-    /// refused.
+    /// once said, and the sighting, which only a strong one may replace where a weak one is
+    /// held ([`PaidSeen`]). Only the recheck's own flag may go. A write that would lose any of
+    /// them is refused.
     pub(crate) fn grows_to(&self, next: &Self) -> bool {
         next.attempt_id == self.attempt_id
             && (self.proof.is_none() || next.proof == self.proof)
             && (self.paid_at_ms.is_none() || next.paid_at_ms == self.paid_at_ms)
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
+            && match (&self.paid_seen, &next.paid_seen) {
+                (None, _) => true,
+                (Some(held), Some(next)) => held.grows_to(next),
+                (Some(_), None) => false,
+            }
+            && (!self.ledger_dropped || next.ledger_dropped)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
     /// payment time where either copy holds them (Paykit spec 7.2), and the method's failure
     /// where either says it. The recheck asks again where either still asks and no proof
-    /// answers it. Copies of two attempts, malformed facts, or unequal present values for the
-    /// proof or payment time are a corrupt store. When the proofs agree, `proof_msg_id` is an
-    /// installation's send record rather than the method's word, so two healthy stores of one
-    /// wallet can hold different `msg_id`s for the same payment proof; `other.proof_msg_id`
-    /// takes precedence over `self.proof_msg_id`, keeping the installation's send record during
+    /// answers it. Where both hold a sighting of the payment, which must be of the same
+    /// obligation, the strong one over a weak one, else the earlier
+    /// ([`PaidSource::is_strong`]). Copies of two attempts, malformed facts, unequal present
+    /// values for the proof or payment time, or two sightings of different obligations are a
+    /// corrupt store. When the proofs agree, `proof_msg_id` is an installation's send record
+    /// rather than the method's word, so two healthy stores of one wallet can hold different
+    /// `msg_id`s for the same payment proof; `other.proof_msg_id` takes precedence over
+    /// `self.proof_msg_id`, keeping the installation's send record during
     /// `backup.merged(kept)` (Dispatch spec 12.4).
     pub(crate) fn merged(self, other: Self) -> Result<Self> {
         self.check()?;
@@ -534,6 +637,18 @@ impl AttemptFacts {
         if self.attempt_id != other.attempt_id {
             return Err(PaykitError::corrupt());
         }
+        let paid_seen = match (self.paid_seen, other.paid_seen) {
+            (Some(a), Some(b)) if a.obligation != b.obligation => {
+                return Err(PaykitError::corrupt())
+            }
+            (Some(a), Some(b)) => Some(match (a.source.is_strong(), b.source.is_strong()) {
+                (true, false) => a,
+                (false, true) => b,
+                _ if b.first_seen_ms < a.first_seen_ms => b,
+                _ => a,
+            }),
+            (a, b) => a.or(b),
+        };
         let proof = merge_immutable(self.proof, other.proof)?;
         let paid_at_ms = merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
         let proof_msg_id = other.proof_msg_id.or(self.proof_msg_id);
@@ -544,6 +659,8 @@ impl AttemptFacts {
             paid_at_ms,
             proof_msg_id,
             method_failed: self.method_failed || other.method_failed,
+            paid_seen,
+            ledger_dropped: self.ledger_dropped || other.ledger_dropped,
         })
     }
 

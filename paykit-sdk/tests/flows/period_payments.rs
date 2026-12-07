@@ -1227,6 +1227,71 @@ async fn check_period_resolution(with_details: bool) {
 }
 
 #[tokio::test]
+async fn test_period_payments_failure_over_a_weak_sighting_resolves_the_period() {
+    // A period's attempt whose payment only a claim read without a signature once showed
+    // made, and which the method then reports failed. Its `done` needs the attempt's signed
+    // proof, which nothing holds (Paykit spec 8.2), so only a `failed` can resolve it: the
+    // weak sighting doesn't stand against it (Paykit spec 7.2, "Failed means definitively
+    // not paid"), and the period can be paid again.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let attempt = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap()
+        .attempt_id();
+    let obligation = period_obligation(&wallet, january()).await;
+    crate::common::keep_sighting(
+        &mut wallet,
+        attempt,
+        obligation,
+        serde_json::json!({ "kind": "claim_shows_done" }),
+        w.clock.now_ms(),
+    )
+    .await;
+    w.rail.settle(&attempt, false);
+    let done = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(done.refusal(), Some(Refusal::RecordHeld(_))),
+        "{done:?}"
+    );
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.view.attempts[0].outcome,
+        pubky_dispatch_core::claims::Outcome::Failed
+    );
+    let again = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    assert_eq!(w.rail.pay_calls(&attempt), 1);
+}
+
+#[tokio::test]
 async fn test_period_payments_restore_an_orphan_then_confirm_the_owners_paid_proof() {
     use pubky_dispatch_client::store::{Fault, FaultStore};
     let w = World::new();
@@ -2268,6 +2333,44 @@ async fn test_period_payments_selected_destination_outlasts_the_details_intake_w
         held.proof.unwrap().message().refs,
         [request.request_hash, selected.hash()]
     );
+}
+
+#[tokio::test]
+async fn test_period_payments_by_policy_wait_while_a_failed_attempt_is_pending_at_the_method() {
+    // The policy's payment of the period is left pending by the method, and the user
+    // confirms it failed: while the method still reports it pending, the policy pays
+    // nothing (Paykit spec 7.1, No automatic payment of doubtful claims).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let first = by_policy(&mut wallet, &request, january()).await.unwrap();
+    assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+    let attempt = first.attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let held = by_policy(&mut wallet, &request, january())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal(&held), Refusal::MayBePaid { doubt: Some(doubt), .. }
+            if doubt.pending_at_method == vec![attempt]),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    // Once the method says it failed, the policy pays the period.
+    w.rail.settle(&attempt, false);
+    let paid = by_policy(&mut wallet, &request, january()).await.unwrap();
+    assert_ne!(paid.attempt_id(), attempt);
 }
 
 #[tokio::test]

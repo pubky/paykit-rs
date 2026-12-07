@@ -292,8 +292,11 @@ mod tests {
                 &terms,
                 ledger,
                 claims,
+                &HashMap::new(),
                 retired,
                 facts.clone(),
+                &HashSet::new(),
+                &HashSet::new(),
                 now,
             )
         };

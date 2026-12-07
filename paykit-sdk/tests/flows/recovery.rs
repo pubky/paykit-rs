@@ -9,7 +9,7 @@ use paykit_sdk::{PayOptions, PayOutcome, RailDeclaration, Stage};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_core::claims::{ClaimStatus, Outcome};
 
-use crate::common::{draft, list_version, request_from, store, World, HOUR_MS};
+use crate::common::{draft, keep_sighting, list_version, request_from, store, World, HOUR_MS};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -233,8 +233,25 @@ async fn test_recovery_attempt_resolved_failed_may_be_paid_again() {
         wallet.request(&request).await.unwrap().status,
         paykit_sdk::RequestStatus::Open
     );
-    let again = wallet
+    // The method still reports the first payment pending, so the user pays again only over
+    // that doubt, once shown it (Paykit spec 7.1, No automatic payment of doubtful claims).
+    let held = wallet
         .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = held.refusal()
+    else {
+        panic!("{held:?}");
+    };
+    assert_eq!(doubt.pending_at_method, vec![attempt_id]);
+    let again = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed((**doubt).clone()),
+        )
         .await
         .outcome
         .unwrap();
@@ -1204,4 +1221,295 @@ async fn test_recovery_repeat_ends_the_resume_at_a_store_failure_in_its_identity
         .find(|p| p.attempt_id == later)
         .unwrap();
     assert_eq!(later.stage, Stage::Paying);
+}
+
+/// A payment left pending, with a sighting of it made from `source` kept beside it, as a
+/// record kept from before holds one; then the method reports it definitively failed.
+/// Returns the world, the wallet, the request, the attempt and its obligation.
+async fn failed_over_a_kept_sighting(
+    source: serde_json::Value,
+) -> (
+    World,
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    paykit_lib::AttemptId,
+    [u8; 32],
+) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    keep_sighting(
+        &mut wallet,
+        attempt_id,
+        obligation,
+        source,
+        w.clock.now_ms(),
+    )
+    .await;
+    w.rail.settle(&attempt_id, false);
+    (w, wallet, request, attempt_id, obligation)
+}
+
+/// The method's definitive failure over a weak sighting, `source`: the resume records the
+/// failure on the claim, and the user may pay the request again by hand (Paykit spec 7.2,
+/// "Failed means definitively not paid"; 8.3, `failed` releases).
+async fn method_failure_over_a_weak_sighting_is_recorded(source: serde_json::Value) {
+    let (w, mut wallet, request, attempt_id, obligation) =
+        failed_over_a_kept_sighting(source).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.attempts[0].outcome, Outcome::Failed);
+    let payment = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(payment.stage, Stage::Finished);
+    // Once acknowledged, nothing is left to resume, nor in progress: the user pays the
+    // request again.
+    wallet
+        .acknowledge_payment_outcome(&resumed[0])
+        .await
+        .unwrap();
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    assert_ne!(again.attempt_id(), attempt_id);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_recovery_method_failure_over_an_unsigned_done_is_recorded_failed() {
+    // A claim read once showed the attempt `done` without a signature: a faulty, divergent
+    // or rebuilt view can show that, so it doesn't stand against the method's failure.
+    method_failure_over_a_weak_sighting_is_recorded(serde_json::json!({
+        "kind": "claim_shows_done"
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn test_recovery_method_failure_over_an_undated_proof_is_recorded_failed() {
+    // A copy of a payer proof was held without a dated write of the record.
+    method_failure_over_a_weak_sighting_is_recorded(serde_json::json!({
+        "kind": "payer_proof", "dated": false
+    }))
+    .await;
+}
+
+/// The sources a kept sighting may name that stand against a failure (Paykit spec 7.2,
+/// "Failed means definitively not paid").
+fn strong_sources() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!({ "kind": "method_proof" }),
+        serde_json::json!({ "kind": "paid_history" }),
+        serde_json::json!({ "kind": "signed_done" }),
+        serde_json::json!({ "kind": "payer_proof", "dated": true }),
+    ]
+}
+
+/// The weak sources a record kept from before may name.
+fn weak_sources() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({ "kind": "claim_shows_done" }),
+        serde_json::json!({ "kind": "payer_proof", "dated": false }),
+    ]
+}
+
+#[tokio::test]
+async fn test_recovery_method_failure_over_a_strong_sighting_stays_uncertain() {
+    use pubky_dispatch_client::app::UserConfirmed;
+    for source in strong_sources() {
+        let (w, mut wallet, request, attempt_id, obligation) =
+            failed_over_a_kept_sighting(source.clone()).await;
+        // No `failed` is written, by the resume or the user, and no second payment goes.
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+            "{source}: {resumed:?}"
+        );
+        let refused = wallet
+            .resolve_attempt(
+                &obligation,
+                attempt_id,
+                paykit_sdk::Resolution::Failed,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.refusal(),
+            Some(&paykit_sdk::Refusal::AlreadyPaid),
+            "{source}: {refused:?}"
+        );
+        let claim = wallet
+            .app_mut()
+            .read_claim(&obligation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.view.attempts[0].outcome, Outcome::Open, "{source}");
+        let again = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome;
+        assert_eq!(
+            again.as_ref().err().and_then(|e| e.refusal()),
+            Some(&paykit_sdk::Refusal::PaymentInProgress),
+            "{source}: {again:?}"
+        );
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_recovery_users_failure_over_a_weak_sighting_is_accepted() {
+    // The user's `failed` is refused only over a strong sighting (Paykit spec 7.2, "Failed
+    // means definitively not paid"; 7.3): over a weak one it is written, and the request can
+    // be paid again.
+    use pubky_dispatch_client::app::UserConfirmed;
+    for source in weak_sources() {
+        let (w, mut wallet, request, attempt_id, obligation) =
+            failed_over_a_kept_sighting(source.clone()).await;
+        wallet
+            .resolve_attempt(
+                &obligation,
+                attempt_id,
+                paykit_sdk::Resolution::Failed,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let claim = wallet
+            .app_mut()
+            .read_claim(&obligation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.view.attempts[0].outcome, Outcome::Failed, "{source}");
+        let again = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(
+            matches!(again, PayOutcome::Paid { .. }),
+            "{source}: {again:?}"
+        );
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_recovery_method_failure_over_a_signed_done_stays_uncertain() {
+    // A signed `done` once seen stands: nothing writes `failed` over it, every resume
+    // reports it uncertain, and neither the user's `failed` nor a second payment goes. The
+    // user's `done`, which is what the sighting says, settles it (Paykit spec 7.2, "Failed
+    // means definitively not paid"; 7.3).
+    use pubky_dispatch_client::app::UserConfirmed;
+    let (w, mut wallet, request, attempt_id, obligation) =
+        failed_over_a_kept_sighting(serde_json::json!({ "kind": "signed_done" })).await;
+    for _ in 0..2 {
+        let resumed = wallet.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+            "{resumed:?}"
+        );
+    }
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.attempts[0].outcome, Outcome::Open);
+    let refused = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(|e| e.refusal()),
+        Some(&paykit_sdk::Refusal::PaymentInProgress),
+        "{again:?}"
+    );
+
+    // The user's `done` finishes the entry and settles the claim: nothing is left to resume,
+    // and the obligation reads paid.
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Done,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert!(wallet.resume_payments().await.unwrap().is_empty());
+    let payment = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(payment.stage, Stage::Finished);
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.status, ClaimStatus::Settled);
+    assert_eq!(claim.view.attempts[0].outcome, Outcome::Done);
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert_eq!(
+        again.as_ref().err().and_then(|e| e.refusal()),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{again:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }

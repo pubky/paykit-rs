@@ -1018,6 +1018,7 @@ async fn resumed_under(
                     .all(|outcome| attempts.contains(&outcome.attempt_id())),
                 "{case}: {outcomes:?}"
             );
+            // The host acknowledges what it was told, so each outcome is told once.
             for outcome in &outcomes {
                 wallet.acknowledge_payment_outcome(outcome).await.unwrap();
             }
@@ -1297,6 +1298,9 @@ async fn test_resume_keeps_the_message_a_proof_was_sent_under() {
             _ => None,
         })
         .unwrap_or_else(|| panic!("paid, its proof sent: {outcomes:?}"));
+    for outcome in &outcomes {
+        wallet.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
     let key = format!("jf/{}", attempt_id.to_text());
     let facts: serde_json::Value = serde_json::from_slice(
         &wallet

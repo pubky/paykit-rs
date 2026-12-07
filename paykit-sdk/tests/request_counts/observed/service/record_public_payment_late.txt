@@ -18,7 +18,7 @@ totals
   rounds: 8
   wire bytes: up 11275, down 9122
   store calls: get 150, scan 105, commit 21, commit_if 0, acquire 0
-  store bytes: read 67355, scanned 91506, written 120771
+  store bytes: read 67555, scanned 91746, written 120811
   timers armed: none
   rail calls: none
 
@@ -36,7 +36,7 @@ store bytes scanned by key family
   outgone/: 0
   p/paykit/dw/: 0
   p/paykit/j/: 24351
-  p/paykit/jf/: 1710
+  p/paykit/jf/: 1950
   p/paykit/kc/: 0
   p/paykit/po/: 372
   sent/: 4620

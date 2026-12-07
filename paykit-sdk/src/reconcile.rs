@@ -677,7 +677,8 @@ impl Paykit {
     /// - a record this app can't find or rebuild holds too ([`Refusal::RecordHeld`]).
     ///
     /// `unknown` and `failed` move no money toward the payee and need no record update. Neither
-    /// is taken for an own attempt whose payment the method reported made.
+    /// is taken for an own attempt whose payment the method reported made, and `failed` is
+    /// taken for no attempt this installation saw paid, whichever app made it.
     ///
     /// # Errors
     ///
@@ -686,7 +687,8 @@ impl Paykit {
     /// user's `done` or `failed` then finishes its journal entry, `done` with the record's
     /// update, and writes no claim entry (Paykit spec 7.2, 8.4), while `unknown` is refused;
     /// [`Refusal::AlreadyPaid`] for
-    /// `failed` or `unknown` on an own attempt the method reported paid; [`Refusal::RecordHeld`] for a
+    /// `failed` or `unknown` on an own attempt the method reported paid, and for `failed` on
+    /// any attempt this installation saw paid; [`Refusal::RecordHeld`] for a
     /// `done` whose record can't be updated, with nothing written; the Dispatch's refusal, such
     /// as `409 conflict`, for a resolution its rows don't allow now.
     pub async fn resolve_attempt(
@@ -773,6 +775,13 @@ impl Paykit {
         {
             return Err(Refusal::AlreadyPaid.into());
         }
+        // A payment this installation saw made by a strong source, whichever app made the
+        // attempt, is never confirmed `failed` (Paykit spec 7.2, "Failed means definitively
+        // not paid"; 8.3, `failed` releases). A weak sighting doesn't refuse it
+        // ([`Paykit::paid_seen`]).
+        if resolution == Resolution::Failed && self.paid_seen(&attempt).await?.is_some() {
+            return Err(Refusal::AlreadyPaid.into());
+        }
         if resolution == Resolution::Done {
             // An own payment the method reported paid: its outcome, with the proof.
             if let Some(mut paid) = entry
@@ -788,6 +797,8 @@ impl Paykit {
                     Written::Divergent(record) => {
                         Err(on_heap(|| self.divergent_refusal(record)).await?)
                     }
+                    // Only a failure is refused this way; this writes a payment made.
+                    Written::PaidSeen => Err(Refusal::AlreadyPaid.into()),
                 };
             }
         }

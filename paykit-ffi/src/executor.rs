@@ -3,27 +3,8 @@
 use crate::{
     fixed, AllowanceHold, DispatchAlarm, NativeWallet, PaymentResult, RequestId, WalletError,
 };
-use paykit_lib::AttemptId;
 use paykit_sdk::UserConfirmed;
 use std::sync::Arc;
-
-/// An unresolved reservation whose failure another app reported (Paykit spec 8.3).
-#[derive(uniffi::Record)]
-pub struct ReservedByOtherApp {
-    /// The exact attempt on the Allowance ledger, in base64url (Paykit wire 1.3).
-    pub attempt_id: String,
-    /// The reserved transfer amount in the Allowance's asset (Paykit wire 5.5).
-    pub value: String,
-}
-
-impl From<paykit_sdk::ReservedByOtherApp> for ReservedByOtherApp {
-    fn from(entry: paykit_sdk::ReservedByOtherApp) -> Self {
-        Self {
-            attempt_id: entry.attempt_id.to_text(),
-            value: entry.value.as_str().into(),
-        }
-    }
-}
 
 fn confirmed(user_confirmed: bool) -> Result<UserConfirmed, WalletError> {
     user_confirmed
@@ -82,51 +63,6 @@ impl NativeWallet {
         let consent = confirmed(user_confirmed)?;
         self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.confirm_allowance_executor(&hold.0, consent).await?) })
-        })
-        .await
-    }
-
-    /// List reservations whose failure another app reported, after verifying the grant,
-    /// ledger and complete wallet history. Show the exact attempt and amount before asking
-    /// the user to release it (Paykit spec 8.3).
-    pub async fn reserved_by_other_apps(
-        &self,
-        record: Vec<u8>,
-    ) -> Result<Vec<ReservedByOtherApp>, WalletError> {
-        let record = fixed(record, "record")?;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .reserved_by_other_apps(&record)
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect())
-            })
-        })
-        .await
-    }
-
-    /// Release the displayed reservation after the user confirms. Another app must have
-    /// reported the failed claim, and this executor's original installation must have
-    /// recorded that the attempt ended before handoff. If the Dispatch reply was lost, the
-    /// failure carries the pending batch ID (Paykit spec 8.3).
-    pub async fn release_allowance_attempt(
-        &self,
-        record: Vec<u8>,
-        attempt_id: String,
-        user_confirmed: bool,
-    ) -> Result<(), WalletError> {
-        let consent = confirmed(user_confirmed)?;
-        let record = fixed(record, "record")?;
-        let attempt =
-            AttemptId::parse(&attempt_id).map_err(|_| WalletError::invalid("attempt_id"))?;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .release_allowance_attempt(&record, attempt, consent)
-                    .await?)
-            })
         })
         .await
     }

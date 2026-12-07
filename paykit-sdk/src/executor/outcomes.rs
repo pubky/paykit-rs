@@ -4,167 +4,27 @@ use std::collections::{HashMap, HashSet};
 
 use paykit_lib::allowances::{record_outcomes, AttemptEvidence, ClaimState, EntryOutcome, Ledger};
 use paykit_lib::records::{ActivityRecord, RecordBinding};
-use paykit_lib::{Asset, AttemptId, Body, Decimal};
-use pubky_dispatch_client::app::{OpBatch, RecordRead, UserConfirmed};
+use paykit_lib::{AttemptId, Body, Decimal};
+use pubky_dispatch_client::app::{OpBatch, RecordRead};
 use pubky_dispatch_core::ops::Condition;
 
 use super::evidence::AppliedRecord;
 use super::restore::LedgerRead;
 use super::ReservationClaim;
 use crate::activity::ActivityTarget;
-use crate::{Paykit, Refusal, Result};
-
-/// An unresolved reservation whose failure was reported by an app other than its owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReservedByOtherApp {
-    /// The attempt on the Allowance's ledger.
-    pub attempt_id: AttemptId,
-    /// The reserved transfer amount in the Allowance's asset.
-    pub value: Decimal,
-}
-
-#[derive(Default)]
-pub(super) struct LedgerFacts {
-    pub(super) signed: HashMap<AttemptId, AttemptEvidence>,
-    release_records: HashMap<AttemptId, Condition>,
-    other_failures: Vec<ReservedByOtherApp>,
-}
-
-impl LedgerFacts {
-    /// Whether an attempt another app reported failed still holds room the user can give
-    /// back ([`Paykit::release_allowance_attempt`]).
-    /// The amount, scaled, the user could give back by releasing every attempt another app
-    /// reported failed that is releasable by the evidence the release itself requires:
-    /// never paid, ended before handoff on this installation, failed by another app, and
-    /// with the record write the release is conditioned on. `None` when there is none.
-    pub(super) fn releasable(&self) -> Option<u128> {
-        self.other_failures
-            .iter()
-            .filter(|failure| {
-                self.release_records.contains_key(&failure.attempt_id)
-                    && self.signed.get(&failure.attempt_id).is_some_and(|fact| {
-                        !fact.paid
-                            && fact.never_dispatched
-                            && fact.claim == Some(ClaimState::Failed { by_owner: false })
-                    })
-            })
-            .try_fold(None, |freed: Option<u128>, failure| {
-                Some(Some(
-                    freed.unwrap_or(0).checked_add(failure.value.scaled())?,
-                ))
-            })
-            .flatten()
-    }
-}
+use crate::{Paykit, Result};
 
 impl Paykit {
-    /// Reservations whose failure another app reported (Paykit spec 8.3). Display the
-    /// amount and exact attempt when asking the user to release a reservation.
-    ///
-    /// # Errors
-    ///
-    /// The current executor grant, ledger or complete wallet history cannot be verified,
-    /// the executor scope is missing, or the underlying read fails.
-    pub async fn reserved_by_other_apps(
-        &mut self,
-        record: &[u8; 32],
-    ) -> Result<Vec<ReservedByOtherApp>> {
-        // A delivery operation for the whole call (Paykit spec 8.1).
-        let _delivery = self.delivery_operation();
-        if !self.holds("paykit_allowance_execute") {
-            return Err(Refusal::ScopeMissing("paykit_allowance_execute".into()).into());
-        }
-        let checked = Box::pin(self.executor_base(record, LedgerRead::Inventory))
-            .await?
-            .ok_or_else(super::preparation::no_executor_base)?;
-        Ok(checked.facts.other_failures)
-    }
-
-    /// Confirm the release of the displayed attempt (Paykit spec 8.3). The current
-    /// claim must still show another app's failure. This executor must have durably
-    /// ended the attempt before handoff on the original installation.
-    ///
-    /// # Errors
-    ///
-    /// Returns a refusal if the supporting evidence is missing or the attempt paid.
-    /// The client's kept error carries the pending batch ID if application is unknown.
-    pub async fn release_allowance_attempt(
-        &mut self,
-        record: &[u8; 32],
-        attempt_id: AttemptId,
-        _confirmed: UserConfirmed,
-    ) -> Result<()> {
-        // A delivery operation for the whole call (Paykit spec 8.1).
-        let _delivery = self.delivery_operation();
-        self.refresh_own()?;
-        Box::pin(self.first_read_before_writing()).await?;
-        self.refresh_own()?;
-        self.records_known().await?;
-        if !self.holds("paykit_allowance_execute") {
-            return Err(Refusal::ScopeMissing("paykit_allowance_execute".into()).into());
-        }
-        let mut checked = Box::pin(self.executor_base(record, LedgerRead::Inventory))
-            .await?
-            .ok_or_else(super::preparation::no_executor_base)?;
-        let refused = || {
-            Refusal::Usage("release requires another app's failed claim and this wallet's evidence that the attempt ended before handoff".into())
-        };
-        let entry = checked
-            .ledger
-            .entries
-            .iter_mut()
-            .find(|entry| entry.attempt_id == attempt_id && entry.outcome.is_none())
-            .ok_or_else(refused)?;
-        let Some(fact) = checked.facts.signed.get(&attempt_id) else {
-            return Err(refused().into());
-        };
-        if fact.paid
-            || !fact.never_dispatched
-            || fact.claim != Some(ClaimState::Failed { by_owner: false })
-        {
-            return Err(refused().into());
-        }
-        let Some(read) = self.app.read_claim(&entry.obligation).await? else {
-            return Err(refused().into());
-        };
-        let Some(shown) = read.view.attempt(&attempt_id.to_bytes()) else {
-            return Err(refused().into());
-        };
-        if read.view.claim_key != entry.obligation
-            || read.view.divergent
-            || read.view.rebuilt
-            || shown.duplicate
-            || shown.possibly_duplicate
-            || shown.owner != self.app_id()
-            || shown.outcome != pubky_dispatch_core::claims::Outcome::Failed
-            || shown.resolved_by.is_none_or(|by| by == shown.owner)
-        {
-            return Err(refused().into());
-        }
-        let payer = checked
-            .facts
-            .release_records
-            .remove(&attempt_id)
-            .ok_or_else(refused)?;
-        entry.outcome = Some(EntryOutcome::Failed);
-        let claim = Condition::ClaimStep {
-            claim_key: entry.obligation,
-            step: read.view.step,
-        };
-        Box::pin(self.submit_outcomes(record, checked, vec![claim, payer])).await
-    }
-
     async fn submit_outcomes(
         &mut self,
         record: &[u8; 32],
         checked: super::restore::ReconciledLedger,
-        conditions: Vec<Condition>,
     ) -> Result<()> {
         let Condition::RecordCurrent { key: ledger, .. } = checked.current else {
             return Err(crate::PaykitError::corrupt());
         };
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
-        let prepared = checked.stage(self, batch, conditions, true).await?;
+        let prepared = checked.stage(self, batch, Vec::new(), true).await?;
         let applied = self.submit(prepared).await?;
         let name = pubky_dispatch_core::enc::b64(&ledger);
         let revision = applied
@@ -225,10 +85,10 @@ impl Paykit {
                     return Ok(());
                 };
                 if let Some(next) =
-                    record_outcomes(&checked.terms, &checked.ledger, &checked.facts.signed)?
+                    record_outcomes(&checked.terms, &checked.ledger, &checked.facts)?
                 {
                     checked.ledger = next;
-                    Box::pin(self.submit_outcomes(&record, checked, Vec::new())).await?;
+                    Box::pin(self.submit_outcomes(&record, checked)).await?;
                 }
                 Ok(())
             }
@@ -239,6 +99,31 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// The obligation of the activity's own request or occurrence with the ledger's
+    /// counterparty, whether or not the record holds a proof yet.
+    fn activity_obligation(
+        &self,
+        activity: &ActivityRecord,
+        ledger: &Ledger,
+    ) -> Result<Option<[u8; 32]>> {
+        if activity.counterparty != ledger.counterparty {
+            return Ok(None);
+        }
+        let (request, period) = match activity.binding()? {
+            RecordBinding::Request { request_hash } => (request_hash, None),
+            RecordBinding::Period {
+                request_hash,
+                billing_period,
+            } => (request_hash, Some(billing_period)),
+            RecordBinding::Unrequested => return Ok(None),
+        };
+        Ok(Some(self.obligation(
+            &activity.counterparty,
+            &request,
+            period.map_or(0, |p: paykit_lib::periods::PeriodRef| p.start_secs()),
+        )))
     }
 
     /// Bind each signed payer proof to its activity's own request or occurrence and
@@ -281,20 +166,38 @@ impl Paykit {
         )))
     }
 
+    /// The attempts among `attempts` a payer proof shows paid: first those whose proof the
+    /// current payer record holds in a dated write, which may be copied into the ledger, then
+    /// those only this app's copy of the record shows, which can't be dated now. Either is
+    /// the payer's own signed proof of the attempt under the Allowance, so both count it
+    /// spent (Paykit wire 5.5, Counting); an attempt is never released for a proof that
+    /// couldn't be read again.
     async fn dated_allowance_payments(
         &mut self,
         ledger: &Ledger,
         attempts: &HashMap<AttemptId, ([u8; 32], &Decimal)>,
         handed_off: &HashMap<AttemptId, &crate::rail::AllowanceHandoff>,
         before: Option<&AppliedRecord>,
-    ) -> Result<Vec<AttemptId>> {
+    ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
         let mut paid_attempts = Vec::new();
+        let mut undated = Vec::new();
+        let held_by = |found: Option<(AttemptId, [u8; 32])>| {
+            found.filter(|(id, obligation)| {
+                attempts.get(id).is_some_and(|(key, _)| key == obligation)
+            })
+        };
         for activity in self.payer_records().await? {
-            let Some((id, obligation)) = self.allowance_proof(&activity, ledger)? else {
+            // Every record of an obligation the ledger still counts is read again, also one
+            // whose copy here holds no proof yet: the proof may have reached the record since
+            // (Paykit spec 8.3, `failed` releases).
+            let Some(obligation) = self.activity_obligation(&activity, ledger)? else {
                 continue;
             };
-            if attempts.get(&id).is_none_or(|(key, _)| key != &obligation) {
+            if !attempts.values().any(|(key, _)| key == &obligation) {
                 continue;
+            }
+            if let Some((id, _)) = held_by(self.allowance_proof(&activity, ledger)?) {
+                undated.push(id);
             }
             let target = ActivityTarget::payer(
                 activity.natural_key_with(&self.identity(), &|endpoint, proof| {
@@ -308,9 +211,10 @@ impl Paykit {
             let Some(current) = self.read_activity(&target, Some(&fresh)) else {
                 continue;
             };
-            if self.allowance_proof(&current, ledger)? != Some((id, obligation)) {
+            let Some((id, _)) = held_by(self.allowance_proof(&current, ledger)?) else {
                 continue;
-            }
+            };
+            undated.push(id);
             if let Some(proof) = &current.proof {
                 let held = self.app.shared_evidence().await?;
                 let dated = held.ops.iter().any(|op| {
@@ -328,22 +232,31 @@ impl Paykit {
                     .ops
                     .iter()
                     .any(|op| AppliedRecord::current(&self.app, &record, &fresh, op).is_some());
+                // A proof the method's history shows paid must be that payment's. A history
+                // showing the attempt failed, pending or not at all doesn't refute the payer's
+                // own signed proof, which counts the attempt spent (Paykit spec 8.3, `failed`
+                // releases).
                 let matches_method = match handed_off.get(&id).map(|d| &d.outcome) {
                     Some(crate::rail::RailOutcome::Paid(method)) => matches!(proof.body(),
                         Body::PaymentProof(paid) if paid.proof == method.proof),
-                    _ => true,
+                    Some(crate::rail::RailOutcome::Failed | crate::rail::RailOutcome::Pending)
+                    | None => true,
                 };
                 if current_write && dated && matches_method {
                     paid_attempts.push(id);
                 }
             }
         }
-        Ok(paid_attempts)
+        let mut once = HashSet::new();
+        undated.retain(|id| !paid_attempts.contains(id) && once.insert(*id));
+        Ok((paid_attempts, undated))
     }
 
     /// Reconstruct one copied successor from an already accepted predecessor. A
     /// restored wallet may lack the live wallet's preparation. Only independently
     /// proved outcomes already present before the signed successor can explain it.
+    /// This reads each changed attempt's claim again, and [`successor_from_reads`] decides
+    /// from that read.
     pub(super) async fn copied_successor(
         &mut self,
         accepted: &super::checkpoint::AcceptedLedger,
@@ -356,41 +269,34 @@ impl Paykit {
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
             return Ok(false);
         };
-        if before.entries.len() != ledger.entries.len() {
+        let Some(copied) = copied_attempts(before, ledger) else {
             return Ok(false);
+        };
+        let mut second = HashMap::new();
+        for (attempt, _) in &copied {
+            if let Some(read) = self.app.read_claim(&attempt.obligation).await? {
+                second.insert(attempt.obligation, read);
+            }
         }
-        let retained: HashSet<_> = ledger.failed.iter().map(|e| e.attempt_id).collect();
-        let changes = before
-            .entries
+        let payments: HashMap<_, _> = copied
             .iter()
-            .zip(&ledger.entries)
-            .filter_map(|(old, new)| {
-                (old.outcome != new.outcome).then_some((
-                    old.attempt_id,
-                    old.obligation,
-                    old.at,
-                    &old.value,
-                    new.outcome?,
-                ))
-            })
-            .chain(
-                before
-                    .failed
-                    .iter()
-                    .filter(|e| !retained.contains(&e.attempt_id))
-                    .map(|e| (e.attempt_id, e.obligation, 0, &e.value, EntryOutcome::Done)),
-            );
-        let mut facts = HashMap::new();
-        let mut payments = HashMap::new();
-        let mut claims = Vec::new();
-        for (id, obligation, at, value, outcome) in changes {
-            if outcome == EntryOutcome::Done {
-                payments.insert(id, (obligation, value));
-            }
-            if let Some(read) = self.app.read_claim(&obligation).await? {
-                claims.push((id, obligation, at, outcome, read));
-            }
-        }
+            .filter(|(attempt, _)| attempt.outcome == EntryOutcome::Done)
+            .map(|(attempt, value)| (attempt.id, (attempt.obligation, *value)))
+            .collect();
+        let dated: HashSet<_> = if payments.is_empty() {
+            HashSet::new()
+        } else {
+            Box::pin(self.dated_allowance_payments(
+                before,
+                &payments,
+                &HashMap::new(),
+                Some(current),
+            ))
+            .await?
+            .0
+            .into_iter()
+            .collect()
+        };
         let evidence = self.app.shared_evidence().await?;
         let results = super::evidence::ClaimResults::new(
             &self.app,
@@ -399,62 +305,45 @@ impl Paykit {
             accepted,
             current,
         );
-        for (id, obligation, at, outcome, read) in claims {
-            let Some(opened) = evidence.ops.iter().find_map(|op| {
-                let original = signers.original(id, op)?;
-                let (_, seq) = accepted.application.opening(
-                    &self.app,
-                    &original,
-                    &obligation,
-                    id,
-                    &read,
-                    Some((grant, at)),
-                )?;
-                Some(seq)
-            }) else {
-                continue;
-            };
-            let state = match outcome {
-                EntryOutcome::Done => ClaimState::Done,
-                EntryOutcome::Failed => ClaimState::Failed { by_owner: true },
-            };
-            if results.confirms(
-                id,
-                ReservationClaim { obligation, state },
-                opened,
-                Some(current),
-            ) {
-                facts.insert(id, AttemptEvidence::from(state));
-                payments.remove(&id);
-            }
-        }
-        if !payments.is_empty() {
-            for id in Box::pin(self.dated_allowance_payments(
+        let copied: Vec<_> = copied.into_iter().map(|(attempt, _)| attempt).collect();
+        successor_from_reads(
+            &SuccessorReads {
+                terms: &proposed.terms,
                 before,
-                &payments,
-                &HashMap::new(),
-                Some(current),
-            ))
-            .await?
-            {
-                facts.entry(id).or_default().paid = true;
-            }
-        }
-        let Some(expected) = record_outcomes(&proposed.terms, before, &facts)? else {
-            return Ok(false);
-        };
-        Ok(expected.to_json()? == current.value)
+                successor: &current.value,
+                copied: &copied,
+                second: &second,
+                dated: &dated,
+            },
+            |attempt, read| {
+                evidence.ops.iter().find_map(|op| {
+                    let original = signers.original(attempt.id, op)?;
+                    let (_, seq) = accepted.application.opening(
+                        &self.app,
+                        &original,
+                        &attempt.obligation,
+                        attempt.id,
+                        read,
+                        Some((grant, attempt.at)),
+                    )?;
+                    Some(seq)
+                })
+            },
+            |id, claim, opened| results.confirms(id, claim, opened, Some(current)),
+        )
     }
 
+    /// The verified evidence for each attempt the ledger counts (Paykit spec 8.3): its
+    /// authenticated claim, and whether a dated payer proof bound to the Allowance shows it
+    /// paid; with the attempts only this app's copy of a payer record shows paid, which
+    /// count spent but aren't copied into the ledger. A failure counts only from a verified
+    /// claim or a recorded outcome, never from this installation's own journal.
     pub(super) async fn allowance_outcomes(
         &mut self,
         ledger: &Ledger,
-        asset: &Asset,
-        grant: &Condition,
         claims: &HashMap<AttemptId, ReservationClaim>,
         handed_off: &HashMap<AttemptId, &crate::rail::AllowanceHandoff>,
-    ) -> Result<LedgerFacts> {
-        let mut observed = LedgerFacts::default();
+    ) -> Result<(HashMap<AttemptId, AttemptEvidence>, Vec<AttemptId>)> {
         let mut facts: HashMap<_, _> = claims
             .iter()
             .map(|(&id, claim)| (id, AttemptEvidence::from(claim.state)))
@@ -475,92 +364,292 @@ impl Paykit {
             )
             .collect();
         if attempts.is_empty() {
-            observed.signed = facts;
-            return Ok(observed);
+            return Ok((facts, Vec::new()));
         }
-        for id in
-            Box::pin(self.dated_allowance_payments(ledger, &attempts, handed_off, None)).await?
-        {
+        let (dated, undated) =
+            Box::pin(self.dated_allowance_payments(ledger, &attempts, handed_off, None)).await?;
+        for id in dated {
             facts.entry(id).or_default().paid = true;
         }
-        let Condition::RecordCurrent { revision, .. } = grant else {
-            return Err(crate::PaykitError::corrupt());
+        Ok((facts, undated))
+    }
+}
+
+/// One attempt a copied successor changed: the outcome it copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Copied {
+    pub(super) id: AttemptId,
+    pub(super) obligation: [u8; 32],
+    /// When the attempt was reserved; 0 for a compacted failure.
+    pub(super) at: u64,
+    pub(super) outcome: EntryOutcome,
+}
+
+/// The attempts `ledger` changes from `before`, with their values: entries whose outcome
+/// it sets, and compacted failures it moves into the paid totals. `None` where the two
+/// don't list the same entries.
+fn copied_attempts<'a>(before: &'a Ledger, ledger: &Ledger) -> Option<Vec<(Copied, &'a Decimal)>> {
+    if before.entries.len() != ledger.entries.len() {
+        return None;
+    }
+    let retained: HashSet<_> = ledger.failed.iter().map(|e| e.attempt_id).collect();
+    let entries = before
+        .entries
+        .iter()
+        .zip(&ledger.entries)
+        .filter_map(|(old, new)| {
+            let outcome = new.outcome?;
+            (old.outcome != Some(outcome)).then_some((
+                Copied {
+                    id: old.attempt_id,
+                    obligation: old.obligation,
+                    at: old.at,
+                    outcome,
+                },
+                &old.value,
+            ))
+        });
+    let promoted = before
+        .failed
+        .iter()
+        .filter(|e| !retained.contains(&e.attempt_id))
+        .map(|e| {
+            (
+                Copied {
+                    id: e.attempt_id,
+                    obligation: e.obligation,
+                    at: 0,
+                    outcome: EntryOutcome::Done,
+                },
+                &e.value,
+            )
+        });
+    Some(entries.chain(promoted).collect())
+}
+
+/// What a copied successor is decided on.
+pub(super) struct SuccessorReads<'a> {
+    pub(super) terms: &'a paykit_lib::allowances::AllowanceTerms,
+    /// The accepted ledger the successor follows.
+    pub(super) before: &'a Ledger,
+    /// The successor's value as written.
+    pub(super) successor: &'a [u8],
+    pub(super) copied: &'a [Copied],
+    /// The claim reads made to check it, by obligation; a claim that couldn't be read is
+    /// absent.
+    pub(super) second: &'a HashMap<[u8; 32], pubky_dispatch_client::app::ClaimRead>,
+    /// The copied payments a dated payer proof shows paid.
+    pub(super) dated: &'a HashSet<AttemptId>,
+}
+
+/// Whether a copied successor is the copy the proved outcomes give, decided from the read
+/// of each claim it changes made to check it (Paykit spec 8.3): `opened` finds an attempt's
+/// opening in it, and `confirms` checks a claim state against the signed outcomes from that
+/// opening. A read showing `done` that nothing signed verifies is not kept: it is weak, and
+/// counts only while a read shows it ([`crate::journal::PaidSource::is_strong`]).
+pub(super) fn successor_from_reads(
+    reads: &SuccessorReads<'_>,
+    opened: impl Fn(&Copied, &pubky_dispatch_client::app::ClaimRead) -> Option<u64>,
+    confirms: impl Fn(AttemptId, ReservationClaim, u64) -> bool,
+) -> Result<bool> {
+    let mut facts = HashMap::new();
+    let mut payments: HashSet<_> = reads
+        .copied
+        .iter()
+        .filter(|attempt| attempt.outcome == EntryOutcome::Done)
+        .map(|attempt| attempt.id)
+        .collect();
+    for attempt in reads.copied {
+        let Some(read) = reads.second.get(&attempt.obligation) else {
+            continue;
         };
-        for (id, (obligation, value)) in attempts {
-            if handed_off.contains_key(&id)
-                || facts
-                    .get(&id)
-                    .is_some_and(|fact| fact.paid || fact.claim == Some(ClaimState::Done))
-            {
-                continue;
-            }
-            let Some(entry) = self.journal_entry_on(&id, &obligation).await? else {
-                continue;
-            };
-            if !entry.never_dispatched
-                || entry.restored
-                || entry.payee != ledger.counterparty
-                || !entry.allowance.as_ref().is_some_and(|a| {
-                    a.id == ledger.allowance_id.as_str() && a.revision() == *revision
-                })
-                || entry
-                    .paid_amount()?
-                    .is_none_or(|amount| &amount.asset != asset || &amount.value != value)
-            {
-                continue;
-            }
-            let target = ActivityTarget::payer(entry.natural_key.clone());
-            let record = target.record_target();
-            let RecordRead::Fresh(fresh) = self.app.read_record_fresh(&record).await? else {
-                continue;
-            };
-            if self.pause_of(&fresh).await?.blocks_automatic() {
-                continue;
-            }
-            let Some(activity) = self.read_activity(&target, Some(&fresh)) else {
-                continue;
-            };
-            if self.allowance_proof(&activity, ledger)? == Some((id, obligation)) {
-                continue;
-            }
-            if let Some(write) = self
-                .app
-                .shared_evidence()
-                .await?
-                .ops
-                .iter()
-                .find_map(|op| AppliedRecord::current(&self.app, &record, &fresh, op))
-            {
-                observed.release_records.insert(
-                    id,
-                    Condition::RecordCurrent {
-                        key: fresh.key,
-                        revision: write.revision,
-                        deleted: false,
-                    },
-                );
-                facts.entry(id).or_default().never_dispatched = true;
-            }
-        }
-        observed.other_failures = ledger
-            .entries
+        let Some(opened) = opened(attempt, read) else {
+            continue;
+        };
+        // A failure copied from the claim may be any own app's (Paykit spec 8.3, `failed`
+        // releases): either writer's verified claim confirms it.
+        let states: &[ClaimState] = match attempt.outcome {
+            EntryOutcome::Done => &[ClaimState::Done],
+            EntryOutcome::Failed => &[
+                ClaimState::Failed { by_owner: true },
+                ClaimState::Failed { by_owner: false },
+            ],
+        };
+        let obligation = attempt.obligation;
+        if let Some(&state) = states
             .iter()
-            .filter(|entry| {
-                let id = &entry.attempt_id;
-                entry.outcome.is_none()
-                    && facts.get(id).is_some_and(|fact| {
-                        !fact.paid && fact.claim == Some(ClaimState::Failed { by_owner: false })
-                    })
-                    && !handed_off
-                        .get(id)
-                        .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_)))
-            })
-            .map(|entry| ReservedByOtherApp {
-                attempt_id: entry.attempt_id,
-                value: entry.value.clone(),
-            })
-            .collect();
-        observed.signed = facts;
-        Ok(observed)
+            .find(|&&state| confirms(attempt.id, ReservationClaim { obligation, state }, opened))
+        {
+            facts.insert(attempt.id, AttemptEvidence::from(state));
+            payments.remove(&attempt.id);
+        }
+    }
+    // A signed `done` held without the opening it follows explains a copied `done` too,
+    // as the count takes it (Paykit spec 8.3, `failed` releases).
+    for attempt in reads.copied {
+        if !payments.contains(&attempt.id) {
+            continue;
+        }
+        let done = ReservationClaim {
+            obligation: attempt.obligation,
+            state: ClaimState::Done,
+        };
+        if confirms(attempt.id, done, 0) {
+            facts.insert(attempt.id, AttemptEvidence::from(ClaimState::Done));
+            payments.remove(&attempt.id);
+        }
+    }
+    for id in payments {
+        if reads.dated.contains(&id) {
+            facts.entry(id).or_default().paid = true;
+        }
+    }
+    Ok(match record_outcomes(reads.terms, reads.before, &facts)? {
+        Some(expected) => expected.to_json()? == reads.successor,
+        None => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use paykit_lib::allowances::{AllowanceTerms, ClaimState, EntryOutcome, Ledger, LedgerEntry};
+    use paykit_lib::{AllowanceId, AttemptId, Decimal};
+    use pubky_dispatch_client::app::ClaimRead;
+    use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
+
+    use super::{successor_from_reads, Copied, SuccessorReads};
+
+    const ATTEMPT: [u8; 16] = [4; 16];
+    const OBLIGATION: [u8; 32] = [6; 32];
+
+    fn read(outcome: Outcome) -> ClaimRead {
+        ClaimRead {
+            entries: Vec::new(),
+            view: ClaimView {
+                claim_key: [2; 32],
+                status: ClaimStatus::Settled,
+                owner: None,
+                attempt_id: None,
+                step: 2,
+                attempts: vec![AttemptView {
+                    attempt_id: ATTEMPT,
+                    owner: [7; 16],
+                    outcome,
+                    opened_at: 1002,
+                    orphan_after: 60,
+                    orphaned: false,
+                    possibly_duplicate: false,
+                    duplicate: false,
+                    resolved_by: Some([9; 16]),
+                }],
+                tombstone: true,
+                deadline: None,
+                divergent: false,
+                rebuilt: false,
+                next_possibly_duplicate: false,
+            },
+        }
+    }
+
+    /// Whether a successor that copies the attempt's `failed` is explained, where the signed
+    /// failure verifies, given the check's read; with what the count of the copied ledger
+    /// then gives, the claim gone.
+    fn decide(second: Option<Outcome>, signed_failure: bool) -> (bool, String) {
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
+            "per_payment_amount":null,"active_from":null,"expires_at":null,
+            "allowed_payment_endpoint_identifiers":null
+        }))
+        .unwrap();
+        let id = AttemptId::from_bytes(ATTEMPT);
+        let mut before = Ledger::empty(
+            [7; 32],
+            AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
+            [8; 32],
+        );
+        before.entries.push(LedgerEntry {
+            obligation: OBLIGATION,
+            attempt_id: id,
+            value: Decimal::new("70").unwrap(),
+            asset: terms.asset.clone(),
+            at: 1_000,
+            outcome: None,
+        });
+        let mut successor = before.clone();
+        successor.entries[0].outcome = Some(EntryOutcome::Failed);
+        let copied = [Copied {
+            id,
+            obligation: OBLIGATION,
+            at: 1_000,
+            outcome: EntryOutcome::Failed,
+        }];
+        let second: HashMap<_, _> = second.map(|s| (OBLIGATION, read(s))).into_iter().collect();
+        let explained = successor_from_reads(
+            &SuccessorReads {
+                terms: &terms,
+                before: &before,
+                successor: &successor.to_json().unwrap(),
+                copied: &copied,
+                second: &second,
+                dated: &HashSet::new(),
+            },
+            |_, _| Some(1),
+            // Only the signed failure, where held, verifies; nothing signed shows `done`.
+            |_, claim, _| {
+                signed_failure && matches!(claim.state, ClaimState::Failed { by_owner: false })
+            },
+        )
+        .unwrap();
+        // The count of the copied ledger, the claim gone: no read's unsigned `done` is kept.
+        let counted = super::super::reconciled_usage(
+            Vec::new(),
+            &terms,
+            &successor,
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut HashMap::new(),
+            HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            1_000_000,
+        )
+        .unwrap()
+        .counted;
+        (explained, counted.lifetime().as_str().to_owned())
+    }
+
+    #[test]
+    fn test_outcomes_successor_releases_a_failure_only_an_unsigned_done_shows() {
+        // The read shows `done`, but nothing signed verifies it: the signed failure explains
+        // the copy, and the weak `done` isn't kept, so the failure releases once the claim is
+        // gone (Paykit spec 7.2, "Failed means definitively not paid"; 8.3, `failed`
+        // releases).
+        assert_eq!(
+            decide(Some(Outcome::Done), true),
+            (true, "0".to_owned()),
+            "a failure only an unsigned read showed paid releases"
+        );
+    }
+
+    #[test]
+    fn test_outcomes_successor_failed_read_releases() {
+        assert_eq!(
+            decide(Some(Outcome::Failed), true),
+            (true, "0".to_owned()),
+            "a recorded failure nothing shows paid releases"
+        );
+    }
+
+    #[test]
+    fn test_outcomes_successor_unexplained_when_the_read_cant_be_made() {
+        assert!(!decide(None, true).0);
+    }
+
+    #[test]
+    fn test_outcomes_successor_unexplained_when_the_failure_doesnt_verify() {
+        assert!(!decide(Some(Outcome::Failed), false).0);
+        assert!(!decide(Some(Outcome::Done), false).0);
     }
 }
