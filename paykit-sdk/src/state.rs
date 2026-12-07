@@ -114,7 +114,7 @@ use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
 use crate::journal::JournalEntry;
-use pubky_dispatch_client::app::{AppError, LocalView, LocalWrite, ReceiveContext, RecordTarget};
+use pubky_dispatch_client::app::{LocalView, LocalWrite, ReceiveContext, RecordTarget};
 use pubky_dispatch_core::ident::record_key_from_blinded;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -140,42 +140,10 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records. Version 2 is the first this build reads:
-/// local state and backups of an earlier development format are refused whole, never
-/// read in part or converted ([`Paykit::check_local_format`], [`earlier_format`]).
+/// The schema version of Paykit's local records. A record of another version, such as one
+/// an earlier development build wrote, is refused where it is read, as a value that
+/// doesn't read: no earlier format is read or converted.
 pub(crate) const LOCAL_VERSION: u32 = 2;
-
-/// The schema version a local record's bytes carry, read from its envelope, exactly `v` and
-/// `d`, without reading its value: `None` for bytes of another shape, such as a raw batch ID
-/// or a shared record's bytes kept as they came, whose own `v` is the wire format's.
-pub(crate) fn envelope_version(bytes: &[u8]) -> Option<u32> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Version {
-        v: u32,
-        #[serde(rename = "d")]
-        _value: serde::de::IgnoredAny,
-    }
-    serde_json::from_slice::<Version>(bytes)
-        .ok()
-        .map(|read| read.v)
-}
-
-/// Whether `bytes` read as a local record of another schema version than [`LOCAL_VERSION`]:
-/// what an earlier development build wrote. Values that aren't records, a raw batch ID, are
-/// left to the reads that know their family, which refuse one that doesn't read.
-pub(crate) fn of_another_version(bytes: &[u8]) -> bool {
-    envelope_version(bytes).is_some_and(|version| version != LOCAL_VERSION)
-}
-
-/// Why local state or a backup of another schema version than [`LOCAL_VERSION`] is
-/// refused: it names the version, never the state.
-pub(crate) fn earlier_format() -> String {
-    format!(
-        "Paykit's local state is of an earlier development format; this build reads only \
-         version {LOCAL_VERSION}: start from an empty store, or from a backup this build made"
-    )
-}
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -360,37 +328,6 @@ impl Paykit {
             .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
             .await?;
         Ok(())
-    }
-
-    /// Refuse local state of another schema version than [`LOCAL_VERSION`] before anything
-    /// reads or writes it: the first step of every load and join. A store checked once
-    /// holds the version at [`key::LOCAL_FORMAT`], so a later load reads that one value.
-    /// Without it, every value Paykit holds is looked at once: all of this version, or none,
-    /// and the mark is written; any record of another version and the store is refused as
-    /// it is, with nothing written or read in part ([`of_another_version`]).
-    ///
-    /// # Errors
-    ///
-    /// [`AppError::InvalidData`] naming the version ([`earlier_format`]); a store failure.
-    pub(crate) async fn check_local_format(&mut self) -> Result<()> {
-        let protocol = crate::protocol::BACKUP_NAME;
-        if let Some(mark) = self
-            .app
-            .protocol_get(protocol, key::LOCAL_FORMAT.as_bytes())
-            .await?
-        {
-            return match envelope_version(&mark) {
-                Some(LOCAL_VERSION) => Ok(()),
-                _ => Err(AppError::InvalidData(earlier_format()).into()),
-            };
-        }
-        let held = self.app.protocol_scan(protocol, b"").await?;
-        if held.iter().any(|(_, value)| of_another_version(value)) {
-            return Err(AppError::InvalidData(earlier_format()).into());
-        }
-        let mut tx = Tx::default();
-        tx.put(key::LOCAL_FORMAT, &LOCAL_VERSION)?;
-        self.local_commit(tx).await
     }
 
     /// Commit `tx` on its own, in one store commit.
@@ -2379,9 +2316,6 @@ pub(crate) mod key {
     pub(crate) const HELD_MESSAGES_OWED: &str = "hm";
     pub(crate) const PAYER_PASS_OWED: &str = "pp";
     pub(crate) const OWN_RESEND_OWED: &str = "ro";
-    /// `fv`: the schema version this app's local state was checked to hold whole
-    /// ([`super::LOCAL_VERSION`]; `Paykit::check_local_format`).
-    pub(crate) const LOCAL_FORMAT: &str = "fv";
     pub(crate) const HELD_ANSWERS: &str = "ha/";
     /// `qs/<msg_id>`: the rejections and payer's cancellations this app queued.
     pub(crate) const QUEUED_STOPS: &str = "qs/";
@@ -3000,8 +2934,6 @@ pub(crate) enum StateKey {
     PayerPassOwed,
     /// `ro` marks a pending scan for this app's outgoing messages after restore.
     OwnResendOwed,
-    /// `fv`: the schema version the local state was checked to hold whole.
-    LocalFormat,
     /// `lc`: the certificate the shared records were last listed under.
     ListedCert,
     /// `ha/<payee>/<msg_id>`: an answer recorded while sends to its payee were held.
@@ -3296,7 +3228,6 @@ impl StateKey {
             "hm" => Self::HeldMessagesOwed,
             "pp" => Self::PayerPassOwed,
             "ro" => Self::OwnResendOwed,
-            "fv" => Self::LocalFormat,
             "lc" => Self::ListedCert,
             "lr" => Self::ListsRead,
             "lu" => Self::ListsReadUnder,
@@ -4451,22 +4382,6 @@ mod tests {
     }
 
     #[test]
-    fn test_state_earlier_version_told_only_from_an_exact_envelope() {
-        assert!(of_another_version(br#"{"v":1,"d":7}"#));
-        assert!(of_another_version(br#"{"v":3,"d":{"x":1}}"#));
-        assert!(!of_another_version(&encode(&7u64).unwrap()));
-        // A raw batch ID, and a shared record kept as it came with its wire format's own
-        // `v`, aren't local records: their families' reads judge them.
-        assert!(!of_another_version(&[7u8; 16]));
-        assert!(!of_another_version(br#"{"v":1,"marks":"AA"}"#));
-        assert!(!of_another_version(br#"{"v":1}"#));
-        assert_eq!(
-            envelope_version(&encode(&7u64).unwrap()),
-            Some(LOCAL_VERSION)
-        );
-    }
-
-    #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
         assert!(decode::<u64>(br#"{"v":2,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
@@ -4646,7 +4561,6 @@ mod tests {
             (key::HELD_MESSAGES_OWED.into(), StateKey::HeldMessagesOwed),
             (key::PAYER_PASS_OWED.into(), StateKey::PayerPassOwed),
             (key::OWN_RESEND_OWED.into(), StateKey::OwnResendOwed),
-            (key::LOCAL_FORMAT.into(), StateKey::LocalFormat),
             (key::LISTED_CERT.into(), StateKey::ListedCert),
             (
                 key::hold_confirmed(&pubky, &crate::hold::HoldEpoch::from_bytes([4; 16])),

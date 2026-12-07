@@ -589,28 +589,6 @@ pub(crate) fn restore_paykit_layer(
     restoring: &RestoreContext<'_>,
     settlement: crate::receive::Settlement<'_>,
 ) -> Result<Vec<LocalWrite>, String> {
-    // A backup, or an installation restored in place, of an earlier development format is
-    // refused whole before any of it is read: no value is read under rules it wasn't
-    // written for, and nothing is written (`state::LOCAL_VERSION`).
-    let earlier = |state: &[pubky_dispatch_client::store::KeyValue]| {
-        state
-            .iter()
-            .any(|(_, value)| state::of_another_version(value))
-    };
-    if let Some(layer) = layer {
-        let state = decode_local_state(&layer.data)
-            .ok_or_else(|| String::from("Paykit's layer doesn't read as local state"))?;
-        if earlier(&state) {
-            // The client names the backup's layer around this text.
-            return Err(state::earlier_format());
-        }
-    }
-    let installation = restoring
-        .previous_local_scan(b"")
-        .map_err(|_| "the installation's local state cannot be read")?;
-    if earlier(&installation) {
-        return Err(format!("the installation: {}", state::earlier_format()));
-    }
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
     let own = restoring.identity();
@@ -1142,9 +1120,7 @@ pub(crate) fn restore_paykit_layer(
             // carries, under the same IDs in place or new ones elsewhere, and taking an event
             // again changes nothing: a dropped entry's time is already in its sender's mark,
             // which asks on its own cadence (`marks.rs`).
-            // The restored state is of this build's version, which this restore marks anew.
-            StateKey::LocalFormat
-            | StateKey::HoldEpoch
+            StateKey::HoldEpoch
             | StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
             | StateKey::PayerPassOwed
@@ -2069,9 +2045,6 @@ pub(crate) fn restore_paykit_layer(
     let resend = state::local_put(key::OWN_RESEND_OWED, &crate::hold::OwnResendOwed::default())
         .map_err(|_| String::from("the restored-record scan mark can't be written"))?;
     writes.push(resend);
-    let format = state::local_put(key::LOCAL_FORMAT, &state::LOCAL_VERSION)
-        .map_err(|_| String::from("the restored state's version mark can't be written"))?;
-    writes.push(format);
     for (key, mut history) in settlement_buckets {
         // The selected native layer may hold an older value or none. Only a fresh,
         // authenticated current bucket can authorize a rewrite.

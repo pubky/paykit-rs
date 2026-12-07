@@ -394,8 +394,7 @@ pub(crate) struct JournalEntry {
     /// may have been handed off: the method's history is still asked within its retention
     /// (and, for a restored entry, when history survives a restore), continuing after a failed
     /// or empty answer until a proof comes or the history window closes (Paykit spec 7.2,
-    /// "What a payment method declares"). Always written: an entry without it is of an
-    /// earlier development format, which no load or restore reads (`state::LOCAL_VERSION`).
+    /// "What a payment method declares"). Always written: an entry without it doesn't read.
     pub(crate) ask_method: bool,
     /// This device ended the Allowance attempt before entering the payment method.
     /// Restore clears the evidence because the original device may have continued.
@@ -1622,6 +1621,21 @@ mod tests {
             user_resolved: None,
             billing_period: None,
         }
+    }
+
+    #[test]
+    fn test_journal_entry_without_ask_method_does_not_read() {
+        // Always written, so an entry without it is not of this format, and is refused
+        // where it is read rather than read as "not asked".
+        let written = serde_json::to_value(an_entry(Stage::Finished)).unwrap();
+        assert!(serde_json::from_value::<JournalEntry>(written.clone()).is_ok());
+        let mut without = written;
+        without
+            .as_object_mut()
+            .unwrap()
+            .remove("ask_method")
+            .unwrap();
+        assert!(serde_json::from_value::<JournalEntry>(without).is_err());
     }
 
     #[test]

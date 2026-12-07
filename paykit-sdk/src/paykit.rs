@@ -727,10 +727,6 @@ impl Paykit {
             // `Paykit::unlisted`) and a call that reads them lists first or is refused.
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
-            // The joined app's local state is of this build's version: marked before Paykit
-            // writes anything, so a load reads the mark alone. A failed mark is left to the
-            // first load, which looks at the state once and marks it then.
-            let _marked = paykit.check_local_format().await;
             // The app is joined and kept: an error here would hide it from the host, which
             // could join again or lose it. A failed update stays owed instead, for the next
             // receive or `update_own_record`, after a reload if the store result was unknown
@@ -758,9 +754,7 @@ impl Paykit {
     /// # Errors
     ///
     /// The client's errors; [`crate::PaykitError::Lib`] `Validation` for an
-    /// `orphan_after_s` below the rail's floor ([`orphan_floor_s`]); the client's
-    /// `InvalidData` for Paykit local state of an earlier development format, refused whole
-    /// with nothing written: start from an empty store.
+    /// `orphan_after_s` below the rail's floor ([`orphan_floor_s`]).
     pub async fn load(
         env: AppEnv,
         config: PaykitConfig,
@@ -876,9 +870,6 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
-        // State of an earlier development format is refused whole, before anything reads it
-        // or writes beside it.
-        self.check_local_format().await?;
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
@@ -919,9 +910,7 @@ impl Paykit {
     /// made, or a journal with a malformed entry or two open entries for one obligation that
     /// no earlier restore left; for a restore in place, state of the installation's it keeps
     /// that doesn't verify, where a restore into an empty store, which reads none of it, is
-    /// the way to recover; a backup, or an installation restored in place, whose Paykit
-    /// state is of an earlier development format, refused whole: start from an empty store;
-    /// a store failure.
+    /// the way to recover; a store failure.
     pub async fn restore(
         env: AppEnv,
         config: PaykitConfig,
