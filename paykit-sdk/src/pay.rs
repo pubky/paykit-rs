@@ -2662,6 +2662,40 @@ impl Paykit {
             .map(state::StoredFacts::into_facts))
     }
 
+    /// Keep that the method's history is still to be asked about `attempt`, a handoff about to
+    /// finish with no word from the method ([`JournalEntry::ask_method`], Paykit spec 7.2,
+    /// "What a payment method declares"): one local commit of its facts alone, made before
+    /// the batch that finishes the entry is submitted. The entry reads as asked about only
+    /// where its facts ask ([`JournalEntry::with_facts`]), so the facts lead: a crash between
+    /// the two leaves them asking beside an entry not yet finished, which reads as asked about
+    /// once the batch applies, never the other way round. Facts that hold a proof or the
+    /// method's failure are left as they are: the method has answered.
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a corrupt store for facts that don't read or a change that doesn't
+    /// grow them.
+    pub(crate) async fn keep_asking_method(&mut self, attempt: &AttemptId) -> Result<()> {
+        let held = self
+            .attempt_facts(attempt)
+            .await?
+            .unwrap_or_else(|| AttemptFacts::of(attempt));
+        if held.proof.is_some() || held.method_failed || held.ask_again {
+            return Ok(());
+        }
+        let next = AttemptFacts {
+            ask_again: true,
+            ..held.clone()
+        };
+        next.check()?;
+        if !held.grows_to(&next) {
+            return Err(PaykitError::corrupt());
+        }
+        let mut tx = state::Tx::default();
+        tx.put(&key::attempt_facts(attempt), &next)?;
+        self.local_commit(tx).await
+    }
+
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
     /// the attempt or not: one local commit, never touching a journal entry. Only a strong
@@ -4822,6 +4856,12 @@ impl Paykit {
         };
         match write {
             Some(write) => {
+                // The facts ask before the batch that journals the entry finished can apply,
+                // so no crash leaves it finished with nothing asking
+                // ([`Paykit::keep_asking_method`]).
+                if ask {
+                    self.keep_asking_method(&finished.attempt()?).await?;
+                }
                 let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
                     .entry(write)
                     .local(self.journal_write(&finished)?);
@@ -4829,16 +4869,7 @@ impl Paykit {
                     batch = batch.local(outcome);
                 }
                 match self.submit(batch).await {
-                    Ok(_) => {
-                        if ask {
-                            self.learn(&mut finished, |facts| {
-                                if facts.proof.is_none() && !facts.method_failed {
-                                    facts.ask_again = true;
-                                }
-                            })
-                            .await?;
-                        }
-                    }
+                    Ok(_) => {}
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                         self.app.read_record(&target.record_target()).await?;
                         return Ok(());

@@ -41,6 +41,7 @@ struct HookedStore {
     stop_at_outbox: std::sync::atomic::AtomicBool,
     refuse_acceptances: std::sync::atomic::AtomicBool,
     stop_after_paying: std::sync::atomic::AtomicBool,
+    stop_after_asked: std::sync::atomic::AtomicBool,
     stopped: std::sync::atomic::AtomicBool,
     acceptances: Mutex<Vec<String>>,
 }
@@ -62,6 +63,14 @@ impl HookedStore {
 
     fn stop_after_paying(&self) {
         self.stop_after_paying
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stop, as a process that died, right after the commit that journals an entry the
+    /// method's history is still to be asked about (`ask_method`): that commit applies, and
+    /// every later one fails, applying nothing.
+    fn stop_after_asked(&self) {
+        self.stop_after_asked
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -176,6 +185,7 @@ impl HookedStore {
         let signed = journals(SIGNED);
         let paying = journals(PAYING);
         let attempted = journals(b"\"stage\":\"attempted\"");
+        let asked = journals(b"\"ask_method\":true");
         for write in batch.writes() {
             if let Write::Put { key, value, .. } = write {
                 if !key.starts_with(b"p/paykit/j/") {
@@ -272,6 +282,14 @@ impl HookedStore {
                 self.stopped
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
+        }
+        if asked
+            && self
+                .stop_after_asked
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(pubky_dispatch_client::store::CommitOutcome::Applied)
     }
@@ -3456,4 +3474,108 @@ async fn test_resume_waits_past_an_unverifiable_gateway_error_on_one_claim_read(
         return;
     }
     panic!("no world put the stopped payment first");
+}
+
+/// The user resolves a handed-off payment the method has given no word on, with `resolution`;
+/// where `acceptance_owed`, its acceptance couldn't be queued when it was paid, so the
+/// user's `done` places it in the same batch. The installation already keeps facts for the
+/// attempt that hold no word of the method, as an Allowance ledger read can leave them. The
+/// process dies right after the batch that journals the entry finished applies. After the
+/// restart the method's history is still asked about it, and the payment it then shows made
+/// is reported once, with its proof (Paykit spec 7.2, "What a payment method declares").
+async fn resolved_then_stopped(resolution: paykit_sdk::Resolution, acceptance_owed: bool) {
+    let w = World::new();
+    let (store, app_id, request) = with_a_request(&w).await;
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    w.rail.next(Behaviour::Hang);
+    let attempt_id = if acceptance_owed {
+        paid_while_acceptances_fail(&store, &mut wallet, &request).await
+    } else {
+        let PayOutcome::Pending { attempt_id, .. } = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap()
+        else {
+            panic!("the payment is in flight");
+        };
+        attempt_id
+    };
+    let facts = serde_json::json!({
+        "v": 1,
+        "d": {
+            "attempt_id": attempt_id.to_text(),
+            "proof": null,
+            "paid_at_ms": null,
+            "proof_msg_id": null,
+            "method_failed": false,
+            "ask_again": false,
+            "paid_seen": null,
+            "ledger_dropped": false,
+        },
+    });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("jf/{}", attempt_id.to_text()).into_bytes(),
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    store.stop_after_asked();
+    let _ = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            resolution,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await;
+    drop(wallet);
+    store.restart();
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    assert_eq!(
+        wallet.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::Finished
+    );
+    w.rail.settle(&attempt_id, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    let paid = outcomes
+        .iter()
+        .filter(|o| matches!(o, PayOutcome::Paid { attempt_id: paid, .. } if *paid == attempt_id))
+        .count();
+    assert_eq!(
+        paid, 1,
+        "{resolution:?}, acceptance owed {acceptance_owed}: {outcomes:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_user_resolution_keeps_the_method_asked_across_a_stop_after_its_batch() {
+    resolved_then_stopped(paykit_sdk::Resolution::Failed, false).await;
+    resolved_then_stopped(paykit_sdk::Resolution::Done, false).await;
+}
+
+#[tokio::test]
+async fn test_owed_acceptance_with_a_users_done_keeps_the_method_asked_across_a_stop() {
+    resolved_then_stopped(paykit_sdk::Resolution::Done, true).await;
 }

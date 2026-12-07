@@ -898,7 +898,6 @@ impl Paykit {
             return Ok(());
         }
         let finished_here = entry.as_ref().is_some_and(|e| e.open());
-        let mut ask_after = false;
         if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
@@ -908,25 +907,19 @@ impl Paykit {
                 && !entry.failed_by_method
                 && !entry.failed_before_call
                 && !entry.never_dispatched;
+            // The facts ask before the batch that journals the entry finished can apply, so
+            // no crash leaves it finished with nothing asking ([`Paykit::keep_asking_method`]).
+            if ask {
+                self.keep_asking_method(&entry.attempt()?).await?;
+            }
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
             entry.stage = Stage::Finished;
-            ask_after = ask;
             batch = batch.local(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
         if finished_here {
             self.mark_user_resolved_outcome(attempt, resolved).await?;
-        }
-        if ask_after {
-            if let Some(own) = entry.as_mut() {
-                self.learn(own, |facts| {
-                    if facts.proof.is_none() && !facts.method_failed {
-                        facts.ask_again = true;
-                    }
-                })
-                .await?;
-            }
         }
         if let Some(own) = entry
             .as_ref()
