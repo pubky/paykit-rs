@@ -302,6 +302,7 @@ impl Paykit {
         if let Err(error) = listed {
             crate::pay::unless_stop(error)?;
         }
+        let mut ended = false;
         for q in queued
             .iter()
             .filter(|q| q.restore_held && paykit_kind(&q.kind))
@@ -321,15 +322,28 @@ impl Paykit {
             let given_up = if past {
                 // Its window ended it, not evidence: a pending notice of an earlier pass
                 // stands, and is shown once the message is gone (`show_pending_stops`).
-                self.app
-                    .withdraw_message(BACKUP_NAME, &q.msg_id)
-                    .await
-                    .map(drop)
+                self.app.withdraw_message(BACKUP_NAME, &q.msg_id).await
             } else {
-                self.app.flush_message(&q.msg_id).await.map(drop)
+                self.app.flush_message(&q.msg_id).await.map(|delivery| {
+                    !matches!(
+                        delivery,
+                        Some(pubky_dispatch_client::app::Delivery::Queued { .. })
+                    )
+                })
             };
-            if let Err(error) = given_up {
-                crate::pay::unless_stop(error)?;
+            match given_up {
+                Ok(gone) => ended |= gone,
+                Err(error) => crate::pay::unless_stop(error)?,
+            }
+        }
+        // Show any pending stop notice whose message this call withdrew or gave up, in the
+        // same call rather than waiting for the next one (Paykit spec 7.2, 9).
+        if ended {
+            match self.app.restore_held_messages(BACKUP_NAME).await {
+                Ok(left) => on_heap(|| self.show_pending_stops(&left)).await?,
+                Err(error) => {
+                    crate::pay::unless_stop(error)?;
+                }
             }
         }
         Ok(())

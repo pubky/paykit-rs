@@ -254,6 +254,33 @@ pub(crate) fn judge_append(
     Ok(Send)
 }
 
+fn kept_absence_evidence(
+    target: &RecordTarget,
+    key: &[u8; 32],
+    reason: &KeptReason,
+    record: Option<&pubky_dispatch_client::app::SharedRecord>,
+    paused: bool,
+) -> crate::restore_held::StopEvidence {
+    use crate::restore_held::StopEvidence::{Absent, Unreadable};
+    if paused {
+        return Unreadable;
+    }
+    // An authenticated absence with nothing retained, or with only a qualified, undisputed
+    // retained delete, holds no end: withdrawn at once (Paykit spec 7.2, 8.3). Anything
+    // else kept waits.
+    if matches!(reason, KeptReason::NotFound)
+        && record.is_none_or(|r| {
+            r.content == RecordContent::Deleted
+                && super::replies::qualified_confirmed(r, target, key)
+                && !crate::records::content_disputed(r)
+        })
+    {
+        Absent
+    } else {
+        Unreadable
+    }
+}
+
 impl crate::Paykit {
     pub(crate) async fn held_allowance_end(
         &mut self,
@@ -289,15 +316,15 @@ impl crate::Paykit {
             if let Some(error) = crate::pay::kept_read_stop(reason) {
                 return Err(error);
             }
-            // An authenticated absence with nothing retained holds no end: withdrawn.
-            // Anything else kept waits (Paykit spec 7.2).
-            return Ok(
-                if matches!(reason, KeptReason::NotFound) && record.is_none() {
-                    Absent
-                } else {
-                    Unreadable
-                },
-            );
+            // The one order of every held decision: paused waits (`Paykit::held_record_paused`).
+            let paused = self.held_record_paused(&key).await?;
+            return Ok(kept_absence_evidence(
+                &target,
+                &key,
+                reason,
+                record.as_ref(),
+                paused,
+            ));
         }
         // The one order of every held decision: paused waits; a confirmed view is decided
         // on, divergent or not (`Paykit::held_record_paused`).
@@ -308,7 +335,13 @@ impl crate::Paykit {
             RecordRead::Fresh(r) if super::replies::qualified_confirmed(r, &target, &key) => {
                 match &r.content {
                     RecordContent::Value(v) => v.as_slice(),
-                    RecordContent::Deleted => return Ok(Absent),
+                    RecordContent::Deleted => {
+                        return Ok(if crate::records::content_disputed(r) {
+                            Unreadable
+                        } else {
+                            Absent
+                        });
+                    }
                     // Sealed under a key not held yet, or not read for another reason: the
                     // next read may verify it, so it waits.
                     RecordContent::Unreadable(_) => return Ok(Unreadable),
@@ -344,7 +377,16 @@ impl crate::Paykit {
             }
             return Ok(Recorded);
         }
+        // An Allowance past its own `expires_at` is no longer open, so no `StopNotRecorded`
+        // notice asks the user to end it again (Paykit spec 7.2, Paykit wire 4.13).
+        let expires_at = match record.proposal.body() {
+            paykit_lib::Body::AllowanceProposal(proposal) => {
+                proposal.terms.expires_at.as_ref().map(|at| at.ms())
+            }
+            _ => None,
+        };
         let open = record.conflicted.is_none()
+            && !self.deadline_passed(expires_at)
             && accepted.is_some_and(|a| msg.refs.as_slice() == [record.proposal.hash(), a.hash()]);
         Ok(if open {
             // Named by its record, which `end_allowance` takes: one counterparty can have
@@ -353,5 +395,102 @@ impl crate::Paykit {
         } else {
             Absent
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore_held::StopEvidence;
+
+    fn shared_record(
+        target: &RecordTarget,
+        key: [u8; 32],
+        content: RecordContent,
+    ) -> pubky_dispatch_client::app::SharedRecord {
+        pubky_dispatch_client::app::SharedRecord {
+            key,
+            collection: target.collection.name.clone(),
+            policy: target.collection.policy.clone(),
+            version: pubky_dispatch_core::ops::RecordVersion::new(1, 1),
+            authenticated: true,
+            writer: [1; 16],
+            written_at_ms: Some(1_000),
+            content,
+            doubtful: false,
+            not_taken: false,
+            flagged: false,
+            divergent: false,
+            different_write_at_held_version: false,
+        }
+    }
+
+    #[test]
+    fn test_kept_absence_evidence_withdraws_clean_retained_delete_at_once() {
+        let id = AllowanceId::parse("0b4f9c1e-8d2a-4e6b-9f3c-5a7d1e2b8c40").unwrap();
+        let target = allowance_target(&[2; 32], &id);
+        let key = [3; 32];
+        let deleted = shared_record(&target, key, RecordContent::Deleted);
+
+        // Absent with nothing retained, or with only a clean retained delete -> Absent.
+        assert!(matches!(
+            kept_absence_evidence(&target, &key, &KeptReason::NotFound, None, false),
+            StopEvidence::Absent
+        ));
+        assert!(matches!(
+            kept_absence_evidence(&target, &key, &KeptReason::NotFound, Some(&deleted), false),
+            StopEvidence::Absent
+        ));
+
+        // Paused record waits even if retained as deleted.
+        assert!(matches!(
+            kept_absence_evidence(&target, &key, &KeptReason::NotFound, Some(&deleted), true),
+            StopEvidence::Unreadable
+        ));
+
+        // Retained live value disagrees with NotFound and waits.
+        let live = shared_record(&target, key, RecordContent::Value(vec![1]));
+        assert!(matches!(
+            kept_absence_evidence(&target, &key, &KeptReason::NotFound, Some(&live), false),
+            StopEvidence::Unreadable
+        ));
+
+        // Disputed (divergent) or unqualified retained delete waits.
+        let mut divergent = deleted.clone();
+        divergent.divergent = true;
+        assert!(matches!(
+            kept_absence_evidence(
+                &target,
+                &key,
+                &KeptReason::NotFound,
+                Some(&divergent),
+                false
+            ),
+            StopEvidence::Unreadable
+        ));
+        let mut unauthenticated = deleted.clone();
+        unauthenticated.authenticated = false;
+        assert!(matches!(
+            kept_absence_evidence(
+                &target,
+                &key,
+                &KeptReason::NotFound,
+                Some(&unauthenticated),
+                false
+            ),
+            StopEvidence::Unreadable
+        ));
+
+        // Non-NotFound kept reasons (e.g. Unreachable) always wait.
+        assert!(matches!(
+            kept_absence_evidence(
+                &target,
+                &key,
+                &KeptReason::Unreachable("offline".into()),
+                Some(&deleted),
+                false
+            ),
+            StopEvidence::Unreadable
+        ));
     }
 }

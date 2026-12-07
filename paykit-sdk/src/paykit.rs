@@ -402,6 +402,27 @@ fn account_gone(events: &[AppEvent]) -> bool {
         .any(|event| matches!(event, AppEvent::AccountGone { .. }))
 }
 
+/// Whether `error` is a client stop refusal that an early-stopped read's report already
+/// tells the host, so the expiry pass leaves the report to return instead of masking it
+/// (Paykit spec 7.2, 9). Store failures and alarms are never swallowed.
+fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
+    use pubky_dispatch_client::app::Refusal as ClientRefusal;
+    matches!(
+        error,
+        crate::PaykitError::Client(client)
+            if matches!(
+                client.unkept(),
+                AppError::Refused(
+                    ClientRefusal::Stopped
+                        | ClientRefusal::Left
+                        | ClientRefusal::Gone
+                        | ClientRefusal::RecoveryRequired { .. }
+                        | ClientRefusal::RestoreQuestionOpen
+                )
+            )
+    )
+}
+
 /// One Paykit App of an identity.
 ///
 /// The convenience constructors register Paykit alone; the `*_with_protocols` constructors
@@ -1327,10 +1348,16 @@ impl Paykit {
         on_heap(|| self.take_stored_events(&duties)).await?;
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
-        // what is past its deadline (`Paykit::give_up_expired_held`). A stopped wallet gives
-        // up nothing: its stop is in the report.
-        if !report.stopped {
-            on_heap(|| self.give_up_expired_held()).await?;
+        // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
+        // stopped early for a missing scope key or an owed call (Paykit spec 7.2, 9). A
+        // stopped wallet (account gone, alarm, removal, or recovery required) gives up
+        // nothing and leaves the report to tell the host.
+        if !account_gone && self.app.alarm().is_none() && self.app.recovery_required().is_none() {
+            if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
+                if !report.stopped || !client_stopped_in_report(&error) {
+                    return Err(error);
+                }
+            }
         }
         if account_gone {
             // Nothing more is read or written there: the summary tells the host.
