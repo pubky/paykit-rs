@@ -2403,6 +2403,97 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
 }
 
 #[tokio::test]
+async fn test_resume_finished_done_handoff_failed_then_paid_does_not_mark_failed_on_claim() {
+    // A restored handoff whose claim was resolved `done` elsewhere finishes with
+    // `ask_method = true` and `user_resolved = None`. If the method's history answers
+    // `Failed` at one resume and `Paid` at a later one inside its retention, the late proof
+    // still checks the claim and must not set `failed_on_claim` (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = wallet.backup().await.unwrap();
+    // Resolve the orphaned attempt as `done` on the claim (so `restored` has no `user_resolved`
+    // and finishes through `finish_resolved(Outcome::Done)` with `ask_method = true`).
+    w.clock.advance_ms(30 * 60_000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Done,
+            paykit_sdk::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    // Method answers `Failed` first; entry finishes resolved and keeps asking without
+    // turning into `failed_by_method`.
+    w.rail.settle(&attempt_id, false);
+    let first = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            first.as_slice(),
+            [PayOutcome::Resolved { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{first:?}"
+    );
+    for outcome in &first {
+        restored.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    // Method later answers `Paid` within history retention: proof is sent, and `failed_on_claim`
+    // stays false because the claim shows `done`, not `failed`.
+    w.rail.complete_after_failure(&attempt_id);
+    let late = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            late.as_slice(),
+            [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{late:?}"
+    );
+    let key = format!("j/{}", attempt_id.to_text());
+    let entry: serde_json::Value = serde_json::from_slice(
+        &restored
+            .app()
+            .protocol_get("paykit", key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!entry["d"]["rail_proof"].is_null(), "{entry}");
+    assert_eq!(
+        entry["d"]["failed_on_claim"],
+        serde_json::json!(false),
+        "{entry}"
+    );
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, paykit_sdk::PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
 async fn test_resume_restored_finished_handoff_not_asked_when_history_does_not_survive_restore() {
     let w = World::new();
     w.rail.set_declaration(

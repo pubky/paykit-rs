@@ -6183,18 +6183,10 @@ impl Paykit {
                     }
                     out.push(self.report(&mut entry).await?);
                 }
-                Some(RailOutcome::Failed) if entry.ask_method => {
-                    // Record the method's failed word while keeping the entry in recheck:
-                    // asking continues after a failed answer until a proof arrives or the
-                    // history window closes (Paykit spec 7.2, "What a payment method declares").
-                    entry.ask_method = false;
-                    entry.failed_by_method = true;
-                    self.learn(&mut entry, |facts| {
-                        facts.method_failed = true;
-                        facts.ask_again = facts.proof.is_none();
-                    })
-                    .await?;
-                }
+                // Asking continues after a pending, failed or empty answer while the history
+                // window is open (Paykit spec 7.2, "What a payment method declares"); leaving
+                // an `ask_method` entry unconverted ensures a later proof still checks the
+                // claim's actual resolution before setting `failed_on_claim`.
                 Some(RailOutcome::Pending | RailOutcome::Failed) | None => {}
             }
         }

@@ -392,9 +392,9 @@ pub(crate) struct JournalEntry {
     pub(crate) failed_by_method: bool,
     /// The entry finished without a proof or a failure from the payment method even though it
     /// may have been handed off: the method's history is still asked within its retention
-    /// (and, for a restored entry, when history survives a restore) until a proof comes, the
-    /// method reports failure or the history window closes (Paykit spec 7.2, "What a payment
-    /// method declares").
+    /// (and, for a restored entry, when history survives a restore), continuing after a failed
+    /// or empty answer until a proof comes or the history window closes (Paykit spec 7.2,
+    /// "What a payment method declares").
     #[serde(default)]
     pub(crate) ask_method: bool,
     /// This device ended the Allowance attempt before entering the payment method.
