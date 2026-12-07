@@ -209,6 +209,7 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
     reference_rates       : Option<ConversionRates>        // Host's current rates; only compare spends (solver-modes.md 2.1)
     excluded_routes       : Vec<RouteId>                   // Routes whose attempts failed for this payment (solver-modes.md 3)
     payment_deadline_ms   : Option<u64>
+    rates_expire_at_ms    : Option<u64>                    // `expires_at` of Period details' rates (Paykit spec 8.2)
     active_allowance      : Option<AllowanceContext>       // Terms, ceilings, allowed identifiers
   preference_mode:
     Cheapest | Fastest | MostPrivate
@@ -224,7 +225,7 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
 execute(confirmed_plan, ...):
   // Runs ONLY the single route confirmed by the user (or authorized by a standing same-asset
   // Section 8.3 Allowance whose counterparty and asset match the Payee's Request):
-  // 0. Check the route still fits the payment deadline with its whole `eta_s`
+  // 0. Check the route still fits its deadline with its whole `eta_s`
   //    (solver-modes.md Section 3); if not, run nothing and plan again
   // 1. Write Paykit `attempt` with the route's `orphan_after` (Paykit spec 7.2 step 1)
   // 2. Commit with any provider (for example `swap.commit`) — does NOT release acceptance
@@ -274,9 +275,9 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    `provider_trusted` > `fiat_attested`. Unknown classes are rejected.
 4. **Liveness fit:** routes requiring background wake-ups (such as reverse HTLC claims) require
    push wake support; background Allowance auto-pay (`BackgroundWake`) excludes routes that require
-   interactive foreground multi-step user confirmation. When the plan has a
-   `payment_deadline_ms`, a route whose indicative `eta_s` misses it is ineligible
-   (`solver-modes.md` Section 3).
+   interactive foreground multi-step user confirmation. A route whose indicative
+   `eta_s` misses its deadline (the payment deadline, the expiry of the Period details' rates
+   that price it, or both; `solver-modes.md` Section 3) is ineligible.
 5. **Leg cap and indicative fee cap:** at most one leg initially (`allow_two_leg = false` until
    single-leg real-device recovery metrics are established); if a provider advertises an indicative
    fee, it must fit the profile cap (for example 5% on `swap`) and the host payment method /
@@ -306,15 +307,15 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    profile cap and the host payment method / `paykit-solver` fee policy, `valid_until` is at least
    5 s ahead, and `debit + max_fee <= spendable_balance` for each source balance the route draws
    on, per asset: a route paying principal from one balance and fees (such as gas) from another
-   needs both to cover their part. When the plan has a `payment_deadline_ms`, the route's quoted
-   `eta_s` is known and fits it (`solver-modes.md` Section 3). This fee cap gates **route selection
+   needs both to cover their part. When the route has a deadline, its quoted `eta_s` is known
+   and fits it (`solver-modes.md` Section 3). This fee cap gates **route selection
    during `plan`**; it does NOT cap post-settlement reverse-swap claim recovery once the owner's
    Lightning hold invoice has settled (Section 4.2 step 1).
 
 ### 3.3 Preference Modes (`#430`, `#449`)
 
 Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct candidates
-first and sends no RFQ when one passes (a route that cannot settle before the payment deadline
+first and sends no RFQ when one passes (a route that cannot settle before its deadline
 does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
 `policy.fanout_budget`, applies Stage B gates to the returned binding quotes, and ranks the
 survivors in the user's preference mode. [`solver-modes.md`](solver-modes.md) (`#449`)
