@@ -434,3 +434,82 @@ async fn test_offline_public_applied_recording_with_lost_answer_finishes_after_e
     assert_eq!(view.attempt(&id.to_bytes()).unwrap().outcome, Outcome::Done);
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
+
+#[tokio::test]
+async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_records_on_claim() {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let mut wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let mut shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    // Take a backup before the offline payment is made.
+    let backup = wallet.backup().await.unwrap();
+
+    // Dispatch goes offline; wallet makes an offline public payment and gets its proof.
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+
+    // Restore the older backup in place over the same installation store.
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    let kept = restored.payments().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].attempt_id, id);
+    assert!(kept[0].paid_by_method);
+    assert_eq!(kept[0].stage, Stage::RailPaid);
+
+    // Dispatch comes back online: the offline payment is recorded on its claim and its proof
+    // reaches the payee without paying twice (Paykit spec 7.2, 8.4).
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let claim = restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    assert_eq!(restored.payments().await.unwrap()[0].stage, Stage::Finished);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
