@@ -55,16 +55,18 @@ impl Paykit {
         Ok(self.app.allow_connect(payee).await?)
     }
 
-    /// Make the restore's first read when it is still owed, and apply the restore's verdict
-    /// once that read settles it, as Paykit's own outgoing methods do before they write
-    /// (Dispatch spec 12.4). With no restore under way it does nothing. Run this before a
+    /// Make the first read when it is still owed, and apply a restore's verdict once a read
+    /// settles it, as Paykit's own outgoing methods do before they write (Dispatch spec
+    /// 12.4). One is owed once per load while the app is in reconcile mode: after a restore,
+    /// or with feed continuity unverified (Dispatch spec 8.3, 12.4). When no first read is
+    /// owed and no restore verdict waits to be applied, it sends nothing. Run this before a
     /// call through [`Paykit::app_mut`] that writes to the service, such as a push
     /// registration. The next [`Paykit::receive`] reports what the read found.
     ///
     /// # Errors
     ///
     /// The first read's failure, the Dispatch client's `NotNow` refusal while the read
-    /// can't settle the restore yet, or a store failure or alarm while applying the verdict.
+    /// can't settle yet, or a store failure or alarm while applying the verdict.
     pub async fn read_first_after_restore(&mut self) -> Result<()> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
