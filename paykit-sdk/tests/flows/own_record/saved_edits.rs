@@ -1941,3 +1941,55 @@ async fn test_own_record_edit_after_a_reload_of_a_removed_app_is_refused_as_remo
     }
     assert!(!recorded.sent("lno1new"));
 }
+
+#[tokio::test]
+async fn test_saved_edits_setter_refused_before_save_leaves_no_unpublished_notice() {
+    // When a setter fails definitely before the client saves (here on a removed app, `Gone`)
+    // and the follow-up `desired_record` read also fails with `Gone`, the unsaved ask must be
+    // dropped so a reload does not raise a spurious `PublicEndpointChangeNotPublished` notice
+    // (Paykit spec 4, "Changes saved and not yet signed").
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    shop.receive(None).await.unwrap();
+    shop.set_public_endpoint(a(), payload("lno1tips"))
+        .await
+        .unwrap();
+    let app_id = shop.app_id();
+    let now = pubky_dispatch_client::clock::Clock::now_ms(&*w.clock);
+    w.bob
+        .next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.report.stopped, "{summary:?}");
+    let err = shop
+        .set_public_endpoint(a(), payload("lno1refused"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
+                pubky_dispatch_client::app::Refusal::Gone
+            ))
+        ),
+        "{err:?}"
+    );
+    drop(shop);
+    let reloaded = w
+        .load_with(&w.bob, kept, app_id, Arc::clone(&w.clock), publishing())
+        .await;
+    let notices = reloaded.notices().await.unwrap();
+    assert!(
+        !notices
+            .iter()
+            .any(|notice| notice.kind == NoticeKind::PublicEndpointChangeNotPublished),
+        "refused pre-save edit must not raise an unpublished-change notice: {notices:?}"
+    );
+}

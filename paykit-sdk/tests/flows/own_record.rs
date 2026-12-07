@@ -781,6 +781,178 @@ async fn test_own_record_unknown_identity_refresh_stops_edits_and_upkeep() {
 }
 
 #[tokio::test]
+async fn test_own_record_unknown_offline_follow_provider_stops_edits() {
+    // Paying a public endpoint offline calls `follow_provider`, which can write the own
+    // record during a provider move. If that store commit returns `Unknown`, Paykit notes
+    // `own_record_unknown` so later own-record edits refuse with `ReloadRequired` instead of
+    // building on an in-memory record that may not match the store (Paykit spec 8.4).
+    struct UnknownOnMove {
+        inner: Arc<dyn pubky_dispatch_client::store::StateStore>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl UnknownOnMove {
+        fn has_move(batch: &pubky_dispatch_client::store::WriteBatch) -> bool {
+            use pubky_dispatch_client::store::Write;
+            batch
+                .writes()
+                .iter()
+                .any(|w| matches!(w, Write::Put { key, .. } if key == b"mv"))
+        }
+
+        fn after(
+            &self,
+            has_move: bool,
+            result: Result<
+                pubky_dispatch_client::store::CommitOutcome,
+                pubky_dispatch_client::error::StoreError,
+            >,
+        ) -> Result<
+            pubky_dispatch_client::store::CommitOutcome,
+            pubky_dispatch_client::error::StoreError,
+        > {
+            let applied = result?;
+            if applied == pubky_dispatch_client::store::CommitOutcome::Applied
+                && has_move
+                && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(pubky_dispatch_client::error::StoreError::Unknown);
+            }
+            Ok(applied)
+        }
+    }
+
+    impl pubky_dispatch_client::store::StateStore for UnknownOnMove {
+        fn get(
+            &self,
+            ns: &str,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<
+            Vec<pubky_dispatch_client::store::KeyValue>,
+            pubky_dispatch_client::error::StoreError,
+        > {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(
+            &self,
+            batch: pubky_dispatch_client::store::WriteBatch,
+        ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+            let has_move = Self::has_move(&batch);
+            let result = self
+                .inner
+                .commit(batch)
+                .map(|()| pubky_dispatch_client::store::CommitOutcome::Applied);
+            self.after(has_move, result).map(|_| ())
+        }
+
+        fn acquire(
+            &self,
+            ns: &str,
+            owner: pubky_dispatch_client::store::StoreOwner,
+        ) -> Result<
+            pubky_dispatch_client::store::AcquireOutcome,
+            pubky_dispatch_client::error::StoreError,
+        > {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: pubky_dispatch_client::store::StoreOwner,
+            batch: pubky_dispatch_client::store::WriteBatch,
+        ) -> Result<
+            pubky_dispatch_client::store::CommitOutcome,
+            pubky_dispatch_client::error::StoreError,
+        > {
+            let has_move = Self::has_move(&batch);
+            let result = self.inner.commit_if(ns, owner, batch);
+            self.after(has_move, result)
+        }
+    }
+
+    let w = World::new();
+    let faulty = Arc::new(UnknownOnMove {
+        inner: store(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().request().build().unwrap(),
+            publishing(),
+            Arc::clone(&faulty) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let _shop = crate::offline_public::shop_with_endpoint(&w).await;
+    wallet.receive(None).await.unwrap();
+
+    // Move Alice to generation 2 on a new Dispatch origin; fail the initial claim read on
+    // the old origin so `pay_without_request` enters `pay_public_offline`, then
+    // `follow_provider` runs the move step and hits the armed `StoreError::Unknown`.
+    const NEW_ORIGIN: &str = "https://alice-next.dispatch.example";
+    let changed = w.alice.dispatch().change_key_into([75; 32]);
+    w.router.add_dispatch(NEW_ORIGIN, &changed);
+    let current = w
+        .alice
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox =
+                pubky_dispatch_core::records::Inbox::new(NEW_ORIGIN, changed.service_key());
+        })
+        .unwrap();
+    changed.deliver_identity(&current).unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/claims/".into(),
+            after: 0,
+        });
+    faulty
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = wallet
+        .pay_without_request(crate::offline_public::payment(&w))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            PaykitError::Client(pubky_dispatch_client::app::AppError::Store(
+                pubky_dispatch_client::error::StoreError::Unknown
+            ))
+        ),
+        "{err:?}"
+    );
+    let refused = wallet
+        .set_public_endpoint(endpoint("btc-onchain-address"), payload("bc1q"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            PaykitError::Refused(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::ReloadRequired
+            ))
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_own_record_withdrawal_reports_its_unanswered_delivery() {
     let w = World::new();
     let mut shop = publishing_shop(&w).await;

@@ -169,7 +169,8 @@ The withdrawal is signed though the call returned an error. Read
 A reload or a restore before the next `receive` signs an edit saved after a
 failed time read holds that saved edit aside, and the wallet
 never signs it, a withdrawal included (Paykit spec 4, "Changes saved and not yet
-signed"). The load or the restore itself, before it returns and before any read,
+signed"). A fresh join starts on an empty store and has no prior saved edit held
+aside. The load or the restore itself, before it returns and before any read,
 raises `NoticeKind::PublicEndpointChangeNotPublished` and clears the held edit,
 so no later call can sign over it. The notice names each endpoint the change
 named by its class: to withdraw (`endpoints_withdrawn`), to offer

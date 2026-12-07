@@ -389,6 +389,7 @@ impl Paykit {
         on_heap(|| self.read_before_record_edit()).await?;
         Box::pin(self.held_change_settled()).await?;
         self.refresh_own()?;
+        on_heap(|| self.settle_held_accepts()).await?;
         match on_heap(|| self.tend_own_record()).await? {
             Tended::Signed(publication) => Ok(publication),
             Tended::Held | Tended::Unchanged(_) => {
@@ -498,6 +499,9 @@ impl Paykit {
             return upkeep_outcome(error, &before, &self.own_standing());
         }
         if let Err(error) = on_heap(|| self.settle_held_accepts()).await {
+            return upkeep_outcome(error, &before, &self.own_standing());
+        }
+        if let Err(error) = on_heap(|| self.ack_record_edits_held()).await {
             return upkeep_outcome(error, &before, &self.own_standing());
         }
         match on_heap(|| self.tend_own_record()).await {
@@ -696,13 +700,16 @@ impl Paykit {
 
     /// Work out again the change of the record's accepted kinds the client holds aside, from
     /// every protocol's registration, once the restore's first read is complete (Paykit spec
-    /// 4, "Changes saved and not yet signed"), then acknowledge the client's
-    /// `RecordEditsHeld` duty for Paykit. It signs, so it passes the gate
+    /// 4, "Changes saved and not yet signed"), then clear the held change only once the
+    /// recomputed accepts are written and acknowledge the client's `RecordEditsHeld` duty for
+    /// Paykit. Recomputing before clearing ensures a crash or failure between the two never
+    /// loses another protocol's registration change. It signs, so it passes the gate
     /// ([`Paykit::signing_app`]).
     ///
     /// # Errors
     ///
-    /// A store failure, an alarm, or the gate's refusal.
+    /// A store failure, an alarm, the gate's refusal, or any error from updating the record's
+    /// accepted kinds.
     pub(crate) async fn settle_held_accepts(&mut self) -> Result<()> {
         if self.own_record_unknown || self.require_first_read().is_err() {
             return Ok(());
@@ -710,19 +717,17 @@ impl Paykit {
         match self.app.held_accepts().await {
             Ok(None) => {}
             Ok(Some(_)) | Err(AppError::InvalidData(_)) => {
+                let updated = Box::pin(self.signing_app()).await?.update_accepts().await;
+                self.note_own_record_write(&updated);
+                updated?;
                 Box::pin(self.signing_app())
                     .await?
                     .clear_held_accepts()
                     .await?;
-                let updated = Box::pin(self.signing_app()).await?.update_accepts().await;
-                self.note_own_record_write(&updated);
-                if let Err(error @ (AppError::Store(_) | AppError::Alarm(_))) = updated {
-                    return Err(error.into());
-                }
             }
             Err(error) => return Err(error.into()),
         }
-        on_heap(|| self.ack_record_edits_held()).await
+        Ok(())
     }
 
     /// Acknowledge for Paykit the client's `RecordEditsHeld` duties, once nothing is held for
@@ -834,17 +839,24 @@ impl Paykit {
         if let Err(error) = &result {
             // A change the client didn't save leaves the change it holds, if any, with its
             // own ask. One it can't tell of keeps this ask: the next load reads it again.
-            if let Ok(kept) = on_heap(|| self.desired_record()).await {
-                let saved = kept.pending && kept.member == value && kept.expiry == expiry;
-                if saved && matches!(error, AppError::Refused(_)) {
-                    return Err(PaykitError::PublicEndpointChangePending(error.clone()));
-                }
-                if !saved && !self.own_record_unknown {
-                    match &earlier {
-                        Some(earlier) => self.local_put(key::ENDPOINT_CHANGE, earlier).await?,
-                        None => self.local_delete(key::ENDPOINT_CHANGE).await?,
+            // If the follow-up read also fails after a definite pre-save client refusal,
+            // drop this unsaved ask so a future open never tells a refused change as not
+            // published (Paykit spec 4, "Changes saved and not yet signed").
+            let rollback = match on_heap(|| self.desired_record()).await {
+                Ok(kept) => {
+                    let saved = kept.pending && kept.member == value && kept.expiry == expiry;
+                    if saved && matches!(error, AppError::Refused(_)) {
+                        return Err(PaykitError::PublicEndpointChangePending(error.clone()));
                     }
+                    !saved && !self.own_record_unknown
                 }
+                Err(_) => !self.own_record_unknown && setter_failed_before_save(error),
+            };
+            if rollback {
+                let _ = match &earlier {
+                    Some(earlier) => self.local_put(key::ENDPOINT_CHANGE, earlier).await,
+                    None => self.local_delete(key::ENDPOINT_CHANGE).await,
+                };
             }
         }
         let publication = result?;
@@ -882,6 +894,23 @@ impl Paykit {
         let lifetime = record.trusted_until(max_age_s).saturating_sub(updated);
         Ok(now > updated.saturating_add(lifetime / 2))
     }
+}
+
+/// Whether a client error from `set_protocol_member_with_expiry` can only occur before the
+/// client saves the edit to local storage (Dispatch spec 4.2, Paykit spec 4).
+fn setter_failed_before_save(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Refused(
+            ClientRefusal::Stopped
+                | ClientRefusal::Left
+                | ClientRefusal::Gone
+                | ClientRefusal::NotJoined
+                | ClientRefusal::RecoveryRequired { .. }
+                | ClientRefusal::RestoreQuestionOpen
+                | ClientRefusal::NotNow(_)
+        )
+    )
 }
 
 /// Whether an app under `cert` holds public endpoints: one holding `paykit_request` that
@@ -1046,9 +1075,9 @@ pub(crate) fn member_under(
         return (None, RecordExpiry::Never);
     };
     let mut out = member.clone();
-    // The publishing setting strips endpoints only when Paykit was told the app doesn't
-    // publish; not told, the scopes alone decide.
-    if !holds_public_endpoints(cert, publishes_record.unwrap_or(true)) {
+    // Public endpoints stay only when Paykit knows the app publishes its record; outside
+    // Paykit without the publishing setting, fail closed and strip them (Paykit spec 4).
+    if !holds_public_endpoints(cert, publishes_record.unwrap_or(false)) {
         out.remove("public_endpoints");
     }
     if !holds_capabilities(cert) {
@@ -1465,12 +1494,18 @@ mod renewal_tests {
     }
 
     #[test]
-    fn test_member_for_of_a_host_built_protocol_keeps_an_endpoint_its_scopes_allow() {
+    fn test_member_for_of_a_host_built_protocol_strips_endpoints_until_publishing_known() {
         let cert = cert(&["paykit_request", "paykit_pay"]);
         let member = object(json!({ "public_endpoints": { "btc-lightning-bolt12": "lno1" } }));
         let ask = RecordExpiry::At(5_000);
-        // Not told whether the app publishes, the scopes alone decide.
+        // Without the publishing setting, fail closed and strip public endpoints (Paykit spec 4).
         let protocol = crate::protocol::PaykitProtocol::new();
+        assert_eq!(
+            protocol.member_for(Some(&member), ask, &cert),
+            (None, RecordExpiry::Never)
+        );
+        // Once told the app publishes, endpoints covered by its scopes stay.
+        protocol.set_publishes_record(true);
         assert_eq!(
             protocol.member_for(Some(&member), ask, &cert),
             (Some(member.clone()), ask)
@@ -1480,6 +1515,28 @@ mod renewal_tests {
             member_under(Some(&member), ask, &cert, Some(false)),
             (None, RecordExpiry::Never)
         );
+    }
+
+    #[test]
+    fn test_setter_failed_before_save_matches_pre_save_refusals_only() {
+        for pre_save in [
+            ClientRefusal::Stopped,
+            ClientRefusal::Left,
+            ClientRefusal::Gone,
+            ClientRefusal::NotJoined,
+            ClientRefusal::RecoveryRequired { generation: 2 },
+            ClientRefusal::RestoreQuestionOpen,
+            ClientRefusal::NotNow("record gate".into()),
+        ] {
+            assert!(setter_failed_before_save(&AppError::Refused(pre_save)));
+        }
+        for not_guaranteed_pre_save in [
+            AppError::Refused(ClientRefusal::Usage("sibling expired".into())),
+            AppError::Store(StoreError::Unavailable),
+            AppError::Store(StoreError::Unknown),
+        ] {
+            assert!(!setter_failed_before_save(&not_guaranteed_pre_save));
+        }
     }
 }
 

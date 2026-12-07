@@ -261,14 +261,20 @@ impl Paykit {
     /// Bring the record's `accepts` to the kinds the protocol handles for the certificate,
     /// the registered extension kinds included, when they differ (Dispatch spec 3.4,
     /// [`pubky_dispatch_client::app::App::update_accepts`]): the record is signed again,
-    /// delivered and published. A delivery that fails stays owed by the client, which sends
-    /// it again at a later read; only a store failure or an alarm is an error.
+    /// delivered and published. Skipped until a restore's first read completes and while the
+    /// held record may not match the store (`own_record_unknown`). Expected non-fatal waits
+    /// (a held change still untold, an unavailable Dispatch, a record refusal such as size or
+    /// gate, or an app stop that `receive` itself reports) pass so the receive can continue;
+    /// store failures, alarms and unexpected errors propagate.
     ///
     /// # Errors
     ///
-    /// A store failure or an alarm.
+    /// A store failure, an alarm, or an unexpected client error.
     pub(crate) async fn align_accepts(&mut self) -> Result<()> {
-        use pubky_dispatch_client::app::{AppError, Protocol};
+        use pubky_dispatch_client::app::{AppError, Protocol, Refusal as ClientRefusal};
+        if self.own_record_unknown || self.first_read_pending() {
+            return Ok(());
+        }
         let is_extension = |kind: &String| ExtensionKind::parse(kind).is_ok();
         let mut wanted = self.protocol.accepts(self.app.cert());
         wanted.retain(is_extension);
@@ -283,20 +289,38 @@ impl Paykit {
             return Ok(());
         }
         // A held change still untold shuts the gate of every signing: the kinds wait for it.
-        // An alarm or a store failure of the gate ends the receive, as at every other step.
+        // Any other error (store failure, alarm, reload required) propagates.
         let app = match Box::pin(self.signing_app()).await {
             Ok(app) => app,
-            Err(error @ PaykitError::Client(AppError::Alarm(_) | AppError::Store(_))) => {
-                return Err(error);
+            Err(PaykitError::Refused(Refusal::NotNow(
+                crate::NotNowReason::EndpointChangeUntold,
+            ))) => {
+                return Ok(());
             }
-            Err(_) => return Ok(()),
+            Err(error) => return Err(error),
         };
         let updated = app.update_accepts().await;
         self.note_own_record_write(&updated);
         match updated {
             Ok(_) => Ok(()),
-            Err(error @ (AppError::Store(_) | AppError::Alarm(_))) => Err(error.into()),
-            Err(_) => Ok(()),
+            Err(ref error)
+                if crate::pay::dispatch_unavailable(error)
+                    || matches!(
+                        error.unkept(),
+                        AppError::Refused(
+                            ClientRefusal::Usage(_)
+                                | ClientRefusal::NotNow(_)
+                                | ClientRefusal::Stopped
+                                | ClientRefusal::Left
+                                | ClientRefusal::Gone
+                                | ClientRefusal::RecoveryRequired { .. }
+                                | ClientRefusal::RestoreQuestionOpen
+                        )
+                    ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         }
     }
 

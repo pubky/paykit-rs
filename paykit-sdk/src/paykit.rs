@@ -1203,11 +1203,11 @@ impl Paykit {
         }
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
-        // record makes while its read is owed, after the read that reaches the end of the
-        // feed, so that read signs no record from the copy held (`crate::own_record`,
-        // Dispatch spec 4.2).
-        let accepts_deferred =
-            self.certificate_refused().is_none() && for_record_edit && self.own_record_read_owed;
+        // record makes while its read is owed, or before a restore's first read completes,
+        // after the read that reaches the end of the feed, so that read signs no record from
+        // the copy held (`crate::own_record`, Dispatch spec 4.2, Paykit spec 4).
+        let accepts_deferred = self.certificate_refused().is_none()
+            && ((for_record_edit && self.own_record_read_owed) || self.first_read_pending());
         if self.certificate_refused().is_none() && !accepts_deferred {
             on_heap(|| self.align_accepts()).await?;
         }
@@ -1410,8 +1410,9 @@ impl Paykit {
             on_heap(|| self.bound_missed_hold()).await?;
         }
         if upkeep_tried {
-            // The `accepts` this receive left for after its read (`Paykit::read_before_effects`).
-            if accepts_deferred {
+            // The `accepts` this receive left for after its read (`Paykit::read_before_effects`),
+            // whether deferred for a record edit's read or for a restore's first read.
+            if accepts_deferred && self.certificate_refused().is_none() {
                 on_heap(|| self.align_accepts()).await?;
             }
             // The app record's upkeep: none of the steps below depends on it, so a failure
