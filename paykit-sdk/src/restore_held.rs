@@ -307,9 +307,11 @@ impl Paykit {
         // the app record (Dispatch spec 3.2, 4.2). So a change of it held aside is told first
         // (`Paykit::held_change_settled_before_read`), and while it can't be, no held message
         // is flushed in this pass: those past their window are still withdrawn, which is
-        // local, and the others are flushed by the pass after the telling (Paykit spec 4,
-        // "Changes saved and not yet signed"). The telling's error isn't returned here: the
-        // gate before a receive's read returns it, and an outbox flush's own result stays.
+        // local, and the others are flushed by the pass after the telling; the outbox flush of
+        // `send_outbox` that follows this step doesn't wait for it, one of the sends Paykit
+        // doesn't gate (Paykit spec 4, "Changes saved and not yet signed"). The telling's
+        // error isn't returned here: the gate before a receive's read returns it, and an
+        // outbox flush's own result stays.
         let told = Box::pin(self.held_change_settled_before_read())
             .await
             .is_ok();

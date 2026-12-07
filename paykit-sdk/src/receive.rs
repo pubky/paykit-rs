@@ -4044,7 +4044,8 @@ impl Paykit {
     /// block's error; otherwise the original error is returned and the completed read's
     /// summary remains for the next [`Paykit::receive`]. That read first tells a change of
     /// the public endpoints saved earlier and not signed: while it can't, the call ends
-    /// before the read with the store's failure, or with [`crate::Refusal::NotNow`]
+    /// before the read with the store's failure, an alarm or [`crate::Refusal::HeldForUser`]
+    /// as itself, or otherwise with [`crate::Refusal::NotNow`]
     /// ([`crate::NotNowReason::EndpointChangeUntold`]), the block counted and written again
     /// at a later receive (Paykit spec 4, "Changes saved and not yet signed").
     pub async fn block(&mut self, pubky: &[u8; 32]) -> crate::error::Result<()> {
