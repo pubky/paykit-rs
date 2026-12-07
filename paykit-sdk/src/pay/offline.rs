@@ -13,7 +13,9 @@ impl Paykit {
         options: &PayOptions,
     ) -> Result<PayOutcome> {
         self.own_identity_confirmed(true).await??;
-        match self.app.follow_provider().await? {
+        let followed = self.app.follow_provider().await;
+        self.note_own_record_write(&followed);
+        match followed? {
             ProviderStatus::Current => {}
             // The app's own authority ended: a recovery, not a wait (Dispatch spec 12.2, 12.4).
             ProviderStatus::RecoveryRequired { .. } | ProviderStatus::Gone => {

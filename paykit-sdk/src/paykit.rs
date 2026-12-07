@@ -402,6 +402,27 @@ fn account_gone(events: &[AppEvent]) -> bool {
         .any(|event| matches!(event, AppEvent::AccountGone { .. }))
 }
 
+/// Whether `error` is a client stop refusal that an early-stopped read's report already
+/// tells the host, so the expiry pass leaves the report to return instead of masking it
+/// (Paykit spec 7.2, 9). Store failures and alarms are never swallowed.
+fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
+    use pubky_dispatch_client::app::Refusal as ClientRefusal;
+    matches!(
+        error,
+        crate::PaykitError::Client(client)
+            if matches!(
+                client.unkept(),
+                AppError::Refused(
+                    ClientRefusal::Stopped
+                        | ClientRefusal::Left
+                        | ClientRefusal::Gone
+                        | ClientRefusal::RecoveryRequired { .. }
+                        | ClientRefusal::RestoreQuestionOpen
+                )
+            )
+    )
+}
+
 /// One Paykit App of an identity.
 ///
 /// The convenience constructors register Paykit alone; the `*_with_protocols` constructors
@@ -1218,11 +1239,11 @@ impl Paykit {
         }
         // The record accepts the kinds this app handles now, extension kinds included
         // (`crate::extensions`), before the feed is read; in a read the first edit of the
-        // record makes while its read is owed, after the read that reaches the end of the
-        // feed, so that read signs no record from the copy held (`crate::own_record`,
-        // Dispatch spec 4.2).
-        let accepts_deferred =
-            self.certificate_refused().is_none() && for_record_edit && self.own_record_read_owed;
+        // record makes while its read is owed, or before a restore's first read completes,
+        // after the read that reaches the end of the feed, so that read signs no record from
+        // the copy held (`crate::own_record`, Dispatch spec 4.2, Paykit spec 4).
+        let accepts_deferred = self.certificate_refused().is_none()
+            && ((for_record_edit && self.own_record_read_owed) || self.first_read_pending());
         if self.certificate_refused().is_none() && !accepts_deferred {
             on_heap(|| self.align_accepts()).await?;
         }
@@ -1342,10 +1363,16 @@ impl Paykit {
         on_heap(|| self.take_stored_events(&duties)).await?;
         // Again after the read, at the service time it verified, before anything decides a
         // held message and before any return below, so every receive that read gives up
-        // what is past its deadline (`Paykit::give_up_expired_held`). A stopped wallet gives
-        // up nothing: its stop is in the report.
-        if !report.stopped {
-            on_heap(|| self.give_up_expired_held()).await?;
+        // what is past its deadline (`Paykit::give_up_expired_held`), even when the read
+        // stopped early for a missing scope key or an owed call (Paykit spec 7.2, 9). A
+        // stopped wallet (account gone, alarm, removal, or recovery required) gives up
+        // nothing and leaves the report to tell the host.
+        if !account_gone && self.app.alarm().is_none() && self.app.recovery_required().is_none() {
+            if let Err(error) = on_heap(|| self.give_up_expired_held()).await {
+                if !report.stopped || !client_stopped_in_report(&error) {
+                    return Err(error);
+                }
+            }
         }
         if account_gone {
             // Nothing more is read or written there: the summary tells the host.
@@ -1425,8 +1452,9 @@ impl Paykit {
             on_heap(|| self.bound_missed_hold()).await?;
         }
         if upkeep_tried {
-            // The `accepts` this receive left for after its read (`Paykit::read_before_effects`).
-            if accepts_deferred {
+            // The `accepts` this receive left for after its read (`Paykit::read_before_effects`),
+            // whether deferred for a record edit's read or for a restore's first read.
+            if accepts_deferred && self.certificate_refused().is_none() {
                 on_heap(|| self.align_accepts()).await?;
             }
             // The app record's upkeep: none of the steps below depends on it, so a failure

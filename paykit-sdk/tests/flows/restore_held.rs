@@ -2489,11 +2489,11 @@ async fn test_restore_held_window_keeps_a_pending_stop_notice() {
     assert_eq!(read.held_messages, nothing_held());
     assert!(!held(&wallet, &stop).await);
     unknown(&mut wallet, &stop).await;
-    Box::pin(wallet.receive(None)).await.unwrap();
     assert!(wallet
         .app()
         .scope_key(wallet.app().data_epoch(), "paykit_pay")
         .is_none());
+    // The pending stop notice is promoted in the same call that gave the stop up.
     Box::pin(acknowledge_one_stop_notice(&mut wallet, &stop)).await;
 }
 
@@ -3389,4 +3389,276 @@ async fn test_restore_held_resent_accepted_list_gets_no_unknown_notice() {
     assert!(duties.iter().any(|d| matches!(&d.event,
         AppEvent::MessageUndelivered { msg_id, resend: true, .. } if msg_id == &original)));
     assert!(!unknown_list(shop.notices().await.unwrap()));
+}
+
+/// Propose and accept one Allowance with `expires_at_ms`, queue an unrecorded `allowance_end`
+/// on the shop, back up, and return `(backup, record_key, end_msg_id)`.
+async fn accepted_allowance_with_held_end(
+    w: &World,
+    expires_at_ms: Option<u64>,
+) -> (PaykitBackup, [u8; 32], String) {
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().allowance().build().unwrap(),
+        )
+        .await;
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "wallet",
+            AppScopes::new()
+                .pay()
+                .allowance()
+                .allowance_execute()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires_at = expires_at_ms.map(pubky_dispatch_core::time::rfc3339);
+    let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc",
+        "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
+        "period_limits": [],
+        "lifetime_amount_limit": "0.10",
+        "active_from": null,
+        "expires_at": expires_at,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let proposed = shop
+        .propose_allowance(w.alice_id(), paykit_sdk::AllowanceRole::Allowee, terms)
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let alice_record = wallet
+        .allowances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|v| v.allowance_id == proposed.allowance_id)
+        .unwrap()
+        .record;
+    wallet
+        .accept_executable_allowance(&alice_record, paykit_sdk::UserConfirmed::new())
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    let record = allowance_record(&shop, &proposed.record).await;
+    assert!(record.end.is_none());
+    let mut end = OutgoingMessage::new(
+        w.alice_id(),
+        "paykit.allowance_end",
+        serde_json::json!({ "allowance_id": record.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    end.refs = vec![record.proposal.hash(), record.response.unwrap().hash()];
+    shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
+    let end = shop.app_mut().queue(end).await.unwrap();
+    shop.app_mut().release_queued(&w.alice_id()).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    (backup, proposed.record, end)
+}
+
+#[tokio::test]
+async fn test_restore_held_expired_allowance_end_withdrawn_without_stop_notice() {
+    // An Allowance past its own `expires_at` is no longer open, so withdrawing its unrecorded
+    // held end does not raise `StopNotRecorded` (Paykit spec 7.2).
+    let w = World::new();
+    let expires_at = w.clock.now_ms() + 10_000;
+    let (backup, _record, end) =
+        Box::pin(accepted_allowance_with_held_end(&w, Some(expires_at))).await;
+    w.clock.set_ms(expires_at);
+    let mut shop = Box::pin(restore(&w, &w.bob, store(), &backup)).await;
+    assert!(held(&shop, &end).await);
+    let counts = Box::pin(decisions_through_listing(&mut shop)).await;
+    assert_eq!((counts.released, counts.withdrawn), (0, 1), "{counts:?}");
+    assert!(!held(&shop, &end).await);
+    assert!(stop_notice_ids(&shop, &end).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_restore_held_unexpired_allowance_end_still_raises_stop_notice() {
+    // Before `expires_at`, the Allowance is still open and withdrawing its unrecorded held
+    // end raises `StopNotRecorded` naming that Allowance (Paykit spec 7.2).
+    let w = World::new();
+    let expires_at = w.clock.now_ms() + 10_000;
+    let (backup, record, end) =
+        Box::pin(accepted_allowance_with_held_end(&w, Some(expires_at))).await;
+    w.clock.set_ms(expires_at - 1_000);
+    let mut shop = Box::pin(restore(&w, &w.bob, store(), &backup)).await;
+    assert!(held(&shop, &end).await);
+    let counts = Box::pin(decisions_through_listing(&mut shop)).await;
+    assert_eq!((counts.released, counts.withdrawn), (0, 1), "{counts:?}");
+    assert!(!held(&shop, &end).await);
+    let notice = stop_subject(&shop, &end).await;
+    assert_eq!(notice.stop, Some(StopSubject::Allowance { record }));
+}
+
+#[tokio::test]
+async fn test_restore_held_allowance_end_waits_while_service_unreachable() {
+    // When reading the Allowance record fails with an unreachable service, the held end
+    // waits rather than deciding from a cached record (Paykit spec 7.2).
+    let w = World::new();
+    let (mut shop, _wallet, records) = Box::pin(allowances::several_accepted(&w, 1)).await;
+    let key = records[0];
+    let record = allowance_record(&shop, &key).await;
+    let mut end = OutgoingMessage::new(
+        w.alice_id(),
+        "paykit.allowance_end",
+        serde_json::json!({ "allowance_id": record.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    end.refs = vec![record.proposal.hash(), record.response.unwrap().hash()];
+    shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
+    let end = shop.app_mut().queue(end).await.unwrap();
+    shop.app_mut().release_queued(&w.alice_id()).await.unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+
+    let mut shop = Box::pin(restore(&w, &w.bob, store(), &backup)).await;
+    read_restored_client(&mut shop).await;
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: format!("records/{}", pubky_dispatch_core::enc::b64(&key)),
+        after: 0,
+    });
+    let counts = Box::pin(decisions_through_listing(&mut shop)).await;
+    assert_eq!(
+        counts,
+        HeldMessages {
+            still_held: Some(1),
+            ..HeldMessages::default()
+        }
+    );
+    assert!(held(&shop, &end).await);
+}
+
+#[tokio::test]
+async fn test_restore_held_stopped_read_gives_up_expired_and_shows_notice_in_same_call() {
+    // A read that stops early (here because a sibling protocol's owed `deny_list_changed`
+    // callback fails) still verifies service time, gives up held messages past their
+    // deadline, and promotes their pending `StopNotRecorded` notices in the same call
+    // (Paykit spec 7.2, 9).
+    use pubky_dispatch_client::app::{
+        DenyListChange, LocalWrite, MissedEntries, Outcome, Protocol, ProtocolSet, ReceiveContext,
+        ReceivedMessage, ResendNeeded, StoreFailure,
+    };
+    use pubky_dispatch_client::error::StoreError;
+    use pubky_dispatch_core::message::Message;
+    use pubky_dispatch_core::records::AppCert;
+
+    struct FailingDenyCall(Arc<AtomicBool>);
+    impl Protocol for FailingDenyCall {
+        fn name(&self) -> String {
+            "other".into()
+        }
+        fn has_keys(&self, _: &str) -> bool {
+            false
+        }
+        fn sent_between_own_apps(&self, _: &str) -> bool {
+            false
+        }
+        fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepts(&self, _: &AppCert) -> Vec<String> {
+            Vec::new()
+        }
+        fn check_body(&self, _: &ReceivedMessage) -> Result<(), String> {
+            Ok(())
+        }
+        fn resend_needed(&self, _: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+        fn missed(&self, _: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+        fn receive(&self, _: &ReceivedMessage, _: &mut ReceiveContext<'_>) -> Outcome {
+            Outcome::Drop {
+                reason: "unused".into(),
+            }
+        }
+        fn deny_list_changed(&self, _: &DenyListChange) -> Result<Vec<LocalWrite>, StoreFailure> {
+            if self.0.load(Ordering::SeqCst) {
+                Err(StoreFailure::unavailable(StoreError::Unavailable))
+            } else {
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    let w = World::new();
+    let (wallet, _request, stop, backup) = Box::pin(unrecorded_rejection(&w)).await;
+    drop(wallet);
+    let fail_deny = Arc::new(AtomicBool::new(false));
+    let storage = Arc::new(FaultStore::new(store(), StoreFault::None));
+    let mut wallet = Box::pin(Paykit::restore_with_protocols(
+        w.env(&w.alice, storage.clone() as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+        {
+            let fail_deny = Arc::clone(&fail_deny);
+            move |paykit| ProtocolSet::new(vec![paykit, Arc::new(FailingDenyCall(fail_deny))])
+        },
+    ))
+    .await
+    .unwrap();
+    let signed_at = w.clock.now_ms();
+    // Leave a pending `StopNotRecorded` notice behind a failed withdrawal.
+    Box::pin(fail_withdrawal(&mut wallet, &storage, &stop)).await;
+    // Block a peer from a sibling contacts app so `wallet`'s next feed page carries a deny
+    // list change that `FailingDenyCall` rejects, stopping the read early (`report.stopped`).
+    let mut contacts = w
+        .join(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+        )
+        .await;
+    contacts.app_mut().deny(&w.bob_id()).await.unwrap();
+    assert!(stop_notice_ids(&wallet, &stop).await.is_empty());
+    let past = signed_at + SENT_RETENTION_MS;
+    w.clock.set_ms(past);
+    fail_deny.store(true, Ordering::SeqCst);
+    let read = Box::pin(wallet.receive(None)).await.unwrap();
+    assert!(read.report.stopped, "{:?}", read.report);
+    assert_eq!(wallet.app().highest_service_time(), Some(past));
+    assert_eq!(read.held_messages, nothing_held());
+    assert!(!held(&wallet, &stop).await);
+    unknown(&mut wallet, &stop).await;
+    // The pending stop notice is reported in the same call without a second receive.
+    Box::pin(acknowledge_one_stop_notice(&mut wallet, &stop)).await;
+}
+
+#[tokio::test]
+async fn test_restore_held_removed_app_stopped_read_keeps_held_and_returns_report() {
+    // Contrast with an early stop for an owed call: when a read stops because the app itself
+    // was removed, `receive` returns the report with `stopped: true` rather than failing on
+    // `give_up_expired_held`, and gives up nothing (Paykit spec 7.2, 9).
+    let w = World::new();
+    let (mut wallet, _storage, stop, past) = Box::pin(rejection_before_dispatch_deadline(&w)).await;
+    let wallet_id = wallet.app_id();
+    let removed_at = w.clock.now_ms();
+    w.alice
+        .next_doc(|body| {
+            body.apps.retain(|a| a.app_id != wallet_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: wallet_id,
+                distrust_from: removed_at,
+            });
+        })
+        .unwrap();
+    w.clock.set_ms(past);
+    let read = Box::pin(wallet.receive(None)).await.unwrap();
+    assert!(read.report.stopped, "{:?}", read.report);
+    assert!(held(&wallet, &stop).await);
 }

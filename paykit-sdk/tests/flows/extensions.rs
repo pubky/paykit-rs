@@ -944,3 +944,94 @@ async fn test_extensions_registration_undone_before_it_is_signed_is_never_accept
     shop.receive(None).await.unwrap();
     assert!(!accepts(&shop, w.bob_id()).contains(&"paykit-cap.offer".to_owned()));
 }
+
+#[tokio::test]
+async fn test_extensions_held_accepts_kept_on_failed_update_and_settled_by_update_own_record() {
+    // Clearing held accepted kinds only after `update_accepts` succeeds ensures a failed
+    // update never loses the held registration change, and `update_own_record` settles it
+    // once the Dispatch answers again (Paykit spec 4).
+    let w = World::new();
+    let kept = store();
+    let shop = shop_on(&w, PaykitConfig::default(), Arc::clone(&kept)).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    // Load with an extension kind and fail the time read so the client saves an unsigned
+    // accepts change, then reload so the client holds it aside as `held_accepts`.
+    let mut shop = w
+        .load_with(
+            &w.bob,
+            Arc::clone(&kept),
+            app_id,
+            Arc::clone(&w.clock),
+            handling(),
+        )
+        .await;
+    w.clock.advance_ms(11 * 60 * 1000);
+    for _ in 0..2 {
+        w.bob
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/feed".into(),
+                after: 0,
+            });
+    }
+    assert!(shop.receive(None).await.is_err());
+    drop(shop);
+    let mut shop = w
+        .load_with(&w.bob, kept, app_id, Arc::clone(&w.clock), handling())
+        .await;
+    assert!(shop.app_mut().held_accepts().await.unwrap().is_some());
+    // Fail `/ops` across the post-load read's upkeep (`align_accepts`,
+    // `tend_own_record_at_receive`) and `update_own_record`'s own `settle_held_accepts`:
+    // `update_accepts` fails to deliver, so `held_accepts` must remain intact instead of
+    // being cleared prematurely.
+    for _ in 0..3 {
+        w.bob
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+    }
+    assert!(shop.update_own_record().await.is_err());
+    assert!(
+        shop.app_mut().held_accepts().await.unwrap().is_some(),
+        "held_accepts must not be cleared when update_accepts fails"
+    );
+    // Once the Dispatch answers, `update_own_record` recomputes accepts and clears the hold.
+    shop.update_own_record().await.unwrap();
+    assert!(shop.app_mut().held_accepts().await.unwrap().is_none());
+    assert!(accepts(&shop, w.bob_id()).contains(&"paykit-cap.offer".to_owned()));
+}
+
+#[tokio::test]
+async fn test_extensions_align_accepts_waits_for_restore_first_read() {
+    // Before a restore's first read completes, `align_accepts` skips instead of asking the
+    // client for an update it would refuse, then aligns `accepts` once the first read
+    // succeeds (Paykit spec 4).
+    let w = World::new();
+    let mut shop = shop_on(&w, PaykitConfig::default(), store()).await;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut restored = Box::pin(Paykit::restore(
+        w.env(&w.bob, store()),
+        handling(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    // While the restore's first read fails, `accepts` stays unchanged (skipped, not signed).
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+    assert!(restored.receive(None).await.is_err());
+    assert!(!accepts(&restored, w.bob_id()).contains(&"paykit-cap.offer".to_owned()));
+    // Once the restore's first read completes, `align_accepts` updates the record.
+    restored.receive(None).await.unwrap();
+    assert!(accepts(&restored, w.bob_id()).contains(&"paykit-cap.offer".to_owned()));
+}
