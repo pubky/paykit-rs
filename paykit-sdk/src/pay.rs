@@ -2847,9 +2847,10 @@ impl Paykit {
     /// Keep what the payment method said of `entry`'s attempt, with the entry, in one commit
     /// ([`AttemptFacts`]): `change` makes the new facts from the ones held. Only the places
     /// that learn the method's word call it: the history pass, a payment's own answer, the
-    /// recheck, a reconcile, and the outcome that sent the proof. The facts only grow ([`AttemptFacts::grows_to`]): a change that would lose
-    /// a proof, the `msg_id` it was sent under or the method's failure is refused as a
-    /// corrupt store and writes nothing, in every build.
+    /// recheck, a reconcile, the outcome that sent the proof, and the outcome that reads the
+    /// claim's failure beside a proof. The facts only grow ([`AttemptFacts::grows_to`]): a
+    /// change that would lose a proof, the `msg_id` it was sent under or the method's failure
+    /// is refused as a corrupt store and writes nothing, in every build.
     pub(crate) async fn learn(
         &mut self,
         entry: &mut JournalEntry,
@@ -5377,6 +5378,15 @@ impl Paykit {
             };
             if matches!(shown, Some(Some((_, Outcome::Failed)))) {
                 entry.failed_on_claim = true;
+                // Kept with the proof in the attempt's facts, in a local commit before the
+                // outcome's batch: a kept batch that writes back a copy of the entry from
+                // before the proof takes it from there ([`AttemptFacts::failed_on_claim`]).
+                let attempt = entry.attempt()?;
+                let held = self.attempt_facts(&attempt).await?;
+                if !held.is_some_and(|facts| facts.failed_on_claim) {
+                    self.learn(entry, |facts| facts.failed_on_claim = true)
+                        .await?;
+                }
             }
             let decision = if paid && proof.is_none() {
                 OutcomeRecord::Held

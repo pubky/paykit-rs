@@ -678,8 +678,8 @@ impl AttemptFacts {
         })
     }
 
-    /// Whether these facts can be held: of an attempt; a time and a `msg_id` only with a
-    /// proof; and the recheck asking only while no proof answers it.
+    /// Whether these facts can be held: of an attempt; a time, a `msg_id` and the claim's
+    /// failure only with a proof; and the recheck asking only while no proof answers it.
     pub(crate) fn check(&self) -> Result<()> {
         if AttemptId::parse(&self.attempt_id).is_err()
             || (self.paid_at_ms.is_some() && self.proof.is_none())
