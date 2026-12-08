@@ -465,12 +465,10 @@ impl Paykit {
             self.note_own_record_write(&renewed);
             return Ok(Tended::Signed(renewed?));
         }
-        // The unchanged-member call retains the exact policy and optional fields. A
-        // restored record never accepted by the service still gets its required new delivery.
-        let result = Box::pin(self.signing_app())
-            .await?
-            .set_protocol_member_with_lifetime(PROTOCOL_NAME, desired.member, None)
-            .await;
+        // Nothing in Paykit's member changed: let the client resolve any base after a load
+        // and deliver or publish the newest record without overwriting another device's member
+        // with a pre-load copy (Dispatch spec 4.2).
+        let result = Box::pin(self.signing_app()).await?.update_accepts().await;
         self.note_own_record_write(&result);
         Ok(Tended::Unchanged(result?))
     }

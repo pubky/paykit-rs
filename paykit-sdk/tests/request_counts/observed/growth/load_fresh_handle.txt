@@ -12,9 +12,9 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 94 at N, 108 at 8N
-  entries read or scanned: 84 at N, 224 at 8N
-  store bytes scanned: 536061 at N, 1828411 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 85 at N, 225 at 8N
+  store bytes scanned: 539133 at N, 1834507 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -45,6 +45,7 @@ axis: records
     loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 256 at N, 259 at 8N
     naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -74,7 +75,7 @@ axis: records
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 528856 at N, 1819176 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 531928 at N, 1825272 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -83,7 +84,7 @@ axis: records
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 4 at N, 4 at 8N; 4086 at N, 4086 at 8N
@@ -91,15 +92,15 @@ axis: records
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
-  verdict: slope of 1.0 store calls, 10.0 entries and 92310.7 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 10.0 entries and 92526.7 bytes scanned per item added
 
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 94 at N, 108 at 8N
-  entries read or scanned: 90 at N, 272 at 8N
-  store bytes scanned: 601661 at N, 2352827 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 91 at N, 273 at 8N
+  store bytes scanned: 606957 at N, 2376715 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -130,6 +131,7 @@ axis: messages
     loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 259 at N, 262 at 8N
     naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -159,7 +161,7 @@ axis: messages
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 592408 at N, 2327208 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 597704 at N, 2351096 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -168,7 +170,7 @@ axis: messages
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 6 at N, 20 at 8N; 5844 at N, 18150 at 8N
@@ -176,15 +178,15 @@ axis: messages
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
-  verdict: slope of 1.0 store calls, 13.0 entries and 125083.2 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 13.0 entries and 126411.2 bytes scanned per item added
 
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 94 at N, 108 at 8N
-  entries read or scanned: 100 at N, 287 at 8N
-  store bytes scanned: 701471 at N, 3145894 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 101 at N, 288 at 8N
+  store bytes scanned: 706751 at N, 3169678 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -215,6 +217,7 @@ axis: journal
     loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 256 at N, 259 at 8N
     naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -244,7 +247,7 @@ axis: journal
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 689256 at N, 3102168 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 694536 at N, 3125952 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -253,7 +256,7 @@ axis: journal
     rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
     rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
     scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
     seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 1 at N, 1 at 8N; 8 at N, 36 at 8N; 8172 at N, 36774 at 8N
@@ -261,4 +264,4 @@ axis: journal
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 49 at 8N
-  verdict: slope of 1.0 store calls, 13.3 entries and 174601.6 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 13.3 entries and 175923.3 bytes scanned per item added

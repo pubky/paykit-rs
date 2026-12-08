@@ -207,7 +207,7 @@ async fn check_conflicts(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestRes
     let publisher = fixed(wallet.app_id().await?, "publisher")?;
     let target = RecordTarget::new(
         DispatchCollection::new(
-            "private_list_publications",
+            "paykit.private_list_publications",
             Policy::new("paykit_request", &["paykit_request"]).permanent(Some(3)),
         ),
         &natural_key::list_publication(&publisher, recipient, 3),

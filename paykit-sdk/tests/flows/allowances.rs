@@ -728,7 +728,7 @@ async fn test_allowances_acceptance_generation_holds_a_future_peer_proposal() {
     assert_eq!(w.record_writes(&w.alice, &view.record), 0);
     assert!(payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -1228,7 +1228,11 @@ async fn test_allowances_withdrawal_crossing_the_acceptance_ends_it_on_both_side
         wallet.allowance(&mine).await.unwrap().status,
         AllowanceStatus::Accepted
     );
-    let ledgers = wallet.app().records_of("allowance_ledgers").await.unwrap();
+    let ledgers = wallet
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap();
     let [original] = ledgers.as_slice() else {
         panic!("the payer created one ledger for its acceptance");
     };
@@ -1314,7 +1318,7 @@ async fn test_allowances_withdrawal_read_before_approval_leaves_the_ledger_unope
     assert!(wallet.app().shared_record(&mine).await.unwrap().is_none());
     assert!(wallet
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -1505,7 +1509,7 @@ async fn grant(w: &World, exec: &mut Paykit, record: &[u8; 32]) {
     value.grant = Some(signed);
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "allowances",
+            "paykit.allowances",
             paykit_lib::Collection::Allowances.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::allowance(&value.counterparty, &value.allowance_id),
@@ -2137,7 +2141,7 @@ fn allowance_record(w: &World, i: usize) -> pubky_dispatch_client::app::RecordTa
         paykit_lib::AllowanceId::new(&format!("d0efffb7-191b-4709-b6c7-e343af55{i:04x}")).unwrap();
     pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "allowances",
+            "paykit.allowances",
             paykit_lib::Collection::Allowances.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::allowance(&w.bob_id(), &id),
@@ -3121,7 +3125,7 @@ async fn test_allowances_crossing_end_reflected_by_the_withdrawer() {
     assert!(Box::pin(held_deleted(&shop, &physical)).await);
     assert!(shop
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -4331,7 +4335,7 @@ pub(super) fn allowances_target(
 ) -> pubky_dispatch_client::app::RecordTarget {
     pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "allowances",
+            "paykit.allowances",
             paykit_lib::Collection::Allowances.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::allowance(counterparty, id),
@@ -5753,7 +5757,7 @@ async fn withdraw_after_rejection(trigger: RejectedWithdrawal) {
         assert_eq!(
             payer
                 .app()
-                .records_of("allowance_ledgers")
+                .records_of("paykit.allowance_ledgers")
                 .await
                 .unwrap()
                 .len(),
@@ -6071,7 +6075,7 @@ async fn test_seller_withdrawal_after_a_late_acceptance_uses_its_own_create() {
         .is_none());
     assert!(seller
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -6802,7 +6806,7 @@ async fn test_allowances_dropped_answer_asked_before_payment_and_allowance_recor
             );
             assert!(!wallet
                 .app()
-                .records_of("payer_activity")
+                .records_of("paykit.payer_activity")
                 .await
                 .unwrap()
                 .is_empty());
@@ -8534,7 +8538,7 @@ async fn test_allowances_user_rejection_waits_for_a_current_pending_record() {
     assert!(Box::pin(held_deleted(&wallet, &physical)).await);
     assert!(wallet
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -8601,7 +8605,7 @@ async fn test_allowances_received_rejection_is_kept_until_its_pending_record_is_
     assert!(Box::pin(held_deleted(&wallet, &physical)).await);
     assert!(wallet
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -10228,10 +10232,15 @@ async fn place_competing_proposal(change: PendingChange) {
     for app in [&wallet, &phone] {
         assert!(app.app().record_seen(&physical).await.unwrap().is_none());
         assert!(app.allowances().await.unwrap().is_empty());
-        assert!(app.app().records_of("allowances").await.unwrap().is_empty());
         assert!(app
             .app()
-            .records_of("allowance_ledgers")
+            .records_of("paykit.allowances")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(app
+            .app()
+            .records_of("paykit.allowance_ledgers")
             .await
             .unwrap()
             .is_empty());
@@ -10334,7 +10343,7 @@ async fn test_pending_proposal_conflict_restore_preserves_the_first_proposal_and
     assert!(!Box::pin(keeps(&restored, b"pr/", SENT_FIRST)).await);
     assert!(restored
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -10354,7 +10363,7 @@ async fn test_pending_proposal_conflict_restore_preserves_the_first_proposal_and
     );
     assert!(restored
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -10991,7 +11000,7 @@ async fn test_allowances_receive_only_app_can_read_a_proposal_and_cannot_send_or
     );
     assert!(viewer
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -12074,7 +12083,7 @@ async fn pending_replies_across_loss(another_loss: bool, journey: ReplyJourney) 
     assert_eq!(Box::pin(keeps(&restored, b"pr/", &r)).await, another_loss);
     assert!(restored
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .is_empty());
@@ -12376,7 +12385,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
         assert!(wallet
             .app()
-            .records_of("allowances")
+            .records_of("paykit.allowances")
             .await
             .unwrap()
             .is_empty());
@@ -12420,7 +12429,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         assert_eq!(still_live.content.value(), Some(original.as_slice()));
         assert!(wallet
             .app()
-            .records_of("allowances")
+            .records_of("paykit.allowances")
             .await
             .unwrap()
             .is_empty());
@@ -12453,7 +12462,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
             assert_eq!(live.content.value(), Some(original.as_slice()));
             assert!(wallet
                 .app()
-                .records_of("allowances")
+                .records_of("paykit.allowances")
                 .await
                 .unwrap()
                 .is_empty());
@@ -12595,7 +12604,7 @@ async fn held_pending_replies(by: PendingReplyCase) {
         );
         assert!(wallet
             .app()
-            .records_of("allowances")
+            .records_of("paykit.allowances")
             .await
             .unwrap()
             .is_empty());
@@ -13035,11 +13044,11 @@ async fn assert_pending_address(
     let natural = paykit_lib::derive::natural_key::allowance(&peer, id);
     let ordinary = Policy::new("paykit_allowance", &["paykit_allowance"]);
     let pending = RecordTarget::new(
-        Collection::new("allowance_proposals", ordinary.clone()),
+        Collection::new("paykit.allowance_proposals", ordinary.clone()),
         &natural,
     );
     let permanent = RecordTarget::new(
-        Collection::new("allowances", ordinary.permanent(None)),
+        Collection::new("paykit.allowances", ordinary.permanent(None)),
         &natural,
     );
     let permanent_key = app.app().record_key(&permanent).unwrap();
@@ -14124,7 +14133,7 @@ async fn withdraw_before_receiving(case: WithdrawalCase) {
         .is_none());
     assert!(wallet
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -14311,7 +14320,11 @@ async fn test_pending_capacity_waits_for_a_fresh_listing_after_a_delayed_page() 
         .await
         .unwrap()
         .is_some());
-    let collection_id = pubky_dispatch_core::ident::collection_id(kind.name(), &wallet.identity());
+    let collection_id = pubky_dispatch_core::ident::collection_id(
+        &wallet.identity(),
+        wallet.app().naming_key(),
+        kind.name(),
+    );
     let page_path = format!(
         "records?collection={}",
         pubky_dispatch_core::enc::b64(&collection_id)
@@ -14875,7 +14888,7 @@ async fn counterparty_ends_its_acceptance(timing: EndTiming) {
             .is_none());
         assert!(payer
             .app()
-            .records_of("allowance_ledgers")
+            .records_of("paykit.allowance_ledgers")
             .await
             .unwrap()
             .is_empty());
@@ -14888,7 +14901,7 @@ async fn counterparty_ends_its_acceptance(timing: EndTiming) {
             assert!(!Box::pin(keeps(&fresh, b"ae/", &end)).await);
             assert!(fresh
                 .app()
-                .records_of("allowance_ledgers")
+                .records_of("paykit.allowance_ledgers")
                 .await
                 .unwrap()
                 .is_empty());
@@ -15068,6 +15081,7 @@ async fn recover_incoming_acceptance(resume: ResumeOriginal) {
     .map(|family| {
         family
             .record_key(
+                &payer.identity(),
                 payer.app().naming_key(),
                 &paykit_lib::derive::natural_key::allowance(&w.bob_id(), &offer.allowance_id),
                 None,
@@ -15118,7 +15132,7 @@ async fn test_payer_keeps_the_budget_unopened_until_it_approves_automatic_paymen
     assert!(matches!(refused.refusal(), Some(Refusal::Usage(_))));
     assert!(payer
         .app()
-        .records_of("allowance_proposals")
+        .records_of("paykit.allowance_proposals")
         .await
         .unwrap()
         .is_empty());
@@ -15141,7 +15155,7 @@ async fn test_payer_keeps_the_budget_unopened_until_it_approves_automatic_paymen
     assert!(payer.app().shared_record(&record).await.unwrap().is_none());
     assert!(payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -15195,7 +15209,7 @@ async fn test_pending_payer_without_ledger_write_scope_keeps_the_proposal_unansw
     assert!(payer.app().shared_record(&mine).await.unwrap().is_none());
     assert!(payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -15539,7 +15553,7 @@ async fn test_pending_reply_allower_proposer_creates_one_ledger_for_the_original
     let reply = shop.accept_allowance(&offer_at_shop.record).await.unwrap();
     let mirror = shop
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .pop()
@@ -15552,13 +15566,13 @@ async fn test_pending_reply_allower_proposer_creates_one_ledger_for_the_original
     assert_eq!(q.message().from.app_id, shop.app_id());
     assert!(shop
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
     assert!(wallet
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());
@@ -15569,7 +15583,7 @@ async fn test_pending_reply_allower_proposer_creates_one_ledger_for_the_original
     ));
     let accepted = wallet
         .app()
-        .records_of("allowances")
+        .records_of("paykit.allowances")
         .await
         .unwrap()
         .pop()
@@ -15577,7 +15591,11 @@ async fn test_pending_reply_allower_proposer_creates_one_ledger_for_the_original
     let accepted = AllowanceRecord::read(accepted.content.value().unwrap(), &w.alice_id()).unwrap();
     assert_eq!(accepted.proposal.hash(), mirror.proposal.hash());
     assert_eq!(accepted.response.as_ref().unwrap().hash(), q.hash());
-    let ledgers = wallet.app().records_of("allowance_ledgers").await.unwrap();
+    let ledgers = wallet
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap();
     let [ledger] = ledgers.as_slice() else {
         panic!("one initial ledger");
     };
@@ -16093,7 +16111,7 @@ async fn resume_prepared_answer(withdraw: bool, restore_older: bool) {
     assert!(wallet.app().shared_record(&record).await.unwrap().is_none());
     assert!(wallet
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .is_empty());

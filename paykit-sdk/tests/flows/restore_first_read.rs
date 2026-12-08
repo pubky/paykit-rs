@@ -95,7 +95,7 @@ async fn test_restore_first_read_holds_a_new_request() {
     // retained records without asserting that the SDK view is already available.
     assert!(restored
         .app()
-        .records_of("payee_activity")
+        .records_of("paykit.payee_activity")
         .await
         .unwrap()
         .is_empty());

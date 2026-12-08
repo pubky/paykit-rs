@@ -198,8 +198,12 @@ pub(crate) fn observe(
             continue;
         }
         let Ok(bucket) =
-            SettlementBucket::bind_with_blinding(value, number, &record.key, |input| {
-                cx.blind(input)
+            SettlementBucket::bind_with_record_key(value, number, &record.key, |natural| {
+                cx.record_key(&RecordTarget::new(
+                    crate::activity::dispatch_collection(Collection::Settlements, None),
+                    natural,
+                ))
+                .ok()
             })
         else {
             return Ok(Vec::new());
@@ -291,7 +295,8 @@ impl Paykit {
             return Ok(Vec::new());
         }
         let Some(opened) = record.content.value().and_then(|bytes| {
-            SettlementBucket::bind(bytes, number, self.app.naming_key(), &key).ok()
+            SettlementBucket::bind(bytes, number, &self.identity(), self.app.naming_key(), &key)
+                .ok()
         }) else {
             return Ok(Vec::new());
         };
@@ -414,7 +419,9 @@ impl Paykit {
         let Some(bytes) = current.content.value() else {
             return Ok(());
         };
-        let Ok(opened) = SettlementBucket::bind(bytes, number, self.app.naming_key(), &key) else {
+        let Ok(opened) =
+            SettlementBucket::bind(bytes, number, &self.identity(), self.app.naming_key(), &key)
+        else {
             return Ok(());
         };
         let seen = self.seen_settlement_marks(number, &key).await?;

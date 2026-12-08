@@ -7,7 +7,7 @@
 //! and the policy hash (Dispatch wire 1.5), so a labelled request's record sits at another key
 //! than an unlabelled one's.
 
-use pubky_dispatch_core::ident::{NamingKey, Policy};
+use pubky_dispatch_core::ident::{collection_id, NamingKey, Policy};
 
 use crate::error::Result;
 use crate::scopes::{Label, PaykitScope, ScopeName};
@@ -52,18 +52,23 @@ impl Collection {
         Self::RecoveryUploads,
     ];
 
-    /// The collection's name.
+    /// Canonical collection name for per-recipient Private Payment List publication
+    /// counters (Paykit spec 6, Paykit wire 1.5, Dispatch spec 1).
+    pub const PRIVATE_LIST_PUBLICATIONS: &'static str = "paykit.private_list_publications";
+
+    /// The collection's canonical name, prefixed with Paykit's protocol root as for its
+    /// kinds (Paykit spec 6, Paykit wire 1.5, Dispatch spec 1).
     pub fn name(self) -> &'static str {
         match self {
-            Self::PayerActivity => "payer_activity",
-            Self::PayeeActivity => "payee_activity",
-            Self::PaymentLists => "payment_lists",
-            Self::AllowanceProposals => "allowance_proposals",
-            Self::Allowances => "allowances",
-            Self::AllowanceLedgers => "allowance_ledgers",
-            Self::BlockFloor => "block_floor",
-            Self::Settlements => "settlements",
-            Self::RecoveryUploads => "recovery_uploads",
+            Self::PayerActivity => "paykit.payer_activity",
+            Self::PayeeActivity => "paykit.payee_activity",
+            Self::PaymentLists => "paykit.payment_lists",
+            Self::AllowanceProposals => "paykit.allowance_proposals",
+            Self::Allowances => "paykit.allowances",
+            Self::AllowanceLedgers => "paykit.allowance_ledgers",
+            Self::BlockFloor => "paykit.block_floor",
+            Self::Settlements => "paykit.settlements",
+            Self::RecoveryUploads => "paykit.recovery_uploads",
         }
     }
 
@@ -127,21 +132,29 @@ impl Collection {
         }
     }
 
+    /// The opaque collection ID for `identity` under `naming_key` (Dispatch spec 13.3,
+    /// Dispatch wire 1.5).
+    pub fn id(self, identity: &[u8; 32], naming_key: &NamingKey) -> [u8; 32] {
+        collection_id(identity, naming_key, self.name())
+    }
+
     /// The record key of a natural key in this collection, under the policy for `label`
-    /// ([`Collection::policy`]), blinded with the naming key of the identity whose Dispatch
-    /// holds it (Dispatch wire 1.5).
+    /// ([`Collection::policy`]), derived for `identity` with the naming key of the identity
+    /// whose Dispatch holds it (Dispatch spec 13.3, Dispatch wire 1.5).
     ///
     /// # Errors
     ///
     /// [`crate::Error::Dispatch`] if the policy hash can't be computed.
     pub fn record_key(
         self,
+        identity: &[u8; 32],
         naming_key: &NamingKey,
         natural_key: &[u8],
         label: Option<&Label>,
     ) -> Result<[u8; 32]> {
         let policy = self.policy(label);
-        Ok(naming_key.record_key(self.name(), natural_key, &policy.hash()?))
+        let id = self.id(identity, naming_key);
+        Ok(naming_key.record_key(&id, natural_key, &policy)?)
     }
 }
 
@@ -252,34 +265,43 @@ mod tests {
                 "{other:?}"
             );
         }
+        let own = [2; 32];
         let nk = NamingKey::from_bytes([1; 32]);
         assert_eq!(
             Collection::Settlements
-                .record_key(&nk, b"k", Some(&label))
+                .record_key(&own, &nk, b"k", Some(&label))
                 .unwrap(),
-            Collection::Settlements.record_key(&nk, b"k", None).unwrap()
+            Collection::Settlements
+                .record_key(&own, &nk, b"k", None)
+                .unwrap()
         );
     }
 
     #[test]
     fn test_collections_record_key_depends_on_the_label() {
+        let own = [2; 32];
         let nk = NamingKey::from_bytes([1; 32]);
         let label = Label::parse("shop1").unwrap();
         let fixed = Collection::PayeeActivity
-            .record_key(&nk, b"k", None)
+            .record_key(&own, &nk, b"k", None)
             .unwrap();
         let labelled = Collection::PayeeActivity
-            .record_key(&nk, b"k", Some(&label))
+            .record_key(&own, &nk, b"k", Some(&label))
             .unwrap();
         assert_ne!(fixed, labelled);
         let payer = Collection::PayerActivity
-            .record_key(&nk, b"k", Some(&label))
+            .record_key(&own, &nk, b"k", Some(&label))
             .unwrap();
         assert_eq!(
             payer,
             Collection::PayerActivity
-                .record_key(&nk, b"k", None)
+                .record_key(&own, &nk, b"k", None)
                 .unwrap()
+        );
+        // Opaque collection IDs also bind the owner identity (Dispatch spec 13.3).
+        assert_ne!(
+            Collection::PayeeActivity.id(&own, &nk),
+            Collection::PayeeActivity.id(&[3; 32], &nk)
         );
     }
 }

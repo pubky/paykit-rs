@@ -13,7 +13,7 @@ use pubky_dispatch_core::ident::Policy;
 pub(super) fn target(shop: &Paykit, recipient: &[u8; 32], generation: u64) -> RecordTarget {
     let policy = Policy::new("paykit_request", &["paykit_request"]).permanent(Some(generation));
     RecordTarget::new(
-        Collection::new("private_list_publications", policy),
+        Collection::new("paykit.private_list_publications", policy),
         &natural_key::list_publication(&shop.app_id(), recipient, generation),
     )
 }
@@ -245,7 +245,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     assert!(!page.more);
     let known = restored
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap();
     assert!(
@@ -261,7 +261,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     restored.receive(None).await.unwrap();
     let known = restored
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap();
     assert!(
@@ -1721,7 +1721,7 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     assert!(published(&shop, &wallet).await.is_empty());
     assert!(shop
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap()
         .is_empty());
@@ -2250,7 +2250,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     rotate(&latest, 3);
     store_bundle_at(&w, &latest, publisher, shop.app().cert(), 3);
     let family = Collection::with_permanent_generations(
-        "private_list_publications",
+        "paykit.private_list_publications",
         "paykit_request",
         &["paykit_request"],
     );

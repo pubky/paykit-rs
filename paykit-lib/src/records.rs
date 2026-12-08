@@ -2005,6 +2005,7 @@ impl ActivityRecord {
         settlement: &crate::derive::SettlementIdReader<'_>,
     ) -> Result<[u8; 32]> {
         self.side.collection().record_key(
+            own,
             naming_key,
             &self.natural_key_with(own, settlement)?,
             label,
@@ -2617,8 +2618,9 @@ impl PaymentListRecord {
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn record_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::PaymentLists.record_key(
+            own,
             naming_key,
             &natural_key::payment_list(&self.payee, &self.app_id),
             None,
@@ -2639,7 +2641,7 @@ impl PaymentListRecord {
     ) -> Result<Self> {
         let record = Self::read(json, own)?;
         ensure(
-            &record.record_key(naming_key)? == key,
+            &record.record_key(own, naming_key)? == key,
             "Paykit wire 5.4: the record isn't at the key derived from payee and app_id",
         )?;
         Ok(record)
@@ -2774,7 +2776,7 @@ impl BlockFloorRecord {
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
     pub fn record_key(own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
-        Collection::BlockFloor.record_key(naming_key, &natural_key::block_floor(own), None)
+        Collection::BlockFloor.record_key(own, naming_key, &natural_key::block_floor(own), None)
     }
 
     /// The binding rule (Paykit wire 5.6, Dispatch spec 8.2): read the record at `key` and act
@@ -3425,6 +3427,7 @@ impl SettlementBucket {
         settlement_tag: &[u8; 32],
         kind: OccurrenceKind,
         occurrence: [u8; OCCURRENCE_TAG_LEN],
+        own: &[u8; 32],
         naming_key: &NamingKey,
         current: CurrentBucket<'_>,
         seen: &SeenMarks,
@@ -3435,7 +3438,9 @@ impl SettlementBucket {
         let read = match current {
             CurrentBucket::Absent | CurrentBucket::AbsentAfterLoss => Some(Self::new(bucket)),
             CurrentBucket::Unopened => None,
-            CurrentBucket::Opened { json, key } => Self::bind(json, bucket, naming_key, key).ok(),
+            CurrentBucket::Opened { json, key } => {
+                Self::bind(json, bucket, own, naming_key, key).ok()
+            }
         };
         let marked = seen
             .marks
@@ -3602,13 +3607,14 @@ impl SettlementBucket {
     ///
     /// [`Error::Validation`] for a bucket past 1023; [`Error::Dispatch`] if the policy hash can't
     /// be computed.
-    pub fn record_key(bucket: u16, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(bucket: u16, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         if bucket >= SETTLEMENT_BUCKETS {
             return Err(Error::Validation(
                 "Paykit wire 1.5: a settlement bucket is a number from 0 to 1023".into(),
             ));
         }
         Collection::Settlements.record_key(
+            own,
             naming_key,
             &natural_key::settlement_bucket(bucket),
             None,
@@ -3622,11 +3628,21 @@ impl SettlementBucket {
     ///
     /// [`Error::Invalid`], [`Error::Validation`] or [`Error::Dispatch`]: the reader doesn't act
     /// on it and flags it.
-    pub fn bind(json: &[u8], bucket: u16, naming_key: &NamingKey, key: &[u8; 32]) -> Result<Self> {
-        Self::bind_with_blinding(json, bucket, key, |input| naming_key.blind(input))
+    pub fn bind(
+        json: &[u8],
+        bucket: u16,
+        own: &[u8; 32],
+        naming_key: &NamingKey,
+        key: &[u8; 32],
+    ) -> Result<Self> {
+        let collection_id = Collection::Settlements.id(own, naming_key);
+        Self::bind_with_blinding(json, bucket, &collection_id, key, |input| {
+            naming_key.record_blind(&collection_id, input)
+        })
     }
 
-    /// Bind a bucket using the host's naming-key operation (Paykit wire 5.7).
+    /// Bind a bucket using the host's naming-key operation and opaque `collection_id`
+    /// (Paykit wire 5.7, Dispatch wire 1.5).
     ///
     /// # Errors
     ///
@@ -3634,6 +3650,7 @@ impl SettlementBucket {
     pub fn bind_with_blinding(
         json: &[u8],
         bucket: u16,
+        collection_id: &[u8; 32],
         key: &[u8; 32],
         blind: impl FnOnce(&[u8]) -> [u8; 32],
     ) -> Result<Self> {
@@ -3643,12 +3660,36 @@ impl SettlementBucket {
         )?;
         let collection = Collection::Settlements;
         let expected = pubky_dispatch_core::ident::record_key_from_blinded(
-            collection.name(),
+            collection_id,
             &blind(&natural_key::settlement_bucket(bucket)),
             &collection.fixed_policy().hash()?,
         );
         ensure(
             &expected == key,
+            "Paykit wire 5.7: the record isn't at the key of its bucket",
+        )?;
+        Self::read(json, bucket)
+    }
+
+    /// Bind a bucket using the host's opaque record-key derivation for `settlements`
+    /// (Paykit wire 5.7, Dispatch spec 13.3).
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::bind`] for an invalid bucket or a different key.
+    pub fn bind_with_record_key(
+        json: &[u8],
+        bucket: u16,
+        key: &[u8; 32],
+        record_key: impl FnOnce(&[u8]) -> Option<[u8; 32]>,
+    ) -> Result<Self> {
+        ensure(
+            bucket < SETTLEMENT_BUCKETS,
+            "Paykit wire 5.7: invalid settlement bucket number",
+        )?;
+        let expected = record_key(&natural_key::settlement_bucket(bucket));
+        ensure(
+            expected.as_ref() == Some(key),
             "Paykit wire 5.7: the record isn't at the key of its bucket",
         )?;
         Self::read(json, bucket)
@@ -4061,8 +4102,9 @@ impl AllowanceRecord {
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn record_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::Allowances.record_key(
+            own,
             naming_key,
             &natural_key::allowance(&self.counterparty, &self.allowance_id),
             None,
@@ -4074,8 +4116,9 @@ impl AllowanceRecord {
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn ledger_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn ledger_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::AllowanceLedgers.record_key(
+            own,
             naming_key,
             &natural_key::allowance(&self.counterparty, &self.allowance_id),
             None,
@@ -4096,7 +4139,7 @@ impl AllowanceRecord {
     ) -> Result<Self> {
         let record = Self::read(json, own)?;
         ensure(
-            &record.record_key(naming_key)? == key,
+            &record.record_key(own, naming_key)? == key,
             "Paykit wire 5.4: the record isn't at the key derived from counterparty and allowance_id",
         )?;
         Ok(record)
@@ -4437,12 +4480,14 @@ impl AllowanceRecord {
 /// [`Error::Invalid`]: the reader doesn't act on it and flags it.
 pub fn bind_ledger(
     json: &[u8],
+    own: &[u8; 32],
     naming_key: &NamingKey,
     key: &[u8; 32],
     allowance: &AllowanceRecord,
 ) -> Result<Ledger> {
     let ledger = Ledger::from_json(json)?;
     let derived = Collection::AllowanceLedgers.record_key(
+        own,
         naming_key,
         &natural_key::allowance(&ledger.counterparty, &ledger.allowance_id),
         None,
@@ -4874,25 +4919,27 @@ mod tests {
 
     #[test]
     fn test_settlement_bucket_binds_only_at_its_key() {
+        let own = [2; 32];
         let nk = NamingKey::from_bytes([3; 32]);
         let bucket = bucket_of(vec![mark(1, OccurrenceKind::OneTimeRequest, 1)]);
         let json = bucket.to_json().unwrap();
-        let key = SettlementBucket::record_key(BUCKET, &nk).unwrap();
+        let key = SettlementBucket::record_key(BUCKET, &own, &nk).unwrap();
         assert_eq!(
             key,
             Collection::Settlements
-                .record_key(&nk, &natural_key::settlement_bucket(BUCKET), None)
+                .record_key(&own, &nk, &natural_key::settlement_bucket(BUCKET), None)
                 .unwrap()
         );
         assert_eq!(
-            SettlementBucket::bind(&json, BUCKET, &nk, &key).unwrap(),
+            SettlementBucket::bind(&json, BUCKET, &own, &nk, &key).unwrap(),
             bucket
         );
-        for (bucket, nk) in [
-            (BUCKET + 1, nk.clone()),
-            (BUCKET, NamingKey::from_bytes([4; 32])),
+        for (bucket, own, nk) in [
+            (BUCKET + 1, own, nk.clone()),
+            (BUCKET, [5; 32], nk.clone()),
+            (BUCKET, own, NamingKey::from_bytes([4; 32])),
         ] {
-            let error = SettlementBucket::bind(&json, bucket, &nk, &key).unwrap_err();
+            let error = SettlementBucket::bind(&json, bucket, &own, &nk, &key).unwrap_err();
             assert!(
                 error.to_string().contains("the key of its bucket"),
                 "{error}"
@@ -4900,12 +4947,12 @@ mod tests {
         }
         // Under another policy, the bucket's natural key gives another key.
         let other = Collection::PayeeActivity
-            .record_key(&nk, &natural_key::settlement_bucket(BUCKET), None)
+            .record_key(&own, &nk, &natural_key::settlement_bucket(BUCKET), None)
             .unwrap();
-        assert!(SettlementBucket::bind(&json, BUCKET, &nk, &other).is_err());
-        assert!(SettlementBucket::record_key(1023, &nk).is_ok());
+        assert!(SettlementBucket::bind(&json, BUCKET, &own, &nk, &other).is_err());
+        assert!(SettlementBucket::record_key(1023, &own, &nk).is_ok());
         assert!(matches!(
-            SettlementBucket::record_key(1024, &nk),
+            SettlementBucket::record_key(1024, &own, &nk),
             Err(Error::Validation(_))
         ));
     }
@@ -4922,6 +4969,7 @@ mod tests {
 
     /// The bucket [`BUCKET`] key and another bucket's, under one naming key.
     struct At {
+        own: [u8; 32],
         nk: NamingKey,
         key: [u8; 32],
         other: [u8; 32],
@@ -4929,10 +4977,12 @@ mod tests {
 
     impl At {
         fn new() -> Self {
+            let own = [2; 32];
             let nk = NamingKey::from_bytes([3; 32]);
             Self {
-                key: SettlementBucket::record_key(BUCKET, &nk).unwrap(),
-                other: SettlementBucket::record_key(BUCKET + 1, &nk).unwrap(),
+                key: SettlementBucket::record_key(BUCKET, &own, &nk).unwrap(),
+                other: SettlementBucket::record_key(BUCKET + 1, &own, &nk).unwrap(),
+                own,
                 nk,
             }
         }
@@ -4943,6 +4993,7 @@ mod tests {
                 &full_tag(BUCKET, CREDITED),
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &self.own,
                 &self.nk,
                 current,
                 &seen_of(seen),
@@ -5140,6 +5191,7 @@ mod tests {
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &at.own,
                 &at.nk,
                 CurrentBucket::Absent,
                 &seen_of(&[]),
@@ -5149,13 +5201,14 @@ mod tests {
         let mut elsewhere_seen = SeenMarks::new(BUCKET + 1);
         let json = bucket_value(&[one]);
         elsewhere_seen
-            .add(&SettlementBucket::bind(&json, BUCKET + 1, &at.nk, &at.other).unwrap())
+            .add(&SettlementBucket::bind(&json, BUCKET + 1, &at.own, &at.nk, &at.other).unwrap())
             .unwrap();
         assert_eq!(
             SettlementBucket::decide_credit(
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &at.own,
                 &at.nk,
                 CurrentBucket::Opened {
                     json: &json,
@@ -5229,11 +5282,10 @@ mod tests {
         assert!(Collection::BlockFloor.fixed_policy().permanent.is_some());
         // The key the ordinary `paykit_pay` policy derives isn't the record's.
         let ordinary = pubky_dispatch_core::ident::Policy::new("paykit_pay", &["paykit_pay"]);
-        let at_ordinary = nk.record_key(
-            Collection::BlockFloor.name(),
-            &natural_key::block_floor(&own),
-            &ordinary.hash().unwrap(),
-        );
+        let collection_id = Collection::BlockFloor.id(&own, &nk);
+        let at_ordinary = nk
+            .record_key(&collection_id, &natural_key::block_floor(&own), &ordinary)
+            .unwrap();
         assert_ne!(
             at_ordinary,
             BlockFloorRecord::record_key(&own, &nk).unwrap()
@@ -5251,7 +5303,7 @@ mod tests {
         let other = BlockFloorRecord::record_key(&[4u8; 32], &nk).unwrap();
         assert!(BlockFloorRecord::bind(&json, &own, &nk, &other).is_err());
         let lists = Collection::PaymentLists
-            .record_key(&nk, &natural_key::block_floor(&own), None)
+            .record_key(&own, &nk, &natural_key::block_floor(&own), None)
             .unwrap();
         assert!(BlockFloorRecord::bind(&json, &own, &nk, &lists).is_err());
     }

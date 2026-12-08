@@ -614,7 +614,7 @@ async fn test_replies_dropped_first_ask_reopens_after_its_outbox_commit_failed()
 async fn test_replies_dropped_queue_after_the_applied_unblock_floor() {
     let w = World::new();
     let (mut shop, store, from) = dropped_reply_after_unblock(&w).await;
-    let floor = shop.app().records_of("block_floor").await.unwrap();
+    let floor = shop.app().records_of("paykit.block_floor").await.unwrap();
     assert_eq!(floor.len(), 1);
     let app_id = shop.app_id();
     // The signed ask and both pieces of its local custody are one outbox commit.
@@ -636,7 +636,7 @@ async fn test_replies_dropped_queue_after_the_applied_unblock_floor() {
         .collect();
     assert_eq!(asks, [(Some(from), None)]);
     assert_eq!(
-        shop.app().records_of("block_floor").await.unwrap()[0].version,
+        shop.app().records_of("paykit.block_floor").await.unwrap()[0].version,
         floor[0].version
     );
 }
@@ -687,7 +687,7 @@ async fn dropped_reply_after_unblock(
     assert!(asked(&shop, &w.alice_id()).await.is_empty());
     assert!(shop
         .app()
-        .records_of("block_floor")
+        .records_of("paykit.block_floor")
         .await
         .unwrap()
         .is_empty());

@@ -171,8 +171,12 @@ async fn grant(
         &key,
     )?;
     let natural = paykit_lib::derive::natural_key::allowance(&seller.identity(), &allowance_id);
-    let ledger_key =
-        Collection::AllowanceLedgers.record_key(payer.app().naming_key(), &natural, None)?;
+    let ledger_key = Collection::AllowanceLedgers.record_key(
+        &payer.identity(),
+        payer.app().naming_key(),
+        &natural,
+        None,
+    )?;
     let ledger = payer
         .app()
         .shared_record(&ledger_key)
@@ -481,7 +485,7 @@ async fn incoming_acceptance(world: &World) -> TestResult<IncomingAcceptance> {
     ]
     .map(|collection| {
         collection
-            .record_key(payer.app().naming_key(), &natural, None)
+            .record_key(&payer.identity(), payer.app().naming_key(), &natural, None)
             .unwrap()
     });
     assert_eq!(keys[0], offer.record);

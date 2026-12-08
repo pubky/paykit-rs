@@ -562,7 +562,12 @@ async fn test_periods_details_for_a_record_not_listed_yet_held_until_listed() {
     let _ = wallet.receive(None).await;
     list(&w, me, &first, &narrow);
     wallet.receive(None).await.unwrap();
+    let start = w.clock.now_ms();
     let (request, sale) = subscribed(&w, &mut shop, &mut phone).await;
+    let first_period = PeriodRef {
+        starts_at: start,
+        ends_at: start + 31 * DAY_MS,
+    };
     let wider = renew(
         &w,
         me,
@@ -580,7 +585,7 @@ async fn test_periods_details_for_a_record_not_listed_yet_held_until_listed() {
     shop.receive(None).await.unwrap();
     shop.send_period_details(
         &sale,
-        details(january(), "lnbc1p", w.clock.now_ms() + DAY_MS),
+        details(first_period, "lnbc1p", w.clock.now_ms() + DAY_MS),
     )
     .await
     .unwrap();
@@ -2880,8 +2885,13 @@ async fn test_periods_credit_given_beside_a_record_under_another_policy() {
         .submit_batch(OpBatch::for_protocol("paykit").entry(op))
         .await
         .unwrap();
-    let held = shop.app_mut().read_record(&foreign).await.unwrap().unwrap();
-    assert!(held.content.value().is_some(), "{held:?}");
+    // Dispatch wire 6.2 step 3 ignores a record whose policy the protocol does not register.
+    assert!(shop
+        .app_mut()
+        .read_record(&foreign)
+        .await
+        .unwrap()
+        .is_none());
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
 }
 

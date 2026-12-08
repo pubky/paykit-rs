@@ -71,7 +71,7 @@ async fn block_marks(app: &Paykit) -> usize {
 
 /// How many of the payer records `app` holds carry `manual_only`.
 async fn held_for_the_user_count(app: &Paykit) -> usize {
-    let records = app.app().records_of("payer_activity").await.unwrap();
+    let records = app.app().records_of("paykit.payer_activity").await.unwrap();
     records
         .iter()
         .filter(|record| {
@@ -1736,7 +1736,7 @@ async fn test_blocked_return_open_request_the_floor_holds_shows_manual_only_whil
 /// The block floor `app` holds in the identity's `block_floor` record (Paykit wire 5.6).
 async fn shared_floor(app: &Paykit) -> Option<u64> {
     app.app()
-        .records_of("block_floor")
+        .records_of("paykit.block_floor")
         .await
         .unwrap()
         .iter()
@@ -2210,7 +2210,7 @@ async fn test_blocked_return_floor_that_does_not_read_holds_every_one_time_reque
     let mut shop = w.shop().await;
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -2233,7 +2233,7 @@ async fn test_blocked_return_floor_that_does_not_read_holds_every_one_time_reque
 fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
     pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -2242,7 +2242,7 @@ fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
 
 /// The value of the `block_floor` record as `app` holds it.
 async fn floor_value(app: &Paykit) -> serde_json::Value {
-    let records = app.app().records_of("block_floor").await.unwrap();
+    let records = app.app().records_of("paykit.block_floor").await.unwrap();
     let value = records[0].content.value().expect("a value");
     serde_json::from_slice(value).unwrap()
 }
@@ -2415,7 +2415,7 @@ async fn test_blocked_return_divergent_floor_held_for_good() {
         .await
         .unwrap();
     wallet.receive(None).await.unwrap();
-    let held = wallet.app().records_of("block_floor").await.unwrap();
+    let held = wallet.app().records_of("paykit.block_floor").await.unwrap();
     assert!(held.iter().all(|record| !record.divergent));
     assert_eq!(shared_floor(&wallet).await, Some(2));
     assert!(unblock_held(&w, &mut wallet).await);

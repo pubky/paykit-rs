@@ -296,8 +296,8 @@ fn writers_records_write_only_what_their_readers_take() {
     // its reader takes it.
     let (mut wrote, mut refused) = (0, 0);
     for case in arr(&s["activity_records"], "accepted") {
-        let side = match st(case, "collection") {
-            "payer_activity" => ActivitySide::Payer,
+        let side = match paykit_lib::collections::Collection::from_name(st(case, "collection")) {
+            Some(paykit_lib::collections::Collection::PayerActivity) => ActivitySide::Payer,
             _ => ActivitySide::Payee,
         };
         let own = if side == ActivitySide::Payer {

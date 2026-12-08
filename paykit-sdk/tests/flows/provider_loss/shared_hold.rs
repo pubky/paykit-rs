@@ -393,7 +393,7 @@ async fn test_shared_hold_with_a_divergent_floor_unblocks_without_a_raise() {
     follow_loss(&mut phone).await;
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -449,7 +449,7 @@ async fn test_shared_hold_lets_an_owed_unblock_go_once_it_stands() {
     wallet.block(&w.carol_id()).await.unwrap();
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -530,7 +530,7 @@ async fn test_shared_hold_unblocks_under_both_holds_while_the_floor_cant_be_read
     wallet.block(&w.carol_id()).await.unwrap();
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -634,7 +634,7 @@ async fn test_shared_hold_applies_a_restore_widening_without_the_raise() {
     wallet.block(&w.carol_id()).await.unwrap();
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),

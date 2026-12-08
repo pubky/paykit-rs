@@ -339,7 +339,7 @@ async fn test_unrequested_proof_and_receipt_carry_the_attempt_and_no_request_mem
     // record's (Paykit wire 4.11, 5.3).
     let held = wallet
         .app()
-        .records_of("payer_activity")
+        .records_of("paykit.payer_activity")
         .await
         .unwrap()
         .into_iter()
@@ -408,7 +408,7 @@ async fn test_unrequested_next_generation_list_replaces_the_last_counter() {
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
     let held = wallet
         .app()
-        .records_of("payer_activity")
+        .records_of("paykit.payer_activity")
         .await
         .unwrap()
         .into_iter()
@@ -1345,7 +1345,7 @@ fn lightning(
 async fn paid_destination(app: &Paykit) -> serde_json::Value {
     let held = app
         .app()
-        .records_of("payer_activity")
+        .records_of("paykit.payer_activity")
         .await
         .unwrap()
         .into_iter()

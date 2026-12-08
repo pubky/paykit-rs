@@ -378,7 +378,8 @@ impl ExecutorCheckpoint {
             {
                 return None;
             }
-            let next = bind_ledger(&newer.value, app.naming_key(), &ledger_key, &record).ok()?;
+            let next =
+                bind_ledger(&newer.value, &own, app.naming_key(), &ledger_key, &record).ok()?;
             check_successor(
                 &proposed.terms,
                 &ledger,

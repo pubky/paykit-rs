@@ -1290,7 +1290,11 @@ async fn test_public_same_identifier_from_two_apps_pays_the_first_by_app_id() {
     let (handed, _) = w.rail.selections().pop().unwrap();
     let payloads: Vec<&str> = handed.iter().map(|c| c.payload.as_str()).collect();
     assert_eq!(payloads[0], payload, "{payloads:?}");
-    let records = wallet.app().records_of("payer_activity").await.unwrap();
+    let records = wallet
+        .app()
+        .records_of("paykit.payer_activity")
+        .await
+        .unwrap();
     assert_eq!(records.len(), 1);
     let value: Value = serde_json::from_slice(records[0].content.value().unwrap()).unwrap();
     assert_eq!(value["unrequested"]["payload"], payload, "{value}");

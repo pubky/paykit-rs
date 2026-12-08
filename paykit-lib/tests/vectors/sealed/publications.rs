@@ -6,7 +6,9 @@ use paykit_lib::Body;
 use pubky_dispatch_core::enc::{b64, hash, lp, u64be};
 use pubky_dispatch_core::ident::{collection_id, record_key_from_blinded, Policy};
 use pubky_dispatch_core::labels;
-use pubky_dispatch_core::ops::{BatchRef, OpBody, OpKind, RecordPut, RecordVersion, SignedOp};
+use pubky_dispatch_core::ops::{
+    BatchRef, IdInputs, OpBody, OpKind, RecordPut, RecordVersion, SignedOp,
+};
 use pubky_dispatch_core::sealed::{aad, SealedValue};
 use serde_json::{json, Value};
 
@@ -14,7 +16,7 @@ use crate::common::{
     arr, b64n, cert, hex, paykit, pubky, seed, signed, signed_json, st, Keys, ALICE, BOB,
 };
 
-const COLLECTION: &str = "private_list_publications";
+const COLLECTION: &str = paykit_lib::collections::Collection::PRIVATE_LIST_PUBLICATIONS;
 const MESSAGE: &str = "private_payment_list";
 const SCOPE: &str = "paykit_request";
 
@@ -36,7 +38,9 @@ fn publication(message: &StoredMessage) -> ListPublicationRecord {
 /// The fixed-generation policy and private address for the signed list in messages.json.
 pub(crate) fn address(keys: &Keys) -> Value {
     let record = publication(&super::stored_message(keys, MESSAGE));
-    let naming = keys.identity_named("bob").naming_key();
+    let owner = keys.identity_named("bob");
+    let naming = owner.naming_key();
+    let cid = collection_id(&owner.public(), &naming, COLLECTION);
     let natural =
         natural_key::list_publication(&record.publisher, &record.recipient, record.generation);
     let generation = u64be(record.generation);
@@ -56,16 +60,17 @@ pub(crate) fn address(keys: &Keys) -> Value {
     ]);
     let digest = policy.hash().unwrap();
     assert_eq!(hash(&material), digest);
-    let blinded = naming.blind(&natural);
-    let key = naming.record_key(COLLECTION, &natural, &digest);
-    assert_eq!(key, record_key_from_blinded(COLLECTION, &blinded, &digest));
+    let blinded = naming.record_blind(&cid, &natural);
+    let key = naming.record_key(&cid, &natural, &policy).unwrap();
+    assert_eq!(key, record_key_from_blinded(&cid, &blinded, &digest));
     json!({
-        "name": "shop publication for Alice", "collection": COLLECTION, "identity": BOB,
+        "name": "shop publication for Alice", "collection": COLLECTION,
+        "collection_id": b64(&cid), "identity": BOB,
         "publisher": keys.app("shop").app_id, "recipient": ALICE, "generation": record.generation,
         "natural_key": b64(&natural), "natural_key_hex": hex(&natural),
         "blinded_natural_key": b64(&blinded), "policy": policy, "policy_hash": b64(&digest),
         "policy_material_hex": hex(&material),
-        "key_material_hex": hex(&lp(&[COLLECTION.as_bytes(), &blinded, &digest])),
+        "key_material_hex": hex(&lp(&[&cid, &blinded, &digest])),
         "record_key": b64(&key),
     })
 }
@@ -80,19 +85,28 @@ pub(super) fn cases(keys: &Keys) -> Value {
         .unwrap();
     let policy: Policy = serde_json::from_value(address["policy"].clone()).unwrap();
     let key = b64n::<32>(st(address, "record_key"));
+    let owner = keys.identity_named("bob");
+    let naming = owner.naming_key();
+    let cid = collection_id(&owner.public(), &naming, COLLECTION);
+    let natural =
+        natural_key::list_publication(&record.publisher, &record.recipient, record.generation);
+    let blinded = naming.record_blind(&cid, &natural);
     let other_natural =
         natural_key::list_publication(&record.publisher, &pubky(BOB), record.generation);
-    let owner = keys.identity_named("bob");
-    let other_key =
-        owner
-            .naming_key()
-            .record_key(COLLECTION, &other_natural, &policy.hash().unwrap());
+    let other_blinded = naming.record_blind(&cid, &other_natural);
+    let other_key = naming.record_key(&cid, &other_natural, &policy).unwrap();
     let plaintext = record.to_json().unwrap();
     let mut writes = Vec::new();
-    for (name, app, at, accepted) in [
-        ("publisher", "shop", key, true),
-        ("another authorized app", "cap", key, false),
-        ("another recipient's key", "shop", other_key, false),
+    for (name, app, at, blinded_key, accepted) in [
+        ("publisher", "shop", key, blinded, true),
+        ("another authorized app", "cap", key, blinded, false),
+        (
+            "another recipient's key",
+            "shop",
+            other_key,
+            other_blinded,
+            false,
+        ),
     ] {
         let writer = keys.app(app);
         let fixture = format!("sealed/private_list_publications/{name}");
@@ -120,11 +134,11 @@ pub(super) fn cases(keys: &Keys) -> Value {
                 conditions: vec![],
                 kind: OpKind::RecordPut(RecordPut {
                     key: at,
-                    collection: collection_id(COLLECTION, &owner.public()),
+                    collection: cid,
                     policy: policy.clone(),
                     expected_version: RecordVersion::new(record.generation, 11),
                     value_sealed,
-                    id_inputs: None,
+                    id_inputs: IdInputs { blinded_key },
                 }),
             },
         )
@@ -200,13 +214,13 @@ pub(super) fn check(keys: &Keys, cases: &Value) {
     use pubky_dispatch_core::sealed::RecordValue;
 
     let owner = keys.identity_named("bob");
+    let naming = owner.naming_key();
+    let cid = collection_id(&owner.public(), &naming, COLLECTION);
     let held = ListPublicationRecord::read(st(cases, "plaintext").as_bytes()).unwrap();
     assert_eq!(held, publication(&super::stored_message(keys, MESSAGE)));
     let policy = Policy::new(SCOPE, &[SCOPE]).permanent(Some(held.generation));
     let natural = natural_key::list_publication(&held.publisher, &held.recipient, held.generation);
-    let expected_key = owner
-        .naming_key()
-        .record_key(COLLECTION, &natural, &policy.hash().unwrap());
+    let expected_key = naming.record_key(&cid, &natural, &policy).unwrap();
     for case in arr(cases, "writes") {
         let certificate = cert(keys.app(st(case, "writer")));
         assert!(certificate.holds_scope(SCOPE));
@@ -216,13 +230,13 @@ pub(super) fn check(keys: &Keys, cases: &Value) {
         let OpKind::RecordPut(put) = &op.body().kind else {
             panic!("expected record.put")
         };
-        assert_eq!(put.collection, collection_id(COLLECTION, &owner.public()));
+        assert_eq!(put.collection, cid);
         assert_eq!(put.policy, policy);
         assert_eq!(
             put.expected_version,
             RecordVersion::new(held.generation, 11)
         );
-        assert!(put.id_inputs.is_none());
+        put.check_address().unwrap();
         assert_eq!(put.key, b64n::<32>(st(case, "record_key")));
         let opened = put
             .value_sealed

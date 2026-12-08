@@ -124,10 +124,10 @@ async fn first_grant_as(
     let natural =
         paykit_lib::derive::natural_key::allowance(&shop.identity(), &accepted.allowance_id);
     let ledger_key = paykit_lib::Collection::AllowanceLedgers
-        .record_key(app.naming_key(), &natural, None)
+        .record_key(&payer.identity(), app.naming_key(), &natural, None)
         .unwrap();
     let pending_key = paykit_lib::Collection::AllowanceProposals
-        .record_key(app.naming_key(), &natural, None)
+        .record_key(&payer.identity(), app.naming_key(), &natural, None)
         .unwrap();
     let zero = app.shared_record(&ledger_key).await.unwrap().unwrap();
     assert_eq!(
@@ -237,7 +237,7 @@ async fn test_unanswered_owner_resolution_advances_the_reserved_ledger_once() {
     .await;
     let ledger = payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .pop()
@@ -1999,7 +1999,11 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
 async fn only_ledger(
     payer: &paykit_sdk::Paykit,
 ) -> (Ledger, pubky_dispatch_core::ops::RecordVersion) {
-    let records = payer.app().records_of("allowance_ledgers").await.unwrap();
+    let records = payer
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap();
     assert_eq!(records.len(), 1);
     let held = &records[0];
     (
@@ -2039,7 +2043,11 @@ async fn test_allowance_release_keeps_a_journaled_method_proof_counted() {
         after: 0,
     });
     // The payer record can't be read either, so its write is held.
-    let records = payer.app().records_of("payer_activity").await.unwrap();
+    let records = payer
+        .app()
+        .records_of("paykit.payer_activity")
+        .await
+        .unwrap();
     for _ in 0..4 {
         world.alice.dispatch().fail_next(Fault::Unreachable {
             path: format!(
@@ -2359,7 +2367,12 @@ async fn test_imported_pending_outcome_copy_accepts_a_separately_verified_next_c
     .await;
     let (held, _) = only_ledger(&payer).await;
     let entries = [first, next].map(|id| held.entries.iter().find(|e| e.attempt_id == id).unwrap());
-    let ledger_key = payer.app().records_of("allowance_ledgers").await.unwrap()[0].key;
+    let ledger_key = payer
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap()[0]
+        .key;
     let writes = world.record_writes(&world.alice, &ledger_key);
     let app_id = payer.app_id();
 
@@ -2495,7 +2508,12 @@ async fn test_executor_restores_applied_batch_after_predecessor_key_retirement()
     let (base, predecessor) = only_ledger(&payer).await;
     assert_eq!(base.entries[0].outcome, Some(EntryOutcome::Failed));
     assert_eq!(predecessor.generation, second.generation());
-    let ledger = payer.app().records_of("allowance_ledgers").await.unwrap()[0].key;
+    let ledger = payer
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap()[0]
+        .key;
     let (_, base_revision) = applied_put(payer.app(), ledger, predecessor).await;
 
     let third = Box::pin(change_dropping(&world, &second, &mut payer, &[], [75; 32])).await;
@@ -3670,7 +3688,11 @@ async fn test_allowance_release_keeps_a_proof_the_record_cant_be_read_for_counte
         .is_none());
     // The failed attempt paid after all, and the proof lands in the payer record, but the
     // record can't be read again while the executor copies outcomes.
-    let records = payer.app().records_of("payer_activity").await.unwrap();
+    let records = payer
+        .app()
+        .records_of("paykit.payer_activity")
+        .await
+        .unwrap();
     assert_eq!(records.len(), 1);
     let unreadable = || Fault::Unreachable {
         path: format!(
@@ -3973,7 +3995,12 @@ async fn confirm_foreign_failure_under(
                 after: 2,
             });
     }
-    let ledger_key = payer.app().records_of("allowance_ledgers").await.unwrap()[0].key;
+    let ledger_key = payer
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap()[0]
+        .key;
     let writes = world.record_writes(&world.alice, &ledger_key);
     if case == ForeignFailure::AfterHandoff {
         // The executor's method still reports the payment pending: the confirmed failure
@@ -5559,7 +5586,7 @@ async fn test_executor_expired_allowance_repeats_no_handoff() {
     assert_ne!(payment.stage, paykit_sdk::Stage::Finished);
     let ledger = payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await
         .unwrap()
         .pop()
@@ -6994,7 +7021,11 @@ async fn test_executor_pays_after_compacting_reservation_key_retirement() {
                 .unwrap();
         }
         Box::pin(crate::common::finish_listing(&mut payer)).await;
-        let activities = payer.app().records_of("payer_activity").await.unwrap();
+        let activities = payer
+            .app()
+            .records_of("paykit.payer_activity")
+            .await
+            .unwrap();
         assert_eq!(activities.len(), 2);
         assert!(activities
             .iter()

@@ -285,6 +285,10 @@ fn test_dispatch_refusals_name_the_backup_and_deny_list_rules() {
         DispatchRefusal(AppRefusal::DenyListFull { over: 3 }).kind(),
         DispatchRefusalKind::DenyListFull { over: 3 }
     ));
+    assert!(matches!(
+        DispatchRefusal(AppRefusal::BackupNamingKey).kind(),
+        DispatchRefusalKind::BackupNamingKey
+    ));
     // A rule the bindings don't name is held, never taken for one they do.
     assert!(matches!(
         DispatchRefusal(AppRefusal::NotNow("later".into())).kind(),
@@ -839,6 +843,7 @@ fn test_wallet_errors_match_the_host_guide_table() {
         AppRefusal::Approval(reason()),
         AppRefusal::NotJoined,
         AppRefusal::RestoreQuestionOpen,
+        AppRefusal::BackupNamingKey,
         AppRefusal::NotNow(reason()),
         AppRefusal::Usage(reason()),
         AppRefusal::Certificate {

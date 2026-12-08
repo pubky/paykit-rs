@@ -153,8 +153,9 @@ impl PendingAllowanceRecord {
     /// # Errors
     ///
     /// The Dispatch cannot derive the key from the policy.
-    pub fn record_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::AllowanceProposals.record_key(
+            own,
             naming_key,
             &natural_key::allowance(&self.counterparty, &self.allowance_id),
             None,
@@ -174,7 +175,7 @@ impl PendingAllowanceRecord {
     ) -> Result<Self> {
         let record = Self::read(json, own)?;
         ensure(
-            &record.record_key(naming_key)? == key,
+            &record.record_key(own, naming_key)? == key,
             "Paykit wire 5.4: the pending proposal is at another record key",
         )?;
         Ok(record)

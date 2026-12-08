@@ -41,8 +41,8 @@ use pubky_dispatch_client::app::{
     decode_local_state, AppBackup, AppError, Collection as DispatchCollection, Effect, LocalView,
     LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer,
     ProviderLoss, PutBack, PutBackSuccessor, ReceiveContext, ReceivedMessage, RecordDeletion,
-    RecordExpiry, RecordMarkContext, RecordRepair, RecordSuccessor, ResendNeeded, RestoreContext,
-    StoreFailure, WriteBase,
+    RecordExpiry, RecordMarkContext, RecordRepair, RecordSuccessor, RecordTarget, ResendNeeded,
+    RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
 use pubky_dispatch_client::error::StoreError;
@@ -523,16 +523,13 @@ fn previous_floor_kept(
         }
     }
     let policy = Collection::BlockFloor.fixed_policy();
-    let hash = policy
-        .hash()
-        .map_err(|_| "the block floor policy cannot be hashed")?;
-    let floor_key = pubky_dispatch_core::ident::record_key_from_blinded(
-        Collection::BlockFloor.name(),
-        &restoring.blind(&paykit_lib::derive::natural_key::block_floor(
-            &restoring.identity(),
-        )),
-        &hash,
+    let target = RecordTarget::new(
+        DispatchCollection::new(Collection::BlockFloor.name(), policy.clone()),
+        &paykit_lib::derive::natural_key::block_floor(&restoring.identity()),
     );
+    let floor_key = restoring
+        .record_key(&target)
+        .map_err(|_| "the block floor policy cannot be hashed")?;
     for held in restoring.previous_records_of(Collection::BlockFloor.name()) {
         let held = held.map_err(|_| "the installation's block floor cannot be read")?;
         if held.key == floor_key && held.policy == policy {
@@ -591,10 +588,7 @@ pub(crate) fn restore_paykit_layer(
 ) -> Result<Vec<LocalWrite>, String> {
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
-    let own = restoring.identity();
-    let own_cert = restoring.cert();
-    let blind = |input: &[u8]| restoring.blind(input);
-    let binder = state::Binder::new(own, own_cert, &blind);
+    let binder = state::Binder::for_restore(restoring);
     let mut publications = crate::publish::RestoredPublications::default();
     for prefix in [
         key::PUBLICATIONS,
@@ -2963,6 +2957,10 @@ impl Protocol for PaykitProtocol {
     fn collections(&self) -> Vec<DispatchCollection> {
         let mut collections = crate::hold::RecordSide::All.collections();
         collections.push(crate::publish::collection());
+        collections.push(DispatchCollection::new(
+            Collection::RecoveryUploads.name(),
+            Collection::RecoveryUploads.fixed_policy(),
+        ));
         collections
     }
 
@@ -3390,9 +3388,18 @@ mod tests {
     #[test]
     fn test_protocol_without_own_app_keeps_no_marks() {
         let p = protocol();
-        assert_eq!(p.record_seen("payer_activity", None, Some(b"{}")), None);
         assert_eq!(
-            p.regression("payer_activity", b"{}", Some(b"{}"), false, None),
+            p.record_seen(Collection::PayerActivity.name(), None, Some(b"{}")),
+            None
+        );
+        assert_eq!(
+            p.regression(
+                Collection::PayerActivity.name(),
+                b"{}",
+                Some(b"{}"),
+                false,
+                None
+            ),
             None
         );
     }
@@ -3404,7 +3411,6 @@ mod receive_tests {
     use paykit_lib::records::ActivityRecord;
     use paykit_lib::Body;
     use pubky_dispatch_client::app::RecordTarget;
-    use pubky_dispatch_core::ident::record_key_from_blinded;
     use pubky_dispatch_core::records::Standing;
     use serde_json::json;
 
@@ -3633,10 +3639,14 @@ mod receive_tests {
         let first = request_key(&request);
         let second = request_key(&other);
         let naming = payee.key.naming_key();
+        let owner = payee.id();
         let key = |target: &RecordTarget| {
-            naming.record_key(
-                &target.collection.name,
-                &target.natural_key,
+            let cid =
+                pubky_dispatch_core::ident::collection_id(&owner, &naming, &target.collection.name);
+            let blinded = naming.record_blind(&cid, &target.natural_key);
+            pubky_dispatch_core::ident::record_key_from_blinded(
+                &cid,
+                &blinded,
                 &target.collection.policy.hash().unwrap(),
             )
         };
@@ -3952,47 +3962,68 @@ mod receive_tests {
         };
         let (seen, moved) = (seen.to_json().unwrap(), moved.to_json().unwrap());
         assert_eq!(
-            p.regression("payer_activity", &seen, Some(&moved), false, None),
+            p.regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(&moved),
+                false,
+                None
+            ),
             None
         );
         // Built on the version the app holds, the one that attempted the period, the same
         // write moves an attempted period: a regression.
         assert!(p
-            .regression("payer_activity", &seen, Some(&moved), true, None)
+            .regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(&moved),
+                true,
+                None
+            )
             .is_some());
         assert_eq!(
-            p.regression("payer_activity", &seen, Some(&moved), false, None),
+            p.regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(&moved),
+                false,
+                None
+            ),
             None
         );
         // Dropping the entry again is a regression.
         assert!(p
-            .regression("payer_activity", &moved, Some(&seen), false, None)
+            .regression(
+                Collection::PayerActivity.name(),
+                &moved,
+                Some(&seen),
+                false,
+                None
+            )
             .is_some());
     }
 
-    /// A stand-in for the naming key's blinding a restore is given.
-    fn fake_blind(input: &[u8]) -> [u8; 32] {
-        pubky_dispatch_core::enc::hash(input)
-    }
-
-    /// The record key of `target` under [`fake_blind`], as the client derives it.
-    fn fake_key(target: &RecordTarget) -> [u8; 32] {
-        let policy = target.collection.policy.hash().unwrap();
-        record_key_from_blinded(
-            &target.collection.name,
-            &fake_blind(&target.natural_key),
-            &policy,
-        )
+    /// The record key of `target` under `party`'s naming key, as the client derives it.
+    fn party_record_key(party: &Party, target: &RecordTarget) -> [u8; 32] {
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: party.key.naming_key(),
+        };
+        <state::TestKeyDerivation as state::KeyDerivation>::record_key(&keys, target).unwrap()
     }
 
     /// Whether `value` at `key` restores at `party`'s app, bound to its key as a runtime read
     /// binds it ([`state::restored`]).
     fn restores<T: state::Stored>(party: &Party, key: &[u8], value: &[u8]) -> bool {
-        let blind = |input: &[u8]| fake_blind(input);
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: party.key.naming_key(),
+        };
         state::restored::<T>(
             key,
             value,
-            &state::Binder::new(party.id(), &party.cert, &blind),
+            &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
         .is_ok()
     }
@@ -4015,7 +4046,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payee(natural_key::request_record(&bob.id(), &[4; 32]), None);
-        (reply, value, fake_key(&target.record_target()))
+        (reply, value, party_record_key(bob, &target.record_target()))
     }
 
     #[test]
@@ -4076,11 +4107,14 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &end.message().msg_id);
+        let key = key::allowance_end(&party_record_key(&alice, &target), &end.message().msg_id);
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
         assert!(restores::<KeptMessage>(&alice, key.as_bytes(), &value));
         // Under another `msg_id` of the same record: refused.
-        let other = key::allowance_end(&fake_key(&target), "0d6f5b9e-3c1a-4e8b-9f2d-7a4c1e5b8d30");
+        let other = key::allowance_end(
+            &party_record_key(&alice, &target),
+            "0d6f5b9e-3c1a-4e8b-9f2d-7a4c1e5b8d30",
+        );
         assert!(!restores::<KeptMessage>(&alice, other.as_bytes(), &value));
     }
 
@@ -4095,7 +4129,10 @@ mod receive_tests {
             panic!("a proposal");
         };
         let target = allowance_target(&bob.id(), &body.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &proposal.message().msg_id);
+        let key = key::allowance_end(
+            &party_record_key(&alice, &target),
+            &proposal.message().msg_id,
+        );
         let proposal = state::encode(&KeptMessage::of(&proposal)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &proposal));
     }
@@ -4106,7 +4143,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let kept = state::encode(&KeptMessage::taken(&proposal, 1)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &kept));
@@ -4158,19 +4195,37 @@ mod receive_tests {
         let seen = open(None);
         let ended = open(Some(end));
         assert_eq!(
-            p.regression("allowances", &seen, Some(&ended), false, None),
+            p.regression(
+                Collection::Allowances.name(),
+                &seen,
+                Some(&ended),
+                false,
+                None
+            ),
             None
         );
         assert_eq!(
-            p.record_seen("allowances", Some(&seen), Some(&ended)),
+            p.record_seen(Collection::Allowances.name(), Some(&seen), Some(&ended)),
             Some(ended.clone())
         );
         // A later write that drops the end seen is refused, as is one that doesn't read.
         assert!(p
-            .regression("allowances", &ended, Some(&seen), false, None)
+            .regression(
+                Collection::Allowances.name(),
+                &ended,
+                Some(&seen),
+                false,
+                None
+            )
             .is_some());
         assert!(p
-            .regression("allowances", &seen, Some(b"{}"), false, None)
+            .regression(
+                Collection::Allowances.name(),
+                &seen,
+                Some(b"{}"),
+                false,
+                None
+            )
             .is_some());
     }
 
@@ -4316,7 +4371,7 @@ mod receive_tests {
     ) -> Option<String> {
         // Pass serialized records through the shared regression rule and its parsing.
         protocol_of(own).regression(
-            "allowances",
+            Collection::Allowances.name(),
             &seen.to_json().unwrap(),
             Some(&later.to_json().unwrap()),
             false,
@@ -4457,7 +4512,7 @@ mod receive_tests {
         let Body::AllowanceAcceptance(body) = answer.body() else {
             panic!("an acceptance");
         };
-        let record = fake_key(&allowance_target(&alice.id(), &body.allowance_id));
+        let record = party_record_key(bob, &allowance_target(&alice.id(), &body.allowance_id));
         let at = pubky_dispatch_client::app::FeedPosition {
             generation: 1,
             seq: 1,
@@ -4517,7 +4572,7 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &end.message().msg_id);
+        let key = key::allowance_end(&party_record_key(&alice, &target), &end.message().msg_id);
         let unordered = state::encode(&KeptMessage::of(&end)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &unordered));
         let alice = Party::new(
@@ -4562,7 +4617,11 @@ mod receive_tests {
             object(json!({})),
         );
         let target = ActivityTarget::payer(natural_key::request_record(&shop.id(), &[4; 32]));
-        let key = key::kept_cancellation(&fake_key(&target.record_target()), &shop.cert.hash(), 1);
+        let key = key::kept_cancellation(
+            &party_record_key(&wallet, &target.record_target()),
+            &shop.cert.hash(),
+            1,
+        );
         let unordered = state::encode(&KeptMessage::of(&cancellation)).unwrap();
         assert!(!restores::<KeptMessage>(
             &wallet,
@@ -4578,7 +4637,7 @@ mod receive_tests {
             panic!("an end");
         };
         let key = key::allowance_end(
-            &fake_key(&allowance_target(&bob.id(), &reply.allowance_id)),
+            &party_record_key(&alice, &allowance_target(&bob.id(), &reply.allowance_id)),
             &end.message().msg_id,
         );
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
@@ -4597,7 +4656,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let entry = crate::allowances::ConsentEntry::new(
             bob.id(),
             &body.allowance_id,
@@ -4646,7 +4705,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let response = bob.message(
             &alice,
@@ -4692,7 +4751,7 @@ mod receive_tests {
             })),
         );
         let target = crate::records::list_target(&bob.id(), &list.message().from.app_id);
-        let at = key::held_list(&fake_key(&target));
+        let at = key::held_list(&party_record_key(&alice, &target));
         let value = state::encode(&KeptMessage::of(&list)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &value));
         assert!(!restores::<KeptMessage>(
@@ -4711,7 +4770,10 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let at = key::conflict(&fake_key(&allowance_target(&bob.id(), &body.allowance_id)));
+        let at = key::conflict(&party_record_key(
+            &alice,
+            &allowance_target(&bob.id(), &body.allowance_id),
+        ));
         let value = state::encode(&KeptMessage::of(&proposal)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, at.as_bytes(), &value));
     }
@@ -4814,7 +4876,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = fake_key(&target.record_target());
+        let record = party_record_key(alice, &target.record_target());
         (
             key::kept_cancellation(&record, &bob.cert.hash(), 1).into_bytes(),
             value,
@@ -4846,7 +4908,7 @@ mod receive_tests {
         assert!(!restores::<KeptMessage>(&alice, &other, &value));
         // A renewal of the same app can grant different selling scopes.
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = fake_key(&target.record_target());
+        let record = party_record_key(&alice, &target.record_target());
         let other_cert = key::kept_cancellation(&record, &[6; 32], 1).into_bytes();
         assert!(!restores::<KeptMessage>(&alice, &other_cert, &value));
         let other_generation = key::kept_cancellation(&record, &bob.cert.hash(), 2);
@@ -5131,7 +5193,13 @@ mod receive_tests {
         let seen = seen.to_json().unwrap();
         // The same record and one with more are fine.
         assert_eq!(
-            p.regression("payer_activity", &seen, Some(&seen), false, None),
+            p.regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(&seen),
+                false,
+                None
+            ),
             None
         );
         let cancel = bob.message(
@@ -5144,7 +5212,13 @@ mod receive_tests {
         activity::place(&mut more, activity::Role::Cancellation, cancel);
         let more = more.to_json().unwrap();
         assert_eq!(
-            p.regression("payer_activity", &seen, Some(&more), false, None),
+            p.regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(&more),
+                false,
+                None
+            ),
             None
         );
         // Dropping the request is a regression; so is a value that doesn't read.
@@ -5152,23 +5226,35 @@ mod receive_tests {
             .to_json()
             .unwrap();
         assert!(p
-            .regression("payer_activity", &more, Some(&dropped), false, None)
+            .regression(
+                Collection::PayerActivity.name(),
+                &more,
+                Some(&dropped),
+                false,
+                None
+            )
             .is_some());
         assert!(p
-            .regression("payer_activity", &seen, Some(b"{}"), false, None)
+            .regression(
+                Collection::PayerActivity.name(),
+                &seen,
+                Some(b"{}"),
+                false,
+                None
+            )
             .is_some());
         // A delete isn't one.
         assert_eq!(
-            p.regression("payer_activity", &seen, None, false, None),
+            p.regression(Collection::PayerActivity.name(), &seen, None, false, None),
             None
         );
         // The mark follows the newest value that reads.
         assert_eq!(
-            p.record_seen("payer_activity", Some(&seen), Some(&more)),
+            p.record_seen(Collection::PayerActivity.name(), Some(&seen), Some(&more)),
             Some(more.clone())
         );
         assert_eq!(
-            p.record_seen("payer_activity", Some(&seen), Some(b"{}")),
+            p.record_seen(Collection::PayerActivity.name(), Some(&seen), Some(b"{}")),
             Some(seen)
         );
     }
