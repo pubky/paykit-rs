@@ -1077,54 +1077,37 @@ impl Paykit {
         // undated proof or a claim read showing `done` unsigned, counts while a read shows
         // it and is not kept ([`crate::journal::PaidSource::is_strong`]).
         for (id, obligation) in ledger_attempts(&ledger) {
-            use crate::journal::PaidSource;
-            let source = if facts.get(&id).is_some_and(|fact| fact.paid) {
-                Some(PaidSource::PayerProof { dated: true })
-            } else if claims
-                .get(&id)
-                .is_some_and(|claim| claim.state == ClaimState::Done)
-                || unverified.get(&id) == Some(&super::ClaimShows::SignedDone)
-            {
-                Some(PaidSource::SignedDone)
-            } else if handed_off
-                .get(&id)
-                .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_)))
-            {
-                Some(PaidSource::PaidHistory)
-            } else {
-                None
-            };
-            // The history's word, while the claim doesn't show the attempt `done`, names the
-            // obligation paid too, by the claim's deadline: a later read of a claim that shows
-            // the attempt `unknown`, or is gone or rebuilt, doesn't hide it, and no
-            // confirmation of a doubt passes it (Paykit spec 7.1, No new attempt once paid).
-            // A dated proof on the record or a signed `done` is the settled payment's own
-            // evidence, and isn't named.
-            if source == Some(PaidSource::PaidHistory) {
-                // A claim the reservation verified without reading it is read for its
-                // deadline.
-                let read = match reads.get(&obligation) {
-                    Some(read) => read.clone(),
-                    None => self.app.read_claim(&obligation).await?,
-                };
-                let shown = read
-                    .as_ref()
-                    .and_then(|read| read.view.attempt(&id.to_bytes()));
-                if shown
-                    .is_none_or(|shown| shown.outcome != pubky_dispatch_core::claims::Outcome::Done)
-                {
+            let sighting = inventory_sighting(
+                facts.get(&id).is_some_and(|fact| fact.paid),
+                claims.get(&id).map(|claim| claim.state),
+                unverified.get(&id).copied(),
+                handed_off
+                    .get(&id)
+                    .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_))),
+            );
+            match sighting {
+                Some(InventorySighting::Kept(source)) => {
+                    self.saw_paid(&id, obligation, source).await?;
+                }
+                Some(InventorySighting::Named) => {
+                    // A claim the reservation verified without reading it is read for its
+                    // deadline.
+                    let read = match reads.get(&obligation) {
+                        Some(read) => read.clone(),
+                        None => self.app.read_claim(&obligation).await?,
+                    };
+                    let lists = read
+                        .as_ref()
+                        .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
                     let own = self
                         .journal_entry_on(&id, &obligation)
                         .await?
                         .map(|entry| entry.deadline);
                     let claim = read.as_ref().and_then(|read| read.view.deadline);
-                    let deadline = named_deadline(shown.is_some(), claim, own);
+                    let deadline = named_deadline(lists, claim, own);
                     self.saw_paid_unsettled(&id, obligation, deadline).await?;
-                    continue;
                 }
-            }
-            if let Some(source) = source {
-                self.saw_paid(&id, obligation, source).await?;
+                None => {}
             }
         }
         let sighted = self
@@ -1356,6 +1339,45 @@ impl Paykit {
     }
 }
 
+/// What the account inventory keeps of an attempt the Allowance ledger lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InventorySighting {
+    /// The settled payment's own evidence, kept as the attempt's sighting.
+    Kept(crate::journal::PaidSource),
+    /// The method's history, kept as the sighting with the obligation named paid
+    /// ([`crate::state::ObligationPaidSeen`]).
+    Named,
+}
+
+/// What the inventory keeps of an attempt from what it holds: `paid_on_record`, a proof on
+/// a dated write of the payer record; `verified`, the claim state verified against the
+/// attempt's signed entries; `shown`, what an unverified read shows; and `history_paid`,
+/// the method's history listing it paid. A dated proof on the record or a signed `done` is
+/// the settled payment's own evidence, and names nothing. The history's word alone names
+/// the obligation paid, whatever the claim shows, a `done` nothing signed verifies
+/// included: a later read that shows the attempt `unknown`, or a claim that is gone or
+/// rebuilt, doesn't hide it, and no confirmation of a doubt passes it (Paykit spec 7.1,
+/// No new attempt once paid; 8.3).
+fn inventory_sighting(
+    paid_on_record: bool,
+    verified: Option<ClaimState>,
+    shown: Option<super::ClaimShows>,
+    history_paid: bool,
+) -> Option<InventorySighting> {
+    use crate::journal::PaidSource;
+    if paid_on_record {
+        Some(InventorySighting::Kept(PaidSource::PayerProof {
+            dated: true,
+        }))
+    } else if verified == Some(ClaimState::Done) || shown == Some(super::ClaimShows::SignedDone) {
+        Some(InventorySighting::Kept(PaidSource::SignedDone))
+    } else if history_paid {
+        Some(InventorySighting::Named)
+    } else {
+        None
+    }
+}
+
 /// The deadline the record of an obligation seen paid keeps for an attempt the method's
 /// history shows paid while its claim didn't show it `done` ([`crate::state::ObligationPaidSeen`]):
 /// the claim's, `claim`, only where the claim read `lists` the attempt, and the later of it
@@ -1377,6 +1399,50 @@ fn named_deadline(lists: bool, claim: Option<u64>, own: Option<Option<u64>>) -> 
 mod tests {
     use super::*;
     use paykit_lib::allowances::EntryOutcome;
+
+    #[test]
+    fn test_inventory_sighting_names_the_historys_word_unless_the_payment_is_settled() {
+        use super::super::ClaimShows;
+        use crate::journal::PaidSource;
+        let named = Some(InventorySighting::Named);
+        // The history's word names the obligation whatever the claim shows: a `done`
+        // nothing signed verifies, open, `unknown`, `failed`, or no listing at all.
+        assert_eq!(
+            inventory_sighting(false, None, Some(ClaimShows::ShownDone), true),
+            named
+        );
+        assert_eq!(inventory_sighting(false, None, None, true), named);
+        for state in [
+            ClaimState::Open,
+            ClaimState::Unknown,
+            ClaimState::Failed { by_owner: true },
+            ClaimState::Failed { by_owner: false },
+        ] {
+            assert_eq!(inventory_sighting(false, Some(state), None, true), named);
+        }
+        // A dated proof on the record, or a signed or verified `done`, is the settled
+        // payment's own evidence and names nothing.
+        assert_eq!(
+            inventory_sighting(true, None, Some(ClaimShows::ShownDone), true),
+            Some(InventorySighting::Kept(PaidSource::PayerProof {
+                dated: true
+            }))
+        );
+        let signed = Some(InventorySighting::Kept(PaidSource::SignedDone));
+        assert_eq!(
+            inventory_sighting(false, Some(ClaimState::Done), None, true),
+            signed
+        );
+        assert_eq!(
+            inventory_sighting(false, None, Some(ClaimShows::SignedDone), true),
+            signed
+        );
+        // Nothing shows it paid: nothing is kept.
+        assert_eq!(
+            inventory_sighting(false, None, Some(ClaimShows::ShownDone), false),
+            None
+        );
+    }
 
     #[test]
     fn test_named_deadline_is_the_claims_only_where_it_lists_the_attempt() {
