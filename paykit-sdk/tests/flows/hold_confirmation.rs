@@ -353,7 +353,7 @@ async fn unread_epoch(missing: bool) {
     } else {
         LocalWrite::Put {
             key: b"he".to_vec(),
-            value: br#"{"v":1,"d":false}"#.to_vec(),
+            value: br#"{"v":2,"d":false}"#.to_vec(),
         }
     };
     wallet
@@ -1076,7 +1076,7 @@ async fn test_hold_confirmation_backup_with_a_malformed_hold_identifier_is_refus
             "paykit",
             &[LocalWrite::Put {
                 key: b"he".to_vec(),
-                value: br#"{"v":1,"d":false}"#.to_vec(),
+                value: br#"{"v":2,"d":false}"#.to_vec(),
             }],
         )
         .await

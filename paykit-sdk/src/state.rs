@@ -17,7 +17,7 @@
 //! protocol's other callbacks, a [`pubky_dispatch_client::app::LocalView`]. Only this module
 //! makes them, and it binds every value it reads to its key before any caller sees it
 //! ([`Stored`]), at a restore as at runtime.
-//! Paykit values are `{"v":1,"d":<record>}`. An outstanding list publication holds the
+//! Paykit values are `{"v":<LOCAL_VERSION>,"d":<record>}` ([`LOCAL_VERSION`]). An outstanding list publication holds the
 //! client's raw 16-byte batch ID, or the distinct IDs retained together by a restore.
 //!
 //! The whole of it is Paykit's layer in the app's backups ([`crate::PaykitBackup`]), which a
@@ -140,8 +140,11 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records.
-pub(crate) const LOCAL_VERSION: u32 = 1;
+/// The schema version of Paykit's local records: 2. A record of another version, such as
+/// state an earlier development build wrote, is refused where it is read, as a stored value
+/// that doesn't read; no earlier format is read or converted. Such state is not used: start
+/// from an empty store, or from a backup this build made.
+pub(crate) const LOCAL_VERSION: u32 = 2;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -1497,7 +1500,7 @@ impl BoundRead for BoundNote {
 /// through [`StoredEntry::with_facts`], with what a store read gave of its attempt
 /// ([`StoredFacts`]), so no read can skip the method's word; before that, only what the store
 /// itself is judged by can be asked of it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct StoredEntry(JournalEntry);
 
@@ -1510,6 +1513,39 @@ impl StoredEntry {
     /// The claim the entry pays.
     pub(crate) fn obligation(&self) -> [u8; 32] {
         self.0.obligation
+    }
+
+    /// Whether the installation's offline payment still has an uninterrupted local
+    /// submission history (Paykit spec 8.4).
+    pub(crate) fn offline_uninterrupted(&self) -> bool {
+        !self.0.restored
+            || self.0.offline
+                == Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted)
+    }
+
+    /// Whether the entry holds an offline payment whose first attempt is not yet recorded
+    /// (Paykit spec 8.4): a mark the method's word never changes.
+    pub(crate) fn awaiting_recording(&self) -> bool {
+        matches!(
+            self.0.offline,
+            Some(
+                crate::journal::OfflineRecording::AwaitingRecording
+                    | crate::journal::OfflineRecording::AwaitingRecordingUninterrupted
+            )
+        )
+    }
+
+    /// Whether the user resolved this restored handoff as paid with no claim to show it
+    /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
+    pub(crate) fn user_paid(&self) -> bool {
+        self.0.user_paid
+    }
+
+    /// Whether the entry, as written, waits for the payee's receipt because the claim showed
+    /// its attempt `failed` when the payment was found made; the receipt clears it, so it is
+    /// read without the method's word, which only grows.
+    pub(crate) fn failed_on_claim(&self) -> bool {
+        self.0.failed_on_claim
     }
 
     /// Whether the entry, as written, holds the acceptance at `msg_id` withdrawn: a mark the
@@ -2632,8 +2668,10 @@ pub(crate) mod key {
         format!("{PAYMENT_OUTCOMES}{}", attempt_id.to_text())
     }
 
+    pub(crate) const OFFLINE_BATCH: &str = "off/";
+
     pub(crate) fn offline_batch(attempt: &AttemptId) -> String {
-        format!("off/{}", attempt.to_text())
+        format!("{OFFLINE_BATCH}{}", attempt.to_text())
     }
 
     /// A rejection or payer's cancellation `msg_id` to `payee`, recorded while sends to it
@@ -3734,7 +3772,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 1, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 2, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -3779,7 +3817,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":1,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":2,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4346,13 +4384,14 @@ mod tests {
     fn test_state_records_refuse_another_version() {
         let bytes = encode(&7u64).unwrap();
         assert_eq!(decode::<u64>(&bytes).unwrap(), 7);
-        assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":1,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":2,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4360,9 +4399,9 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":1}"#,
+            br#"{"v":2}"#,
             br#"{"v":null,"d":7}"#,
-            br#"{"v":2,"d":7}"#,
+            br#"{"v":1,"d":7}"#,
         ] {
             assert!(decode::<u64>(bytes).is_err());
         }

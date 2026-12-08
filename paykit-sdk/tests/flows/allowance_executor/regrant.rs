@@ -347,7 +347,7 @@ async fn test_allowance_regrant_a_known_wait_comes_before_the_confirmation() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":1,"d":true}"#.to_vec(),
+                value: br#"{"v":2,"d":true}"#.to_vec(),
             }],
         )
         .await

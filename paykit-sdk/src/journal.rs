@@ -390,6 +390,12 @@ pub(crate) struct JournalEntry {
     /// after all is reported with its proof (Paykit spec 7.2, "What a payment method
     /// declares").
     pub(crate) failed_by_method: bool,
+    /// The entry finished without a proof or a failure from the payment method even though it
+    /// may have been handed off: the method's history is still asked within its retention
+    /// (and, for a restored entry, when history survives a restore), continuing after a failed
+    /// or empty answer until a proof comes or the history window closes (Paykit spec 7.2,
+    /// "What a payment method declares"). Always written: an entry without it doesn't read.
+    pub(crate) ask_method: bool,
     /// This device ended the Allowance attempt before entering the payment method.
     /// Restore clears the evidence because the original device may have continued.
     pub(crate) never_dispatched: bool,
@@ -672,14 +678,14 @@ impl AttemptFacts {
         })
     }
 
-    /// Whether these facts can be held: of an attempt; a time and a `msg_id` only with a
-    /// proof; and the recheck asking only about a failure no proof answers.
+    /// Whether these facts can be held: of an attempt; a time, a `msg_id` and the claim's
+    /// failure only with a proof; and the recheck asking only while no proof answers it.
     pub(crate) fn check(&self) -> Result<()> {
         if AttemptId::parse(&self.attempt_id).is_err()
             || (self.paid_at_ms.is_some() && self.proof.is_none())
             || (self.proof_msg_id.is_some() && self.proof.is_none())
             || (self.failed_on_claim && self.proof.is_none())
-            || (self.ask_again && (!self.method_failed || self.proof.is_some()))
+            || (self.ask_again && self.proof.is_some())
         {
             return Err(PaykitError::corrupt());
         }
@@ -755,12 +761,20 @@ impl JournalEntry {
         {
             self.stage = Stage::RailFailed;
         }
-        self.failed_by_method =
-            facts.ask_again && self.rail_proof.is_none() && self.stage != Stage::Abandoned;
+        self.failed_by_method = facts.method_failed
+            && facts.ask_again
+            && self.rail_proof.is_none()
+            && self.stage != Stage::Abandoned;
         if facts.proof.is_some() || facts.method_failed {
             self.never_dispatched = false;
             self.failed_before_call = false;
         }
+        self.ask_method = !facts.method_failed
+            && facts.ask_again
+            && self.stage == Stage::Finished
+            && self.rail_proof.is_none()
+            && !self.failed_before_call
+            && !self.never_dispatched;
         Ok(self)
     }
 
@@ -771,6 +785,7 @@ impl JournalEntry {
             stage: Some(self.stage),
             proof: self.rail_proof.is_some(),
             failed_by_method: self.failed_by_method,
+            ask_method: self.ask_method,
             failed_before_call: self.failed_before_call,
             failed_on_claim: self.failed_on_claim,
             record_held: self.record_held,
@@ -788,6 +803,7 @@ pub(crate) struct EntryMembers {
     pub(crate) stage: Option<Stage>,
     pub(crate) proof: bool,
     pub(crate) failed_by_method: bool,
+    pub(crate) ask_method: bool,
     pub(crate) failed_before_call: bool,
     pub(crate) failed_on_claim: bool,
     pub(crate) record_held: bool,
@@ -834,6 +850,8 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
     };
     let failure_placed =
         !m.failed_by_method || matches!(stage, Stage::RailFailed | Stage::Finished) && !m.proof;
+    let ask_method_placed = !m.ask_method
+        || stage == Stage::Finished && !m.proof && !m.failed_by_method && !m.failed_before_call;
     let no_payment_started_placed = !m.failed_before_call
         || matches!(stage, Stage::RailFailed | Stage::Finished) && !m.proof && !m.failed_by_method;
     let claim_failure_placed = !m.failed_on_claim || m.proof;
@@ -844,6 +862,7 @@ pub(crate) fn members_hold(m: &EntryMembers) -> bool {
         !m.user_paid || m.restored && matches!(m.user_resolved, None | Some(UserResolution::Done));
     proof_placed
         && failure_placed
+        && ask_method_placed
         && no_payment_started_placed
         && claim_failure_placed
         && record_held_placed
@@ -858,10 +877,15 @@ impl std::fmt::Debug for JournalEntry {
 }
 
 /// An offline payment starts without a shared attempt. A restored copy of any state
-/// may predate a submission by the original device (Paykit spec 8.4).
+/// may predate a submission by the original device (Paykit spec 8.4), whereas an entry
+/// carried forward from this uninterrupted installation during an in-place restore with no
+/// submitted batch marker still proves no recording batch was submitted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum OfflineRecording {
     AwaitingRecording,
+    /// Carried forward from this uninterrupted installation during an in-place restore
+    /// with no submitted recording batch (Paykit spec 8.4).
+    AwaitingRecordingUninterrupted,
     Applied,
 }
 
@@ -1161,6 +1185,7 @@ impl JournalEntry {
                 || !matches!(self.stage, Stage::Finished | Stage::Abandoned)
                 || self.acceptance_released
                 || self.failed_by_method
+                || self.ask_method
                 || self.rail_proof.is_some())
         {
             return bad();
@@ -1595,6 +1620,7 @@ mod tests {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: None,
@@ -1606,6 +1632,21 @@ mod tests {
             user_resolved: None,
             billing_period: None,
         }
+    }
+
+    #[test]
+    fn test_journal_entry_without_ask_method_does_not_read() {
+        // Always written, so an entry without it is not of this format, and is refused
+        // where it is read rather than read as "not asked".
+        let written = serde_json::to_value(an_entry(Stage::Finished)).unwrap();
+        assert!(serde_json::from_value::<JournalEntry>(written.clone()).is_ok());
+        let mut without = written;
+        without
+            .as_object_mut()
+            .unwrap()
+            .remove("ask_method")
+            .unwrap();
+        assert!(serde_json::from_value::<JournalEntry>(without).is_err());
     }
 
     #[test]
@@ -1890,13 +1931,14 @@ mod tests {
             Stage::Finished,
             Stage::Abandoned,
         ] {
-            for bits in 0u32..(1 << 10) {
+            for bits in 0u32..(1 << 11) {
                 let bit = |n: u32| bits & (1 << n) != 0;
                 for user_resolved in [None, Some(Done), Some(Unknown), Some(Failed)] {
                     let members = EntryMembers {
                         stage: Some(stage),
                         proof: bit(0),
                         failed_by_method: bit(1),
+                        ask_method: bit(10),
                         failed_before_call: bit(2),
                         failed_on_claim: bit(3),
                         record_held: bit(4),
@@ -1910,6 +1952,7 @@ mod tests {
                     let mut entry = an_entry(stage);
                     entry.rail_proof = members.proof.then(|| proof.clone());
                     entry.failed_by_method = members.failed_by_method;
+                    entry.ask_method = members.ask_method;
                     entry.failed_before_call = members.failed_before_call;
                     entry.failed_on_claim = members.failed_on_claim;
                     entry.record_held = members.record_held;
@@ -1924,7 +1967,8 @@ mod tests {
                     entry.never_dispatched = bit(9)
                         && matches!(stage, Stage::Finished | Stage::Abandoned)
                         && !members.proof
-                        && !members.failed_by_method;
+                        && !members.failed_by_method
+                        && !members.ask_method;
                     if members.proof {
                         entry.paid_at_ms = Some(5);
                         entry.proof_msg_id = (stage == Stage::Finished).then(|| "sent".into());
@@ -1957,7 +2001,7 @@ mod tests {
             }
         }
         assert!(
-            entries.len() > 100 && records.len() == 7,
+            entries.len() > 100 && records.len() == 8,
             "{} {}",
             entries.len(),
             records.len()

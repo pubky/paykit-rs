@@ -6847,3 +6847,96 @@ async fn test_executor_pays_after_compacting_reservation_key_retirement() {
     }))
     .await;
 }
+
+#[tokio::test]
+async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_when_paid() {
+    // An Allowance attempt of 60 (under a 100 lifetime limit) hangs at the payment method and
+    // is resolved failed on the claim by the user without a method answer. While pending at
+    // the method it stays counted (a second 60 payment is refused); once the method reports
+    // it paid, resume reports it paid once, delivers its proof, and the ledger counts it spent
+    // (Paykit spec 7.2, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let first = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "60",
+    ))
+    .await;
+    let obligation = payer.payments().await.unwrap()[0].obligation;
+
+    payer
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert!(Box::pin(payer.resume_payments()).await.unwrap().is_empty());
+
+    // While pending at the method, the 60 attempt is still counted: a second 60 payment does
+    // not fit under the 100 lifetime limit for now. It waits, rather than needing the user:
+    // the method's later word that the money did not move gives the room back with no one
+    // acting (Paykit spec 8.3, "Pending holds a failure").
+    let second_req = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("60", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let refused = Box::pin(payer.pay_under_allowance(&second_req, &key))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::NotNow(
+            paykit_sdk::NotNowReason::AllowanceLimit {
+                limit: "lifetime".into()
+            }
+        )),
+        "{refused:?}"
+    );
+    let usage_pending = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage_pending.lifetime().as_str(), "60");
+
+    // Once the payment settles paid, resume reports it paid once, delivers the proof, and
+    // marks the ledger entry spent (Done).
+    world.rail.settle(&first, true);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == first
+        ),
+        "{outcomes:?}"
+    );
+    for outcome in &outcomes {
+        payer.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    assert!(Box::pin(payer.resume_payments()).await.unwrap().is_empty());
+    let (ledger, _) = only_ledger(&payer).await;
+    assert_eq!(
+        ledger.entries[0].outcome,
+        Some(paykit_lib::allowances::EntryOutcome::Done)
+    );
+    let usage_paid = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage_paid.lifetime().as_str(), "60");
+    Box::pin(shop.receive(None)).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 2);
+    assert_eq!(
+        sales
+            .iter()
+            .filter(|s| s.status == paykit_sdk::PayeeStatus::ProofReceived)
+            .count(),
+        1
+    );
+}

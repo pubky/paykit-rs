@@ -14,7 +14,7 @@ axis: records
   rounds: 6 at N, 6 at 8N
   store calls: 173 at N, 173 at 8N
   entries read or scanned: 85 at N, 85 at 8N
-  store bytes scanned: 53057 at N, 53057 at 8N
+  store bytes scanned: 53128 at N, 53128 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -28,13 +28,13 @@ axis: records
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31540 at N, 31540 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31592 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
     p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dw/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/j/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 7686 at N, 7686 at 8N
+    p/paykit/j/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 7705 at N, 7705 at 8N
     p/paykit/kc/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
     p/paykit/lr: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 75 at N, 75 at 8N
@@ -59,7 +59,7 @@ axis: messages
   rounds: 6 at N, 6 at 8N
   store calls: 173 at N, 173 at 8N
   entries read or scanned: 95 at N, 165 at 8N
-  store bytes scanned: 61847 at N, 123379 at 8N
+  store bytes scanned: 61918 at N, 123450 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -73,13 +73,13 @@ axis: messages
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31540 at N, 31542 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31594 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
     p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dw/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/j/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 7686 at N, 7686 at 8N
+    p/paykit/j/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 7705 at N, 7705 at 8N
     p/paykit/kc/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
     p/paykit/lr: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 75 at N, 75 at 8N
@@ -104,7 +104,7 @@ axis: journal
   rounds: 6 at N, 6 at 8N
   store calls: 173 at N, 173 at 8N
   entries read or scanned: 107 at N, 261 at 8N
-  store bytes scanned: 88843 at N, 339409 at 8N
+  store bytes scanned: 88952 at N, 339784 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -118,13 +118,13 @@ axis: journal
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31540 at N, 31552 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31604 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
     p/paykit/dv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dw/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/j/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 23042 at N, 130586 at 8N
+    p/paykit/j/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 23099 at N, 130909 at 8N
     p/paykit/kc/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
     p/paykit/lr: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 75 at N, 75 at 8N

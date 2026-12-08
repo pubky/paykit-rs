@@ -640,6 +640,7 @@ impl Paykit {
             carrier_record: None,
             attempt_proof: None,
             failed_by_method: false,
+            ask_method: false,
             never_dispatched: false,
             user_paid: false,
             request: Some(KeptMessage::of(stored)),
@@ -874,8 +875,24 @@ impl Paykit {
         };
         if batch.is_empty() {
             if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
+                let ask = entry.may_have_handed_off()
+                    && entry.rail_proof.is_none()
+                    && !entry.failed_by_method
+                    && !entry.failed_before_call
+                    && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
-                self.set_stage(entry, Stage::Finished).await?;
+                entry.ask_method = ask;
+                entry.stage = Stage::Finished;
+                if ask {
+                    self.learn(entry, |facts| {
+                        if facts.proof.is_none() && !facts.method_failed {
+                            facts.ask_again = true;
+                        }
+                    })
+                    .await?;
+                } else {
+                    self.set_stage(entry, Stage::Finished).await?;
+                }
                 self.mark_user_resolved_outcome(attempt, resolved).await?;
             }
             return Ok(());
@@ -885,7 +902,18 @@ impl Paykit {
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }
+            let ask = entry.may_have_handed_off()
+                && entry.rail_proof.is_none()
+                && !entry.failed_by_method
+                && !entry.failed_before_call
+                && !entry.never_dispatched;
+            // The facts ask before the batch that journals the entry finished can apply, so
+            // no crash leaves it finished with nothing asking ([`Paykit::keep_asking_method`]).
+            if ask {
+                self.keep_asking_method(&entry.attempt()?).await?;
+            }
             entry.user_resolved = Some(resolved);
+            entry.ask_method = ask;
             entry.stage = Stage::Finished;
             batch = batch.local(self.journal_write(entry)?);
         }

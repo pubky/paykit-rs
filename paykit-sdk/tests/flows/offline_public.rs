@@ -434,3 +434,283 @@ async fn test_offline_public_applied_recording_with_lost_answer_finishes_after_e
     assert_eq!(view.attempt(&id.to_bytes()).unwrap().outcome, Outcome::Done);
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
+
+#[tokio::test]
+async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_records_on_claim() {
+    offline_payment_survives_an_in_place_restore(false).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_in_the_backup_keeps_its_uninterrupted_history_in_place() {
+    // The backup holds the offline payment too, as awaiting its recording. A backup never
+    // proves that no recording batch went after it was taken; the installation's own entry
+    // does, as no marker of a recording batch is beside it. Restored in place, the payment
+    // keeps that history and records its first attempt on the claim (Paykit spec 8.4,
+    // "Without the dispatch").
+    offline_payment_survives_an_in_place_restore(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_recorded_since_the_backup_takes_no_uninterrupted_history() {
+    in_place_restore_after_a_submitted_recording(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_with_a_recording_marker_takes_no_uninterrupted_history() {
+    in_place_restore_after_a_submitted_recording(false).await;
+}
+
+/// An offline public payment is in a backup as awaiting its recording; then the
+/// installation submits that recording, its answer arriving where `answered` (the
+/// installation's entry `Applied`), or never, leaving the installation's recording marker
+/// beside its entry. Restored in place, the backup's entry takes no uninterrupted history
+/// from the installation, whose copy has a recording submitted, so the restore never records
+/// it a second time, and the payment is made once (Paykit spec 8.4, "Without the dispatch").
+async fn in_place_restore_after_a_submitted_recording(answered: bool) {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let seen = Arc::new(SeenOps {
+        inner: Arc::clone(&world.router),
+        bodies: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut wallet = world
+        .load_with_transport(
+            &world.alice,
+            Arc::clone(&storage),
+            app_id,
+            Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let backup = wallet.backup().await.unwrap();
+    let entry_key = format!("j/{}", id.to_text()).into_bytes();
+    let offline = async |app: &Paykit| -> serde_json::Value {
+        let held = app
+            .app()
+            .protocol_get("paykit", &entry_key)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&held).unwrap()["d"]["offline"].clone()
+    };
+    assert_eq!(offline(&wallet).await, "AwaitingRecording");
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    if answered {
+        wallet.receive(None).await.unwrap();
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(offline(&wallet).await, "Applied");
+    } else {
+        // The recording goes, and its answer never comes; nor does the outbox pass's.
+        for _ in 0..2 {
+            world
+                .alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+                    path: "/ops".into(),
+                    after: 0,
+                });
+        }
+        wallet.resume_payments().await.unwrap();
+        let marker = format!("off/{}", id.to_text()).into_bytes();
+        assert!(wallet
+            .app()
+            .protocol_get("paykit", &marker)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(offline(&wallet).await, "AwaitingRecording");
+    }
+    assert_eq!(seen.recordings(&id), 1);
+    drop(wallet);
+    let mut env = world.env(&world.alice, storage);
+    env.transport = Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>;
+    let mut restored = Paykit::restore(
+        env,
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline(&restored).await, "AwaitingRecording");
+    // Nothing records the attempt again: the recording submitted before is the only one.
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.resume_payments().await.unwrap();
+    restored.resume_payments().await.unwrap();
+    assert_eq!(seen.recordings(&id), 1);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+/// An offline public payment made with its proof while the Dispatch is unreachable, then a
+/// backup taken before it (or after it, when `backup_after_payment`) restored in place over
+/// the same installation store: once the Dispatch is back, the payment is recorded on its
+/// claim and its proof reaches the payee, without paying twice (Paykit spec 7.2, 8.4).
+async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool) {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let mut wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let mut shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
+
+    // Dispatch goes offline; wallet makes an offline public payment and gets its proof.
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = if backup_after_payment {
+        wallet.backup().await.unwrap()
+    } else {
+        before
+    };
+    drop(wallet);
+
+    // Restore the backup in place over the same installation store.
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    let kept = restored.payments().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].attempt_id, id);
+    assert!(kept[0].paid_by_method);
+    assert_eq!(kept[0].stage, Stage::RailPaid);
+
+    // Dispatch comes back online: the offline payment is recorded on its claim and its proof
+    // reaches the payee without paying twice (Paykit spec 7.2, 8.4).
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let claim = restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    assert_eq!(restored.payments().await.unwrap()[0].stage, Stage::Finished);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+/// The bodies of every batch sent to a Dispatch, as they go.
+struct SeenOps {
+    inner: std::sync::Arc<pubky_dispatch_client::testing::Router>,
+    bodies: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl SeenOps {
+    /// How many batches carried a claim `attempt` op of `attempt`: a kept batch sent again
+    /// counts once.
+    fn recordings(&self, attempt: &paykit_lib::AttemptId) -> usize {
+        let mut batches = std::collections::BTreeSet::new();
+        for body in self.bodies.lock().unwrap().iter() {
+            let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
+            for op in sent["ops"].as_array().unwrap() {
+                let Some(signed) = op["body"].as_str() else {
+                    continue;
+                };
+                let op: serde_json::Value =
+                    serde_json::from_slice(&pubky_dispatch_core::enc::unb64(signed).unwrap())
+                        .unwrap();
+                if op["op"] == "claim"
+                    && op["type"] == "attempt"
+                    && op["attempt_id"] == attempt.to_text()
+                {
+                    batches.insert(op["batch"]["id"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        batches.len()
+    }
+}
+
+impl pubky_dispatch_client::transport::Transport for SeenOps {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: pubky_dispatch_client::transport::Request,
+        first: &'a pubky_dispatch_client::transport::FirstSend,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        'a,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send_before(request, first)
+    }
+}
