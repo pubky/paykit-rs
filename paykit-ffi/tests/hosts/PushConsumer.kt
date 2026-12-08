@@ -20,12 +20,22 @@ internal suspend fun checkPush(wallet: NativeWallet) {
     } catch (error: WalletException.NeedsUser) {
         error.failure.use { check(it.code() == "push_relay_refused") }
     }
+    check(wallet.registerPush(relay, RELAY_URL, "fcm-token-3").handles == 1uL)
+    // Inputs the relay would refuse are refused before anything is sent, and the registration
+    // in place stays.
     try {
         wallet.registerPush(relay, RELAY_URL, "")
         error("registered an empty device token")
-    } catch (error: WalletException.NotSent) {
-        error.failure.use { check(it.code() == "client_usage") }
+    } catch (error: WalletException.InvalidInput) {
+        check(error.field == "device_token")
     }
+    try {
+        wallet.registerPush(relay, "https://other.example/v1/hook", "fcm-token-3")
+        error("registered a relay URL on another host than the relay")
+    } catch (error: WalletException.InvalidInput) {
+        check(error.field == "relay_url")
+    }
+    check(wallet.reregisterPush(relay)?.relayUrl == RELAY_URL)
     wallet.unregisterPush()
     check(wallet.reregisterPush(relay) == null)
 }
