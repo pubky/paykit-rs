@@ -38,7 +38,7 @@ fn corrupt(error: &PaykitError) -> bool {
 }
 
 /// The bytes Paykit keeps at `key`.
-async fn held(app: &Paykit, key: &str) -> Option<Vec<u8>> {
+pub(crate) async fn held(app: &Paykit, key: &str) -> Option<Vec<u8>> {
     app.app()
         .protocol_get("paykit", key.as_bytes())
         .await
@@ -46,7 +46,7 @@ async fn held(app: &Paykit, key: &str) -> Option<Vec<u8>> {
 }
 
 /// The value Paykit keeps at `key`, as JSON.
-async fn held_json(app: &Paykit, key: &str) -> Value {
+pub(crate) async fn held_json(app: &Paykit, key: &str) -> Value {
     serde_json::from_slice(&held(app, key).await.unwrap()).unwrap()
 }
 
@@ -88,7 +88,7 @@ async fn keys(app: &Paykit, prefix: &str) -> Vec<String> {
         .collect()
 }
 
-fn journal(attempt: &AttemptId) -> String {
+pub(crate) fn journal(attempt: &AttemptId) -> String {
     format!("j/{}", attempt.to_text())
 }
 
@@ -602,6 +602,7 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
         "paid_at_ms": null,
         "proof_msg_id": null,
         "method_failed": true,
+        "failed_on_claim": false,
         "ask_again": true,
         "paid_seen": null,
         "ledger_dropped": false,
