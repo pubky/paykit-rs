@@ -433,6 +433,9 @@ async fn test_offline_public_applied_recording_with_lost_answer_finishes_after_e
     assert_eq!(view.deadline, written.deadline);
     assert_eq!(view.attempt(&id.to_bytes()).unwrap().outcome, Outcome::Done);
     assert_eq!(world.rail.pay_calls(&id), 1);
+    // Recorded on a claim that showed the attempt open: nothing is named paid.
+    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&key));
+    assert!(!crate::paid_after_failure::holds(&wallet, &record).await);
 }
 
 #[tokio::test]
@@ -713,4 +716,89 @@ impl pubky_dispatch_client::transport::Transport for SeenOps {
         }
         self.inner.send_before(request, first)
     }
+}
+
+#[tokio::test]
+async fn test_offline_public_late_recording_on_a_failed_claim_names_its_obligation_paid() {
+    // The recording applied but its answer was lost; the claim then shows the attempt
+    // `failed` when the late recording reads it. The recording's own commit puts the claim's
+    // failure in the facts beside the proof and names the obligation paid, so no stop before
+    // the outcome is written leaves the entry saying more than its facts (Paykit spec 7.1,
+    // No new attempt once paid).
+    use pubky_dispatch_client::app::{ClaimOp, OpBatch};
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::enc::b64;
+    let world = World::new();
+    let storage = std::sync::Arc::new(crate::paid_after_failure::RecordingStore::default());
+    let mut wallet = world
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&storage)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.resume_payments().await.unwrap();
+    let view = wallet
+        .app_mut()
+        .read_claim(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    let op = ClaimOp::failed(key, view.step, id.to_bytes());
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(op.kind()))
+        .await
+        .unwrap();
+    let record = format!("ps/{}", b64(&key));
+    let facts_key = format!("jf/{}", id.to_text());
+    assert!(!crate::paid_after_failure::holds(&wallet, &record).await);
+    world.clock.advance_ms(600_001);
+    wallet.resume_payments().await.unwrap();
+    // The commit that first journals the claim's failure is the one that puts it in the
+    // facts and names the obligation.
+    let first = storage
+        .first_putting(&crate::local_state::journal(&id), |entry| {
+            entry["d"]["failed_on_claim"] == serde_json::json!(true)
+        })
+        .expect("a commit journals the claim's failure");
+    for key in [
+        format!("p/paykit/{facts_key}"),
+        format!("p/paykit/{record}"),
+    ] {
+        assert!(first.contains(&key.into_bytes()), "{first:?}");
+    }
+    assert!(crate::paid_after_failure::holds(&wallet, &record).await);
+    let facts: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(facts["d"]["failed_on_claim"], serde_json::json!(true));
+    assert!(!facts["d"]["proof"].is_null());
+    assert_eq!(world.rail.pay_calls(&id), 1);
 }

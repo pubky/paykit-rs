@@ -615,7 +615,7 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
 
 /// A store that keeps, for each batch committed, the keys it puts.
 #[derive(Default)]
-struct RecordingStore {
+pub(crate) struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
     puts: std::sync::Mutex<Vec<Puts>>,
 }
@@ -638,7 +638,7 @@ impl RecordingStore {
     }
 
     /// The batches that put a key under Paykit's `prefix`, each as the keys it puts.
-    fn batches_putting(&self, prefix: &str) -> Vec<Vec<Vec<u8>>> {
+    pub(crate) fn batches_putting(&self, prefix: &str) -> Vec<Vec<Vec<u8>>> {
         let prefix = format!("p/paykit/{prefix}").into_bytes();
         self.puts
             .lock()
@@ -650,7 +650,11 @@ impl RecordingStore {
     }
 
     /// The keys put by the first batch that puts Paykit's `key` with a value `holds` accepts.
-    fn first_putting(&self, key: &str, holds: impl Fn(&Value) -> bool) -> Option<Vec<Vec<u8>>> {
+    pub(crate) fn first_putting(
+        &self,
+        key: &str,
+        holds: impl Fn(&Value) -> bool,
+    ) -> Option<Vec<Vec<u8>>> {
         let key = format!("p/paykit/{key}").into_bytes();
         self.puts
             .lock()
