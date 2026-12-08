@@ -4183,7 +4183,7 @@ mod consent_state_tests {
         );
         state::restored(
             key.as_bytes(),
-            &serde_json::to_vec(&json!({"v": 1, "d": data})).unwrap(),
+            &serde_json::to_vec(&json!({"v": 2, "d": data})).unwrap(),
             &state::Binder::new(party.id(), &party.cert, &hash),
         )
     }

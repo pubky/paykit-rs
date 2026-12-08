@@ -100,6 +100,187 @@ async fn done_by_evidence(
 }
 
 #[tokio::test]
+async fn test_notices_paid_after_the_user_resolved_unknown_then_failed_raises_one() {
+    // A handoff the method gives no word on: the user resolves it `unknown`, then `failed`,
+    // which changes only the claim, the entry keeping `unknown`. The method's history then
+    // shows the payment made: the claim tells it was written `failed`, so a late receipt
+    // raises "marked failed, was paid" (Paykit spec 7.2, 7.3).
+    use paykit_sdk::Resolution;
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // `unknown` is for an attempt orphaned on its claim.
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    for resolution in [Resolution::Unknown, Resolution::Failed] {
+        wallet
+            .resolve_attempt(
+                &obligation,
+                attempt_id,
+                resolution,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    w.rail.settle(&attempt_id, true);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(
+            |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
+        ),
+        "{resumed:?}"
+    );
+    let entry: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", format!("j/{}", attempt_id.to_text()).as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(entry["d"]["failed_on_claim"], true, "{entry}");
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    wallet.receive(None).await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    receipt(&mut shop).await;
+    wallet.receive(None).await.unwrap();
+    let notices = wallet.notices().await.unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, NoticeKind::PaidAfterFailed);
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_notices_claim_failure_read_by_an_unwritten_outcome_outlives_the_claim() {
+    // The user's `failed` after `unknown` reaches the Dispatch but its answer is lost, so
+    // its batch stays kept. The method's history then shows the payment made: the outcome
+    // reads `failed` on the claim, but its batch can't go while the kept one doesn't. Once
+    // the claim is gone the outcome can't read it again, yet a late receipt still raises
+    // "marked failed, was paid", from the attempt's facts (Paykit spec 7.2, 7.3).
+    use paykit_sdk::Resolution;
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // `unknown` is for an attempt orphaned on its claim.
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    let confirmed = pubky_dispatch_client::app::UserConfirmed::new;
+    wallet
+        .resolve_attempt(&obligation, attempt_id, Resolution::Unknown, confirmed())
+        .await
+        .unwrap();
+    // `failed` applies with its answer lost, and its retry doesn't go through.
+    let unreachable = || Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    };
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    w.alice.dispatch().fail_next(unreachable());
+    let kept = wallet
+        .resolve_attempt(&obligation, attempt_id, Resolution::Failed, confirmed())
+        .await;
+    assert!(kept.is_err(), "{kept:?}");
+    w.rail.settle(&attempt_id, true);
+    // The kept batch, and so the outcome's after it, doesn't go through.
+    w.alice.dispatch().fail_next(unreachable());
+    w.alice.dispatch().fail_next(unreachable());
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PayOutcome::PaidOutcomeUnwritten { attempt_id: unwritten, .. }] if *unwritten == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    wallet.receive(None).await.unwrap();
+    wallet.app_mut().prune_claim_evidence().await.unwrap();
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(
+            |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
+        ),
+        "{resumed:?}"
+    );
+    shop.receive(None).await.unwrap();
+    receipt(&mut shop).await;
+    wallet.receive(None).await.unwrap();
+    let notices = wallet.notices().await.unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, NoticeKind::PaidAfterFailed);
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_notices_late_receipt_of_a_payment_written_failed_raises_one() {
     let w = World::new();
     let (mut wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
@@ -1183,12 +1364,13 @@ async fn test_notices_acknowledged_after_the_backup_stays_acknowledged_after_an_
 }
 
 #[tokio::test]
-async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_dropped_at_an_in_place_restore() {
+async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_kept_with_entry_and_dropped_without_one(
+) {
     let w = World::new();
     let storage = store();
     let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
     let backup = wallet.backup().await.unwrap();
-    let (mut wallet, mut shop, _) = paid_after_failed_by(&w, wallet).await;
+    let (mut wallet, mut shop, attempt_id) = paid_after_failed_by(&w, wallet).await;
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
@@ -1198,8 +1380,26 @@ async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_dropped_at_an_i
     let raised = value["d"]["raised_at_ms"].as_u64().unwrap();
     put_notice(&mut wallet, &key, value, true, raised).await;
     drop(wallet);
-    // The backup from before the payment holds no journal entry for it: the acknowledged
-    // notice, which only that entry kept, isn't carried, and the restore goes through.
+    // An in-place restore keeps the installation's journal entry that the backup lacks
+    // (Paykit spec 7.2), so its acknowledged notice stays with that entry and stays hidden.
+    let wallet = restored_in_place(&w, Arc::clone(&storage), &backup).await;
+    assert!(wallet.notices().await.unwrap().is_empty());
+    let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
+    assert!(held.iter().any(|(k, _)| k == &key), "{held:?}");
+    let app_id = wallet.app().app_id();
+    drop(wallet);
+
+    // Once the journal entry is gone (for example already pruned), an orphan acknowledged
+    // notice for it is dropped at an in-place restore and the restore still goes through.
+    let ns = pubky_dispatch_client::store::client_namespace(&app_id);
+    let mut batch = pubky_dispatch_client::store::WriteBatch::new();
+    batch
+        .delete(&ns, format!("p/paykit/j/{}", attempt_id.to_text()))
+        .unwrap();
+    batch
+        .delete(&ns, format!("p/paykit/jf/{}", attempt_id.to_text()))
+        .unwrap();
+    storage.commit(batch).unwrap();
     let wallet = restored_in_place(&w, storage, &backup).await;
     let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
     assert!(held.iter().all(|(k, _)| k != &key), "{held:?}");

@@ -1063,6 +1063,54 @@ pub(crate) fn restore_paykit_layer(
             payment_outcomes.insert(k, outcome);
         }
     }
+    // The installation's payment journal and its offline recording markers, read once before
+    // the backup's entries: an in-place restore keeps what only the installation's copy of
+    // an attempt holds, and every entry the backup lacks (Paykit spec 7.2, "What a restore
+    // loses"; 8.4, "Without the dispatch").
+    let mut installed_recordings = std::collections::BTreeSet::new();
+    for (key, value) in restoring
+        .previous_local_scan(key::OFFLINE_BATCH.as_bytes())
+        .map_err(|_| {
+            "the installation's offline recording markers cannot be read (restore into an empty \
+             store, or from another backup)"
+        })?
+    {
+        let invalid = || {
+            String::from(
+                "the installation holds an invalid offline recording marker (restore into an \
+                 empty store, or from another backup)",
+            )
+        };
+        let Some(StateKey::OfflineBatch(attempt)) = StateKey::parse(&key) else {
+            return Err(invalid());
+        };
+        state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| invalid())?;
+        installed_recordings.insert(attempt);
+    }
+    let mut installed_journal: std::collections::BTreeMap<
+        paykit_lib::AttemptId,
+        (Vec<u8>, state::StoredEntry),
+    > = std::collections::BTreeMap::new();
+    for (key, value) in restoring
+        .previous_local_scan(key::JOURNAL.as_bytes())
+        .map_err(|_| {
+            "the installation's payment journal cannot be read (restore into an empty store, or \
+             from another backup)"
+        })?
+    {
+        let invalid = || {
+            String::from(
+                "Paykit spec 7.2: the installation holds an invalid payment journal entry \
+                 (restore into an empty store, or from another backup)",
+            )
+        };
+        let Some(StateKey::Journal(attempt)) = StateKey::parse(&key) else {
+            return Err(invalid());
+        };
+        let stored =
+            state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| invalid())?;
+        installed_journal.insert(attempt, (key, stored));
+    }
     let mut cursor_time_ms = 0;
     let mut bounded = BoundedFamilies::default();
     // An in-place restore can retain a stop signed after the backup (Dispatch spec 12.4).
@@ -1773,13 +1821,62 @@ pub(crate) fn restore_paykit_layer(
         // ([`JournalEntry::check_restored`]): checked here, before anything is written.
         let stored =
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
-        let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
+        // An in-place restore where the installation holds this attempt too keeps what only
+        // the installation's journal entry holds, which no facts record carries:
+        // - the user's word that the payment was made with no claim to show it (`user_paid`),
+        //   given after the backup was taken: the installation's copy is that later state of
+        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
+        //   7.2, 8.4);
+        // - an offline payment this installation never submitted a recording batch for,
+        //   whose uninterrupted history still lets it record its first attempt (Paykit spec
+        //   8.4, "Without the dispatch").
+        let installed = installed_journal.remove(&attempt).map(|(_, copy)| copy);
+        let uninterrupted = installed
+            .as_ref()
+            .is_some_and(|copy| copy.awaiting_recording() && copy.offline_uninterrupted())
+            && !installed_recordings.contains(&attempt);
+        let disagree = || {
             format!(
                 "Paykit spec 7.2: the journal entry of attempt {} and what the method said of \
                  it disagree (restore into an empty store, or from another backup)",
                 attempt.to_text()
             )
-        })?;
+        };
+        let backup = stored
+            .with_facts(facts.get(&attempt))
+            .map_err(|_| disagree())?;
+        // The installation's copy with the user's `done` the backup's lacks is kept, unless
+        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
+        // read through the method's word: the method's proof alone doesn't show it sent, so
+        // the copy that records the send is the one kept, and no second proof is signed. The
+        // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
+        let (mut entry, installed) = match installed {
+            Some(copy) if copy.user_paid() && !backup.user_paid => {
+                let kept = copy
+                    .clone()
+                    .with_facts(facts.get(&attempt))
+                    .map_err(|_| disagree())?;
+                if backup.proof_msg_id.is_some() && kept.proof_msg_id.is_none() {
+                    (backup, Some(copy))
+                } else {
+                    (kept, None)
+                }
+            }
+            other => (backup, other),
+        };
+        // The backup's copy taken over the installation's, holding the proof, keeps the
+        // installation's word that the claim showed the attempt `failed` when the payment was
+        // found made, so the payee's receipt still tells the user once the claim is gone
+        // (Paykit spec 7.2, What a payment method declares). Taken from the installation's
+        // entry, not the facts: the facts only grow, so they would set it again over a copy
+        // whose receipt already cleared it. A copy without the proof takes nothing here.
+        if entry.rail_proof.is_some()
+            && installed
+                .as_ref()
+                .is_some_and(|copy| copy.failed_on_claim())
+        {
+            entry.failed_on_claim = true;
+        }
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
         // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
@@ -1793,8 +1890,32 @@ pub(crate) fn restore_paykit_layer(
         {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
         }
-        if entry.offline == Some(crate::journal::OfflineRecording::AwaitingRecording)
-            && entry.rail_proof.is_some()
+        // A backup can never prove uninterrupted submission history after it was taken; only
+        // the installation's own copy can (Paykit spec 8.4).
+        match entry.offline {
+            Some(crate::journal::OfflineRecording::AwaitingRecording) if uninterrupted => {
+                entry.offline =
+                    Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted);
+            }
+            Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted)
+                if !uninterrupted =>
+            {
+                entry.offline = Some(crate::journal::OfflineRecording::AwaitingRecording);
+            }
+            Some(
+                crate::journal::OfflineRecording::AwaitingRecording
+                | crate::journal::OfflineRecording::AwaitingRecordingUninterrupted
+                | crate::journal::OfflineRecording::Applied,
+            )
+            | None => {}
+        }
+        if matches!(
+            entry.offline,
+            Some(
+                crate::journal::OfflineRecording::AwaitingRecording
+                    | crate::journal::OfflineRecording::AwaitingRecordingUninterrupted
+            )
+        ) && entry.rail_proof.is_some()
         {
             awaiting_recording.insert(attempt);
         }
@@ -1804,17 +1925,12 @@ pub(crate) fn restore_paykit_layer(
         // must not open the acceptance to a replacement (Paykit spec 7.2;
         // `Paykit::acceptance_withdrawn_at_restore`).
         if let Some(acceptance) = entry.acceptance_msg_id.clone() {
-            for (name, installed) in restoring
-                .previous_local_scan(&key)
-                .map_err(|_| "the installation's journal cannot be read")?
+            if installed
+                .as_ref()
+                .is_some_and(|copy| copy.withdrew_acceptance(&acceptance))
             {
-                let withdrawn = name == key
-                    && state::restored::<state::StoredEntry>(&name, &installed, &binder)
-                        .is_ok_and(|installed| installed.withdrew_acceptance(&acceptance));
-                if withdrawn {
-                    entry.acceptance_released = true;
-                    entry.acceptance_withdrawn = true;
-                }
+                entry.acceptance_released = true;
+                entry.acceptance_withdrawn = true;
             }
         }
         entry.restored = true;
@@ -1833,6 +1949,67 @@ pub(crate) fn restore_paykit_layer(
             )
         })?;
         let value = state::encode(&entry).map_err(|_| bad())?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    // A restore in place keeps every payment journal entry (with its proof) that the
+    // installation holds and the backup lacks, marked restored as the backup's entries are
+    // (Paykit spec 7.2, "What a restore loses"; Paykit spec 8.4, "Without the dispatch").
+    for (attempt, (key, stored)) in installed_journal {
+        let invalid = || {
+            String::from(
+                "Paykit spec 7.2: the installation holds an invalid payment journal entry \
+                 (restore into an empty store, or from another backup)",
+            )
+        };
+        if journaled.contains(&attempt) {
+            continue;
+        }
+        let uninterrupted =
+            stored.offline_uninterrupted() && !installed_recordings.contains(&attempt);
+        let mut entry = stored.with_facts(facts.get(&attempt)).map_err(|_| {
+            format!(
+                "Paykit spec 7.2: the installation's journal entry of attempt {} and what the \
+                 method said of it disagree (restore into an empty store, or from another backup)",
+                attempt.to_text()
+            )
+        })?;
+        match entry.offline {
+            Some(crate::journal::OfflineRecording::AwaitingRecording) if uninterrupted => {
+                // This uninterrupted installation never submitted a recording batch for this
+                // offline payment, so it may still create its first attempt once reconciled
+                // (Paykit spec 8.4).
+                entry.offline =
+                    Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted);
+            }
+            Some(crate::journal::OfflineRecording::AwaitingRecordingUninterrupted)
+                if !uninterrupted =>
+            {
+                entry.offline = Some(crate::journal::OfflineRecording::AwaitingRecording);
+            }
+            _ => {}
+        }
+        if matches!(
+            entry.offline,
+            Some(
+                crate::journal::OfflineRecording::AwaitingRecording
+                    | crate::journal::OfflineRecording::AwaitingRecordingUninterrupted
+            )
+        ) && entry.rail_proof.is_some()
+        {
+            awaiting_recording.insert(attempt);
+        }
+        journaled.insert(attempt);
+        entry.restored = true;
+        entry.never_dispatched = false;
+        entry.check().map_err(|_| {
+            format!(
+                "Paykit spec 7.2: the installation's journal entry of attempt {} and what the \
+                 method said of it don't hold together as the journal's rules require (restore \
+                 into an empty store, or from another backup)",
+                attempt.to_text()
+            )
+        })?;
+        let value = state::encode(&entry).map_err(|_| invalid())?;
         writes.push(LocalWrite::Put { key, value });
     }
     crate::allowances::restore_originals(restoring, &binder, original_approvals, &mut writes)
