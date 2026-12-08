@@ -566,7 +566,6 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("attempted_periods", Member::Leaf),
         ("reassociations", Member::Array(&REASSOCIATION)),
         ("manual_only", Member::Leaf),
-        ("lost_to_delete", Member::Leaf),
     ],
 };
 
@@ -593,7 +592,6 @@ static LIST_SHAPE: Shape = Shape {
         ("list", Member::Object(&STORED)),
         ("used", Member::Array(&USED)),
         ("msg_ids", Member::Leaf),
-        ("lost_to_delete", Member::Leaf),
     ],
 };
 
@@ -1056,8 +1054,6 @@ pub struct ActivityRecord {
     /// request and no app pays one of its Billing Periods automatically (Paykit spec 8.2,
     /// 8.3). Never lifted once set.
     pub manual_only: bool,
-    /// The signed item hash of the delete answered with an older copy (Paykit wire 5).
-    pub lost_to_delete: Option<[u8; 32]>,
     /// The members the writer doesn't know, kept as read (Paykit wire 5).
     pub unknown: UnknownMembers,
 }
@@ -1131,8 +1127,6 @@ struct ActivityOut<'a> {
     reassociations: Vec<ReassociationOut<'a>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     manual_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lost_to_delete: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1359,7 +1353,6 @@ impl ActivityRecord {
             earlier_details: Vec::new(),
             reassociations: Vec::new(),
             manual_only: false,
-            lost_to_delete: None,
             unknown: UnknownMembers::default(),
         }
     }
@@ -1525,10 +1518,6 @@ impl ActivityRecord {
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,
-            lost_to_delete: obj
-                .has("lost_to_delete")
-                .then(|| obj.req_b64("lost_to_delete"))
-                .transpose()?,
             unknown: UnknownMembers::read(&map, &ACTIVITY_SHAPE).0,
         };
         let mut record = record;
@@ -2005,6 +1994,7 @@ impl ActivityRecord {
         settlement: &crate::derive::SettlementIdReader<'_>,
     ) -> Result<[u8; 32]> {
         self.side.collection().record_key(
+            own,
             naming_key,
             &self.natural_key_with(own, settlement)?,
             label,
@@ -2149,14 +2139,6 @@ impl ActivityRecord {
             later.reassociations.starts_with(&self.reassociations),
             "Paykit wire 5.3: a later write changes or drops a reassociation seen",
         )?;
-        // A different deletion can replace this marker. Its absence would make a
-        // payer record with permanently lost history payable again (Paykit wire 5).
-        ensure(
-            self.side != ActivitySide::Payer
-                || self.lost_to_delete.is_none()
-                || later.lost_to_delete.is_some(),
-            "Paykit wire 5: a later payer write drops the deletion restriction",
-        )?;
         ensure(
             !self.manual_only || later.manual_only,
             "Paykit wire 5.3: a later write drops the manual_only seen",
@@ -2204,92 +2186,6 @@ impl ActivityRecord {
                 && self.binding()? == later.binding()?
                 && self.attempt_id.is_none_or(|a| later.attempt_id == Some(a)),
             "Paykit wire 5.3: a later write is another record's",
-        )
-    }
-
-    /// Merge the signed roles of an already issued one-time payee receipt into a
-    /// later publication of its record (Paykit wire 5, Publishing an issued one-time payee receipt).
-    /// `answers_delete` means the caller verified that the current write signed
-    /// the exact deletion condition for the original complete predecessor.
-    ///
-    /// # Errors
-    ///
-    /// The records identify different payments, a signed role or opaque member
-    /// conflicts, or one value cannot preserve both deletion restrictions.
-    pub fn merge_issued_payee_receipt(
-        &self,
-        current: &Self,
-        delete: &[u8; 32],
-        answers_delete: bool,
-    ) -> Result<Self> {
-        ensure(
-            self.side == ActivitySide::Payee
-                && matches!(self.request.as_ref().map(StoredMessage::body),
-                    Some(Body::PaymentRequest(request)) if request.recurrence.is_none())
-                && self.proof.is_some() && self.receipt.is_some(),
-            "Paykit wire 5: receipt publication requires a one-time payee request, proof and receipt",
-        )?;
-        self.check_same_record(current)?;
-        let mut merged = current.clone();
-        for (slot, prior) in [
-            (&mut merged.response, &self.response),
-            (&mut merged.cancellation, &self.cancellation),
-            (&mut merged.proof, &self.proof),
-            (&mut merged.receipt, &self.receipt),
-        ] {
-            if slot.is_none() {
-                slot.clone_from(prior);
-            }
-        }
-        let current_loss = current
-            .lost_to_delete
-            .filter(|marker| !(answers_delete && marker == delete));
-        ensure(
-            self.lost_to_delete.is_none()
-                || current_loss.is_none()
-                || self.lost_to_delete == current_loss,
-            "Paykit wire 5: different deletion restrictions cannot be merged into one marker",
-        )?;
-        merged.lost_to_delete = self.lost_to_delete.or(current_loss);
-        self.check_later_write(&merged)?;
-        current.check_later_write(&merged)?;
-        let later_members = std::mem::take(&mut merged.unknown);
-        merged.unknown =
-            self.unknown
-                .merge_identified(&later_members, &merged.to_json()?, &ACTIVITY_SHAPE)?;
-        merged.msg_ids = bounded_msg_ids(&merged.stored_msg_ids(), &current.msg_ids);
-        Ok(merged)
-    }
-
-    /// Check the signed roles and opaque members a publication of an issued one-time
-    /// payee receipt must preserve from this record (Paykit wire 5). The caller checks
-    /// the record key, the receipt's occurrence, and the deletion restrictions.
-    ///
-    /// # Errors
-    ///
-    /// The publication is for a different record, lacks the signed payment or drops
-    /// or changes a retained member, including a member of a nested object.
-    pub fn check_receipt_publication(&self, later: &Self) -> Result<()> {
-        self.check_later_write(later)?;
-        ensure(
-            self.side == ActivitySide::Payee
-                && matches!(later.request.as_ref().map(StoredMessage::body),
-                    Some(Body::PaymentRequest(request)) if request.recurrence.is_none())
-                && later.receipt.is_some() && later.proof.is_some(),
-            "Paykit wire 5: the publication must carry the one-time payee request, proof and receipt",
-        )?;
-        ensure(
-            self.unknown.held.iter().all(|prior| {
-                later.unknown.held.iter().any(|current| {
-                    current.anchor == prior.anchor
-                        && current.path == prior.path
-                        && prior
-                            .members
-                            .iter()
-                            .all(|(name, value)| current.members.get(name) == Some(value))
-                })
-            }),
-            "Paykit wire 5: the publication drops or changes a retained opaque member",
         )
     }
 
@@ -2402,7 +2298,6 @@ impl ActivityRecord {
                 })
                 .collect(),
             manual_only: self.manual_only,
-            lost_to_delete: self.lost_to_delete.as_ref().map(|hash| b64(hash)),
         };
         let json = serde_json::to_vec(&out)
             .map_err(|_| Error::Invalid(format!("{ACTIVITY}: can't be written")))?;
@@ -2462,11 +2357,6 @@ pub struct PaymentListRecord {
     pub used: Vec<UsedEndpoint>,
     /// The `msg_id`s the record reflects.
     pub msg_ids: Vec<String>,
-    /// The item hash (Dispatch wire 6.6) of the delete a write-back from an older copy
-    /// answered, if any (Paykit wire 5, `lost_to_delete`). A record carrying it is at its
-    /// least permissive state: its list is never paid automatically, and every single-use
-    /// endpoint of a list version at or below its list's counts as used (Paykit spec 6).
-    pub lost_to_delete: Option<[u8; 32]>,
     /// The members the writer doesn't know, kept as read (Paykit wire 5).
     pub unknown: UnknownMembers,
 }
@@ -2481,8 +2371,6 @@ struct ListOut<'a> {
     list: StoredOut,
     used: Vec<UsedOut>,
     msg_ids: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lost_to_delete: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2518,20 +2406,12 @@ impl PaymentListRecord {
                 origin: origins.at(&format!("/used/{i}")),
             });
         }
-        // Only an absent member means no restriction: `null`, another type or a hash that
-        // doesn't decode makes the record invalid (Paykit wire 5, "Deletion data that
-        // doesn't read").
-        let lost_to_delete = obj
-            .has("lost_to_delete")
-            .then(|| obj.req_b64("lost_to_delete"))
-            .transpose()?;
         let record = Self {
             payee,
             app_id,
             list,
             used,
             msg_ids,
-            lost_to_delete,
             unknown,
         };
         record.check()?;
@@ -2602,23 +2482,18 @@ impl PaymentListRecord {
         ensure(
             self.used.iter().all(|u| later.used.contains(u)),
             "Paykit wire 5.4: a later write drops a single-use endpoint seen used",
-        )?;
-        // A write that changes the marker is taken: a put-back answering a later delete names
-        // that delete (Paykit wire 5, "Repeated deletes").
-        ensure(
-            self.lost_to_delete.is_none() || later.lost_to_delete.is_some(),
-            "Paykit wire 5: a later write drops lost_to_delete",
         )
     }
 
-    /// The record key, with the reader's own naming key (Paykit wire 1.5): `lp(payee,
-    /// app ID)` in `payment_lists`.
+    /// The record key, for `own` with the reader's own naming key (Paykit wire 1.5):
+    /// `lp(payee, app ID)` in `payment_lists`.
     ///
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn record_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::PaymentLists.record_key(
+            own,
             naming_key,
             &natural_key::payment_list(&self.payee, &self.app_id),
             None,
@@ -2639,7 +2514,7 @@ impl PaymentListRecord {
     ) -> Result<Self> {
         let record = Self::read(json, own)?;
         ensure(
-            &record.record_key(naming_key)? == key,
+            &record.record_key(own, naming_key)? == key,
             "Paykit wire 5.4: the record isn't at the key derived from payee and app_id",
         )?;
         Ok(record)
@@ -2671,7 +2546,6 @@ impl PaymentListRecord {
                 })
                 .collect(),
             msg_ids: &msg_ids,
-            lost_to_delete: self.lost_to_delete.as_ref().map(|hash| b64(hash)),
         };
         let json = serde_json::to_vec(&out)
             .map_err(|_| Error::Invalid(format!("{LISTS}: can't be written")))?;
@@ -2774,7 +2648,7 @@ impl BlockFloorRecord {
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
     pub fn record_key(own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
-        Collection::BlockFloor.record_key(naming_key, &natural_key::block_floor(own), None)
+        Collection::BlockFloor.record_key(own, naming_key, &natural_key::block_floor(own), None)
     }
 
     /// The binding rule (Paykit wire 5.6, Dispatch spec 8.2): read the record at `key` and act
@@ -3425,6 +3299,7 @@ impl SettlementBucket {
         settlement_tag: &[u8; 32],
         kind: OccurrenceKind,
         occurrence: [u8; OCCURRENCE_TAG_LEN],
+        own: &[u8; 32],
         naming_key: &NamingKey,
         current: CurrentBucket<'_>,
         seen: &SeenMarks,
@@ -3435,7 +3310,9 @@ impl SettlementBucket {
         let read = match current {
             CurrentBucket::Absent | CurrentBucket::AbsentAfterLoss => Some(Self::new(bucket)),
             CurrentBucket::Unopened => None,
-            CurrentBucket::Opened { json, key } => Self::bind(json, bucket, naming_key, key).ok(),
+            CurrentBucket::Opened { json, key } => {
+                Self::bind(json, bucket, own, naming_key, key).ok()
+            }
         };
         let marked = seen
             .marks
@@ -3602,13 +3479,14 @@ impl SettlementBucket {
     ///
     /// [`Error::Validation`] for a bucket past 1023; [`Error::Dispatch`] if the policy hash can't
     /// be computed.
-    pub fn record_key(bucket: u16, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(bucket: u16, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         if bucket >= SETTLEMENT_BUCKETS {
             return Err(Error::Validation(
                 "Paykit wire 1.5: a settlement bucket is a number from 0 to 1023".into(),
             ));
         }
         Collection::Settlements.record_key(
+            own,
             naming_key,
             &natural_key::settlement_bucket(bucket),
             None,
@@ -3622,11 +3500,21 @@ impl SettlementBucket {
     ///
     /// [`Error::Invalid`], [`Error::Validation`] or [`Error::Dispatch`]: the reader doesn't act
     /// on it and flags it.
-    pub fn bind(json: &[u8], bucket: u16, naming_key: &NamingKey, key: &[u8; 32]) -> Result<Self> {
-        Self::bind_with_blinding(json, bucket, key, |input| naming_key.blind(input))
+    pub fn bind(
+        json: &[u8],
+        bucket: u16,
+        own: &[u8; 32],
+        naming_key: &NamingKey,
+        key: &[u8; 32],
+    ) -> Result<Self> {
+        let collection_id = Collection::Settlements.id(own, naming_key);
+        Self::bind_with_blinding(json, bucket, &collection_id, key, |input| {
+            naming_key.record_blind(&collection_id, input)
+        })
     }
 
-    /// Bind a bucket using the host's naming-key operation (Paykit wire 5.7).
+    /// Bind a bucket using the host's naming-key operation and opaque `collection_id`
+    /// (Paykit wire 5.7, Dispatch wire 1.5).
     ///
     /// # Errors
     ///
@@ -3634,6 +3522,7 @@ impl SettlementBucket {
     pub fn bind_with_blinding(
         json: &[u8],
         bucket: u16,
+        collection_id: &[u8; 32],
         key: &[u8; 32],
         blind: impl FnOnce(&[u8]) -> [u8; 32],
     ) -> Result<Self> {
@@ -3643,7 +3532,7 @@ impl SettlementBucket {
         )?;
         let collection = Collection::Settlements;
         let expected = pubky_dispatch_core::ident::record_key_from_blinded(
-            collection.name(),
+            collection_id,
             &blind(&natural_key::settlement_bucket(bucket)),
             &collection.fixed_policy().hash()?,
         );
@@ -4061,8 +3950,9 @@ impl AllowanceRecord {
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn record_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn record_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::Allowances.record_key(
+            own,
             naming_key,
             &natural_key::allowance(&self.counterparty, &self.allowance_id),
             None,
@@ -4074,8 +3964,9 @@ impl AllowanceRecord {
     /// # Errors
     ///
     /// [`Error::Dispatch`] if the policy hash can't be computed.
-    pub fn ledger_key(&self, naming_key: &NamingKey) -> Result<[u8; 32]> {
+    pub fn ledger_key(&self, own: &[u8; 32], naming_key: &NamingKey) -> Result<[u8; 32]> {
         Collection::AllowanceLedgers.record_key(
+            own,
             naming_key,
             &natural_key::allowance(&self.counterparty, &self.allowance_id),
             None,
@@ -4096,7 +3987,7 @@ impl AllowanceRecord {
     ) -> Result<Self> {
         let record = Self::read(json, own)?;
         ensure(
-            &record.record_key(naming_key)? == key,
+            &record.record_key(own, naming_key)? == key,
             "Paykit wire 5.4: the record isn't at the key derived from counterparty and allowance_id",
         )?;
         Ok(record)
@@ -4437,12 +4328,14 @@ impl AllowanceRecord {
 /// [`Error::Invalid`]: the reader doesn't act on it and flags it.
 pub fn bind_ledger(
     json: &[u8],
+    own: &[u8; 32],
     naming_key: &NamingKey,
     key: &[u8; 32],
     allowance: &AllowanceRecord,
 ) -> Result<Ledger> {
     let ledger = Ledger::from_json(json)?;
     let derived = Collection::AllowanceLedgers.record_key(
+        own,
         naming_key,
         &natural_key::allowance(&ledger.counterparty, &ledger.allowance_id),
         None,
@@ -4874,25 +4767,27 @@ mod tests {
 
     #[test]
     fn test_settlement_bucket_binds_only_at_its_key() {
+        let own = [2; 32];
         let nk = NamingKey::from_bytes([3; 32]);
         let bucket = bucket_of(vec![mark(1, OccurrenceKind::OneTimeRequest, 1)]);
         let json = bucket.to_json().unwrap();
-        let key = SettlementBucket::record_key(BUCKET, &nk).unwrap();
+        let key = SettlementBucket::record_key(BUCKET, &own, &nk).unwrap();
         assert_eq!(
             key,
             Collection::Settlements
-                .record_key(&nk, &natural_key::settlement_bucket(BUCKET), None)
+                .record_key(&own, &nk, &natural_key::settlement_bucket(BUCKET), None)
                 .unwrap()
         );
         assert_eq!(
-            SettlementBucket::bind(&json, BUCKET, &nk, &key).unwrap(),
+            SettlementBucket::bind(&json, BUCKET, &own, &nk, &key).unwrap(),
             bucket
         );
-        for (bucket, nk) in [
-            (BUCKET + 1, nk.clone()),
-            (BUCKET, NamingKey::from_bytes([4; 32])),
+        for (bucket, own, nk) in [
+            (BUCKET + 1, own, nk.clone()),
+            (BUCKET, [5; 32], nk.clone()),
+            (BUCKET, own, NamingKey::from_bytes([4; 32])),
         ] {
-            let error = SettlementBucket::bind(&json, bucket, &nk, &key).unwrap_err();
+            let error = SettlementBucket::bind(&json, bucket, &own, &nk, &key).unwrap_err();
             assert!(
                 error.to_string().contains("the key of its bucket"),
                 "{error}"
@@ -4900,12 +4795,12 @@ mod tests {
         }
         // Under another policy, the bucket's natural key gives another key.
         let other = Collection::PayeeActivity
-            .record_key(&nk, &natural_key::settlement_bucket(BUCKET), None)
+            .record_key(&own, &nk, &natural_key::settlement_bucket(BUCKET), None)
             .unwrap();
-        assert!(SettlementBucket::bind(&json, BUCKET, &nk, &other).is_err());
-        assert!(SettlementBucket::record_key(1023, &nk).is_ok());
+        assert!(SettlementBucket::bind(&json, BUCKET, &own, &nk, &other).is_err());
+        assert!(SettlementBucket::record_key(1023, &own, &nk).is_ok());
         assert!(matches!(
-            SettlementBucket::record_key(1024, &nk),
+            SettlementBucket::record_key(1024, &own, &nk),
             Err(Error::Validation(_))
         ));
     }
@@ -4922,6 +4817,7 @@ mod tests {
 
     /// The bucket [`BUCKET`] key and another bucket's, under one naming key.
     struct At {
+        own: [u8; 32],
         nk: NamingKey,
         key: [u8; 32],
         other: [u8; 32],
@@ -4929,10 +4825,12 @@ mod tests {
 
     impl At {
         fn new() -> Self {
+            let own = [2; 32];
             let nk = NamingKey::from_bytes([3; 32]);
             Self {
-                key: SettlementBucket::record_key(BUCKET, &nk).unwrap(),
-                other: SettlementBucket::record_key(BUCKET + 1, &nk).unwrap(),
+                key: SettlementBucket::record_key(BUCKET, &own, &nk).unwrap(),
+                other: SettlementBucket::record_key(BUCKET + 1, &own, &nk).unwrap(),
+                own,
                 nk,
             }
         }
@@ -4943,6 +4841,7 @@ mod tests {
                 &full_tag(BUCKET, CREDITED),
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &self.own,
                 &self.nk,
                 current,
                 &seen_of(seen),
@@ -5140,6 +5039,7 @@ mod tests {
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &at.own,
                 &at.nk,
                 CurrentBucket::Absent,
                 &seen_of(&[]),
@@ -5149,13 +5049,14 @@ mod tests {
         let mut elsewhere_seen = SeenMarks::new(BUCKET + 1);
         let json = bucket_value(&[one]);
         elsewhere_seen
-            .add(&SettlementBucket::bind(&json, BUCKET + 1, &at.nk, &at.other).unwrap())
+            .add(&SettlementBucket::bind(&json, BUCKET + 1, &at.own, &at.nk, &at.other).unwrap())
             .unwrap();
         assert_eq!(
             SettlementBucket::decide_credit(
                 &other_tag,
                 OccurrenceKind::OneTimeRequest,
                 [9; OCCURRENCE_TAG_LEN],
+                &at.own,
                 &at.nk,
                 CurrentBucket::Opened {
                     json: &json,
@@ -5229,11 +5130,10 @@ mod tests {
         assert!(Collection::BlockFloor.fixed_policy().permanent.is_some());
         // The key the ordinary `paykit_pay` policy derives isn't the record's.
         let ordinary = pubky_dispatch_core::ident::Policy::new("paykit_pay", &["paykit_pay"]);
-        let at_ordinary = nk.record_key(
-            Collection::BlockFloor.name(),
-            &natural_key::block_floor(&own),
-            &ordinary.hash().unwrap(),
-        );
+        let collection_id = Collection::BlockFloor.id(&own, &nk);
+        let at_ordinary = nk
+            .record_key(&collection_id, &natural_key::block_floor(&own), &ordinary)
+            .unwrap();
         assert_ne!(
             at_ordinary,
             BlockFloorRecord::record_key(&own, &nk).unwrap()
@@ -5251,7 +5151,7 @@ mod tests {
         let other = BlockFloorRecord::record_key(&[4u8; 32], &nk).unwrap();
         assert!(BlockFloorRecord::bind(&json, &own, &nk, &other).is_err());
         let lists = Collection::PaymentLists
-            .record_key(&nk, &natural_key::block_floor(&own), None)
+            .record_key(&own, &nk, &natural_key::block_floor(&own), None)
             .unwrap();
         assert!(BlockFloorRecord::bind(&json, &own, &nk, &lists).is_err());
     }

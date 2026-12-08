@@ -18,10 +18,10 @@ thiserror = "2"
 
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "3770317a11d38cb4aa0a84c6320b826704af5195" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "3770317a11d38cb4aa0a84c6320b826704af5195" }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "3770317a11d38cb4aa0a84c6320b826704af5195" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "3770317a11d38cb4aa0a84c6320b826704af5195" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "81d113b328ca12dc27f69aece76eb1a5c9222563" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "81d113b328ca12dc27f69aece76eb1a5c9222563" }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "81d113b328ca12dc27f69aece76eb1a5c9222563" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "81d113b328ca12dc27f69aece76eb1a5c9222563" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }
