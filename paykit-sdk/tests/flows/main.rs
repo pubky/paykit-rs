@@ -33,6 +33,7 @@ mod mixed_versions;
 mod notices;
 mod offline_public;
 mod one_time;
+mod other_app_failed;
 mod outcome_record;
 mod own_record;
 mod paid_after_failure;

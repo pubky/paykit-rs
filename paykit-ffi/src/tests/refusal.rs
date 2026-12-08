@@ -56,6 +56,7 @@ fn test_payment_refusals_keep_policy_evidence_and_the_original_attempt_failure()
     doubt.step = Some(4);
     doubt.next_possibly_duplicate = true;
     doubt.pending_at_method = vec![paykit_lib::AttemptId::from_bytes([3; 16])];
+    doubt.other_app_failed = vec![paykit_lib::AttemptId::from_bytes([5; 16])];
     for prior in [None, Some(Box::new(doubt))] {
         let can_confirm = prior.is_some();
         let refusal = PaymentRefusal(Refusal::MayBePaid {
@@ -73,6 +74,10 @@ fn test_payment_refusals_keep_policy_evidence_and_the_original_attempt_failure()
             assert_eq!(
                 doubt.pending_at_method,
                 vec![paykit_lib::AttemptId::from_bytes([3; 16]).to_text()]
+            );
+            assert_eq!(
+                doubt.other_app_failed,
+                vec![paykit_lib::AttemptId::from_bytes([5; 16]).to_text()]
             );
         }
     }
@@ -455,6 +460,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
                 orphaned: Vec::new(),
                 next_possibly_duplicate: false,
                 pending_at_method: Vec::new(),
+                other_app_failed: Vec::new(),
                 divergent: false,
                 after_distrust: false,
                 early_pin: false,

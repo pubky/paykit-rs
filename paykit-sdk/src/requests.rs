@@ -412,8 +412,9 @@ pub enum RequestStatus {
     BeingPaidHere,
     /// "Being handled by your other wallet": another own app's attempt is open.
     BeingHandledByOtherWallet,
-    /// An `unknown` or orphaned attempt, or a one-time request whose payer record lost its
-    /// payment history to deletion (Paykit spec 6, 7.1).
+    /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, or a
+    /// one-time request whose payer record lost its payment history to deletion (Paykit spec
+    /// 6, 7.1, 8.3).
     MayBePaid,
     /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
     Paid,
@@ -2343,12 +2344,18 @@ impl Paykit {
                     });
                 }
                 ClaimStatus::Free => {
+                    // Another own app's `failed` attempt holds as the payment would (Paykit
+                    // spec 7.1, 8.3): only its maker answers for it.
+                    let me = self.app_id();
                     let doubtful = self
                         .app
                         .claim_doubt(&obligation)
                         .await?
                         .is_some_and(|d| d.doubtful())
-                        || view.attempts.iter().any(|a| a.outcome == Outcome::Unknown);
+                        || view.attempts.iter().any(|a| {
+                            a.outcome == Outcome::Unknown
+                                || a.outcome == Outcome::Failed && a.owner != me
+                        });
                     if doubtful {
                         return Ok(RequestStatus::MayBePaid);
                     }

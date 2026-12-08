@@ -359,19 +359,15 @@ async fn test_allowance_refusals_blocked_counterparty_pauses_until_unblocked() {
 #[tokio::test]
 async fn test_allowance_refusals_occurrence_paid_by_hand_is_manual_only() {
     let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
-    let mut phone =
-        Box::pin(w.join(&w.alice, "phone", AppScopes::new().pay().build().unwrap())).await;
     let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
-    Box::pin(phone.receive(None)).await.unwrap();
-    // The user tries it by hand from the phone, and the method fails it: the request is
-    // marked manual-only.
+    // The user tries it by hand from the executor's own app, and the method fails it: the
+    // request is marked manual-only.
     w.rail.next(Behaviour::Fail);
-    let by_hand = Box::pin(phone.pay_request(&request, PayOptions::default()))
+    let by_hand = Box::pin(payer.pay_request(&request, PayOptions::default()))
         .await
         .outcome
         .unwrap();
     assert!(matches!(by_hand, PayOutcome::Failed { .. }), "{by_hand:?}");
-    Box::pin(payer.receive(None)).await.unwrap();
     assert_eq!(
         refused(Box::pin(payer.pay_under_allowance(&request, &key)).await),
         Refusal::ManualOnly
@@ -383,6 +379,34 @@ async fn test_allowance_refusals_occurrence_paid_by_hand_is_manual_only() {
         refused(Box::pin(payer.pay_under_allowance(&request, &key)).await),
         Refusal::ManualOnly
     );
+}
+
+#[tokio::test]
+async fn test_allowance_refusals_occurrence_failed_by_hand_on_another_app_holds_the_executor() {
+    // The user tries it by hand from the phone, and the method fails it: the request is
+    // marked manual-only, and the phone's `failed` attempt, which only the phone's history
+    // answers for, holds the executor first (Paykit spec 7.1, No automatic payment of
+    // doubtful claims; 8.3, Doubtful obligations).
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let mut phone =
+        Box::pin(w.join(&w.alice, "phone", AppScopes::new().pay().build().unwrap())).await;
+    let request = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    w.rail.next(Behaviour::Fail);
+    let by_hand = Box::pin(phone.pay_request(&request, PayOptions::default()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(by_hand, PayOutcome::Failed { .. }), "{by_hand:?}");
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert!(payer.request(&request).await.unwrap().manual_only);
+    let held = refused(Box::pin(payer.pay_under_allowance(&request, &key)).await);
+    assert!(
+        matches!(&held, Refusal::MayBePaid { doubt: Some(doubt), .. }
+            if doubt.other_app_failed == vec![by_hand.attempt_id()]),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]

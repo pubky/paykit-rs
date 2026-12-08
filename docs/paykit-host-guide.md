@@ -566,6 +566,18 @@ verified usage again before showing the capacity back. If the payment turns
 out to have gone through, a later paid outcome or proof counts it spent again,
 once, which can take the Allowance past a limit by at most that payment.
 
+A failed attempt that another of the user's apps made holds its claim the same
+way, whatever this app's payment method says of it: only the app that made it
+can tell whether its money moved, and its answer doesn't reach this app
+(Paykit spec 7.1). A `Refusal::MayBePaid` names such attempts in its doubt
+(`other_app_failed`, `otherAppFailed` in the bindings): show the user that
+another of their devices may already have paid this, or its payment may still
+complete, so paying again could pay twice. No automatic payment
+goes, under an Allowance or by the app's own policy; the user can pay by hand
+over that doubt. The hold ends once the claim settles or a payer record holds
+the attempt's proof, and the payment is then refused as paid, as it is when
+this app's payment method shows that attempt paid.
+
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
 amount under the grant before calling the payment method. A refused limit or
