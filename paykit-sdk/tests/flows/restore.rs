@@ -629,6 +629,29 @@ async fn test_restore_corrupt_journal_refused_and_nothing_written() {
 }
 
 #[tokio::test]
+async fn test_restore_journal_entry_without_ask_method_refused_and_nothing_written() {
+    // Every journal entry this build writes holds `ask_method`: one without it is of another
+    // format, which no restore reads or converts. The backup is refused as invalid data,
+    // and neither layer is written.
+    let w = World::new();
+    let (good, app_id) = backup_with_a_payment(&w).await;
+    let mut state = layer_of(&good);
+    let journal = state
+        .iter()
+        .position(|(k, _)| k.starts_with(b"j/"))
+        .expect("the layer holds the journal");
+    state[journal].1["d"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ask_method")
+        .expect("written by this build");
+    let target = store();
+    let error = refused_restore(&w, with_layer(&good, state), Arc::clone(&target)).await;
+    assert!(is_refused(&error), "{error:?}");
+    nothing_restored(&w, target, app_id).await;
+}
+
+#[tokio::test]
 async fn test_restore_two_open_entries_for_one_obligation_refused() {
     let w = World::new();
     let (good, app_id) = backup_with_a_payment(&w).await;
