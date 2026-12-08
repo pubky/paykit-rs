@@ -617,8 +617,11 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
 #[derive(Default)]
 struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
-    puts: std::sync::Mutex<Vec<Vec<(Vec<u8>, Vec<u8>)>>>,
+    puts: std::sync::Mutex<Vec<Puts>>,
 }
+
+/// The keys one batch puts, each with its value.
+type Puts = Vec<(Vec<u8>, Vec<u8>)>;
 
 impl RecordingStore {
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
