@@ -920,6 +920,10 @@ async fn test_extensions_registration_undone_before_it_is_signed_is_never_accept
             handling(),
         )
         .await;
+    // Resolve the post-load base record first, then advance past the time-freshness window
+    // and fail `/feed` across both `update_accepts`'s service-time read and the receive read
+    // so the registration change stays saved unsigned (Dispatch spec 3.4).
+    shop.app_mut().publish_record().await.unwrap();
     w.clock.advance_ms(11 * 60 * 1000);
     for _ in 0..2 {
         w.bob
@@ -966,6 +970,10 @@ async fn test_extensions_held_accepts_kept_on_failed_update_and_settled_by_updat
             handling(),
         )
         .await;
+    // Resolve the post-load base record first, then advance past the time-freshness window
+    // and fail `/feed` across both `update_accepts`'s service-time read and the receive read
+    // so the registration change stays saved unsigned (Dispatch spec 3.4).
+    shop.app_mut().publish_record().await.unwrap();
     w.clock.advance_ms(11 * 60 * 1000);
     for _ in 0..2 {
         w.bob

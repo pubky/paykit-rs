@@ -4286,18 +4286,6 @@ async fn notices_of(app: &Paykit, msg_id: &str) -> usize {
 }
 
 #[tokio::test]
-async fn test_blocked_stop_its_record_deleted_ends_unannounced_past_its_replay_window() {
-    let (w, mut wallet, _, _, rejection) = rejection_queued_then(async |_, _, _, _| None).await;
-    // Its request record is gone: the copy ends past its window, and no record holds the
-    // message to tell the host of (Paykit spec 8.1, "Undelivered messages").
-    w.clock.advance_ms(31 * 24 * HOUR_MS);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(verdict(&wallet, &rejection).await, None);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(notices_of(&wallet, &rejection).await, 0);
-}
-
-#[tokio::test]
 async fn test_blocked_stop_covered_by_another_stop_ends_unannounced_past_its_replay_window() {
     let (w, mut wallet, request, _, rejection) =
         rejection_queued_then(async |_, _, _, open| open).await;
@@ -4325,62 +4313,6 @@ async fn test_blocked_stop_its_record_unread_waits_past_its_replay_window() {
     wallet.receive(None).await.unwrap();
     assert_eq!(verdict(&wallet, &rejection).await, Some(false));
     assert_eq!(notices_of(&wallet, &rejection).await, 0);
-}
-
-#[tokio::test]
-async fn test_blocked_stop_tried_its_record_deleted_reported_possibly_delivered() {
-    use paykit_lib::collections::Collection;
-    use paykit_lib::derive::natural_key;
-    use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
-
-    let w = World::new();
-    let (mut wallet, _shop, request) = received(&w, PaykitConfig::default()).await;
-    wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
-    let rejection = wallet.reject_request(&request, None).await.unwrap();
-    // One try reaches bob's Dispatch, its answer lost: its outcome is unknown.
-    wallet.app_mut().release_queued(&w.bob_id()).await.unwrap();
-    w.bob.dispatch().fail_next(Fault::LoseAnswer {
-        path: "/inbox".into(),
-    });
-    wallet.flush_outbox_in_delivery().await.unwrap();
-    wallet.app_mut().hold_queued(&w.bob_id()).await.unwrap();
-    assert_eq!(verdict(&wallet, &rejection).await, Some(true));
-    let target = RecordTarget::new(
-        DispatchCollection::new(
-            Collection::PayerActivity.name(),
-            Collection::PayerActivity.fixed_policy(),
-        ),
-        &natural_key::request_record(&request.payee, &request.request_hash),
-    );
-    let delete = wallet
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    wallet
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(delete))
-        .await
-        .unwrap();
-    // Gone with its record, the stop is given up unannounced, but its possible delivery is
-    // still told (Paykit spec 8.1, "Undelivered messages"; 9).
-    w.clock.advance_ms(31 * 24 * HOUR_MS);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(verdict(&wallet, &rejection).await, None);
-    wallet.receive(None).await.unwrap();
-    let notices = wallet.notices().await.unwrap();
-    let of = |kind| {
-        notices
-            .iter()
-            .filter(|n| n.kind == kind && n.msg_id.as_deref() == Some(rejection.as_str()))
-            .count()
-    };
-    assert_eq!(
-        of(paykit_sdk::NoticeKind::PossiblyDelivered),
-        1,
-        "{notices:?}"
-    );
-    assert_eq!(of(paykit_sdk::NoticeKind::MessageGivenUp), 0, "{notices:?}");
 }
 
 #[tokio::test]

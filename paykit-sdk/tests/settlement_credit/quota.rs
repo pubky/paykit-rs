@@ -62,27 +62,30 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
     assert!(executions.values().all(|count| *count == 1));
     assert_eq!(wallets.rail.all_pay_calls(), executions);
 
-    let unused = wallets
-        .seller_wallet
-        .send_request(
-            buyer.identity(),
-            invoice("btc-lightning-bolt11", "ln-unused")?,
-        )
-        .await?
-        .request
-        .ok_or("missing unused request")?;
-    let collection = Collection::PayeeActivity;
+    // An unrelated recovery-upload record occupies the merchant's third record slot; unlike
+    // `payee_activity`, `recovery_uploads` is deletable (Paykit spec 6).
+    let (mut filler, _signer) = join(
+        world,
+        *wallets.signer,
+        "shop",
+        "recovery-filler",
+        AppScopes::new().recovery().build()?,
+        Arc::new(MemoryStore::new()),
+        &wallets.rail,
+    )
+    .await?;
+    let collection = Collection::RecoveryUploads;
     let unused_target = RecordTarget::new(
         DispatchCollection::new(collection.name(), collection.fixed_policy()),
-        &natural_key::request_record(&merchant, &unused.request_hash),
+        b"quota-filler",
     );
-    let unused_key = wallets.seller_wallet.app().record_key(&unused_target)?;
-    wallets
-        .seller_wallet
-        .cancel_sent_request(&unused_key, None)
+    filler
+        .app_mut()
+        .put_record(&unused_target, b"{}", vec![])
         .await?;
     let number = settlement_bucket(&tag);
-    let key = SettlementBucket::record_key(number, wallets.seller_wallet.app().naming_key())?;
+    let key =
+        SettlementBucket::record_key(number, &merchant, wallets.seller_wallet.app().naming_key())?;
     let caller = pubky_dispatch_core::enc::zbase32_encode(&wallets.labelled.app_id());
     let ops_path = format!("/v1/{}/ops", identity.key().id());
     let quota_answers = Arc::new(Mutex::new(Vec::new()));
@@ -219,9 +222,8 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
 
     assert!(wallets.labelled.app().shared_record(&key).await?.is_none());
 
-    // Removing the unrelated, cancelled invoice leaves room for the settlement mark.
-    wallets
-        .seller_wallet
+    // Removing the unrelated recovery-upload record leaves room for the settlement mark.
+    filler
         .app_mut()
         .delete_record(&unused_target, vec![])
         .await?;
@@ -290,6 +292,7 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
     let bucket = SettlementBucket::bind(
         current.content.value().ok_or("unreadable settlement")?,
         number,
+        &merchant,
         naming,
         &key,
     )?;

@@ -39,6 +39,7 @@ mod payment_time;
 mod period_credit;
 mod period_payments;
 mod periods;
+mod protected_records;
 mod protocols;
 mod provider_loss;
 mod pruning;

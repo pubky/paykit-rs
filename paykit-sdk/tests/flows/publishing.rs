@@ -1424,12 +1424,13 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     let renew = |app: &Paykit, requested| {
         let old = app.app().cert().clone();
         let cert = crate::certificate::renew(&w, app.app_id(), requested, 1_000);
-        crate::certificate::store_bundle(&w, app.app_id(), &cert);
         crate::certificate::list(&w, app.app_id(), &old, &cert);
+        crate::certificate::store_bundle(&w, app.app_id(), &cert);
         w.clock.advance_ms(1_000);
         cert
     };
     let authorized = renew(&app, &plain);
+    app.receive(None).await.unwrap();
     app.receive(None).await.unwrap();
     assert_eq!(app.app().cert().hash(), authorized.hash());
     let counter = target(&app, &w.bob_id(), 1);
@@ -1476,6 +1477,16 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), limited.hash());
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(w.record_writes(&w.alice, &key), 1);
     let authorized = renew(&restored, &plain);
     let grant = restored.receive(None).await.unwrap();

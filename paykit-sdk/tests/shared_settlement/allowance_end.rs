@@ -267,10 +267,8 @@ struct Withdrawn {
 // the normal 16 MiB request limit (Dispatch wire 7.1, 7.4.14).
 async fn retain_large_inventory(payer: &mut Paykit) -> TestResult {
     use pubky_dispatch_client::app::{Collection, RecordTarget};
-    let collection = Collection::new(
-        "notes",
-        pubky_dispatch_core::ident::Policy::new("paykit_allowance", &["paykit_allowance"]),
-    );
+    let family = paykit_lib::Collection::PayerActivity;
+    let collection = Collection::new(family.name(), family.fixed_policy());
     let value = serde_json::to_vec(&"a".repeat(200 << 10))?;
     for number in 0u8..36 {
         let target = RecordTarget::new(collection.clone(), &[number]);

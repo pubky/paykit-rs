@@ -4,28 +4,18 @@
 use crate::common::{draft, request_from, World};
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
-use paykit_sdk::{AppScopes, PayOptions, Refusal};
+use paykit_sdk::{AppScopes, PayOptions};
 use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
 use pubky_dispatch_client::clock::Clock;
 
 #[tokio::test]
 async fn test_payee_receipt_in_place_restore_keeps_the_installations_signed_receipt() {
-    Box::pin(receipt_on_older_restore(BeforeRestore::Issued)).await;
-}
-
-#[tokio::test]
-async fn test_payee_receipt_in_place_restore_preserves_an_existing_credit_restriction() {
-    Box::pin(receipt_on_older_restore(BeforeRestore::Marked)).await;
-}
-
-enum BeforeRestore {
-    Issued,
-    Marked,
+    Box::pin(receipt_on_older_restore()).await;
 }
 
 /// Another own app writes the record back to its value before the receipt; the shop is
 /// then restored from a backup older than the receipt, in place and on a fresh device.
-async fn receipt_on_older_restore(when: BeforeRestore) {
+async fn receipt_on_older_restore() {
     let w = World::new();
     let device = crate::common::store();
     let scopes = || AppScopes::new().request().build().unwrap();
@@ -58,22 +48,7 @@ async fn receipt_on_older_restore(when: BeforeRestore) {
         .unwrap()
         .unwrap()
         .content;
-    let issued = if matches!(when, BeforeRestore::Marked) {
-        let mut activity = paykit_lib::records::ActivityRecord::read(
-            before.value().unwrap(),
-            &w.bob_id(),
-            paykit_lib::records::ActivitySide::Payee,
-        )
-        .unwrap();
-        activity.lost_to_delete = Some([17; 32]);
-        shop.app_mut()
-            .put_record(&target, &activity.to_json().unwrap(), Vec::new())
-            .await
-            .unwrap();
-        None
-    } else {
-        Some(shop.confirm_payment(&key).await.unwrap().unwrap())
-    };
+    let id = shop.confirm_payment(&key).await.unwrap().unwrap();
     seller_wallet.receive(None).await.unwrap();
     seller_wallet
         .app_mut()
@@ -104,28 +79,17 @@ async fn receipt_on_older_restore(when: BeforeRestore) {
     .await
     .unwrap();
     let retained = restored.retained_payee_receipts().await.unwrap();
-    if let Some(id) = issued {
-        assert_eq!(
-            retained.len(),
-            1,
-            "the existing installation still held the receipt"
-        );
-        assert_eq!(retained[0].receipt.message().msg_id, id);
-    } else {
-        assert!(retained.is_empty());
-    }
+    assert_eq!(
+        retained.len(),
+        1,
+        "the existing installation still held the receipt"
+    );
+    assert_eq!(retained[0].receipt.message().msg_id, id);
     restored.receive(None).await.unwrap();
     let confirmed = paykit_sdk::ReceiptDetails::new()
         .with_maybe_credited_confirmed(pubky_dispatch_client::app::UserConfirmed::new());
     let result = restored.confirm_payment_with(&key, confirmed).await;
-    if matches!(when, BeforeRestore::Issued) {
-        assert_eq!(result.unwrap(), None);
-    } else {
-        assert!(matches!(
-            result.unwrap_err().refusal(),
-            Some(Refusal::CreditHistoryLost)
-        ));
-    }
+    assert_eq!(result.unwrap(), None);
     assert_eq!(w.record_writes(&w.bob, &key), count);
 }
 

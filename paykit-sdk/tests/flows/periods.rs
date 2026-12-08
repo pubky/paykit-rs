@@ -562,7 +562,12 @@ async fn test_periods_details_for_a_record_not_listed_yet_held_until_listed() {
     let _ = wallet.receive(None).await;
     list(&w, me, &first, &narrow);
     wallet.receive(None).await.unwrap();
+    let start = w.clock.now_ms();
     let (request, sale) = subscribed(&w, &mut shop, &mut phone).await;
+    let first_period = PeriodRef {
+        starts_at: start,
+        ends_at: start + 31 * DAY_MS,
+    };
     let wider = renew(
         &w,
         me,
@@ -580,7 +585,7 @@ async fn test_periods_details_for_a_record_not_listed_yet_held_until_listed() {
     shop.receive(None).await.unwrap();
     shop.send_period_details(
         &sale,
-        details(january(), "lnbc1p", w.clock.now_ms() + DAY_MS),
+        details(first_period, "lnbc1p", w.clock.now_ms() + DAY_MS),
     )
     .await
     .unwrap();
@@ -2880,8 +2885,13 @@ async fn test_periods_credit_given_beside_a_record_under_another_policy() {
         .submit_batch(OpBatch::for_protocol("paykit").entry(op))
         .await
         .unwrap();
-    let held = shop.app_mut().read_record(&foreign).await.unwrap().unwrap();
-    assert!(held.content.value().is_some(), "{held:?}");
+    // Dispatch wire 6.2 step 3 ignores a record whose policy the protocol does not register.
+    assert!(shop
+        .app_mut()
+        .read_record(&foreign)
+        .await
+        .unwrap()
+        .is_none());
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
 }
 
@@ -3942,103 +3952,6 @@ async fn test_periods_proof_over_a_payee_period_record_that_doesnt_bind_kept_not
 }
 
 #[tokio::test]
-async fn test_periods_stored_proof_waits_for_its_details_after_the_record_is_deleted() {
-    // The shop holds January's details; a proof naming them comes and its record write is
-    // refused for good twice, so it stays a stored entry. The seller wallet then deletes the period
-    // record (Paykit spec 6 allows deleting an activity record). The later write never
-    // opens a new period record holding the proof without the details it names: the entry
-    // waits, and past its window it is given up, the host told once.
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let mut seller_wallet = w
-        .join(
-            &w.bob,
-            "seller-wallet",
-            AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    let mut wallet = w.wallet("wallet").await;
-    let (request, sale) = subscribed(&w, &mut shop, &mut wallet).await;
-    let now = w.clock.now_ms();
-    shop.send_period_details(&sale, details(january(), "lnbc1invoice", now + DAY_MS))
-        .await
-        .unwrap();
-    let target = payee_period(&request);
-    let key = shop.app().record_key(&target).unwrap();
-    let value = shop.app().shared_record(&key).await.unwrap().unwrap();
-    let details_hash = paykit_lib::records::ActivityRecord::read(
-        value.content.value().unwrap(),
-        &w.bob_id(),
-        paykit_lib::records::ActivitySide::Payee,
-    )
-    .unwrap()
-    .period_details
-    .unwrap()
-    .hash();
-    let body = period_proof(&w, shop.app_id(), january()).await;
-    for _ in 0..2 {
-        w.bob
-            .dispatch()
-            .fail_next(pubky_dispatch_client::testing::Fault::Error {
-                path: "/ops".into(),
-                code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
-                current: serde_json::Value::Null,
-            });
-    }
-    let msg_id = w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop.app_id()],
-        "paykit.payment_proof",
-        vec![request.request_hash, details_hash],
-        body,
-    );
-    shop.receive(None).await.unwrap();
-    assert!(!shop.app_mut().parked_entries().await.unwrap().is_empty());
-    seller_wallet.receive(None).await.unwrap();
-    let op = seller_wallet
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    seller_wallet
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
-    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
-    assert!(
-        matches!(held.content, RecordContent::Deleted),
-        "{:?}",
-        held.content
-    );
-    assert!(!shop.app_mut().parked_entries().await.unwrap().is_empty());
-    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + DAY_MS);
-    shop.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
-    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
-    assert!(
-        matches!(held.content, RecordContent::Deleted),
-        "{:?}",
-        held.content
-    );
-    let given_up = shop
-        .notices()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|n| {
-            n.kind == paykit_sdk::NoticeKind::MessageGivenUp
-                && n.msg_id.as_deref() == Some(msg_id.as_str())
-        })
-        .count();
-    assert_eq!(given_up, 1);
-}
-
-#[tokio::test]
 async fn test_periods_send_details_window_judged_on_the_time_read_again() {
     // The shop last verified the service's time when it read the acceptance, within
     // January's deadline. Two days on, with no read since, the records read again verify
@@ -4635,8 +4548,6 @@ fn payer_request_at(request: &RequestRef) -> RecordTarget {
 /// How alice's wallet holds her record of bob's subscription while his details come.
 #[derive(Clone, Copy, Debug)]
 enum RecordWhile {
-    /// Deleted by her phone: the wallet holds no record of the request.
-    Gone,
     /// Written by her phone as a value that doesn't read, which her wallet, restored from
     /// a backup, holds as the Dispatch does.
     Unreadable,
@@ -4683,18 +4594,6 @@ async fn details_dropped_for_the_bounds(
     let held = phone.app_mut().read_record(&target).await.unwrap().unwrap();
     let good = held.content.value().unwrap().to_vec();
     match record_while {
-        RecordWhile::Gone => {
-            let op = phone
-                .app_mut()
-                .record_op(&target, None, Vec::new())
-                .await
-                .unwrap();
-            phone
-                .app_mut()
-                .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-                .await
-                .unwrap();
-        }
         RecordWhile::Unreadable => {
             // A value that doesn't read, which the wallet's copy, holding the record's
             // value, refuses as a write over it: the wallet is restored from a backup
@@ -4755,18 +4654,6 @@ async fn details_dropped_for_the_bounds(
     }
     assert_eq!(wallet.receive(None).await.unwrap().resends, 0);
     match record_while {
-        RecordWhile::Gone => {
-            let op = phone
-                .app_mut()
-                .record_op(&target, Some(&good), Vec::new())
-                .await
-                .unwrap();
-            phone
-                .app_mut()
-                .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-                .await
-                .unwrap();
-        }
         RecordWhile::Unreadable => {
             phone.receive(None).await.unwrap();
             writes_value(&mut phone, &target, &good).await;
@@ -4806,33 +4693,10 @@ async fn details_dropped_for_the_bounds(
 }
 
 #[tokio::test]
-async fn test_periods_details_dropped_for_the_bounds_before_their_record_asked_again() {
-    // The driver's future goes on the heap: it drives four apps through a restore.
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Gone,
-        64,
-        false,
-        false,
-    ))
-    .await;
-}
-
-#[tokio::test]
 async fn test_periods_details_dropped_for_the_bounds_over_an_unreadable_record_asked_again() {
     Box::pin(details_dropped_for_the_bounds(
         RecordWhile::Unreadable,
         64,
-        false,
-        false,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn test_periods_details_within_the_bounds_before_their_record_none_dropped() {
-    Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Gone,
-        63,
         false,
         false,
     ))
@@ -4865,7 +4729,7 @@ async fn test_periods_details_dropped_for_the_bounds_of_a_blocked_payee_asked_on
 async fn test_periods_details_dropped_for_the_bounds_asked_with_only_a_period_record() {
     // February's record reads while the request record for the dropped details does not.
     Box::pin(details_dropped_for_the_bounds(
-        RecordWhile::Gone,
+        RecordWhile::Unreadable,
         64,
         false,
         true,
@@ -5591,7 +5455,7 @@ async fn test_periods_named_endpoints_keep_the_required_app_constraint() {
 }
 
 #[tokio::test]
-async fn test_payee_deletion_rejects_a_signed_receipt_for_a_different_period_start() {
+async fn test_periods_retention_rejects_a_signed_receipt_for_a_different_period_start() {
     let mut period = january();
     period.starts_at += 1;
     // The activity key uses whole seconds. The signed start still belongs to this key.
@@ -5600,7 +5464,7 @@ async fn test_payee_deletion_rejects_a_signed_receipt_for_a_different_period_sta
 }
 
 #[tokio::test]
-async fn test_payee_deletion_rejects_a_signed_receipt_for_a_different_period_end() {
+async fn test_periods_retention_rejects_a_signed_receipt_for_a_different_period_end() {
     let mut period = january();
     period.ends_at += 1;
     Box::pin(credit_after_wrong_period(period)).await;
@@ -5639,42 +5503,46 @@ async fn signed_period_payment(
     record
 }
 
+/// The shop holds a signed proof and receipt naming `period` at January's key. Another own
+/// app writes the record back without them, and the shop is restored in place: a signed
+/// pair for another period is not kept as credit evidence (Paykit spec 6, "Verified
+/// receipts"), so it doesn't hold back another occurrence of the same settlement.
 async fn credit_after_wrong_period(period: PeriodRef) {
     let w = World::new();
-    let mut shop = w.shop().await;
-    let mut wallet = w.wallet("wallet").await;
-    let mut seller_wallet = w
-        .join(
-            &w.bob,
-            "seller-wallet",
-            AppScopes::new().request().build().unwrap(),
-        )
+    let device = store();
+    let scopes = || AppScopes::new().request().build().unwrap();
+    let mut shop = w
+        .join_with(&w.bob, "shop", scopes(), Default::default(), device.clone())
         .await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut seller_wallet = w.join(&w.bob, "seller-wallet", scopes()).await;
     let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
-    let mut record = signed_period_payment(&w, &shop, &wallet, &request, period).await;
+    let backup = shop.backup().await.unwrap();
+    let record = signed_period_payment(&w, &shop, &wallet, &request, period).await;
     let mut elsewhere = record.proof.as_ref().unwrap().message().body.clone();
-    record.lost_to_delete = Some([7; 32]);
     let target = payee_period_at(&request, january());
     let key = shop.app().record_key(&target).unwrap();
     writes_value(&mut shop, &target, &record.to_json().unwrap()).await;
-    assert!(matches!(
-        shop.confirm_payment_with(
-            &key,
-            paykit_sdk::ReceiptDetails::new()
-                .with_maybe_credited_confirmed(pubky_dispatch_client::app::UserConfirmed::new())
-        )
-        .await
-        .unwrap_err()
-        .refusal(),
-        Some(Refusal::CreditHistoryLost)
-    ));
     seller_wallet.receive(None).await.unwrap();
+    let mut bare = record.clone();
+    bare.proof = None;
+    bare.receipt = None;
     seller_wallet
         .app_mut()
-        .delete_record(&target, Vec::new())
+        .put_record(&target, &bare.to_json().unwrap(), Vec::new())
         .await
         .unwrap();
     let before = w.record_writes(&w.bob, &key);
+    drop(shop);
+    let mut shop = Paykit::restore(
+        w.env(&w.bob, device),
+        Default::default(),
+        &backup,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
     shop.receive(None).await.unwrap();
     assert!(shop.retained_payee_receipts().await.unwrap().is_empty());
     assert_eq!(w.record_writes(&w.bob, &key), before);
@@ -5846,139 +5714,6 @@ async fn test_periods_a_retained_receipt_blocks_the_same_settlement_for_any_paye
         .record_key(&payee_request_at(&independent))
         .unwrap();
     assert!(shop.confirm_payment(&key).await.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn test_payee_deletion_an_offline_period_receipt_keeps_its_original_signed_request() {
-    let w = World::new();
-    let device = store();
-    let scopes = || AppScopes::new().request().build().unwrap();
-    let mut shop = w
-        .join_with(&w.bob, "shop", scopes(), Default::default(), device.clone())
-        .await;
-    let backup = shop.backup().await.unwrap();
-    let mut wallet = w.wallet("wallet").await;
-    let mut seller_wallet = w.join(&w.bob, "seller-wallet", scopes()).await;
-    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
-    let proof = period_proof(&w, shop.app_id(), january()).await;
-    w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop.app_id()],
-        "paykit.payment_proof",
-        vec![request.request_hash],
-        proof,
-    );
-    shop.receive(None).await.unwrap();
-    let target = payee_period_at(&request, january());
-    let key = shop.app().record_key(&target).unwrap();
-    let original = shop.confirm_payment(&key).await.unwrap().unwrap();
-    seller_wallet.receive(None).await.unwrap();
-    seller_wallet
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    seller_wallet
-        .app_mut()
-        .delete_record(&payee_request_at(&request), Vec::new())
-        .await
-        .unwrap();
-    let before = w.record_writes(&w.bob, &key);
-    drop(shop);
-    let mut shop = Paykit::restore(
-        w.env(&w.bob, device),
-        Default::default(),
-        &backup,
-        w.rail.clone(),
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    let kept = shop.retained_payee_receipts().await.unwrap();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].receipt.message().msg_id, original);
-    assert_eq!(w.record_writes(&w.bob, &key), before);
-}
-
-#[tokio::test]
-async fn test_payee_deletion_a_period_confirmation_rereads_its_changed_request() {
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let mut wallet = w.wallet("wallet").await;
-    let mut seller_wallet = w
-        .join(
-            &w.bob,
-            "seller-wallet",
-            AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
-    let proof = period_proof(&w, shop.app_id(), january()).await;
-    w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop.app_id()],
-        "paykit.payment_proof",
-        vec![request.request_hash],
-        proof,
-    );
-    shop.receive(None).await.unwrap();
-    seller_wallet.receive(None).await.unwrap();
-    let target = payee_period_at(&request, january());
-    let period = shop.app().record_key(&target).unwrap();
-    let parent = payee_request_at(&request);
-    let key = seller_wallet.app().record_key(&parent).unwrap();
-    let value = seller_wallet
-        .app()
-        .shared_record(&key)
-        .await
-        .unwrap()
-        .unwrap()
-        .content;
-    let mut marked = paykit_lib::records::ActivityRecord::read(
-        value.value().unwrap(),
-        &w.bob_id(),
-        paykit_lib::records::ActivitySide::Payee,
-    )
-    .unwrap();
-    marked.lost_to_delete = Some([79; 32]);
-    seller_wallet
-        .app_mut()
-        .put_record(&parent, &marked.to_json().unwrap(), Vec::new())
-        .await
-        .unwrap();
-    let checks = w.rail.proof_checks().len();
-    let writes = w.record_writes(&w.bob, &period);
-    assert!(matches!(
-        shop.confirm_payment(&period).await.unwrap_err().refusal(),
-        Some(Refusal::CreditHistoryLost)
-    ));
-    assert_eq!(w.rail.proof_checks().len(), checks + 1);
-    assert_eq!(w.record_writes(&w.bob, &period), writes);
-    let held = shop
-        .app()
-        .shared_record(&period)
-        .await
-        .unwrap()
-        .unwrap()
-        .content;
-    assert!(paykit_lib::records::ActivityRecord::read(
-        held.value().unwrap(),
-        &w.bob_id(),
-        paykit_lib::records::ActivitySide::Payee
-    )
-    .unwrap()
-    .receipt
-    .is_none());
-    wallet.receive(None).await.unwrap();
-    assert!(wallet
-        .receipts(paykit_sdk::ReceiptsOf::All)
-        .await
-        .unwrap()
-        .is_empty());
 }
 
 #[tokio::test]
