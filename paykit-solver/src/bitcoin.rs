@@ -14,7 +14,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use lightning_invoice::{Bolt11Invoice, Currency};
-use paykit_lib::{Asset, Decimal, PaymentAmount};
+use paykit_lib::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+};
 
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, Mode, Policy, SolverError,
@@ -37,9 +39,10 @@ const ONCHAIN_PREFERENCE: [&str; 4] = ["p2tr", "p2wpkh", "p2sh", "p2pkh"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     /// The Payment Endpoint Identifier.
-    pub identifier: String,
-    /// The Payment Endpoint Payload: an invoice, an LNURL or an address.
-    pub payload: String,
+    pub identifier: PaymentEndpointIdentifier,
+    /// The Payment Endpoint Payload: an invoice, an LNURL or an address. Its `Debug` shows only
+    /// its size, so a logged route never prints the destination.
+    pub payload: PaymentEndpointPayload,
     /// `false` when the Payee gave the endpoint for one payment: a Private Payment List entry
     /// with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's
     /// per-period endpoint (`per_period_endpoints: true`). `true` otherwise, including a reusable
@@ -63,7 +66,8 @@ pub struct DirectBalance {
 }
 
 /// A one-leg route through a service the wallet holds a balance on, such as a withdrawal to the
-/// Payee's on-chain address. The wallet quotes it with that service's engine and runs it.
+/// Payee's on-chain address. The wallet quotes it with that service's engine and runs it, and
+/// quotes it only once no direct candidate passes (see [`Request::service_legs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -81,8 +85,9 @@ pub struct ServiceLeg {
     pub atomicity: Atomicity,
     /// Whether the service holds the funds mid-route with no exit the wallet can take alone.
     pub custodial: bool,
-    /// When the quote stops holding, or 0 when it does not expire.
-    pub valid_until_unix: u64,
+    /// When the quote stops holding, in seconds since the Unix epoch; `None` only when the
+    /// service says the quote does not expire.
+    pub valid_until_unix: Option<u64>,
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
 }
@@ -90,8 +95,9 @@ pub struct ServiceLeg {
 /// What the wallet knows when it pays a Payee's Bitcoin endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// What the Payee must receive.
-    pub amount_sat: u64,
+    /// What the Payee must receive, in millisatoshis. Only Lightning pays an amount that is not a
+    /// whole number of satoshis.
+    pub amount_msat: u64,
     /// All of the Payee's current Payment Endpoints. Pass the full list: the solver picks the
     /// endpoint, checking BOLT11 invoices for network, expiry and amount.
     pub endpoints: Vec<Endpoint>,
@@ -99,7 +105,11 @@ pub struct Request {
     pub lightning: Option<DirectBalance>,
     /// The wallet's on-chain balance.
     pub onchain: Option<DirectBalance>,
-    /// Service legs, each already quoted.
+    /// Service legs, each already quoted. Quote them only once [`candidates`] for the request
+    /// without them returns no direct candidate: a quote that carries the Payee's address and
+    /// amount is a request for quote, which solver-modes Section 3 item 2 sends only when no
+    /// direct route passes, so quoting early tells the service about a payment Lightning or on
+    /// chain would have made directly.
     pub service_legs: Vec<ServiceLeg>,
     /// When the payment must have settled, in milliseconds since the Unix epoch; `None` when
     /// it has no deadline.
@@ -171,13 +181,13 @@ fn invoice_currency(network: Network) -> Option<Currency> {
     }
 }
 
-/// Whether a Lightning endpoint can be paid `amount_sat` at `now_ms`, in milliseconds since the
+/// Whether a Lightning endpoint can be paid `amount_msat` at `now_ms`, in milliseconds since the
 /// Unix epoch. A BOLT11 invoice must be
 /// for the wallet's network, unexpired, and amountless or for exactly the amount. An LNURL is only
 /// checked for a payload, since checking it needs a network call.
 pub fn lightning_payable(
     endpoint: &Endpoint,
-    amount_sat: u64,
+    amount_msat: u64,
     network: Network,
     now_ms: u64,
 ) -> bool {
@@ -185,12 +195,9 @@ pub fn lightning_payable(
         return false;
     };
     match endpoint.identifier.as_str() {
-        "btc-lightning-lnurl" => !endpoint.payload.trim().is_empty(),
+        "btc-lightning-lnurl" => !endpoint.payload.as_str().trim().is_empty(),
         "btc-lightning-bolt11" => {
-            let Ok(invoice) = Bolt11Invoice::from_str(endpoint.payload.trim()) else {
-                return false;
-            };
-            let Some(amount_msat) = amount_sat.checked_mul(1000) else {
+            let Ok(invoice) = Bolt11Invoice::from_str(endpoint.payload.as_str().trim()) else {
                 return false;
             };
             invoice.currency() == currency
@@ -214,7 +221,9 @@ fn ordered<'a>(
     let mut found: Vec<(bool, usize, &Endpoint)> = endpoints
         .iter()
         .filter_map(|e| {
-            let rank = identifiers.iter().position(|id| *id == e.identifier)?;
+            let rank = identifiers
+                .iter()
+                .position(|id| id == e.identifier.as_str())?;
             payable(e).then_some((e.reusable, rank, e))
         })
         .collect();
@@ -224,13 +233,13 @@ fn ordered<'a>(
 
 fn lightning_endpoints(
     endpoints: &[Endpoint],
-    amount_sat: u64,
+    amount_msat: u64,
     network: Network,
     now_ms: u64,
 ) -> Vec<&Endpoint> {
     let identifiers = LIGHTNING_PREFERENCE.map(String::from);
     ordered(endpoints, &identifiers, |e| {
-        lightning_payable(e, amount_sat, network, now_ms)
+        lightning_payable(e, amount_msat, network, now_ms)
     })
 }
 
@@ -248,14 +257,18 @@ pub fn onchain_payable(endpoint: &Endpoint, network: Network) -> bool {
     let Some(rail) = network_label(network) else {
         return false;
     };
-    let expected = match endpoint.identifier.strip_prefix(&format!("btc-{rail}-")) {
+    let expected = match endpoint
+        .identifier
+        .as_str()
+        .strip_prefix(&format!("btc-{rail}-"))
+    {
         Some("p2tr") => AddressType::P2tr,
         Some("p2wpkh") => AddressType::P2wpkh,
         Some("p2sh") => AddressType::P2sh,
         Some("p2pkh") => AddressType::P2pkh,
         _ => return false,
     };
-    Address::from_str(endpoint.payload.trim())
+    Address::from_str(endpoint.payload.as_str().trim())
         .ok()
         .and_then(|address| address.require_network(network).ok())
         .is_some_and(|address| {
@@ -275,11 +288,11 @@ fn taproot_key_valid(address: &::bitcoin::Address) -> bool {
 /// The Lightning endpoint the wallet pays: single-use before reusable, then BOLT11 before LNURL.
 pub fn lightning_endpoint(
     endpoints: &[Endpoint],
-    amount_sat: u64,
+    amount_msat: u64,
     network: Network,
     now_ms: u64,
 ) -> Option<&Endpoint> {
-    lightning_endpoints(endpoints, amount_sat, network, now_ms)
+    lightning_endpoints(endpoints, amount_msat, network, now_ms)
         .into_iter()
         .next()
 }
@@ -290,9 +303,11 @@ pub fn onchain_endpoint(endpoints: &[Endpoint], network: Network) -> Option<&End
     onchain_endpoints(endpoints, network).into_iter().next()
 }
 
-fn sats(value: u64) -> PaymentAmount {
+/// `msat` millisatoshis as a BTC amount, scaled by 10^18. It fits: `u64::MAX` twice over in
+/// millisatoshis is below 2^76, and 10^7 is below 2^24.
+fn msats(msat: u128) -> PaymentAmount {
     PaymentAmount {
-        value: Decimal::from_scaled(u128::from(value) * 10_000_000_000),
+        value: Decimal::from_scaled(msat * 10_000_000),
         asset: btc(),
     }
 }
@@ -310,8 +325,8 @@ fn destination(endpoint: &Endpoint) -> String {
     use ::bitcoin::hashes::{sha256, Hash as _};
     let bech32 = ["lightning-bolt11", "lightning-lnurl", "-p2wpkh", "-p2tr"]
         .iter()
-        .any(|kind| endpoint.identifier.ends_with(kind));
-    let payload = endpoint.payload.trim();
+        .any(|kind| endpoint.identifier.as_str().ends_with(kind));
+    let payload = endpoint.payload.as_str().trim();
     let payload = if bech32 {
         payload.to_lowercase()
     } else {
@@ -330,7 +345,7 @@ const QUOTE_FRESHNESS_S: u64 = 5;
 /// with a quote that holds at least 5 s past `now_ms`, in milliseconds since the Unix epoch. A candidate that misses
 /// `request.deadline_ms` or is in `request.excluded_routes` is left out.
 pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Candidate, Route)> {
-    let amount = request.amount_sat;
+    let amount = request.amount_msat;
     let endpoints = &request.endpoints;
     let mut out = vec![];
     let direct = [
@@ -351,10 +366,12 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         let Some(balance) = balance else {
             continue;
         };
-        let Some(gross_sat) = amount.checked_add(balance.fee_sat) else {
+        // On chain pays whole satoshis only.
+        if rail == "onchain" && !amount.is_multiple_of(1_000) {
             continue;
-        };
-        if balance.spendable_sat < amount {
+        }
+        let gross_msat = u128::from(amount) + u128::from(balance.fee_sat) * 1_000;
+        if u128::from(balance.spendable_sat) * 1_000 < u128::from(amount) {
             continue;
         }
         // The best endpoint on the rail whose route has not already failed.
@@ -371,7 +388,7 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         let candidate = Candidate {
             route_id: id.clone(),
             group: Group::Direct,
-            spend: vec![sats(gross_sat)],
+            spend: vec![msats(gross_msat)],
             eta_s: balance.eta_s,
             atomicity: Atomicity::Direct,
             custodial: false,
@@ -387,15 +404,15 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         out.push((candidate, route));
     }
     for leg in &request.service_legs {
-        let live = leg.valid_until_unix == 0
-            || leg
-                .valid_until_unix
+        let live = leg.valid_until_unix.is_none_or(|until| {
+            until
                 .checked_mul(1_000)
                 .zip(now_ms.checked_add(QUOTE_FRESHNESS_S * 1_000))
-                .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms);
+                .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms)
+        });
         if !endpoints.contains(&leg.endpoint)
             || !onchain_payable(&leg.endpoint, network)
-            || leg.delivered_sat != amount
+            || u128::from(leg.delivered_sat) * 1_000 != u128::from(amount)
             || leg.debit_sat < leg.delivered_sat
             || !live
         {
@@ -411,7 +428,7 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
                 &destination(&leg.endpoint),
             ),
             group: Group::Routed,
-            spend: vec![sats(leg.debit_sat)],
+            spend: vec![msats(u128::from(leg.debit_sat) * 1_000)],
             eta_s: leg.eta_s,
             atomicity: leg.atomicity,
             custodial: leg.custodial,
@@ -432,7 +449,7 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
     out
 }
 
-/// The route for paying `request.amount_sat` in `mode` at `now_ms`: the first of
+/// The route for paying `request.amount_msat` in `mode` at `now_ms`: the first of
 /// [`candidates`] as [`rank`] orders them, or [`Route::None`].
 ///
 /// # Errors
@@ -446,7 +463,7 @@ pub fn route_payment(
     network: Network,
     now_ms: u64,
 ) -> Result<Route, SolverError> {
-    if request.amount_sat == 0 {
+    if request.amount_msat == 0 {
         return Err(SolverError::ZeroAmount);
     }
     let mut found = candidates(request, network, now_ms);
@@ -457,7 +474,7 @@ pub fn route_payment(
     }
     let ranked = rank(
         mode,
-        &sats(request.amount_sat),
+        &msats(u128::from(request.amount_msat)),
         &[],
         policy,
         found.iter().map(|(c, _)| c.clone()).collect(),
@@ -524,6 +541,14 @@ mod tests {
         .to_string()
     }
 
+    fn id(identifier: &str) -> PaymentEndpointIdentifier {
+        PaymentEndpointIdentifier::new(identifier).unwrap()
+    }
+
+    fn pl(payload: &str) -> PaymentEndpointPayload {
+        PaymentEndpointPayload::new(payload).unwrap()
+    }
+
     fn endpoint(identifier: &str) -> Endpoint {
         let payload = match identifier {
             "btc-lightning-bolt11" => bolt11(Currency::Regtest, Some(20_000_000), 3_600),
@@ -531,8 +556,8 @@ mod tests {
             _ => address(identifier, 0xcd),
         };
         Endpoint {
-            identifier: identifier.into(),
-            payload,
+            identifier: id(identifier),
+            payload: pl(&payload),
             reusable: true,
             app_id: "paykit".into(),
         }
@@ -555,7 +580,7 @@ mod tests {
             debit_sat: debit,
             atomicity: Atomicity::Operator,
             custodial: true,
-            valid_until_unix: until,
+            valid_until_unix: (until > 0).then_some(until),
             eta_s: None,
         }
     }
@@ -564,7 +589,7 @@ mod tests {
     /// cheaper whenever both can pay.
     fn request(endpoints: &[&str], lightning: u64, onchain: u64, legs: Vec<ServiceLeg>) -> Request {
         Request {
-            amount_sat: 20_000,
+            amount_msat: 20_000_000,
             endpoints: endpoints.iter().map(|id| endpoint(id)).collect(),
             lightning: balance(lightning, 10),
             onchain: balance(onchain, 500),
@@ -671,8 +696,8 @@ mod tests {
         for payload in unpayable {
             let mut request = request(&["btc-regtest-p2wpkh"], 20_000, 20_000, vec![]);
             request.endpoints.push(Endpoint {
-                identifier: "btc-lightning-bolt11".into(),
-                payload,
+                identifier: id("btc-lightning-bolt11"),
+                payload: pl(&payload),
                 reusable: true,
                 app_id: "paykit".into(),
             });
@@ -680,16 +705,16 @@ mod tests {
         }
         let mut amountless = request(&[], 20_000, 0, vec![]);
         amountless.endpoints.push(Endpoint {
-            identifier: "btc-lightning-bolt11".into(),
-            payload: bolt11(Currency::Regtest, None, 3_600),
+            identifier: id("btc-lightning-bolt11"),
+            payload: pl(&bolt11(Currency::Regtest, None, 3_600)),
             reusable: true,
             app_id: "paykit".into(),
         });
         assert!(matches!(route(amountless), Route::Direct { .. }));
         let mut empty_lnurl = request(&[], 20_000, 0, vec![]);
         empty_lnurl.endpoints.push(Endpoint {
-            identifier: "btc-lightning-lnurl".into(),
-            payload: " ".into(),
+            identifier: id("btc-lightning-lnurl"),
+            payload: pl(" "),
             reusable: true,
             app_id: "paykit".into(),
         });
@@ -699,7 +724,7 @@ mod tests {
     #[test]
     fn test_route_ignores_legs_to_an_address_the_payee_did_not_publish() {
         let mut other = leg("btc-regtest-p2wpkh", 20_000, 20_001, 0);
-        other.endpoint.payload = address("btc-regtest-p2wpkh", 0xef);
+        other.endpoint.payload = pl(&address("btc-regtest-p2wpkh", 0xef));
         assert!(matches!(
             route(request(&["btc-regtest-p2wpkh"], 0, 0, vec![other])),
             Route::None { .. }
@@ -734,8 +759,8 @@ mod tests {
         let mut request = request(&published, 20_000, 20_000, legs);
         for currency in [Currency::Regtest, Currency::BitcoinTestnet] {
             request.endpoints.push(Endpoint {
-                identifier: "btc-lightning-bolt11".into(),
-                payload: bolt11(currency, None, 3_600),
+                identifier: id("btc-lightning-bolt11"),
+                payload: pl(&bolt11(currency, None, 3_600)),
                 reusable: true,
                 app_id: "paykit".into(),
             });
@@ -760,7 +785,7 @@ mod tests {
             }
         );
         let zero = Request {
-            amount_sat: 0,
+            amount_msat: 0,
             ..request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![])
         };
         assert_eq!(
@@ -814,13 +839,13 @@ mod tests {
         both.excluded_routes = vec![lightning];
         assert_eq!(route(both.clone()), direct("btc-regtest-p2wpkh", 500));
         // A replacement invoice is a new route.
-        both.endpoints[0].payload = bolt11(Currency::Regtest, Some(20_000_000), 1_800);
+        both.endpoints[0].payload = pl(&bolt11(Currency::Regtest, Some(20_000_000), 1_800));
         let Route::Direct { endpoint, .. } = route(both.clone()) else {
             panic!("expected the replacement invoice");
         };
-        assert_eq!(endpoint.identifier, "btc-lightning-bolt11");
+        assert_eq!(endpoint.identifier.as_str(), "btc-lightning-bolt11");
         // The failed invoice in uppercase is still the failed route.
-        both.endpoints[0].payload = failed.payload.to_uppercase();
+        both.endpoints[0].payload = pl(&failed.payload.as_str().to_uppercase());
         both.excluded_routes = vec![route_id(
             "direct",
             "lightning",
@@ -861,8 +886,8 @@ mod tests {
         request.excluded_routes = vec![route_id];
         assert_eq!(route(request.clone()), direct("btc-lightning-lnurl", 10));
         let blank = Endpoint {
-            identifier: "btc-regtest-p2wpkh".into(),
-            payload: " ".into(),
+            identifier: id("btc-regtest-p2wpkh"),
+            payload: pl(" "),
             reusable: true,
             app_id: "paykit".into(),
         };
@@ -883,7 +908,7 @@ mod tests {
         let Route::Direct { endpoint, .. } = route(request) else {
             panic!("expected a direct route");
         };
-        assert_eq!(endpoint.identifier, "btc-regtest-p2wpkh");
+        assert_eq!(endpoint.identifier.as_str(), "btc-regtest-p2wpkh");
     }
 
     #[test]
@@ -899,23 +924,52 @@ mod tests {
     }
 
     #[test]
-    fn test_route_leaves_out_amounts_that_overflow() {
-        let mut request = request(&["btc-regtest-p2wpkh"], 0, u64::MAX, vec![]);
-        request.amount_sat = u64::MAX;
-        assert!(matches!(route(request), Route::None { .. }));
-        let invoice = endpoint("btc-lightning-bolt11");
-        assert!(!lightning_payable(
-            &invoice,
-            u64::MAX,
+    fn test_route_pays_a_millisat_amount_only_over_lightning() {
+        let mut request = request(&["btc-regtest-p2wpkh"], 20_001, 20_001, vec![]);
+        request.amount_msat = 20_000_100;
+        let mut exact = endpoint("btc-lightning-bolt11");
+        exact.payload = pl(&bolt11(Currency::Regtest, Some(20_000_100), 3_600));
+        assert!(lightning_payable(
+            &exact,
+            20_000_100,
             Network::Regtest,
-            NOW_MS,
+            NOW_MS
         ));
+        // The whole-sat invoice from `endpoint` is for 20,000 sats, not 20,000.1.
+        let whole = endpoint("btc-lightning-bolt11");
+        assert!(!lightning_payable(
+            &whole,
+            20_000_100,
+            Network::Regtest,
+            NOW_MS
+        ));
+        request.endpoints.push(whole);
+        request.endpoints.push(exact.clone());
+        let Route::Direct { endpoint: paid, .. } = route(request.clone()) else {
+            panic!("expected the exact invoice");
+        };
+        assert_eq!(paid, exact);
+        // A Lightning balance of 20,000 sats falls 0.1 short.
+        request.lightning.as_mut().unwrap().spendable_sat = 20_000;
+        assert!(matches!(route(request.clone()), Route::None { .. }));
+        // On chain, and a leg that delivers whole sats, pay whole sats only.
+        request.lightning = None;
+        request.service_legs = vec![leg("btc-regtest-p2wpkh", 20_000, 20_001, 0)];
+        assert!(matches!(route(request), Route::None { .. }));
         assert!(!lightning_payable(
             &endpoint("btc-regtest-p2tr"),
-            20_000,
+            20_000_000,
             Network::Regtest,
             NOW_MS,
         ));
+    }
+
+    #[test]
+    fn test_route_prices_the_largest_amounts_without_overflow() {
+        let mut request = request(&["btc-regtest-p2wpkh"], 0, u64::MAX, vec![]);
+        request.amount_msat = u64::MAX / 1_000 * 1_000;
+        request.onchain.as_mut().unwrap().fee_sat = u64::MAX;
+        assert!(matches!(route(request), Route::Direct { .. }));
     }
 
     #[test]
@@ -934,7 +988,7 @@ mod tests {
         ];
         for payload in bad {
             let mut malformed = endpoint("btc-regtest-p2tr");
-            malformed.payload = payload;
+            malformed.payload = pl(&payload);
             assert!(!onchain_payable(&malformed, Network::Regtest));
             request.endpoints.insert(0, malformed);
         }
@@ -974,20 +1028,34 @@ mod tests {
         let service = request(&["btc-regtest-p2wpkh"], 0, 0, legs);
         assert!(matches!(at(&service, NOW_MS), Route::Service { .. }));
         assert!(matches!(at(&service, NOW_MS + 1), Route::None { .. }));
+        // `Some(0)` is a quote that expired at the epoch; only `None` never expires.
+        let mut expired = service.clone();
+        expired.service_legs[0].valid_until_unix = Some(0);
+        assert!(matches!(at(&expired, NOW_MS), Route::None { .. }));
+        expired.service_legs[0].valid_until_unix = None;
+        assert!(matches!(at(&expired, NOW_MS), Route::Service { .. }));
         // An invoice that expires 5 s after now is payable until then, to the millisecond.
         let mut invoice = endpoint("btc-lightning-bolt11");
-        invoice.payload = bolt11(Currency::Regtest, Some(20_000_000), 15);
+        invoice.payload = pl(&bolt11(Currency::Regtest, Some(20_000_000), 15));
         assert!(lightning_payable(
             &invoice,
-            20_000,
+            20_000_000,
             Network::Regtest,
             NOW_MS + 4_999
         ));
         assert!(!lightning_payable(
             &invoice,
-            20_000,
+            20_000_000,
             Network::Regtest,
             NOW_MS + 5_001
         ));
+    }
+
+    #[test]
+    fn test_a_logged_route_never_prints_the_destination() {
+        let picked = route(request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![]));
+        assert!(matches!(picked, Route::Direct { .. }));
+        let address = address("btc-regtest-p2wpkh", 0xcd);
+        assert!(!format!("{picked:?}").contains(&address));
     }
 }
