@@ -5,7 +5,7 @@ member of app records, the executor grant, messages and shared record values. Ev
 keys and fixed randomness by `paykit-lib`'s vector tests on this repository's `v0.2` branch (How the files were generated, below), so any implementation can check
 them byte for byte. `allowance_usage.json`'s terms, ledgers, claims and times are written by hand, and the same tests compute its usage and verdicts (Allowance usage conformance, below). The conformance scope is described below.
 
-**This set builds on no vector of [the Dispatch's set](https://github.com/pubky/pubky-dispatch/tree/3770317a11d38cb4aa0a84c6320b826704af5195/spec/vectors), at pubky-dispatch commit `3770317a11d38cb4aa0a84c6320b826704af5195`, this specification's Dispatch baseline, whose bytes this set uses**: its fixed keys, certificates and records are its own (`keys.json`, `documents.json` `certificates`), and its seeds, encodings and times follow that set's conventions. For wallet and service behavior, see the [implementation table](../implementation.md) and the [conformance cases](../conformance.md).
+**This set builds on no vector of [the Dispatch's set](https://github.com/pubky/pubky-dispatch/tree/81d113b328ca12dc27f69aece76eb1a5c9222563/spec/vectors), at pubky-dispatch commit `81d113b328ca12dc27f69aece76eb1a5c9222563`, this specification's Dispatch baseline, whose bytes this set uses**: its fixed keys, certificates and records are its own (`keys.json`, `documents.json` `certificates`), and its seeds, encodings and times follow that set's conventions. For wallet and service behavior, see the [implementation table](../implementation.md) and the [conformance cases](../conformance.md).
 
 ## App-record format coverage
 
