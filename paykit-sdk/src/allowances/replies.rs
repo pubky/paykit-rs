@@ -1161,7 +1161,7 @@ impl Paykit {
     }
 
     /// Apply the first eligible reply to the exact current proposal. A rejection deletes
-    /// that proposal. An acceptance also opens the permanent pair and the payer’s ledger.
+    /// that proposal. An acceptance also opens the permanent pair and the payer's ledger.
     async fn apply_pending_reply(
         &mut self,
         target: &pubky_dispatch_client::app::RecordTarget,

@@ -200,7 +200,7 @@ impl PayOptions {
         self
     }
 
-    /// Select the signed details supplying this Billing Period’s destination, rates, or both (Paykit spec 8.2).
+    /// Select the signed details supplying this Billing Period's destination, rates, or both (Paykit spec 8.2).
     #[must_use]
     pub fn with_period_details(mut self, msg_id: impl Into<String>) -> Self {
         self.period_details = Some(msg_id.into());

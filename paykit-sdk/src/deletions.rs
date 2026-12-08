@@ -1,4 +1,4 @@
-//! Retain a payee’s signed receipt and its credit restriction after a deletion (Paykit spec 6).
+//! Retain a payee's signed receipt and its credit restriction after a deletion (Paykit spec 6).
 
 mod restore;
 

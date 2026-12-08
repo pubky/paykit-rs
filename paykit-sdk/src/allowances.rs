@@ -11,7 +11,7 @@
 //!   pending inventory. A matching first rejection or withdrawal closes the selected
 //!   pending version. A verified acceptance followed by a distinct rejection holds the
 //!   proposal while the acceptance awaits placement. The original recipient-signed
-//!   acceptance opens a permanent Allowance together with the original ledger on the payer’s account.
+//!   acceptance opens a permanent Allowance together with the original ledger on the payer's account.
 //! - **The stop:** a counterparty's `allowance_end` is kept in the app's own state in the
 //!   commit that passes its entry, with no write at the Dispatch (`ae/`): at once for an
 //!   Allowance whose record the app holds, whatever the record's value, never waiting for
