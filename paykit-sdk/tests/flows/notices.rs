@@ -8,7 +8,7 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{NoticeKind, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
-use pubky_dispatch_core::claims::ClaimStatus;
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, EntryKind};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::DAY_MS;
 
@@ -55,6 +55,48 @@ async fn paid_after_failed_by(
 async fn receipt(shop: &mut Paykit) {
     let record = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+}
+
+/// The hash of the receipt bob's record holds, which a `done` by evidence cites.
+async fn receipt_hash(shop: &Paykit) -> [u8; 32] {
+    let key = shop.payee_activity().await.unwrap()[0].record;
+    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+    paykit_lib::records::ActivityRecord::read(
+        held.content.value().unwrap(),
+        &shop.identity(),
+        paykit_lib::records::ActivitySide::Payee,
+    )
+    .unwrap()
+    .receipt
+    .unwrap()
+    .hash()
+}
+
+/// The claim at `obligation`, read through `app`, after checking that its one `done` names
+/// `attempt` with basis `evidence` and the receipt hash `hash` (Dispatch spec 10.2 row 3).
+async fn done_by_evidence(
+    app: &mut Paykit,
+    obligation: &[u8; 32],
+    attempt: paykit_lib::AttemptId,
+    hash: [u8; 32],
+) -> ClaimView {
+    let read = app.app_mut().read_claim(obligation).await.unwrap().unwrap();
+    let done: Vec<_> = read
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.entry.kind, EntryKind::Done { .. }))
+        .collect();
+    assert_eq!(done.len(), 1, "{:?}", read.entries);
+    assert_eq!(done[0].entry.attempt_id, attempt.to_bytes());
+    assert_eq!(
+        done[0].entry.kind,
+        EntryKind::Done {
+            basis: Basis::Evidence,
+            evidence_ref: Some(hash),
+        }
+    );
+    assert_eq!(read.view.status, ClaimStatus::Settled);
+    read.view
 }
 
 #[tokio::test]
@@ -715,7 +757,17 @@ async fn test_notices_receipt_on_a_claim_settled_already_ends_the_wait() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.view.status, ClaimStatus::Settled);
+    // The wallet's view, kept at the receipt's place in its feed, is behind the `done`: its
+    // own `done` meets `409 conflict`, and the claim it reads again is as the other app left
+    // it.
     wallet.receive(None).await.unwrap();
+    let after = other
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.view, claim.view);
     w.clock.advance_ms(PAST_THE_CLAIM_MS);
     wallet.receive(None).await.unwrap();
     wallet.resume_payments().await.unwrap();
@@ -1151,4 +1203,254 @@ async fn test_notices_acknowledged_of_a_payment_the_backup_lacks_dropped_at_an_i
     let wallet = restored_in_place(&w, storage, &backup).await;
     let held = wallet.app().protocol_scan("paykit", b"nt/").await.unwrap();
     assert!(held.iter().all(|(k, _)| k != &key), "{held:?}");
+}
+
+#[tokio::test]
+async fn test_notices_receipt_settles_its_attempt_by_evidence_leaving_the_others() {
+    // The claim holds a second attempt, still open, so it keeps its entries: the receipt
+    // writes `done` by evidence for the attempt it names, citing its hash, and the other
+    // attempt's outcome and flags stay.
+    let w = World::new();
+    let (mut wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let second = [9; 16];
+    w.alice
+        .dispatch()
+        .open_attempt(obligation, second, wallet.app_id())
+        .unwrap();
+    let mut inspector = w.wallet("inspector").await;
+    let shown = |view: &ClaimView| {
+        view.attempts
+            .iter()
+            .find(|attempt| attempt.attempt_id == second)
+            .cloned()
+            .unwrap()
+    };
+    let before = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    receipt(&mut shop).await;
+    wallet.receive(None).await.unwrap();
+    let hash = receipt_hash(&shop).await;
+    let view = done_by_evidence(&mut inspector, &obligation, attempt_id, hash).await;
+    assert_eq!(shown(&view), shown(&before));
+    assert!(wallet.notices().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_notices_late_receipt_read_refused_for_good_raises_one_from_the_kept_view() {
+    // Past the window the claim is read, and the read is refused for good: no `done` can be
+    // written, so the own app whose kept view shows the attempt failed tells its user, once,
+    // and records the receipt.
+    let w = World::new();
+    let mut other = w.wallet("second").await;
+    let (_wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    other.receive(None).await.unwrap();
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    receipt(&mut shop).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "claims".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    other.receive(None).await.unwrap();
+    let notices = other.notices().await.unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, NoticeKind::PaidAfterFailed);
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert!(other.requests().await.unwrap()[0].receipt.is_some());
+    other.receive(None).await.unwrap();
+    assert_eq!(other.notices().await.unwrap(), notices);
+}
+
+#[tokio::test]
+async fn test_notices_later_copy_of_a_held_receipt_reads_no_claim() {
+    // Past the window, a second receipt of the proof the record holds a receipt of already,
+    // for an attempt no entry waits on, has nothing left to decide: it reads no claim. The
+    // claim read is armed to fail; it is still armed after the copy is taken.
+    let w = World::new();
+    let mut other = w.wallet("second").await;
+    let (wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    other.receive(None).await.unwrap();
+    receipt(&mut shop).await;
+    other.receive(None).await.unwrap();
+    w.clock.advance_ms(PAST_THE_CLAIM_MS);
+    let view = other.requests().await.unwrap().remove(0);
+    let held = other
+        .app()
+        .shared_record(&view.record)
+        .await
+        .unwrap()
+        .unwrap();
+    let record = paykit_lib::records::ActivityRecord::read(
+        held.content.value().unwrap(),
+        &w.alice_id(),
+        paykit_lib::records::ActivitySide::Payer,
+    )
+    .unwrap();
+    let proof = record.proof.unwrap().hash();
+    let body = paykit_lib::bodies::PaymentReceipt {
+        attempt_id,
+        billing_period: None,
+        metadata: None,
+        payment_reference: None,
+    }
+    .to_body(2)
+    .unwrap();
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[other.app_id()],
+        "paykit.payment_receipt",
+        vec![proof, view.request.request_hash],
+        body,
+    );
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "claims".into(),
+        code: ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    other.receive(None).await.unwrap();
+    assert!(other.notices().await.unwrap().is_empty());
+    // The armed failure answers this read: the copy made none.
+    assert!(other.app_mut().read_claim(&obligation).await.is_err());
+}
+
+#[tokio::test]
+async fn test_notices_stored_receipt_settles_its_attempt_by_evidence() {
+    // Within the claim's window, the wallet holds its record unopened after an epoch rotation,
+    // so the receipt is kept and written later, from the store: that write records `done` by
+    // evidence for the attempt the receipt names, citing its hash, and leaves the claim's
+    // other attempt as it was.
+    let w = World::new();
+    let mut phone = w.wallet("phone").await;
+    let (mut wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let request = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: wallet.payments().await.unwrap()[0].request_hash.unwrap(),
+    };
+    phone.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    crate::unrequested::store_bundle(&w, phone.app_id(), &phone.app().cert().clone());
+    phone.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let value = crate::outcome_record::record_value(&mut phone, &request)
+        .await
+        .unwrap();
+    crate::outcome_record::phone_writes(
+        &mut phone,
+        &request,
+        Some(&serde_json::to_vec(&value).unwrap()),
+    )
+    .await;
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let newest = w.alice.dispatch().identity_doc().unwrap().data_epoch();
+    let cert = wallet.app().cert().clone();
+    crate::unrequested::store_bundle_from(&w, wallet.app_id(), &cert, newest);
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let second = [9; 16];
+    w.alice
+        .dispatch()
+        .open_attempt(obligation, second, phone.app_id())
+        .unwrap();
+    let mut inspector = w.wallet("inspector").await;
+    let before = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    receipt(&mut shop).await;
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    // Kept, not written: the record's key isn't held yet.
+    let unwritten = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_ne!(unwritten.status, ClaimStatus::Settled);
+    crate::unrequested::store_bundle(&w, wallet.app_id(), &cert);
+    for _ in 0..3 {
+        wallet.receive(None).await.unwrap();
+    }
+    let view = done_by_evidence(
+        &mut inspector,
+        &obligation,
+        attempt_id,
+        receipt_hash(&shop).await,
+    )
+    .await;
+    let shown = |view: &ClaimView| {
+        view.attempts
+            .iter()
+            .find(|attempt| attempt.attempt_id == second)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(shown(&view), shown(&before));
+    assert!(wallet.notices().await.unwrap().is_empty());
+    let value = crate::outcome_record::record_value(&mut wallet, &request)
+        .await
+        .unwrap();
+    assert!(!value["receipt"].is_null(), "{value}");
+}
+
+#[tokio::test]
+async fn test_notices_receipt_placed_by_an_app_that_wrote_nothing_still_settles_at_the_next() {
+    // Two own apps that keep no view of the claim get the same receipt. The first's claim read
+    // is refused for good: it places the receipt and writes nothing on the claim. The second
+    // finds the receipt in the record, but nothing shows the claim's `done` written: it reads
+    // the claim and writes it.
+    let w = World::new();
+    let (wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+    let mut first = w.wallet("second").await;
+    let mut next = w.wallet("third").await;
+    first.receive(None).await.unwrap();
+    next.receive(None).await.unwrap();
+    receipt(&mut shop).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "claims".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    first.receive(None).await.unwrap();
+    assert!(first.requests().await.unwrap()[0].receipt.is_some());
+    let mut inspector = w.wallet("inspector").await;
+    let unwritten = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(unwritten.view.status, ClaimStatus::Settled);
+    next.receive(None).await.unwrap();
+    let claim = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.status, ClaimStatus::Settled);
+    let named = claim
+        .view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.attempt_id == attempt_id.to_bytes())
+        .unwrap();
+    assert_eq!(named.outcome, pubky_dispatch_core::claims::Outcome::Done);
 }

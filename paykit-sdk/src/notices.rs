@@ -26,9 +26,11 @@ use crate::state::{key, StateKey};
 #[non_exhaustive]
 pub enum NoticeKind {
     /// "Marked failed, was paid": the payee's receipt confirms a payment whose attempt was
-    /// written `failed`, and it arrived once the claim was gone, 30 days after its deadline,
-    /// so it can't be recorded on the claim (Paykit spec 7.2, "What a payment method
-    /// declares"). An app that gets the receipt and holds the failure raises it. An app
+    /// written `failed`, and it can't be recorded on the claim as that attempt's `done`: the
+    /// Dispatch holds no claim, refuses its read for good, or shows the claim SETTLED with the
+    /// attempt still `failed` (Paykit spec 7.2, "What a payment method declares"). It says no
+    /// more than that: not whether another attempt was paid too. An app that gets the receipt
+    /// and holds the failure raises it, once per attempt. An app
     /// holds the failure when it has it from a stable source: the attempt's owner from its
     /// own journal, or any own app, the owner included, from a view of the claim, kept or
     /// read, that shows the attempt `failed`. An owner restored from a backup that predates
