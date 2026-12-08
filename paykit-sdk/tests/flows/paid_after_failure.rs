@@ -620,11 +620,14 @@ pub(crate) struct RecordingStore {
     puts: std::sync::Mutex<Vec<Recorded>>,
 }
 
+/// Store keys, in the order a batch writes them.
+type Keys = Vec<Vec<u8>>;
+
 /// The keys one batch puts, each with its value, and the keys it deletes.
 #[derive(Default)]
 struct Recorded {
     puts: Vec<(Vec<u8>, Vec<u8>)>,
-    deletes: Vec<Vec<u8>>,
+    deletes: Keys,
 }
 
 impl RecordingStore {
@@ -668,7 +671,7 @@ impl RecordingStore {
         &self,
         key: &str,
         holds: impl Fn(&Value) -> bool,
-    ) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    ) -> Option<(Keys, Keys)> {
         let key = format!("p/paykit/{key}").into_bytes();
         self.puts
             .lock()
