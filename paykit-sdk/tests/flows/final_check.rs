@@ -3578,6 +3578,7 @@ async fn resolved_then_stopped(
             "paid_at_ms": null,
             "proof_msg_id": null,
             "method_failed": false,
+            "failed_on_claim": false,
             "ask_again": false,
             "paid_seen": null,
             "ledger_dropped": false,
