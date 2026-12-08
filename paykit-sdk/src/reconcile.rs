@@ -366,6 +366,13 @@ impl Paykit {
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
                         })) => {
+                            // That the payment was made is kept for its obligation first, by
+                            // the claim's deadline, whether or not an entry can be rebuilt:
+                            // a doubt left for want of a destination never lets a confirmed
+                            // payment go again (Paykit spec 7.1, No new attempt once paid).
+                            let deadline = read.as_ref().and_then(|read| read.view.deadline);
+                            self.saw_paid_unsettled(&id, obligation.claim_key, deadline)
+                                .await?;
                             if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.

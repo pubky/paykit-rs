@@ -352,7 +352,7 @@ async fn test_paid_after_failure_named_paid_once_its_claim_is_gone() {
 }
 
 /// A request with no deadline: no payment deadline and no proposal expiry.
-fn undated() -> paykit_sdk::RequestDraft {
+pub(crate) fn undated() -> paykit_sdk::RequestDraft {
     let mut endpoints = std::collections::BTreeMap::new();
     endpoints.insert(
         crate::common::endpoint("btc-lightning-bolt11"),
@@ -367,7 +367,7 @@ fn undated() -> paykit_sdk::RequestDraft {
 
 /// Renew the certificates of alice's `wallets` and of bob's `shop`, so all stay current
 /// across a long clock jump.
-async fn renew_all(w: &World, wallets: &mut [(&str, &mut Paykit)], shop: &mut Paykit) {
+pub(crate) async fn renew_all(w: &World, wallets: &mut [(&str, &mut Paykit)], shop: &mut Paykit) {
     let pay = paykit_sdk::AppScopes::new().pay().build().unwrap();
     let request_scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
     let mut apps: Vec<_> = wallets

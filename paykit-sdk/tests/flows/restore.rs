@@ -365,6 +365,12 @@ async fn test_restore_unresolvable_attempt_stays_doubtful() {
     let report = app.reconcile().await.unwrap();
     assert_eq!(report.doubtful.len(), 1, "{report:?}");
     assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
+    // Nothing showed it paid: its obligation isn't named paid.
+    let named = format!(
+        "ps/{}",
+        pubky_dispatch_core::enc::b64(&report.doubtful[0].obligation)
+    );
+    assert!(!crate::paid_after_failure::holds(&app, &named).await);
     // The user, who has seen "may already be paid", resolves it as paid.
     app.resolve_attempt(
         &report.doubtful[0].obligation,
@@ -554,6 +560,70 @@ async fn test_restore_paid_attempt_to_an_unknown_destination_stays_doubtful() {
         claim.view.status,
         pubky_dispatch_core::claims::ClaimStatus::Attempting
     );
+}
+
+#[tokio::test]
+async fn test_restore_paid_attempt_to_an_unknown_destination_is_paid_whatever_its_claim_shows() {
+    // The method's history shows the attempt paid, but the records can't tell which of two
+    // endpoints was paid, so no entry is rebuilt and the attempt stays doubtful. That the
+    // payment was made is kept for its obligation all the same: once the attempt is shown
+    // `unknown`, a payment by hand is refused, whatever doubt the user confirms (Paykit spec
+    // 7.1, No new attempt once paid).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut two = crate::paid_after_failure::undated();
+    if let paykit_lib::bodies::RequestDestination::Endpoints(endpoints) = &mut two.destination {
+        endpoints.insert(
+            crate::common::endpoint("btc-bitcoin-p2wpkh"),
+            paykit_lib::PaymentEndpointPayload::new("bc1qrequest").unwrap(),
+        );
+    }
+    let request = request_from(&mut shop, w.alice_id(), two).await;
+    wallet.receive(None).await.unwrap();
+    let (attempt_id, backup) =
+        paid_after_the_backup(&w, &mut wallet, &request, PayOptions::default()).await;
+    drop(wallet);
+
+    let mut app = restored(&w, &backup).await;
+    let report = app.reconcile().await.unwrap();
+    assert_eq!(report.doubtful.len(), 1, "{report:?}");
+    let obligation = report.doubtful[0].obligation;
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    // Left open, the attempt is orphaned; the user resolves it `unknown`, which a
+    // confirmation would pass.
+    w.clock
+        .set_ms(w.clock.now_ms() + 3 * pubky_dispatch_core::records::DAY_MS);
+    app.resolve_attempt(
+        &obligation,
+        attempt_id,
+        paykit_sdk::Resolution::Unknown,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    refused_as_paid(&mut app, &request).await;
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// A payment of `request` by `app` is refused as paid, the doubt shown, if any, confirmed.
+async fn refused_as_paid(app: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let mut options = PayOptions::default();
+    for _ in 0..2 {
+        let refused = app
+            .pay_request(request, options.clone())
+            .await
+            .outcome
+            .unwrap_err();
+        match refused.refusal() {
+            Some(Refusal::AlreadyPaid) => return,
+            Some(Refusal::MayBePaid {
+                doubt: Some(doubt), ..
+            }) => options = PayOptions::default().with_may_be_paid_confirmed((**doubt).clone()),
+            _ => panic!("{refused:?}"),
+        }
+    }
+    panic!("a confirmed doubt was refused again, not as paid");
 }
 
 /// A backup of a wallet with one payment in flight, as JSON, to damage, and the wallet's
