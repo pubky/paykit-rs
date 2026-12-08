@@ -1961,9 +1961,11 @@ fn receipt_effect(
     // nothing.
     let claims_write = cx.cert().has_permission(Permission::ClaimsWrite);
     // A later copy of a receipt the record holds already, for an attempt no entry waits on,
-    // decides nothing more: the first copy's claim effect went in the batch that placed it
+    // decides nothing more once the view the app keeps shows the claim's `done` written
     // ([`receipt_repeats`]). It reads no claim.
-    let claims_write = claims_write && !receipt_repeats(&found, journaled.as_ref());
+    let kept_view = cx.claim_view(&claim)?;
+    let claims_write = claims_write
+        && !receipt_repeats(&found, journaled.as_ref(), kept_view.as_ref(), &attempt_id);
     let obligation = claim;
     // A claim the app keeps no view of is read from the Dispatch first, so the receipt
     // settles it in the cursor's batch (Dispatch spec 10.2 row 3).
@@ -2022,7 +2024,7 @@ fn receipt_effect(
         journaled.as_ref(),
     );
     let service_time = cx.highest_service_time();
-    let views = failure_view(cx.claim_view(&obligation)?, read, service_time, &attempt_id);
+    let views = failure_view(kept_view, read, service_time, &attempt_id);
     let (view, kept) = match views {
         FailureView::View(views) => (views.current, views.kept),
         FailureView::ReadDispatch => return Err(Fail::Need(vec![Need::Claim(obligation)])),
@@ -2482,13 +2484,26 @@ pub(crate) struct ReceiptClaim<'a> {
 }
 
 /// Whether a receipt is a later copy of one its record holds already, for an attempt whose
-/// journal entry, if any, waits for no receipt: the first copy's write on the claim, its
-/// notice and the end of the wait went in the batch that placed it, so the copy has nothing
-/// left to decide and reads no claim.
-pub(crate) fn receipt_repeats(found: &ReceiptOnRecord, journaled: Option<&JournalEntry>) -> bool {
+/// journal entry, if any, waits for no receipt, on a claim whose `done` the view the app
+/// keeps, `kept`, shows written: the claim SETTLED or the named attempt `done`. The copy then
+/// has nothing left to decide and reads no claim. The record holding a receipt alone doesn't
+/// show the claim written: the app that placed it may have written nothing on it, its read
+/// refused for good, or under an older build (Dispatch spec 10.2 row 3).
+pub(crate) fn receipt_repeats(
+    found: &ReceiptOnRecord,
+    journaled: Option<&JournalEntry>,
+    kept: Option<&ClaimView>,
+    attempt: &AttemptId,
+) -> bool {
     found.names_held_proof
         && !found.first_receipt
         && !journaled.is_some_and(|entry| entry.failed_on_claim)
+        && kept.is_some_and(|view| {
+            view.status == ClaimStatus::Settled
+                || view
+                    .attempt(&attempt.to_bytes())
+                    .is_some_and(|shown| shown.outcome == Outcome::Done)
+        })
 }
 
 /// What a receipt does beside its placing ([`receipt_settles`]), each part in the batch that

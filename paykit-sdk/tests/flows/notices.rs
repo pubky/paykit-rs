@@ -1407,3 +1407,50 @@ async fn test_notices_stored_receipt_settles_its_attempt_by_evidence() {
         .unwrap();
     assert!(!value["receipt"].is_null(), "{value}");
 }
+
+#[tokio::test]
+async fn test_notices_receipt_placed_by_an_app_that_wrote_nothing_still_settles_at_the_next() {
+    // Two own apps that keep no view of the claim get the same receipt. The first's claim read
+    // is refused for good: it places the receipt and writes nothing on the claim. The second
+    // finds the receipt in the record, but nothing shows the claim's `done` written: it reads
+    // the claim and writes it.
+    let w = World::new();
+    let (wallet, mut shop, attempt_id) = paid_after_failed(&w).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+    let mut first = w.wallet("second").await;
+    let mut next = w.wallet("third").await;
+    first.receive(None).await.unwrap();
+    next.receive(None).await.unwrap();
+    receipt(&mut shop).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "claims".into(),
+        code: ErrorCode::PermissionMissing,
+        current: serde_json::Value::Null,
+    });
+    first.receive(None).await.unwrap();
+    assert!(first.requests().await.unwrap()[0].receipt.is_some());
+    let mut inspector = w.wallet("inspector").await;
+    let unwritten = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(unwritten.view.status, ClaimStatus::Settled);
+    next.receive(None).await.unwrap();
+    let claim = inspector
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.view.status, ClaimStatus::Settled);
+    let named = claim
+        .view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.attempt_id == attempt_id.to_bytes())
+        .unwrap();
+    assert_eq!(named.outcome, pubky_dispatch_core::claims::Outcome::Done);
+}

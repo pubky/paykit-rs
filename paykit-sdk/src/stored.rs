@@ -1689,8 +1689,13 @@ impl Paykit {
             |attempt| self.payment_obligation(attempt),
         );
         let journaled = self.journal_entry_on(&attempt_id, &obligation).await?;
+        let kept = self
+            .app
+            .claim_evidence(&obligation)
+            .await?
+            .map(|kept| kept.view);
         if self.app.cert().has_permission(Permission::ClaimsWrite)
-            && !receipt_repeats(&found, journaled.as_ref())
+            && !receipt_repeats(&found, journaled.as_ref(), kept.as_ref(), &attempt_id)
         {
             let deadline = receipt_deadline(
                 &stored,
@@ -1701,11 +1706,6 @@ impl Paykit {
             // (`receive::failure_view`): the view the app keeps, or the Dispatch's read where
             // it asks for it, with no view kept, past the window or where the kept view can't
             // decide. A read the Dispatch refuses for good writes nothing on the claim.
-            let kept = self
-                .app
-                .claim_evidence(&obligation)
-                .await?
-                .map(|kept| kept.view);
             let service_time = self.service_time();
             let mut view = failure_view(kept.clone(), None, service_time, &attempt_id);
             if matches!(view, FailureView::ReadDispatch) {
