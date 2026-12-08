@@ -60,6 +60,10 @@ pub struct PriorPaymentDoubt {
     /// Attempts recorded failed that the payment method still reports pending, so their
     /// money may still move.
     pub pending_at_method: Vec<String>,
+    /// Attempts recorded failed that another of the user's apps made. Only that app's
+    /// payment method can say whether their money moved, and its answer doesn't reach this
+    /// app, so another device's payment may still complete.
+    pub other_app_failed: Vec<String>,
     /// The activity record or its history diverges.
     pub divergent: bool,
     /// The evidence falls after a recorded distrust boundary.
@@ -313,6 +317,7 @@ impl PaymentRefusal {
                     orphaned: d.orphaned.iter().map(|i| i.to_text()).collect(),
                     next_possibly_duplicate: d.next_possibly_duplicate,
                     pending_at_method: d.pending_at_method.iter().map(|i| i.to_text()).collect(),
+                    other_app_failed: d.other_app_failed.iter().map(|i| i.to_text()).collect(),
                     divergent: d.divergent,
                     after_distrust: d.after_distrust,
                     early_pin: d.early_pin,

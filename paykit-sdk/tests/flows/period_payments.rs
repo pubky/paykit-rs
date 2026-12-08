@@ -2439,6 +2439,47 @@ async fn test_period_payments_named_paid_refused_before_divergent_records_warn()
 }
 
 #[tokio::test]
+async fn test_period_payments_by_policy_held_on_another_apps_failed_attempt() {
+    // One wallet's policy payment of January is left pending, and its user confirms it
+    // failed; the method then answers Failed. A second wallet, paying the period by its own
+    // policy, has no answer for that attempt: only the wallet that made it does. It pays
+    // nothing; the wallet whose own history answered Failed pays it again (Paykit spec 7.1,
+    // No automatic payment of doubtful claims; 8.2, Paying periods).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let first = by_policy(&mut wallet, &request, january()).await.unwrap();
+    assert!(matches!(first, PayOutcome::Pending { .. }), "{first:?}");
+    let attempt = first.attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt, false);
+    let mut second = w.wallet("second").await;
+    second.receive(None).await.unwrap();
+    let held = by_policy(&mut second, &request, january())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal(&held), Refusal::MayBePaid { doubt: Some(doubt), .. }
+            if doubt.other_app_failed == vec![attempt] && doubt.pending_at_method.is_empty()),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    let again = by_policy(&mut wallet, &request, january()).await.unwrap();
+    assert_ne!(again.attempt_id(), attempt);
+}
+
+#[tokio::test]
 async fn test_period_payments_by_policy_wait_while_a_failed_attempt_is_pending_at_the_method() {
     // The policy's payment of the period is left pending by the method, and the user
     // confirms it failed: while the method still reports it pending, the policy pays

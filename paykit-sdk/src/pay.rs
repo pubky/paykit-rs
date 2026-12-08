@@ -315,6 +315,14 @@ pub struct PaymentDoubt {
     /// (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending holds a
     /// failure).
     pub pending_at_method: Vec<AttemptId>,
+    /// Attempts the claim shows `failed` that another own app made. Only the app that made
+    /// an attempt answers for it from its payment-method history, and no answer of that app
+    /// reaches this one in this release, so their money may still move: a new attempt is made
+    /// only by a user who has seen that another of their apps' payments may still complete,
+    /// never automatically, until the claim settles or a payer record holds the attempt's
+    /// proof (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending holds a
+    /// failure).
+    pub other_app_failed: Vec<AttemptId>,
     /// Uploads after a provider loss conflict.
     pub divergent: bool,
     /// An entry by an app the own `identity.json` lists as removed, after its
@@ -341,6 +349,7 @@ impl PaymentDoubt {
             || !self.orphaned.is_empty()
             || self.next_possibly_duplicate
             || !self.pending_at_method.is_empty()
+            || !self.other_app_failed.is_empty()
             || self.divergent
             || self.after_distrust
             || self.early_pin
@@ -3229,7 +3238,8 @@ impl Paykit {
                     .map(|a| a.attempt_id),
             );
         }
-        let pending_at_method = self.pending_at_method(obligation, view.as_ref()).await?;
+        let (pending_at_method, other_app_failed) =
+            self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
         let before_loss = self.loss_doubt(obligation, Some(request), period).await?;
         if period.is_some() && before_loss.is_some() {
@@ -3247,6 +3257,7 @@ impl Paykit {
             next_possibly_duplicate: kept.next_possibly_duplicate
                 || view.as_ref().is_some_and(|v| v.next_possibly_duplicate),
             pending_at_method,
+            other_app_failed,
             divergent: kept.divergent,
             after_distrust: kept.after_distrust,
             early_pin: kept.early_pin,
@@ -3261,6 +3272,8 @@ impl Paykit {
                 crate::loss::LOSS_DOUBT
             } else if !doubt.pending_at_method.is_empty() {
                 "Paykit spec 7.1: a failed attempt's payment method still reports it pending"
+            } else if !doubt.other_app_failed.is_empty() {
+                "Paykit spec 7.1: another own app's failed attempt has no answer here"
             } else {
                 "Paykit spec 7.1: a doubtful claim"
             };
@@ -3274,13 +3287,19 @@ impl Paykit {
     }
 
     /// The attempts `view` shows `failed` that this app's payment method still reports
-    /// pending (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending holds
-    /// a failure). The method may have taken the money though the attempt was recorded
-    /// failed, so a new attempt is made only by a user who has seen that, never
-    /// automatically. The history this app's method keeps answers for attempts it was
-    /// handed; one it doesn't list holds nothing here. A method that declares no history
-    /// (Paykit spec 7.2, What a payment method declares) reports nothing pending, so it isn't
-    /// asked.
+    /// pending, and those another own app made (Paykit spec 7.1, No automatic payment of
+    /// doubtful claims; 8.3, Pending holds a failure). The method may have taken the money
+    /// though the attempt was recorded failed, so a new attempt is made only by a user who
+    /// has seen that, never automatically. The history this app's method keeps answers for
+    /// attempts this app made; one of them it doesn't list holds nothing here. A method that
+    /// declares no history (Paykit spec 7.2, What a payment method declares) reports nothing
+    /// pending, so it isn't asked of them.
+    ///
+    /// Only the app that made an attempt answers for it from its history, and no answer of
+    /// another own app reaches this one in this release: an attempt another own app made,
+    /// as the claim's signed view names its owner, is held whatever this app's history says
+    /// of it, not listed, failed or pending, and whether or not it can be read now. Only a
+    /// Paid answer counts: the payment was made, whoever made the attempt.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -3295,24 +3314,25 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::AlreadyPaid`] for a failed attempt known paid. A [`RailError`] when the
-    /// method's history can't be read now: no attempt is made while it may still report one
-    /// pending or paid.
+    /// method's history can't be read now for an attempt this app made: no attempt is made
+    /// while it may still report one pending or paid.
     async fn pending_at_method(
         &mut self,
         obligation: &[u8; 32],
         view: Option<&ClaimView>,
-    ) -> Result<Vec<AttemptId>> {
-        let failed: Vec<AttemptId> = view
+    ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
+        let me = self.app_id();
+        let failed: Vec<(AttemptId, bool)> = view
             .map(|view| {
                 view.attempts
                     .iter()
                     .filter(|shown| shown.outcome == Outcome::Failed)
-                    .map(|shown| AttemptId::from_bytes(shown.attempt_id))
+                    .map(|shown| (AttemptId::from_bytes(shown.attempt_id), shown.owner != me))
                     .collect()
             })
             .unwrap_or_default();
         // A payment seen made, whatever the method can answer now.
-        for attempt in &failed {
+        for (attempt, _) in &failed {
             if let Some(seen) = self.paid_seen(attempt).await? {
                 if &seen.obligation != obligation {
                     return Err(PaykitError::corrupt());
@@ -3320,11 +3340,30 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
+        let history = self.rail.declaration().history;
         let mut pending = Vec::new();
-        if !self.rail.declaration().history {
-            return Ok(pending);
-        }
-        for attempt in failed {
+        let mut other_apps = Vec::new();
+        for (attempt, other_app) in failed {
+            if other_app {
+                // Only a Paid answer counts for another own app's attempt; anything else this
+                // app's history says, or a lookup that fails, is no answer, and holds.
+                let answer = if history {
+                    self.rail.payment(attempt).await.ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(RailOutcome::Paid(paid)) = answer {
+                    let deadline = view.and_then(|view| view.deadline);
+                    self.keep_paid_answer(obligation, attempt, paid, deadline)
+                        .await?;
+                    return Err(Refusal::AlreadyPaid.into());
+                }
+                other_apps.push(attempt);
+                continue;
+            }
+            if !history {
+                continue;
+            }
             match self.rail.payment(attempt).await? {
                 Some(RailOutcome::Pending) => pending.push(attempt),
                 Some(RailOutcome::Paid(paid)) => {
@@ -3338,7 +3377,9 @@ impl Paykit {
         }
         pending.sort();
         pending.dedup();
-        Ok(pending)
+        other_apps.sort();
+        other_apps.dedup();
+        Ok((pending, other_apps))
     }
 
     /// Keep the method's answer that the failed `attempt` was paid, as the follow-up of
@@ -7959,6 +8000,16 @@ mod tests {
     use pubky_dispatch_client::error::{ClientError, StoreError, TransportError};
 
     use super::*;
+
+    #[test]
+    fn test_payment_doubt_another_apps_failed_attempt_is_doubtful() {
+        // Another own app's failed attempt alone makes the payment doubtful (Paykit spec
+        // 7.1); an empty doubt doesn't.
+        let mut doubt = PaymentDoubt::default();
+        assert!(!doubt.doubtful());
+        doubt.other_app_failed = vec![AttemptId::from_bytes([1; 16])];
+        assert!(doubt.doubtful());
+    }
 
     /// Every state the journal can hold for an entry, as a resume's result reads it: a stage
     /// that needs the method's proof only with it (`RailPaid`, `AcceptanceOwed`), a proof
