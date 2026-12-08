@@ -498,26 +498,6 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
-/// Whether the installation an in-place restore replaces has recorded an unproved chain gap
-/// (`cg`; Paykit spec 6, "Continuous history"). A fresh destination has none.
-fn previous_chain_gap(
-    restoring: &RestoreContext<'_>,
-    binder: &state::Binder<'_>,
-) -> Result<bool, String> {
-    let mut gap = false;
-    for (k, value) in restoring
-        .previous_local_scan(key::CHAIN_GAP.as_bytes())
-        .map_err(|_| "the installation's continuity gap marker cannot be read")?
-    {
-        if k == key::CHAIN_GAP.as_bytes() {
-            let _ = state::restored::<bool>(&k, &value, binder)
-                .map_err(|_| "invalid continuity gap marker")?;
-            gap = true;
-        }
-    }
-    Ok(gap)
-}
-
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
 /// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
@@ -790,7 +770,6 @@ pub(crate) fn restore_paykit_layer(
     // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
     // (Paykit spec 8.1, wire 5.6).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
-    let mut chain_gap = previous_chain_gap(restoring, &binder)?;
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec
     // 8.1, 9).
@@ -1158,11 +1137,6 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::Flagged
             | StateKey::StoredNote { .. }
             | StateKey::Taken(_) => continue,
-            StateKey::ChainGap => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                chain_gap = true;
-                continue;
-            }
             // The client omits its kept batches on restore: no batch of the later write is
             // kept by the restored app.
             StateKey::HeldWrite { .. } => continue,
@@ -1984,12 +1958,6 @@ pub(crate) fn restore_paykit_layer(
         writes.push(
             state::local_put(key::LOSS_RECORDED, &recorded)
                 .map_err(|_| "the recorded provider loss cannot be written")?,
-        );
-    }
-    if chain_gap {
-        writes.push(
-            state::local_put(key::CHAIN_GAP, &true)
-                .map_err(|_| "the continuity gap marker cannot be written")?,
         );
     }
     if !floor_kept.is_empty() {

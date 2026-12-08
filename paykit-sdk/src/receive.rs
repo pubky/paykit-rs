@@ -3157,6 +3157,82 @@ impl Paykit {
         Ok(out)
     }
 
+    /// Confirm a held Private Payment List over an absent `payment_lists` key (Paykit spec 6,
+    /// "Missing history"): after showing the user that an earlier list from this publisher may
+    /// have been used up or withdrawn across a provider loss or unverified chain stretch,
+    /// places the exact held list `shown` at version `{0, 0}` and clears its hold.
+    ///
+    /// Never overwrites an existing `payment_lists` record (readable, unreadable, deleted, or
+    /// divergent); the write is conditional on `{0, 0}` so a concurrent write by another own
+    /// app is not clobbered.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Refusal::NotFound`] when no list is held for `(shown.payee, shown.app_id)`;
+    /// [`crate::PaykitError::Conflict`] when a newer or different list is now held than
+    /// `shown` (show [`Paykit::held_lists`] again); [`crate::Refusal::NotNow`] while the
+    /// payer's shared records aren't listed yet; [`crate::Refusal::Usage`] when a
+    /// `payment_lists` record already exists at the key (including unreadable, deleted, or
+    /// divergent); [`crate::Refusal::CertificateRefused`] while the app's certificate fails
+    /// Paykit's checks; or client/store errors.
+    pub async fn confirm_held_list(
+        &mut self,
+        shown: &HeldList,
+        _confirmed: pubky_dispatch_client::app::UserConfirmed,
+    ) -> crate::error::Result<()> {
+        let _delivery = self.delivery_operation();
+        self.refresh_own()?;
+        let own = self.identity();
+        let target = list_target(&shown.payee, &shown.app_id);
+        let record_key = self.app.record_key(&target)?;
+        let hold_key = key::held_list(&record_key);
+        let Some(kept) = self.local_get::<KeptMessage>(&hold_key).await? else {
+            return Err(crate::Refusal::NotFound.into());
+        };
+        let list = kept.stored(&own)?;
+        if list.sender() != shown.payee
+            || list.message().from.app_id != shown.app_id
+            || list.message().msg_id != shown.msg_id
+            || list_version(&list) != Some(shown.version)
+        {
+            return Err(crate::error::PaykitError::Conflict(
+                "the held list changed since it was shown".into(),
+            ));
+        }
+        if self.side_unlisted(RecordSide::Payer).await? || self.app.listing_owed().await? {
+            return Err(crate::Refusal::NotNow(crate::NotNowReason::RecordsNotListed).into());
+        }
+        if self.app.shared_record(&record_key).await?.is_some() {
+            return Err(crate::Refusal::Usage(
+                "Paykit spec 6: only a held list over an absent payment_lists key can be \
+                 confirmed; an existing record must read first"
+                    .into(),
+            )
+            .into());
+        }
+        let Some(record) = next_list_record(None, &list) else {
+            return Err(crate::error::PaykitError::corrupt());
+        };
+        let value = record.to_json()?;
+        let op = self
+            .app
+            .record_op(&target, Some(&value), Vec::new())
+            .await?;
+        let batch = pubky_dispatch_client::app::OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+            .entry(op);
+        self.submit(batch).await?;
+        // Only remove the hold if the same list is still held (a newer list arriving in
+        // between stays held for normal placement onto the now-present record).
+        if let Some(current) = self.local_get::<KeptMessage>(&hold_key).await? {
+            if current.stored(&own)?.message().msg_id == shown.msg_id {
+                let mut tx = Tx::default();
+                tx.delete(&hold_key);
+                self.local_commit(tx).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Place the held lists once their record reads, or create at `{0, 0}` on an absent key
     /// while history is continuous (Paykit spec 6, "First creation" and "Continuous history";
     /// Paykit wire 5.4): the record's update, built on the version held with its marks kept,

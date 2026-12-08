@@ -922,7 +922,6 @@ impl Stored for bool {
             StateKey::ListDiscovery
             | StateKey::RecordsUnlisted
             | StateKey::MissedUnlisted
-            | StateKey::ChainGap
             | StateKey::MissedEndUnknown
             | StateKey::MissedConsents
             | StateKey::PayerPassOwed
@@ -2413,7 +2412,6 @@ pub(crate) mod key {
     pub(crate) const HELD_LISTS: &str = "lh/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";
     pub(crate) const MISSED_UNLISTED: &str = "ml";
-    pub(crate) const CHAIN_GAP: &str = "cg";
     pub(crate) const MISSED_CONSENTS: &str = "mc";
     pub(crate) const HELD_MESSAGES_OWED: &str = "hm";
     pub(crate) const PAYER_PASS_OWED: &str = "pp";
@@ -3014,8 +3012,6 @@ pub(crate) enum StateKey {
     RecordsUnlisted,
     /// `ml`: the shared records aren't listed by Paykit since a `missed` item.
     MissedUnlisted,
-    /// `cg`: an unproved stretch of the chain left history continuity unverified.
-    ChainGap,
     /// `mc`: the consent list is to be confirmed again since a `missed` item.
     MissedConsents,
     /// `hm`: the outbox still holds messages to check after restore.
@@ -3310,7 +3306,6 @@ impl StateKey {
             "mu" => Self::MissedEndUnknown,
             "nl" => Self::RecordsUnlisted,
             "ml" => Self::MissedUnlisted,
-            "cg" => Self::ChainGap,
             "mc" => Self::MissedConsents,
             "hm" => Self::HeldMessagesOwed,
             "pp" => Self::PayerPassOwed,
@@ -4551,7 +4546,6 @@ mod tests {
             (key::MISSED_END_UNKNOWN.into(), StateKey::MissedEndUnknown),
             (key::RECORDS_UNLISTED.into(), StateKey::RecordsUnlisted),
             (key::MISSED_UNLISTED.into(), StateKey::MissedUnlisted),
-            (key::CHAIN_GAP.into(), StateKey::ChainGap),
             (key::MISSED_CONSENTS.into(), StateKey::MissedConsents),
             (key::HELD_MESSAGES_OWED.into(), StateKey::HeldMessagesOwed),
             (key::PAYER_PASS_OWED.into(), StateKey::PayerPassOwed),

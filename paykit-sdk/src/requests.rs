@@ -1291,31 +1291,23 @@ impl Paykit {
             if settlement_id.is_none() && binding == RecordBinding::Unrequested {
                 return Ok(None);
             }
-            let loss = self.settlement_loss().await?;
+            let loss_state = self.loss_state().await?;
+            let loss = loss_state.real_boundary();
+            let unverified = matches!(loss_state, crate::loss::LossState::Unverified { .. });
             // After a provider loss or unproved chain gap, an occurrence whose parent request
-            // predates the loss may already have been credited at the lost service with another
-            // settlement, even if this proof settled after `uncertain_until_ms` (Paykit spec 6,
-            // "Continuous history" and "Missing history"; Paykit spec 7.3).
+            // predates the loss (within the clock tolerance) may already have been credited at
+            // the lost service with another settlement, even if this proof settled after
+            // `uncertain_until_ms` (Paykit spec 6, "Continuous history" and "Missing history";
+            // Paykit spec 7.3).
             let occurrence_uncertain = loss.is_some_and(|loss| match binding {
-                RecordBinding::Period { .. } => {
-                    loss.declared_at_ms == 0
-                        || request_created_at_ms.is_none_or(|created| {
-                            created
-                                < loss.uncertain_until_ms.saturating_add(
-                                    pubky_dispatch_core::records::CLOCK_TOLERANCE_MS,
-                                )
-                        })
-                }
-                RecordBinding::Request { .. } => {
-                    loss.declared_at_ms == 0
-                        || request_created_at_ms
-                            .is_none_or(|created| created <= loss.uncertain_until_ms)
+                RecordBinding::Period { .. } | RecordBinding::Request { .. } => {
+                    loss.occurrence_uncertain(request_created_at_ms)
                 }
                 RecordBinding::Unrequested => false,
             });
             let uncertain = loss.is_some_and(|loss| loss.settlement_uncertain(paid_at))
                 || occurrence_uncertain
-                || self.chain_gap();
+                || unverified;
             let decision = if let Some(id) = &settlement_id {
                 match on_heap(|| {
                     self.settlement_credit(

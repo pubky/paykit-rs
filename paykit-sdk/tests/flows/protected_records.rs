@@ -9,7 +9,10 @@ use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::scopes::PRUNE;
 use paykit_lib::{Asset, Decimal, Label, PaymentEndpointPayload};
-use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail, RequestedScopes};
+use paykit_sdk::{
+    AppScopes, HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitConfig, Rail,
+    ReceiptDetails, Refusal, RequestedScopes,
+};
 use pubky_dispatch_client::app::{
     Alarm, AppError, Collection as DispatchCollection, KeptReason, RecordContent, RecordRead,
     RecordTarget, Refusal as ClientRefusal, UserConfirmed,
@@ -679,12 +682,29 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
 
     // Broken chain continuity (`AppEvent::ContinuityUnverified`) with NO recorded provider
     // loss breaks history continuity: an incoming list at an absent `payment_lists` key is
-    // held on intake rather than created at `{0, 0}`, and stays held across reconciliation,
-    // reload, and in-place restore from an earlier backup (Paykit spec 6, "Continuous history"
-    // and "Missing history"; Dispatch spec 8.3).
+    // held on intake rather than created at `{0, 0}`, stays held across reload (backed by
+    // the client's durable `chain.gap`, even if the host received through `app_mut`), and is
+    // released once reconciliation ends and history is continuous again (Paykit spec 6,
+    // "Continuous history" and "Missing history"; Dispatch spec 8.3). While the gap is
+    // active, `recovery_members()` returns `Ok(None)` and `confirm_not_paid_before_loss`
+    // returns a non-retryable `HeldForUser` refusal rather than a retryable `NotNow`.
     let w = World::new();
     let disk = store();
-    let mut wallet = w.wallet_on("wallet", Arc::clone(&disk)).await;
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .recovery()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&disk),
+        )
+        .await;
     let wallet_id = wallet.app_id();
     let mut phone = w
         .join(
@@ -704,7 +724,6 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     let _ = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
-    let before_gap_backup = wallet.backup().await.unwrap();
 
     // Advance the chain on `phone`, move past the 30-day cursor-hold window, and write once
     // more so the service signs a checkpoint and drops stubs past `wallet`'s cursor.
@@ -716,13 +735,12 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
     phone.app_mut().deny(&[6u8; 32]).await.unwrap();
 
-    // `wallet` reads past the checkpoint and witnesses `AppEvent::ContinuityUnverified`,
-    // with NO provider loss (`recovery_from: None`).
+    // Receive directly through `app_mut()` so no Paykit-side marker write runs: the Dispatch
+    // client itself durably commits `chain.gap` alongside the checkpoint.
     let mut saw_gap = false;
     for _ in 0..4 {
-        let summary = wallet.receive(None).await.unwrap();
-        if summary
-            .report
+        let report = wallet.app_mut().receive(None).await.unwrap();
+        if report
             .events
             .iter()
             .any(|e| matches!(e, AppEvent::ContinuityUnverified { .. }))
@@ -732,13 +750,33 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     }
     assert!(saw_gap, "expected AppEvent::ContinuityUnverified");
     assert_eq!(wallet.app().own_identity().body().recovery_from, None);
+    assert!(wallet.app().chain_gap());
+    assert!(wallet.app().reconcile_mode());
 
-    // Even after reconciliation finishes, the unproved chain stretch remains unproved.
-    wallet.reconcile().await.unwrap();
-    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    // Under a chain gap with no real provider loss, `recovery_members()` returns `Ok(None)`
+    // (not `HeldForUser`) and `confirm_not_paid_before_loss` returns a non-retryable
+    // `HeldForUser` refusal (not `NotNow(ReadAgain)`).
+    assert!(wallet.recovery_members().await.unwrap().is_none());
+    let dummy_loss: paykit_sdk::LossBoundary = serde_json::from_value(serde_json::json!({
+        "generation": 1,
+        "declared_at_ms": 1,
+        "uncertain_until_ms": 1,
+    }))
+    .unwrap();
+    let statement_err = wallet
+        .confirm_not_paid_before_loss(&[9u8; 32], &dummy_loss, UserConfirmed::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            statement_err.refusal(),
+            Some(Refusal::HeldForUser(HeldForUserReason::Unresolved(_)))
+        ),
+        "expected non-retryable HeldForUser under chain gap, got {statement_err:?}"
+    );
 
-    // Deliver a fresh Private Payment List from Bob at an absent `payment_lists` key:
-    // `list_effect` holds it on intake rather than creating a fresh record at `{0, 0}`.
+    // While the chain gap is active, deliver a fresh Private Payment List from Bob at an
+    // absent `payment_lists` key: `list_effect` holds it on intake rather than creating `{0, 0}`.
     w.list_to_alice(
         &mut shop,
         &[wallet.app_id()],
@@ -757,46 +795,30 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     assert!(wallet.app().shared_record(&key).await.unwrap().is_none());
     assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
 
-    // Reloading preserves the continuity gap and keeps the list held.
+    // Reloading preserves the Dispatch client's durable `chain.gap` and keeps the list held.
     drop(wallet);
     let mut reloaded = w
         .load_on_clock(&w.alice, Arc::clone(&disk), wallet_id, Arc::clone(&w.clock))
         .await;
+    assert!(reloaded.app().chain_gap());
     reloaded.receive(None).await.unwrap();
     assert!(reloaded.app().shared_record(&key).await.unwrap().is_none());
     assert_eq!(reloaded.held_lists().await.unwrap().len(), 1);
 
-    // An in-place restore from a backup taken BEFORE the gap keeps the continuity gap.
-    drop(reloaded);
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, disk),
-        PaykitConfig::default(),
-        &before_gap_backup,
-        Arc::clone(&w.rail) as Arc<dyn Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    restored.receive(None).await.unwrap();
-    let registrations = restored.app().restore_question().to_vec();
-    if !registrations.is_empty() {
-        restored
-            .confirm_restored_registrations(&registrations, UserConfirmed::new())
-            .await
-            .unwrap();
-    }
-    crate::common::finish_listing(&mut restored).await;
-    restored.reconcile().await.unwrap();
-    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
-    w.list_to_alice(
-        &mut shop,
-        &[restored.app_id()],
-        paykit_lib::ListVersion::new(1, 2).unwrap(),
-    )
-    .await;
-    restored.receive(None).await.unwrap();
-    assert!(restored.app().shared_record(&key).await.unwrap().is_none());
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
+    // Finishing reconciliation clears `chain.gap`: the next receive places the held list at
+    // `{0, 0}` and lifts the hold.
+    reloaded.reconcile().await.unwrap();
+    reloaded.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!reloaded.app().chain_gap());
+    assert!(!reloaded.app().reconcile_mode());
+    reloaded.receive(None).await.unwrap();
+    reloaded.receive(None).await.unwrap();
+    let placed = reloaded.app().shared_record(&key).await.unwrap();
+    assert!(
+        placed.as_ref().is_some_and(|r| r.content.value().is_some()),
+        "expected held list to be placed once chain gap clears, got {placed:?}"
+    );
+    assert!(reloaded.held_lists().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1288,4 +1310,414 @@ fn assert_no_collection_name_in_json(value: &serde_json::Value) {
         }
         _ => {}
     }
+}
+
+#[tokio::test]
+async fn test_protected_confirm_held_list_places_absent_list_after_loss() {
+    // Paykit spec 6, "Missing history": a held list over an absent `payment_lists` key can be
+    // explicitly confirmed by the user via `confirm_held_list`, creating the record at `{0, 0}`
+    // and clearing the hold.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+
+    w.list_to_alice(
+        &mut shop,
+        &[wallet.app_id()],
+        paykit_lib::ListVersion::new(1, 1).unwrap(),
+    )
+    .await;
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
+
+    // Declare provider loss so the list predates `uncertain_until_ms` and stays held.
+    let next_origin = "https://next-alice-confirm-list.dispatch.test";
+    let next = ScriptedDispatch::recovering(
+        w.alice.identity().key(),
+        [45; 32],
+        Arc::clone(&w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove("https://alice.dispatch.test");
+    w.router.add_dispatch(next_origin, &next);
+    let _ = crate::provider_loss::follow_loss(&mut wallet).await;
+
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PaymentLists.name(),
+            Collection::PaymentLists.fixed_policy(),
+        ),
+        &natural_key::payment_list(&w.bob_id(), &shop.app_id()),
+    );
+    let key = wallet.app().record_key(&target).unwrap();
+    assert!(wallet.app().shared_record(&key).await.unwrap().is_none());
+    let held = wallet.held_lists().await.unwrap();
+    assert_eq!(held.len(), 1);
+
+    // User confirms the held list: record is created at `{0, 0}` in generation 2 and hold clears.
+    wallet
+        .confirm_held_list(&held[0], UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(wallet.held_lists().await.unwrap().is_empty());
+    let placed = wallet.app().shared_record(&key).await.unwrap();
+    assert!(
+        placed
+            .as_ref()
+            .is_some_and(|r| r.content.value().is_some() && r.version.generation == 2),
+        "expected confirmed held list at generation 2, got {placed:?}"
+    );
+    // Confirming again returns NotFound.
+    let again = wallet
+        .confirm_held_list(&held[0], UserConfirmed::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(again.refusal(), Some(Refusal::NotFound)),
+        "expected NotFound after hold cleared, got {again:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_protected_chain_gap_with_real_loss_reports_real_boundary_and_refuses_statement() {
+    use pubky_dispatch_client::app::AppEvent;
+    use pubky_dispatch_client::testing::Retention;
+
+    // When a wallet holds a real kept provider loss AND later hits an unverified chain gap,
+    // `recovery_members()` still reports the REAL declared `LossBoundary` (not a synthetic
+    // `{gen, 0, 0}`), and `confirm_not_paid_before_loss` returns a non-retryable `HeldForUser`
+    // refusal while the gap is open (never `NotNow(ReadAgain)` or `LossChanged` with `{0, 0}`).
+    // Once reconciliation ends, `confirm_not_paid_before_loss` succeeds for that real loss.
+    let w = World::new();
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "wallet",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .recovery()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    let mut phone = w
+        .join(
+            &w.alice,
+            "phone",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        )
+        .await;
+
+    // Declare provider loss on Alice's Dispatch -> generation 2.
+    let next_origin = "https://next-alice-gap-loss.dispatch.test";
+    let next = ScriptedDispatch::recovering(
+        w.alice.identity().key(),
+        [46; 32],
+        Arc::clone(&w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove("https://alice.dispatch.test");
+    w.router.add_dispatch(next_origin, &next);
+    let _ = crate::provider_loss::follow_loss(&mut wallet).await;
+    let _ = crate::provider_loss::follow_loss(&mut phone).await;
+
+    let before_gap_members = wallet
+        .recovery_members()
+        .await
+        .unwrap()
+        .expect("real recovery members before gap");
+    let real_loss = before_gap_members.loss;
+    assert!(real_loss.declared_at_ms() > 0);
+    assert!(real_loss.uncertain_until_ms() >= real_loss.declared_at_ms());
+
+    // Induce a chain gap on `next` while `wallet` is idle for 31 days.
+    next.set_retention(Some(Retention {
+        checkpoint_behind: 3,
+        ..Retention::default()
+    }));
+    for n in 1..=5u8 {
+        phone.app_mut().deny(&[n; 32]).await.unwrap();
+    }
+    phone.receive(None).await.unwrap();
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    phone.app_mut().deny(&[6u8; 32]).await.unwrap();
+
+    let mut saw_gap = false;
+    for _ in 0..4 {
+        let summary = wallet.receive(None).await.unwrap();
+        if summary
+            .report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::ContinuityUnverified { .. }))
+        {
+            saw_gap = true;
+        }
+    }
+    assert!(saw_gap, "expected AppEvent::ContinuityUnverified");
+    assert!(wallet.app().chain_gap());
+
+    // `recovery_members()` still reports the REAL loss boundary (not `{gen, 0, 0}`).
+    let during_gap = wallet
+        .recovery_members()
+        .await
+        .unwrap()
+        .expect("real recovery members during gap");
+    assert_eq!(during_gap.loss, real_loss);
+
+    // `confirm_not_paid_before_loss` returns non-retryable `HeldForUser` (not `NotNow` or
+    // `LossChanged`).
+    let err = wallet
+        .confirm_not_paid_before_loss(&[7u8; 32], &real_loss, UserConfirmed::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.refusal(),
+            Some(Refusal::HeldForUser(HeldForUserReason::Unresolved(_)))
+        ),
+        "expected non-retryable HeldForUser during chain gap, got {err:?}"
+    );
+
+    // Finishing reconciliation clears `chain_gap` and allows confirming against `real_loss`.
+    wallet.reconcile().await.unwrap();
+    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!wallet.app().chain_gap());
+    wallet
+        .confirm_not_paid_before_loss(&[7u8; 32], &real_loss, UserConfirmed::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_protected_onetime_request_within_clock_tolerance_requires_maybe_credited() {
+    // Paykit spec 6, "Continuous history" / 7.3: a one-time request whose `created_at` falls
+    // in `(uncertain_until_ms, uncertain_until_ms + CLOCK_TOLERANCE_MS)` may have been signed
+    // by an own app with a fast clock and credited at the lost service, so crediting a proof
+    // settled after `uncertain_until_ms` requires `Refusal::MaybeCredited` confirmation.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut buyer = w.wallet("buyer").await;
+
+    // Declare provider loss on Bob's (shop's) Dispatch -> generation 2.
+    let next_origin = "https://next-bob-tolerance.dispatch.test";
+    let next =
+        ScriptedDispatch::recovering(w.bob.identity().key(), [47; 32], Arc::clone(&w.clock), 2, 1)
+            .unwrap();
+    let doc = w
+        .bob
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove("https://bob.dispatch.test");
+    w.router.add_dispatch(next_origin, &next);
+    let uncertain_until_ms = crate::provider_loss::follow_loss(&mut shop).await;
+
+    // Position the clock strictly after `uncertain_until_ms`, but inside
+    // `uncertain_until_ms + CLOCK_TOLERANCE_MS`.
+    let created_ms = uncertain_until_ms + CLOCK_TOLERANCE_MS - 1_000;
+    let now = w.clock.now_ms();
+    if created_ms > now {
+        w.clock.advance_ms(created_ms - now);
+    }
+    let request = request_from(&mut shop, w.alice_id(), draft("1", created_ms)).await;
+    buyer.receive(None).await.unwrap();
+    let outcome = buyer
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+
+    // Advance past `uncertain_until_ms + CLOCK_TOLERANCE_MS` so the proof settles well after
+    // `uncertain_until_ms` (`settlement_uncertain` is false), while the request's `created_at`
+    // stays inside `(uncertain_until_ms, uncertain_until_ms + CLOCK_TOLERANCE_MS)`.
+    w.clock.advance_ms(60_000);
+    shop.receive(None).await.unwrap();
+    let sale = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.request_hash == Some(request.request_hash))
+        .expect("shop holds payee activity record");
+    let err = shop.confirm_payment(&sale.record).await.unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::MaybeCredited)),
+        "expected Refusal::MaybeCredited for one-time request inside CLOCK_TOLERANCE_MS, got {err:?}"
+    );
+    let receipt = shop
+        .confirm_payment_with(
+            &sale.record,
+            ReceiptDetails::default().with_maybe_credited_confirmed(UserConfirmed::new()),
+        )
+        .await
+        .unwrap();
+    assert!(receipt.is_some());
+}
+
+#[tokio::test]
+async fn test_protected_provider_move_chain_gap_holds_list_in_same_receive() {
+    use pubky_dispatch_client::app::AppEvent;
+    use pubky_dispatch_client::testing::Retention;
+
+    // When a chain gap is discovered on the old service during an orderly provider move
+    // (`TakeOver::ReadAgain`) and the new service's feed delivers a `paykit.private_payment_list`
+    // at an absent `payment_lists` key in the SAME `App::receive` call, `list_effect` sees
+    // `cx.reconcile_mode() || cx.chain_gap()` immediately and holds the list instead of creating
+    // a fresh record at `{0, 0}` (Paykit spec 6, "Missing history").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w
+        .join(
+            &w.alice,
+            "phone",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+
+    // Configure old Dispatch retention so advancing > 30 days triggers `ContinuityUnverified`.
+    w.alice.dispatch().set_retention(Some(Retention {
+        checkpoint_behind: 3,
+        ..Retention::default()
+    }));
+    let _ = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+
+    for n in 1..=5u8 {
+        phone.app_mut().deny(&[n; 32]).await.unwrap();
+    }
+    phone.receive(None).await.unwrap();
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    phone.app_mut().deny(&[6u8; 32]).await.unwrap();
+
+    // Orderly provider move (NO provider loss: `recovery_from: None`): freeze the old
+    // Dispatch, import into the new Dispatch, activate the new generation, and queue Bob's
+    // Private Payment List on the new Dispatch before `wallet` runs its receive.
+    let next_origin = "https://next-alice-move-gap.dispatch.test";
+    let next_secret = [48u8; 32];
+    let next_service_key =
+        pubky_dispatch_core::keys::IdentityKey::from_secret(next_secret).public();
+    let freeze = pubky_dispatch_core::records::Freeze::sign(
+        w.alice.identity().key(),
+        pubky_dispatch_core::records::FreezeBody {
+            identity: w.alice_id(),
+            inbox: Inbox::new(next_origin, next_service_key),
+            next_generation: 2,
+            issued_at: w.clock.now_ms(),
+            nonce: [2u8; 16],
+        },
+    )
+    .unwrap();
+    w.alice.dispatch().freeze(&freeze).unwrap();
+    let next = w.alice.dispatch().import_into_at(next_secret, next_origin);
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = None;
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.add_dispatch(next_origin, &next);
+
+    // Queue Bob's Private Payment List on the new Dispatch before `wallet` runs its receive.
+    let list_body = paykit_lib::bodies::PrivatePaymentList {
+        version: paykit_lib::ListVersion::new(1, 1).unwrap(),
+        payment_endpoints: std::collections::BTreeMap::from([(
+            crate::common::endpoint("btc-lightning-bolt12"),
+            paykit_lib::bodies::ListEndpoint {
+                payload: PaymentEndpointPayload::new("lno1movegap").unwrap(),
+                single_use: true,
+            },
+        )]),
+        expires_at: w.clock.now_ms() + 30 * pubky_dispatch_core::records::DAY_MS,
+    }
+    .to_body()
+    .unwrap();
+    let signed_list = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        "paykit.private_payment_list",
+        Vec::new(),
+        list_body,
+    );
+    next.send_plaintext(
+        w.bob_id(),
+        shop.app().cert(),
+        &signed_list,
+        &[wallet.app_id()],
+    )
+    .unwrap();
+
+    // A single `receive` crosses the checkpoint gap on the old service, follows the freeze
+    // move (`TakeOver::ReadAgain`), and delivers the list on the new service; `list_effect`
+    // sees `cx.reconcile_mode() || cx.chain_gap()` immediately and holds the list instead of
+    // creating `{0, 0}`.
+    let mut saw_gap = false;
+    for _ in 0..4 {
+        let summary = wallet.receive(None).await.unwrap();
+        if summary
+            .report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::ContinuityUnverified { .. }))
+        {
+            saw_gap = true;
+        }
+    }
+    assert!(
+        saw_gap,
+        "expected AppEvent::ContinuityUnverified during move"
+    );
+    assert_eq!(wallet.app().own_identity().generation(), 2);
+    assert!(wallet.app().chain_gap());
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PaymentLists.name(),
+            Collection::PaymentLists.fixed_policy(),
+        ),
+        &natural_key::payment_list(&w.bob_id(), &shop.app_id()),
+    );
+    let key = wallet.app().record_key(&target).unwrap();
+    assert!(
+        wallet.app().shared_record(&key).await.unwrap().is_none(),
+        "list arriving in same receive as provider-move chain gap must not create at {{0, 0}}"
+    );
+    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
 }

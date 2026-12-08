@@ -3237,13 +3237,28 @@ impl Paykit {
         let (pending_at_method, other_app_failed) =
             self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
-        let before_loss = self.loss_doubt(obligation, Some(request), period).await?;
-        if period.is_some() && before_loss.is_some() {
+        let loss_doubt = self.loss_doubt(obligation, Some(request), period).await?;
+        if period.is_some() && loss_doubt.is_doubtful() {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.3, 8.2: the Billing Period may have been paid early before the provider loss".into(),
                 doubt: None,
             }.into());
         }
+        let before_loss = match loss_doubt {
+            crate::loss::LossDoubt::None => None,
+            crate::loss::LossDoubt::Boundary(boundary) => Some(boundary),
+            crate::loss::LossDoubt::Unverified {
+                real: Some(boundary),
+            } => Some(boundary),
+            crate::loss::LossDoubt::Unverified { real: None } => {
+                return Err(Refusal::MayBePaid {
+                    reason: "Paykit spec 7.3: continuity or provider loss boundary is unverified"
+                        .into(),
+                    doubt: None,
+                }
+                .into());
+            }
+        };
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.as_ref().map(|v| v.step),

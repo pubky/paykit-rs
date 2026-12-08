@@ -250,12 +250,14 @@ impl Paykit {
         if paid {
             return Ok(None);
         }
-        self.loss_doubt(
-            &obligation.claim_key,
-            Some(stored),
-            obligation.period.map(PeriodRef::from),
-        )
-        .await
+        Ok(self
+            .loss_doubt(
+                &obligation.claim_key,
+                Some(stored),
+                obligation.period.map(PeriodRef::from),
+            )
+            .await?
+            .real_boundary())
     }
 
     pub(crate) async fn payer_records(&self) -> Result<Vec<ActivityRecord>> {

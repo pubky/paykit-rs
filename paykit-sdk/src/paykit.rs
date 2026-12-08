@@ -505,10 +505,6 @@ pub struct Paykit {
     /// is built, at a load, a join or a restore, so each certificate is verified in full the
     /// first time this handle reads it.
     pub(crate) certificates: std::sync::Mutex<crate::records::Certificates>,
-    /// Whether this installation has witnessed an unproved stretch of the chain
-    /// (`AppEvent::ContinuityUnverified`, persisted in `key::CHAIN_GAP`; Paykit spec 6,
-    /// "Continuous history"). Cached in memory so warm paths make no extra store read.
-    pub(crate) chain_gap: bool,
 }
 
 impl std::fmt::Debug for Paykit {
@@ -589,7 +585,6 @@ impl Paykit {
             #[cfg(feature = "test-support")]
             activity_binds: std::sync::atomic::AtomicU64::new(0),
             certificates: std::sync::Mutex::default(),
-            chain_gap: false,
         };
         paykit.sync_continuity();
         paykit
@@ -877,7 +872,6 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
-        self.chain_gap = self.local_get::<bool>(key::CHAIN_GAP).await?.is_some();
         self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
@@ -961,7 +955,6 @@ impl Paykit {
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
-            paykit.chain_gap = paykit.local_get::<bool>(key::CHAIN_GAP).await?.is_some();
             paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
@@ -1116,7 +1109,6 @@ impl Paykit {
         self.protocol.set_continuity(crate::loss::Continuity {
             recovery_from: self.app.own_identity().body().recovery_from,
             alarm: self.app.alarm().is_some(),
-            chain_gap: self.chain_gap,
         });
     }
 
@@ -1305,11 +1297,6 @@ impl Paykit {
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
                 self.keep_settled_mark(claim_key).await?;
-            }
-            if matches!(event, AppEvent::ContinuityUnverified { .. }) {
-                self.local_put(key::CHAIN_GAP, &true).await?;
-                self.chain_gap = true;
-                self.sync_continuity();
             }
         }
         // A deny change or gap the read told takes effect before the sends that follow it.
@@ -1796,6 +1783,13 @@ mod tests {
         assert_send(&wallet.end_reconcile(confirmed));
         assert_send(&wallet.request_resend(key, ResendSelection::default()));
         assert_send(&wallet.held_lists());
+        let held_list = crate::HeldList {
+            payee: key,
+            app_id: [0; 16],
+            version: paykit_lib::ListVersion::new(1, 1).unwrap(),
+            msg_id: String::new(),
+        };
+        assert_send(&wallet.confirm_held_list(&held_list, confirmed));
         assert_send(&wallet.set_list_endpoints(std::collections::BTreeMap::new()));
         assert_send(&wallet.publish_list_to(key));
         assert_send(&wallet.withdraw_list_from(key));
