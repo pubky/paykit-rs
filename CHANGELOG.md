@@ -21,6 +21,7 @@ launch candidate.
 - Needs a Pubky Dispatch service to run against.
 - The Swift module, Kotlin package and native library keep the `paykit`
   names, so an app links v0.1 or v0.2, not both.
+- Update the locked `serde_json` dependency to 1.0.157.
 - The entries under Unreleased below belong to the v0.1 line on `master`.
 
 ## [Unreleased]
