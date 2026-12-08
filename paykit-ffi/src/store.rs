@@ -364,6 +364,147 @@ impl Drop for WalletStoreSession {
         self.runtime.spawn_blocking(move || release.run());
     }
 }
+
+/// Adapts a host [`WalletStore`] for [`pubky_dispatch_signer::Signer`], forwarding owned
+/// namespace acquisition and conditional commits and tracking active leases so the caller
+/// can wait for physical release after `Signer::close`.
+pub(crate) struct SignerStore {
+    host: Arc<dyn WalletStore>,
+    runtime: tokio::runtime::Handle,
+    leases: Mutex<Vec<Arc<LeaseOwner>>>,
+}
+
+impl SignerStore {
+    pub(crate) fn new(host: Arc<dyn WalletStore>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            runtime: tokio::runtime::Handle::current(),
+            leases: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Wait for every lease acquired through this adapter to finish its physical release.
+    pub(crate) async fn finish_leases(&self) -> Result<(), crate::WalletError> {
+        let leases = {
+            let mut guard = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut first_error = None;
+        for owner in leases {
+            if let Err(error) = owner.finish().await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+struct SignerStoreLease {
+    runtime: tokio::runtime::Handle,
+    ownership: Arc<LeaseOwner>,
+}
+
+impl StoreLease for SignerStoreLease {}
+
+impl Drop for SignerStoreLease {
+    fn drop(&mut self) {
+        let release = FinalRelease(Some(self.ownership.clone()));
+        self.runtime.spawn_blocking(move || release.run());
+    }
+}
+
+impl StateStore for SignerStore {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(crate::runtime::in_callback(|| {
+            self.host.get(ns.into(), key.into())
+        })?)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        Ok(crate::runtime::in_callback(|| {
+            self.host
+                .scan(ns.into(), prefix.into(), after.map(Vec::from), limit)
+        })?
+        .into_iter()
+        .map(|e| (e.key, e.value))
+        .collect())
+    }
+
+    fn commit(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::InUse)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        LeaseOwner::retry_failed(ns);
+        let lease_owner = Arc::new(LeaseOwner {
+            host: self.host.clone(),
+            namespace: ns.to_owned(),
+            token: *owner.as_bytes(),
+            result: watch::channel(None).0,
+            releasing: Mutex::new(()),
+        });
+        match crate::runtime::in_callback(|| {
+            lease_owner
+                .host
+                .acquire(lease_owner.namespace.clone(), lease_owner.token.to_vec())
+        }) {
+            Ok(true) => {
+                self.leases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(lease_owner.clone());
+                Ok(AcquireOutcome::Acquired(Arc::new(SignerStoreLease {
+                    runtime: self.runtime.clone(),
+                    ownership: lease_owner,
+                })))
+            }
+            Ok(false) => Ok(AcquireOutcome::Busy),
+            Err(StorageError::Unknown) => {
+                let _ = lease_owner.release();
+                Err(StoreError::Unknown)
+            }
+            Err(failure) => Err(failure.into()),
+        }
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        check_owned_batch(ns, &batch)?;
+        let writes = batch
+            .into_writes()
+            .into_iter()
+            .map(|w| match w {
+                Write::Put { key, value, .. } => StoreWrite::Put { key, value },
+                Write::Delete { key, .. } => StoreWrite::Delete { key },
+                Write::DeletePrefix { prefix, .. } => StoreWrite::DeletePrefix { prefix },
+            })
+            .collect();
+        if crate::runtime::in_callback(|| {
+            self.host
+                .commit_if(ns.into(), owner.as_bytes().to_vec(), writes)
+        })? {
+            Ok(CommitOutcome::Applied)
+        } else {
+            Ok(CommitOutcome::NotOwner)
+        }
+    }
+}
+
 impl From<uniffi::UnexpectedUniFFICallbackError> for StorageError {
     fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
         Self::Unknown
