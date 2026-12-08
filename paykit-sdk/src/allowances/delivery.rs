@@ -145,8 +145,7 @@ pub(crate) fn judge_append(
     if p_target != &pending_target || a_target != &permanent_target {
         return Ok(Hold);
     }
-    let blind = |input: &[u8]| d.blind(input);
-    let binder = Binder::new(own, d.cert(), &blind);
+    let binder = Binder::for_delivery(d);
     let p_key = binder.record_key(p_target).map_err(view_failure)?;
     let a_key = binder.record_key(a_target).map_err(view_failure)?;
     let (Some(p), Some(a)) = (

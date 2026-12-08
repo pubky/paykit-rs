@@ -1593,12 +1593,12 @@ mod tests {
                 policy: put.policy.clone(),
                 ..record(&publication, cert.app_id())
             };
+            let keys = crate::state::TestKeyDerivation {
+                identity: identity.public(),
+                naming: naming.clone(),
+            };
             let result = bound_publication(&held, |target| {
-                Ok(naming.record_key(
-                    &target.collection.name,
-                    &target.natural_key,
-                    &target.collection.policy.hash().unwrap(),
-                ))
+                Ok(crate::state::KeyDerivation::record_key(&keys, target).unwrap())
             });
             assert_eq!(case["accepted"], result.is_ok(), "{}", case["name"]);
         }

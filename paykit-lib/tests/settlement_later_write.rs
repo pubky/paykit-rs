@@ -82,14 +82,9 @@ fn test_settlement_later_write_merges_back_and_shows_its_writer() {
                 // The write back holds everything: merging again writes nothing.
                 let nk = NamingKey::from_bytes([3; 32]);
                 let key = SettlementBucket::record_key(BUCKET, &OWN, &nk).unwrap();
-                let read = SettlementBucket::bind(
-                    &bucket.to_json().unwrap(),
-                    BUCKET,
-                    &OWN,
-                    &nk,
-                    &key,
-                )
-                .unwrap();
+                let read =
+                    SettlementBucket::bind(&bucket.to_json().unwrap(), BUCKET, &OWN, &nk, &key)
+                        .unwrap();
                 assert_eq!(read, bucket, "{name}");
                 assert!(
                     matches!(

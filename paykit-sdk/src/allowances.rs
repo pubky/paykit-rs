@@ -4165,7 +4165,7 @@ mod tests {
 mod consent_state_tests {
     use super::*;
     use crate::testkit::Party;
-    use pubky_dispatch_core::enc::{b64, hash};
+    use pubky_dispatch_core::enc::b64;
     use serde_json::{json, Value};
 
     const ID: &str = "d0efffb7-191b-4709-b6c7-e343af5500b4";
@@ -4181,21 +4181,35 @@ mod consent_state_tests {
                 "paykit_allowance_execute",
             ],
         );
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
         state::restored(
             key.as_bytes(),
             &serde_json::to_vec(&json!({"v": 2, "d": data})).unwrap(),
-            &state::Binder::new(party.id(), &party.cert, &hash),
+            &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
     }
 
     fn consent(consent: Consent) -> (String, Value) {
+        let party = Party::new(
+            "alice",
+            "executor",
+            &[
+                "paykit_pay",
+                "paykit_allowance",
+                "paykit_contacts",
+                "paykit_allowance_execute",
+            ],
+        );
         let id = AllowanceId::parse(ID).unwrap();
         let target = allowance_target(&[3; 32], &id);
-        let record = pubky_dispatch_core::ident::record_key_from_blinded(
-            &target.collection.name,
-            &hash(&target.natural_key),
-            &target.collection.policy.hash().unwrap(),
-        );
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let record = state::KeyDerivation::record_key(&keys, &target).unwrap();
         (
             key::consent(&record),
             serde_json::to_value(ConsentEntry::new([3; 32], &id, consent)).unwrap(),

@@ -21,10 +21,7 @@ use paykit_sdk::{self as sdk, AppScopes, Paykit, RequestRef};
 use pubky_dispatch_client::{app::LocalWrite, store::MemoryStore};
 use pubky_dispatch_core::json::check_uuid_v4;
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
-use std::{
-    error::Error,
-    sync::{atomic::Ordering, Arc},
-};
+use std::{error::Error, sync::Arc};
 
 const ENDPOINT: &str = "btc-lightning-bolt11";
 

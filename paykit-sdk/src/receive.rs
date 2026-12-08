@@ -1975,7 +1975,9 @@ fn receipt_effect(
     };
     let read = match fetched {
         Some(ClaimFetch::Read(read)) => Some(DispatchClaim::Read(Some(read.view.clone()))),
-        Some(ClaimFetch::Absent) => Some(DispatchClaim::Read(None)),
+        Some(ClaimFetch::Absent | ClaimFetch::DeletedAfterFinish(_)) => {
+            Some(DispatchClaim::Read(None))
+        }
         // Refused for good: no later read by this app passes, such as without `claims.read`.
         Some(ClaimFetch::Refused(code))
             if pubky_dispatch_core::http::ErrorCode::parse(code)
@@ -2699,7 +2701,6 @@ pub(crate) fn next_list_record(
             list: stored.clone(),
             used: Vec::new(),
             msg_ids: Vec::new(),
-            lost_to_delete: None,
             unknown: Default::default(),
         },
     };
@@ -3143,15 +3144,16 @@ impl Paykit {
         Ok(out)
     }
 
-    /// Place the held lists once their record reads (Paykit wire 5.4): the record's update,
-    /// built on the version held with its marks kept, and, at a later pass once the record
-    /// holds the list, the hold's delete in a commit of its own. A record that still doesn't
-    /// read, or is still deleted, keeps its list held. A held list is never written onto an absent key,
-    /// whatever held it, a refused first write included: the key may be a delete the
-    /// service forgot (Paykit spec 6; wire 5, "Incomplete protected-record contract"). A list
-    /// no newer than the record's is dropped. A placement that fails now is tried again at
-    /// the next receive, with no bound in time: one held list per payee app, replaced by a
-    /// newer one, and one write of it per receive.
+    /// Place the held lists once their record reads, or create at `{0, 0}` on an absent key
+    /// while history is continuous (Paykit spec 6, "First creation" and "Continuous history";
+    /// Paykit wire 5.4): the record's update, built on the version held with its marks kept,
+    /// and, at a later pass once the record holds the list, the hold's delete in a commit of
+    /// its own. A record that still doesn't read, or an absent key whose history is not
+    /// continuous (unlisted collection, rollback alarm, or a list not dated past a declared
+    /// provider loss's residual window), keeps its list held. A list no newer than the
+    /// record's is dropped. A placement that fails now is tried again at the next receive,
+    /// with no bound in time: one held list per payee app, replaced by a newer one, and one
+    /// write of it per receive.
     pub(crate) async fn place_held_lists(&mut self) -> crate::error::Result<()> {
         for (rest, kept) in self.local_scan::<KeptMessage>(key::HELD_LISTS).await? {
             // One the Dispatch can't take now, or a refusal of its write, stays held for the next
@@ -3195,12 +3197,12 @@ impl Paykit {
             // or a restore before the first listing: the absence decides nothing yet, so the
             // list stays held (Paykit spec 8.1, "Records not listed yet").
             None if self.side_unlisted(RecordSide::Payer).await? => return Ok(()),
-            // Absent: a held list is never created over an absent key. The key may be a
-            // delete the service forgot, whose single-use marks a create would drop, and the
-            // Dispatch gives no proof of a record's lineage yet (Paykit spec 6; wire 5,
-            // "Incomplete protected-record contract"). The list stays held; a newer list, a
-            // request's own destination and the payee's public endpoints still pay.
-            None => return Ok(()),
+            // Absent when history at this key is not continuous (Paykit spec 6, "Continuous
+            // history" and "Missing history"): keep the list held.
+            None if !self.continuous_history_for_list(&list).await? => return Ok(()),
+            // Absent on a continuous history: create the record at version `{0, 0}`
+            // (Paykit spec 6, "First creation").
+            None => None,
             // Only a value that binds at this key (Paykit wire 5.4).
             Some(RecordContent::Value(value)) => {
                 let app = &self.app;

@@ -345,27 +345,6 @@ fn local_write<T: serde::Serialize>(key: &str, value: &T) -> Result<LocalWrite, 
     state::local_put(key, value).map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))
 }
 
-/// The `lost_to_delete` member of a `payment_lists` value, as written, if present (Paykit
-/// wire 5, 5.4).
-/// A `payment_lists` value as the client's seen-mark hooks judge it: its list and marks,
-/// read without its `lost_to_delete`. A marker that doesn't read is still a marker (Paykit
-/// wire 5, "Deletion data that doesn't read"): the value is taken, so Paykit observes it and
-/// keeps its hold, and becomes the mark, so a later write that drops it is shown with its
-/// writer. The hooks compare only the marker's presence ([`list_loss_marker`]); the list
-/// and its marks follow the rules of wire 5.4.
-fn list_for_marks(value: &[u8], own: &[u8; 32]) -> Option<PaymentListRecord> {
-    let mut members: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(value).ok()?;
-    members.remove("lost_to_delete");
-    let unmarked = serde_json::to_vec(&members).ok()?;
-    PaymentListRecord::read(&unmarked, own).ok()
-}
-
-pub(crate) fn list_loss_marker(value: &[u8]) -> Option<serde_json::Value> {
-    let members: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(value).ok()?;
-    members.get("lost_to_delete").cloned()
-}
-
 /// A failure of the client's store as a protocol call's failure.
 pub(crate) fn store_failure(error: pubky_dispatch_client::app::AppError) -> StoreFailure {
     match error {
@@ -521,17 +500,11 @@ fn previous_floor_kept(
             );
         }
     }
-    let policy = Collection::BlockFloor.fixed_policy();
-    let hash = policy
-        .hash()
-        .map_err(|_| "the block floor policy cannot be hashed")?;
-    let floor_key = pubky_dispatch_core::ident::record_key_from_blinded(
-        Collection::BlockFloor.name(),
-        &restoring.blind(&paykit_lib::derive::natural_key::block_floor(
-            &restoring.identity(),
-        )),
-        &hash,
-    );
+    let target = crate::floor::floor_target(&restoring.identity());
+    let floor_key = restoring
+        .record_key(&target)
+        .map_err(|_| "the block floor key cannot be derived")?;
+    let policy = target.collection.policy;
     for held in restoring.previous_records_of(Collection::BlockFloor.name()) {
         let held = held.map_err(|_| "the installation's block floor cannot be read")?;
         if held.key == floor_key && held.policy == policy {
@@ -590,10 +563,7 @@ pub(crate) fn restore_paykit_layer(
 ) -> Result<Vec<LocalWrite>, String> {
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
-    let own = restoring.identity();
-    let own_cert = restoring.cert();
-    let blind = |input: &[u8]| restoring.blind(input);
-    let binder = state::Binder::new(own, own_cert, &blind);
+    let binder = state::Binder::for_restore(restoring);
     let mut publications = crate::publish::RestoredPublications::default();
     for prefix in [
         key::PUBLICATIONS,
@@ -2881,6 +2851,7 @@ impl Protocol for PaykitProtocol {
     fn collections(&self) -> Vec<DispatchCollection> {
         let mut collections = crate::hold::RecordSide::All.collections();
         collections.push(crate::publish::collection());
+        collections.push(crate::activity::family(Collection::RecoveryUploads));
         collections
     }
 
@@ -2944,7 +2915,9 @@ impl Protocol for PaykitProtocol {
             // here to the key its payee and app derive (Paykit wire 5.4), and another payee
             // app's valid record written at a key becomes the mark there, against which the
             // real payee app's lists are then refused. Binding needs the key from the client.
-            (Collection::PaymentLists, Some(v)) => list_for_marks(v, &own.identity).is_some(),
+            (Collection::PaymentLists, Some(v)) => {
+                PaymentListRecord::read(v, &own.identity).is_ok()
+            }
             (Collection::BlockFloor, Some(v)) => BlockFloorRecord::read(v).is_ok(),
             (Collection::Allowances, Some(v)) => AllowanceRecord::read(v, &own.identity).is_ok(),
             _ => false,
@@ -2953,6 +2926,13 @@ impl Protocol for PaykitProtocol {
             (true, Some(v)) => Some(v.to_vec()),
             _ => seen.map(<[u8]>::to_vec),
         }
+    }
+
+    fn delete_forbidden(&self, collection: &str) -> bool {
+        matches!(
+            Collection::from_name(collection),
+            Some(Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists)
+        )
     }
 
     fn record_put_back(
@@ -3066,14 +3046,6 @@ impl PaykitProtocol {
                 let Some(later) = activity::read(Some(value), &own.identity, side) else {
                     return Some("Paykit wire 5.3: an activity record that doesn't read".into());
                 };
-                if side == ActivitySide::Payee
-                    && held.lost_to_delete.is_some()
-                    && later.lost_to_delete != held.lost_to_delete
-                {
-                    return Some(
-                        "Paykit wire 5: a later write drops the deletion restriction".into(),
-                    );
-                }
                 // The mark is the value the app saw. A write built on the version the app
                 // holds is checked as by a reader holding it, the reassociation rule of that
                 // version included; one built on a version it never took, such as one it
@@ -3088,15 +3060,8 @@ impl PaykitProtocol {
                 checked.err().map(|e| e.to_string())
             }
             Collection::PaymentLists => {
-                // Wire 5: a reader that has seen `lost_to_delete` ignores, and shows with its
-                // writer, a later write that drops it, whether or not the marker it saw reads
-                // (wire 5, "Deletion data that doesn't read"). One that changes it is taken: a
-                // put-back answering a later delete names that delete ("Repeated deletes").
-                if list_loss_marker(seen).is_some() && list_loss_marker(value).is_none() {
-                    return Some("Paykit wire 5: a later write drops lost_to_delete".into());
-                }
-                let held = list_for_marks(seen, &own.identity)?;
-                let Some(later) = list_for_marks(value, &own.identity) else {
+                let held = PaymentListRecord::read(seen, &own.identity).ok()?;
+                let Ok(later) = PaymentListRecord::read(value, &own.identity) else {
                     return Some(
                         "Paykit wire 5.4: a payment_lists record that doesn't read".into(),
                     );
@@ -3289,7 +3254,6 @@ mod receive_tests {
     use paykit_lib::records::ActivityRecord;
     use paykit_lib::Body;
     use pubky_dispatch_client::app::RecordTarget;
-    use pubky_dispatch_core::ident::record_key_from_blinded;
     use pubky_dispatch_core::records::Standing;
     use serde_json::json;
 
@@ -3517,14 +3481,11 @@ mod receive_tests {
         };
         let first = request_key(&request);
         let second = request_key(&other);
-        let naming = payee.key.naming_key();
-        let key = |target: &RecordTarget| {
-            naming.record_key(
-                &target.collection.name,
-                &target.natural_key,
-                &target.collection.policy.hash().unwrap(),
-            )
+        let keys = state::TestKeyDerivation {
+            identity: payee.id(),
+            naming: payee.key.naming_key().clone(),
         };
+        let key = |target: &RecordTarget| state::KeyDerivation::record_key(&keys, target).unwrap();
         let mut activity = ActivityRecord::new(ActivitySide::Payee, payer.id());
         activity.request = Some(request);
         activity.proof = Some(proof);
@@ -3855,29 +3816,31 @@ mod receive_tests {
             .is_some());
     }
 
-    /// A stand-in for the naming key's blinding a restore is given.
-    fn fake_blind(input: &[u8]) -> [u8; 32] {
-        pubky_dispatch_core::enc::hash(input)
+    /// A stand-in naming key for unit-testing restore binding.
+    fn fake_naming() -> pubky_dispatch_core::ident::NamingKey {
+        pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32])
     }
 
-    /// The record key of `target` under [`fake_blind`], as the client derives it.
-    fn fake_key(target: &RecordTarget) -> [u8; 32] {
-        let policy = target.collection.policy.hash().unwrap();
-        record_key_from_blinded(
-            &target.collection.name,
-            &fake_blind(&target.natural_key),
-            &policy,
-        )
+    /// The record key of `target` under [`fake_naming`], as the client derives it.
+    fn fake_key(party: &Party, target: &RecordTarget) -> [u8; 32] {
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: fake_naming(),
+        };
+        state::KeyDerivation::record_key(&keys, target).unwrap()
     }
 
     /// Whether `value` at `key` restores at `party`'s app, bound to its key as a runtime read
     /// binds it ([`state::restored`]).
     fn restores<T: state::Stored>(party: &Party, key: &[u8], value: &[u8]) -> bool {
-        let blind = |input: &[u8]| fake_blind(input);
+        let keys = state::TestKeyDerivation {
+            identity: party.id(),
+            naming: fake_naming(),
+        };
         state::restored::<T>(
             key,
             value,
-            &state::Binder::new(party.id(), &party.cert, &blind),
+            &state::Binder::with_keys(party.id(), &party.cert, &keys),
         )
         .is_ok()
     }
@@ -3900,7 +3863,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payee(natural_key::request_record(&bob.id(), &[4; 32]), None);
-        (reply, value, fake_key(&target.record_target()))
+        (reply, value, fake_key(bob, &target.record_target()))
     }
 
     #[test]
@@ -3961,11 +3924,14 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &end.message().msg_id);
+        let key = key::allowance_end(&fake_key(&alice, &target), &end.message().msg_id);
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
         assert!(restores::<KeptMessage>(&alice, key.as_bytes(), &value));
         // Under another `msg_id` of the same record: refused.
-        let other = key::allowance_end(&fake_key(&target), "0d6f5b9e-3c1a-4e8b-9f2d-7a4c1e5b8d30");
+        let other = key::allowance_end(
+            &fake_key(&alice, &target),
+            "0d6f5b9e-3c1a-4e8b-9f2d-7a4c1e5b8d30",
+        );
         assert!(!restores::<KeptMessage>(&alice, other.as_bytes(), &value));
     }
 
@@ -3980,7 +3946,7 @@ mod receive_tests {
             panic!("a proposal");
         };
         let target = allowance_target(&bob.id(), &body.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &proposal.message().msg_id);
+        let key = key::allowance_end(&fake_key(&alice, &target), &proposal.message().msg_id);
         let proposal = state::encode(&KeptMessage::of(&proposal)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &proposal));
     }
@@ -3991,7 +3957,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let kept = state::encode(&KeptMessage::taken(&proposal, 1)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &kept));
@@ -4338,7 +4304,7 @@ mod receive_tests {
         let Body::AllowanceAcceptance(body) = answer.body() else {
             panic!("an acceptance");
         };
-        let record = fake_key(&allowance_target(&alice.id(), &body.allowance_id));
+        let record = fake_key(bob, &allowance_target(&alice.id(), &body.allowance_id));
         let at = pubky_dispatch_client::app::FeedPosition {
             generation: 1,
             seq: 1,
@@ -4398,7 +4364,7 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&fake_key(&target), &end.message().msg_id);
+        let key = key::allowance_end(&fake_key(&alice, &target), &end.message().msg_id);
         let unordered = state::encode(&KeptMessage::of(&end)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &unordered));
         let alice = Party::new(
@@ -4443,7 +4409,11 @@ mod receive_tests {
             object(json!({})),
         );
         let target = ActivityTarget::payer(natural_key::request_record(&shop.id(), &[4; 32]));
-        let key = key::kept_cancellation(&fake_key(&target.record_target()), &shop.cert.hash(), 1);
+        let key = key::kept_cancellation(
+            &fake_key(&wallet, &target.record_target()),
+            &shop.cert.hash(),
+            1,
+        );
         let unordered = state::encode(&KeptMessage::of(&cancellation)).unwrap();
         assert!(!restores::<KeptMessage>(
             &wallet,
@@ -4459,7 +4429,7 @@ mod receive_tests {
             panic!("an end");
         };
         let key = key::allowance_end(
-            &fake_key(&allowance_target(&bob.id(), &reply.allowance_id)),
+            &fake_key(&alice, &allowance_target(&bob.id(), &reply.allowance_id)),
             &end.message().msg_id,
         );
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
@@ -4478,7 +4448,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let entry = crate::allowances::ConsentEntry::new(
             bob.id(),
             &body.allowance_id,
@@ -4527,7 +4497,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = fake_key(&allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let response = bob.message(
             &alice,
@@ -4573,7 +4543,7 @@ mod receive_tests {
             })),
         );
         let target = crate::records::list_target(&bob.id(), &list.message().from.app_id);
-        let at = key::held_list(&fake_key(&target));
+        let at = key::held_list(&fake_key(&alice, &target));
         let value = state::encode(&KeptMessage::of(&list)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &value));
         assert!(!restores::<KeptMessage>(
@@ -4592,7 +4562,10 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let at = key::conflict(&fake_key(&allowance_target(&bob.id(), &body.allowance_id)));
+        let at = key::conflict(&fake_key(
+            &alice,
+            &allowance_target(&bob.id(), &body.allowance_id),
+        ));
         let value = state::encode(&KeptMessage::of(&proposal)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, at.as_bytes(), &value));
     }
@@ -4695,7 +4668,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = fake_key(&target.record_target());
+        let record = fake_key(alice, &target.record_target());
         (
             key::kept_cancellation(&record, &bob.cert.hash(), 1).into_bytes(),
             value,
@@ -4727,7 +4700,7 @@ mod receive_tests {
         assert!(!restores::<KeptMessage>(&alice, &other, &value));
         // A renewal of the same app can grant different selling scopes.
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = fake_key(&target.record_target());
+        let record = fake_key(&alice, &target.record_target());
         let other_cert = key::kept_cancellation(&record, &[6; 32], 1).into_bytes();
         assert!(!restores::<KeptMessage>(&alice, &other_cert, &value));
         let other_generation = key::kept_cancellation(&record, &bob.cert.hash(), 2);

@@ -2444,10 +2444,8 @@ impl PaymentListRecord {
     /// 8.2): a reader that holds `self` ignores, and shows with its writer, a later write of
     /// another payee app or recipient, or one whose list is older than the one it holds, or of
     /// the same `version` but another message, by hash; and one that drops a single-use
-    /// endpoint it saw used, at any version, which could then be paid twice; and one that drops
-    /// a `lost_to_delete` it saw (Paykit wire 5). A later write holding the same list, its
-    /// `used` grown, or a list of a greater `version`, is taken, and so is one that changes
-    /// `lost_to_delete`.
+    /// endpoint it saw used, at any version, which could then be paid twice. A later write
+    /// holding the same list, its `used` grown, or a list of a greater `version`, is taken.
     ///
     /// Security: a publishing app's versions only grow per recipient (Paykit wire 4.13), so two
     /// lists of one version with other content are an equivocation; neither replaces the one
@@ -3536,6 +3534,32 @@ impl SettlementBucket {
             &blind(&natural_key::settlement_bucket(bucket)),
             &collection.fixed_policy().hash()?,
         );
+        ensure(
+            &expected == key,
+            "Paykit wire 5.7: the record isn't at the key of its bucket",
+        )?;
+        Self::read(json, bucket)
+    }
+
+    /// Bind a bucket using a caller-supplied record-key derivation for the bucket's natural key
+    /// (Paykit wire 5.7, Dispatch spec 13.3).
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::bind`] for an invalid bucket or a different key.
+    pub fn bind_with_record_key(
+        json: &[u8],
+        bucket: u16,
+        key: &[u8; 32],
+        record_key: impl FnOnce(&[u8]) -> Option<[u8; 32]>,
+    ) -> Result<Self> {
+        ensure(
+            bucket < SETTLEMENT_BUCKETS,
+            "Paykit wire 5.7: invalid settlement bucket number",
+        )?;
+        let expected = record_key(&natural_key::settlement_bucket(bucket)).ok_or_else(|| {
+            Error::Validation("Paykit wire 5.7: cannot derive the settlement bucket key".into())
+        })?;
         ensure(
             &expected == key,
             "Paykit wire 5.7: the record isn't at the key of its bucket",

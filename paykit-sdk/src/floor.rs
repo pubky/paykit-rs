@@ -341,8 +341,7 @@ pub(crate) fn delivery_raise_holds(
     {
         return Ok(false);
     }
-    let blind = |input: &[u8]| delivery.blind(input);
-    let binder = Binder::new(delivery.local().identity(), delivery.cert(), &blind);
+    let binder = Binder::for_delivery(delivery);
     let owed = OwedRaises::of(
         delivery_get(delivery, key::BLOCK_FLOOR)?,
         delivery_get::<crate::hold::RestoreHold>(delivery, key::RESTORE_HOLD)?.as_ref(),

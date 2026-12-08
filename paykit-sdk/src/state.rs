@@ -113,8 +113,9 @@ use paykit_lib::scopes::verify_certificate;
 use paykit_lib::{AttemptId, Body};
 
 use crate::journal::JournalEntry;
-use pubky_dispatch_client::app::{LocalView, LocalWrite, ReceiveContext, RecordTarget};
-use pubky_dispatch_core::ident::record_key_from_blinded;
+use pubky_dispatch_client::app::{
+    App, DeliveryView, LocalView, LocalWrite, ReceiveContext, RecordTarget, RestoreContext,
+};
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::de::DeserializeOwned;
@@ -219,10 +220,9 @@ impl Tx {
 
 impl Paykit {
     /// What binds a value read here to its key: this app's identity, and its naming key's
-    /// blinding through the client.
+    /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
-        let blind = |input: &[u8]| self.app.blind(input);
-        read(&Binder::new(self.identity(), self.app.cert(), &blind))
+        read(&Binder::for_app(&self.app))
     }
 
     /// The value at protocol key `key`, read whole and bound to it ([`Stored::bind`]): `Err`
@@ -366,29 +366,138 @@ impl Paykit {
     }
 }
 
+/// Key derivation backed by a Dispatch client context (Dispatch spec 13.3, wire 1.5).
+pub(crate) trait KeyDerivation {
+    fn blind(&self, input: &[u8]) -> [u8; 32];
+    fn collection_id(&self, name: &str) -> [u8; 32];
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]>;
+}
+
+impl KeyDerivation for App {
+    fn blind(&self, input: &[u8]) -> [u8; 32] {
+        App::blind(self, input)
+    }
+
+    fn collection_id(&self, name: &str) -> [u8; 32] {
+        App::collection_id(self, name)
+    }
+
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
+        App::record_key(self, target).map_err(|_| PaykitError::corrupt())
+    }
+}
+
+impl KeyDerivation for ReceiveContext<'_> {
+    fn blind(&self, input: &[u8]) -> [u8; 32] {
+        ReceiveContext::blind(self, input)
+    }
+
+    fn collection_id(&self, name: &str) -> [u8; 32] {
+        ReceiveContext::collection_id(self, name)
+    }
+
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
+        ReceiveContext::record_key(self, target).map_err(|_| PaykitError::corrupt())
+    }
+}
+
+impl KeyDerivation for RestoreContext<'_> {
+    fn blind(&self, input: &[u8]) -> [u8; 32] {
+        RestoreContext::blind(self, input)
+    }
+
+    fn collection_id(&self, name: &str) -> [u8; 32] {
+        RestoreContext::collection_id(self, name)
+    }
+
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
+        RestoreContext::record_key(self, target).map_err(|_| PaykitError::corrupt())
+    }
+}
+
+impl KeyDerivation for DeliveryView<'_> {
+    fn blind(&self, input: &[u8]) -> [u8; 32] {
+        DeliveryView::blind(self, input)
+    }
+
+    fn collection_id(&self, name: &str) -> [u8; 32] {
+        DeliveryView::collection_id(self, name)
+    }
+
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
+        DeliveryView::record_key(self, target).map_err(|_| PaykitError::corrupt())
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestKeyDerivation {
+    pub(crate) identity: [u8; 32],
+    pub(crate) naming: pubky_dispatch_core::ident::NamingKey,
+}
+
+#[cfg(test)]
+impl KeyDerivation for TestKeyDerivation {
+    fn blind(&self, input: &[u8]) -> [u8; 32] {
+        self.naming.blind(input)
+    }
+
+    fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(&self.identity, &self.naming, name)
+    }
+
+    fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
+        let cid = self.collection_id(&target.collection.name);
+        let blinded = self.naming.record_blind(&cid, &target.natural_key);
+        let policy = target
+            .collection
+            .policy
+            .hash()
+            .map_err(|_| PaykitError::corrupt())?;
+        Ok(pubky_dispatch_core::ident::record_key_from_blinded(
+            &cid, &blinded, &policy,
+        ))
+    }
+}
+
 /// What binding a value read back to its key takes: this app's identity, its certificate,
 /// which verifies the messages a value keeps that this app signed, and its naming key's
-/// blinding, which derives the record keys and claim keys a value names. A [`LocalView`]
-/// has neither certificate nor blinding: a value whose binding needs them doesn't read
-/// there.
+/// derivations through the Dispatch client. A [`LocalView`] has neither certificate nor
+/// key derivations: a value whose binding needs them doesn't read there.
 pub(crate) struct Binder<'a> {
     own: [u8; 32],
     app_id: Option<[u8; 16]>,
     cert: Option<&'a AppCert>,
-    blind: Option<Blind<'a>>,
+    keys: Option<&'a dyn KeyDerivation>,
 }
 
-/// The naming key's blinding (Dispatch spec 13.3).
-type Blind<'a> = &'a dyn Fn(&[u8]) -> [u8; 32];
-
 impl<'a> Binder<'a> {
-    /// The binding of the app `own`, under `cert`, blinding with `blind`.
-    pub(crate) fn new(own: [u8; 32], cert: &'a AppCert, blind: Blind<'a>) -> Self {
+    /// The binding of an [`App`].
+    pub(crate) fn for_app(app: &'a App) -> Self {
+        Self::with_keys(app.identity(), app.cert(), app)
+    }
+
+    /// The binding of a [`ReceiveContext`].
+    pub(crate) fn for_receive(cx: &'a ReceiveContext<'_>) -> Self {
+        Self::with_keys(cx.identity(), cx.cert(), cx)
+    }
+
+    /// The binding of a [`RestoreContext`].
+    pub(crate) fn for_restore(restoring: &'a RestoreContext<'_>) -> Self {
+        Self::with_keys(restoring.identity(), restoring.cert(), restoring)
+    }
+
+    /// The binding of a [`DeliveryView`].
+    pub(crate) fn for_delivery(delivery: &'a DeliveryView<'_>) -> Self {
+        Self::with_keys(delivery.local().identity(), delivery.cert(), delivery)
+    }
+
+    /// The binding of the app `own`, under `cert`, deriving keys with `keys`.
+    pub(crate) fn with_keys(own: [u8; 32], cert: &'a AppCert, keys: &'a dyn KeyDerivation) -> Self {
         Self {
             own,
             app_id: Some(cert.app_id()),
             cert: Some(cert),
-            blind: Some(blind),
+            keys: Some(keys),
         }
     }
 
@@ -398,7 +507,7 @@ impl<'a> Binder<'a> {
             own,
             app_id: None,
             cert: None,
-            blind: None,
+            keys: None,
         }
     }
 
@@ -417,22 +526,18 @@ impl<'a> Binder<'a> {
         &self.own
     }
 
-    fn blind(&self) -> Result<Blind<'a>> {
-        self.blind.ok_or_else(PaykitError::corrupt)
+    fn keys(&self) -> Result<&'a dyn KeyDerivation> {
+        self.keys.ok_or_else(PaykitError::corrupt)
     }
 
-    /// The record key of `target`, as the client derives it (Dispatch spec 13.3).
+    /// The opaque collection ID of `name`, as the Dispatch client derives it (Dispatch wire 1.5).
+    pub(crate) fn collection_id(&self, name: &str) -> Result<[u8; 32]> {
+        Ok(self.keys()?.collection_id(name))
+    }
+
+    /// The record key of `target`, as the Dispatch client derives it (Dispatch spec 13.3).
     pub(crate) fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
-        let policy = target
-            .collection
-            .policy
-            .hash()
-            .map_err(|_| PaykitError::corrupt())?;
-        Ok(record_key_from_blinded(
-            &target.collection.name,
-            &self.blind()?(&target.natural_key),
-            &policy,
-        ))
+        self.keys()?.record_key(target)
     }
 }
 
@@ -487,14 +592,9 @@ pub(crate) fn cx_get<T: Stored>(
     let Some(bytes) = cx.local_get(key.as_bytes())? else {
         return Ok(None);
     };
-    let blind = |input: &[u8]| cx.blind(input);
-    bound(
-        key.as_bytes(),
-        &bytes,
-        &Binder::new(cx.identity(), cx.cert(), &blind),
-    )
-    .map(Some)
-    .map_err(|_| Fail::corrupt())
+    bound(key.as_bytes(), &bytes, &Binder::for_receive(cx))
+        .map(Some)
+        .map_err(|_| Fail::corrupt())
 }
 
 /// Every value under `prefix`, read through the receive context, with its full key, each
@@ -503,8 +603,7 @@ pub(crate) fn cx_scan<T: BoundRead>(
     cx: &ReceiveContext<'_>,
     prefix: &str,
 ) -> std::result::Result<Vec<(String, T)>, Fail> {
-    let blind = |input: &[u8]| cx.blind(input);
-    let binder = Binder::new(cx.identity(), cx.cert(), &blind);
+    let binder = Binder::for_receive(cx);
     let mut out = Vec::new();
     for (key, bytes) in cx.local_scan(prefix.as_bytes())? {
         let value = bound(&key, &bytes, &binder).map_err(|_| Fail::corrupt())?;
@@ -522,8 +621,7 @@ pub(crate) fn delivery_get<T: Stored>(
     let Some(bytes) = delivery.local().local_get(key.as_bytes())? else {
         return Ok(None);
     };
-    let blind = |input: &[u8]| delivery.blind(input);
-    let binder = Binder::new(delivery.local().identity(), delivery.cert(), &blind);
+    let binder = Binder::for_delivery(delivery);
     bound(key.as_bytes(), &bytes, &binder).map(Some)
 }
 
@@ -680,8 +778,9 @@ impl Stored for crate::receipt_delivery::ReceiptBatch {
         };
         if let Self::Applied(applied) = self {
             let cert = binder.cert.ok_or_else(PaykitError::corrupt)?;
+            let collection = binder.collection_id(paykit_lib::Collection::PayeeActivity.name())?;
             if applied
-                .original(binder.identity(), &cert.app_id(), record)
+                .original(binder.identity(), &cert.app_id(), record, &collection)
                 .is_none()
             {
                 return corrupt();
@@ -1597,9 +1696,9 @@ impl Stored for StoredEntry {
         if entry.attempt()? != *attempt {
             return corrupt();
         }
-        let blind = binder.blind()?;
+        let keys = binder.keys()?;
         let cert = binder.cert.ok_or_else(PaykitError::corrupt)?;
-        entry.check_restored(&binder.own, cert, |input| blind(input))?;
+        entry.check_restored(&binder.own, cert, |input| keys.blind(input))?;
         if entry.request_hash()?.is_none()
             && entry.natural_key != natural_key::payer_payment_record(&binder.own, attempt)
         {

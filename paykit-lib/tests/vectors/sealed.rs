@@ -222,7 +222,10 @@ fn check_bindings(keys: &Keys, v: &Value) {
     let terms = b64n::<32>(st(&paykit("identifiers.json")["terms_hash"], "terms_hash"));
     assert_eq!(allowance.terms_hash(), Some(terms));
     assert!(allowance.current_grant(&alice).is_none(), "no grant yet");
-    assert_eq!(allowance.ledger_key(&alice, &nk).unwrap(), key(&accepted[2]));
+    assert_eq!(
+        allowance.ledger_key(&alice, &nk).unwrap(),
+        key(&accepted[2])
+    );
     let initial = &v["allowance_initial_ledger"];
     assert_eq!(key(initial), allowance.ledger_key(&alice, &nk).unwrap());
     let answer = allowance.response.as_ref().unwrap();
@@ -235,8 +238,14 @@ fn check_bindings(keys: &Keys, v: &Value) {
     assert_eq!(value(initial), expected.as_bytes());
     let empty = bind_ledger(value(initial), &alice, &nk, &key(initial), &allowance).unwrap();
     assert!(empty.entries.is_empty() && empty.spent.is_none() && empty.count == 0);
-    let ledger =
-        bind_ledger(value(&accepted[2]), &alice, &nk, &key(&accepted[2]), &allowance).unwrap();
+    let ledger = bind_ledger(
+        value(&accepted[2]),
+        &alice,
+        &nk,
+        &key(&accepted[2]),
+        &allowance,
+    )
+    .unwrap();
     assert!(ledger.entries.is_empty());
     assert_eq!(
         ledger.to_json().unwrap(),

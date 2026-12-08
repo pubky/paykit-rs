@@ -469,10 +469,7 @@ fn settlement_bucket_case(keys: &Keys, settlement: &str) -> Value {
     let policy_hash = collection.fixed_policy().hash().unwrap();
     let blinded = nk.record_blind(&cid, &natural);
     let key = SettlementBucket::record_key(bucket, &bob, &nk).unwrap();
-    assert_eq!(
-        record_key_from_blinded(&cid, &blinded, &policy_hash),
-        key
-    );
+    assert_eq!(record_key_from_blinded(&cid, &blinded, &policy_hash), key);
     let occurrence = natural_key::payee_payment_record(
         &PaymentEndpointIdentifier::parse("btc-bitcoin-p2wpkh").unwrap(),
         id,

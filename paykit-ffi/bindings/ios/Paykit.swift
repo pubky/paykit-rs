@@ -689,140 +689,6 @@ public func FfiConverterTypeAllowanceHold_lower(_ value: AllowanceHold) -> Unsaf
 
 
 /**
- * The original retained deletion notice that the host can acknowledge.
- */
-public protocol DeletionNoticeProtocol: AnyObject, Sendable {
-    
-    /**
-     * Read the authenticated deletion and the affected record before acknowledging it.
-     */
-    func details()  -> DeletedRecord
-    
-}
-/**
- * The original retained deletion notice that the host can acknowledge.
- */
-open class DeletionNotice: DeletionNoticeProtocol, @unchecked Sendable {
-    fileprivate let pointer: UnsafeMutableRawPointer!
-
-    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public struct NoPointer {
-        public init() {}
-    }
-
-    // TODO: We'd like this to be `private` but for Swifty reasons,
-    // we can't implement `FfiConverter` without making this `required` and we can't
-    // make it `required` without making it `public`.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
-        self.pointer = pointer
-    }
-
-    // This constructor can be used to instantiate a fake object.
-    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
-    //
-    // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public init(noPointer: NoPointer) {
-        self.pointer = nil
-    }
-
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
-        return try! rustCall { uniffi_paykit_fn_clone_deletionnotice(self.pointer, $0) }
-    }
-    // No primary constructor declared for this class.
-
-    deinit {
-        guard let pointer = pointer else {
-            return
-        }
-
-        try! rustCall { uniffi_paykit_fn_free_deletionnotice(pointer, $0) }
-    }
-
-    
-
-    
-    /**
-     * Read the authenticated deletion and the affected record before acknowledging it.
-     */
-open func details() -> DeletedRecord  {
-    return try!  FfiConverterTypeDeletedRecord_lift(try! rustCall() {
-    uniffi_paykit_fn_method_deletionnotice_details(self.uniffiClonePointer(),$0
-    )
-})
-}
-    
-
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDeletionNotice: FfiConverter {
-
-    typealias FfiType = UnsafeMutableRawPointer
-    typealias SwiftType = DeletionNotice
-
-    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> DeletionNotice {
-        return DeletionNotice(unsafeFromRawPointer: pointer)
-    }
-
-    public static func lower(_ value: DeletionNotice) -> UnsafeMutableRawPointer {
-        return value.uniffiClonePointer()
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeletionNotice {
-        let v: UInt64 = try readInt(&buf)
-        // The Rust code won't compile if a pointer won't fit in a UInt64.
-        // We have to go via `UInt` because that's the thing that's the size of a pointer.
-        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
-        if (ptr == nil) {
-            throw UniffiInternalError.unexpectedNullPointer
-        }
-        return try lift(ptr!)
-    }
-
-    public static func write(_ value: DeletionNotice, into buf: inout [UInt8]) {
-        // This fiddling is because `Int` is the thing that's the same size as a pointer.
-        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
-        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDeletionNotice_lift(_ pointer: UnsafeMutableRawPointer) throws -> DeletionNotice {
-    return try FfiConverterTypeDeletionNotice.lift(pointer)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDeletionNotice_lower(_ value: DeletionNotice) -> UnsafeMutableRawPointer {
-    return FfiConverterTypeDeletionNotice.lower(value)
-}
-
-
-
-
-
-
-/**
  * The Dispatch rule that held the operation, including an earlier batch waiting for an answer.
  */
 public protocol DispatchRefusalProtocol: AnyObject, Sendable {
@@ -1401,11 +1267,6 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func acknowledgeNotice(id: String) async throws 
     
     /**
-     * Acknowledge the exact deletion notice after handling it.
-     */
-    func acknowledgePayeeDeletion(notice: DeletionNotice) async throws 
-    
-    /**
      * Acknowledge that the host has durably handled this exact payment outcome (Paykit spec 7.2).
      *
      * Once acknowledged, no later `payment_outcomes`, `resume_payments`, or `reconcile` call
@@ -1631,11 +1492,6 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
     func payeeActivity() async throws  -> [PayeeRequest]
     
     /**
-     * List pending notices about deleted payee records.
-     */
-    func payeeDeletionNotices() async throws  -> [DeletionNotice]
-    
-    /**
      * List payment outcomes that the host has not yet acknowledged, including outcomes from
      * background settles, cancelled calls, and restarts (Paykit spec 7.2).
      */
@@ -1740,12 +1596,19 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its three starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. This needs no user:
-     * make the same push call again.
+     * of the same App ID registers or a rotation runs at the same time. It comes as
+     * `NeedsUser`, as the Dispatch client's other refusals for now do: the client gives
+     * them as text only, so the bindings can't tell this one apart yet. The same push call
+     * made again may pass.
      *
-     * The relay's requests go through this wallet's own transport. Fails with
-     * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one.
+     * The relay's requests go through this wallet's own transport. Fails, before any call
+     * and with the registration in place left as it is, with `InvalidInput` naming
+     * `push relay origin` for an origin that isn't a valid one, `relay_url` for a relay URL
+     * that isn't `https` on port 443 or names another host than the origin, and
+     * `device_token` for a token that is empty, over 4096 bytes, or holds ASCII whitespace
+     * or a Unicode control character. These are the Dispatch client's own checks: the relay
+     * may refuse other tokens, such as by platform, and that refusal still comes as
+     * `push_relay_refused` after the start.
      */
     func registerPush(relay: WalletPushRelay, relayUrl: String, deviceToken: String) async throws  -> WalletPushRegistration
     
@@ -1786,7 +1649,10 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * call makes it first, as `register_push` does. Refused as `client_not_now`
      * when the registration kept changing, as for `register_push`. Fails with
      * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`.
+     * valid one, as for `register_push`. The saved relay URL and device token it repeats
+     * aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
+     * another host than the saved relay URL is refused only after the start, as
+     * `push_relay_refused`.
      */
     func reregisterPush(relay: WalletPushRelay) async throws  -> WalletPushRegistration?
     
@@ -1834,7 +1700,10 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * holds the refused inputs: call `register_push` again with correct ones. When a first
      * read is owed, the call makes it first, as `register_push` does. Fails
      * with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`.
+     * valid one, as for `register_push`, and, with the registration left as it is, for an
+     * origin on another host than the relay URL of a registration that is set. One that
+     * isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
+     * keeps its relay URL to itself until then.
      */
     func rotatePushKey(relay: WalletPushRelay) async throws  -> WalletPushRegistration
     
@@ -2131,26 +2000,6 @@ open func acknowledgeNotice(id: String)async throws   {
                 uniffi_paykit_fn_method_nativewallet_acknowledge_notice(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(id)
-                )
-            },
-            pollFunc: ffi_paykit_rust_future_poll_void,
-            completeFunc: ffi_paykit_rust_future_complete_void,
-            freeFunc: ffi_paykit_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeWalletError_lift
-        )
-}
-    
-    /**
-     * Acknowledge the exact deletion notice after handling it.
-     */
-open func acknowledgePayeeDeletion(notice: DeletionNotice)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_paykit_fn_method_nativewallet_acknowledge_payee_deletion(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeDeletionNotice_lower(notice)
                 )
             },
             pollFunc: ffi_paykit_rust_future_poll_void,
@@ -2913,26 +2762,6 @@ open func payeeActivity()async throws  -> [PayeeRequest]  {
 }
     
     /**
-     * List pending notices about deleted payee records.
-     */
-open func payeeDeletionNotices()async throws  -> [DeletionNotice]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_paykit_fn_method_nativewallet_payee_deletion_notices(
-                    self.uniffiClonePointer()
-                    
-                )
-            },
-            pollFunc: ffi_paykit_rust_future_poll_rust_buffer,
-            completeFunc: ffi_paykit_rust_future_complete_rust_buffer,
-            freeFunc: ffi_paykit_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeDeletionNotice.lift,
-            errorHandler: FfiConverterTypeWalletError_lift
-        )
-}
-    
-    /**
      * List payment outcomes that the host has not yet acknowledged, including outcomes from
      * background settles, cancelled calls, and restarts (Paykit spec 7.2).
      */
@@ -3232,12 +3061,19 @@ open func refuseRestoredRegistrations(registrations: [UInt64])async throws   {
      *
      * The push calls are also refused with `client_not_now` when the registration at the
      * service kept changing through each of its three starts, such as when another device
-     * of the same App ID registers or a rotation runs at the same time. This needs no user:
-     * make the same push call again.
+     * of the same App ID registers or a rotation runs at the same time. It comes as
+     * `NeedsUser`, as the Dispatch client's other refusals for now do: the client gives
+     * them as text only, so the bindings can't tell this one apart yet. The same push call
+     * made again may pass.
      *
-     * The relay's requests go through this wallet's own transport. Fails with
-     * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one.
+     * The relay's requests go through this wallet's own transport. Fails, before any call
+     * and with the registration in place left as it is, with `InvalidInput` naming
+     * `push relay origin` for an origin that isn't a valid one, `relay_url` for a relay URL
+     * that isn't `https` on port 443 or names another host than the origin, and
+     * `device_token` for a token that is empty, over 4096 bytes, or holds ASCII whitespace
+     * or a Unicode control character. These are the Dispatch client's own checks: the relay
+     * may refuse other tokens, such as by platform, and that refusal still comes as
+     * `push_relay_refused` after the start.
      */
 open func registerPush(relay: WalletPushRelay, relayUrl: String, deviceToken: String)async throws  -> WalletPushRegistration  {
     return
@@ -3368,7 +3204,10 @@ open func requests()async throws  -> [OneTimeRequest]  {
      * call makes it first, as `register_push` does. Refused as `client_not_now`
      * when the registration kept changing, as for `register_push`. Fails with
      * `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`.
+     * valid one, as for `register_push`. The saved relay URL and device token it repeats
+     * aren't checked here, since the Dispatch client keeps them to itself: a relay origin on
+     * another host than the saved relay URL is refused only after the start, as
+     * `push_relay_refused`.
      */
 open func reregisterPush(relay: WalletPushRelay)async throws  -> WalletPushRegistration?  {
     return
@@ -3506,7 +3345,10 @@ open func retainedPayeeReceipts()async throws  -> [RetainedReceipt]  {
      * holds the refused inputs: call `register_push` again with correct ones. When a first
      * read is owed, the call makes it first, as `register_push` does. Fails
      * with `InvalidInput` (`push relay origin`), before any call, for an origin that isn't a
-     * valid one, as for `register_push`.
+     * valid one, as for `register_push`, and, with the registration left as it is, for an
+     * origin on another host than the relay URL of a registration that is set. One that
+     * isn't set yet, after an interrupted registration, isn't checked: the Dispatch client
+     * keeps its relay URL to itself until then.
      */
 open func rotatePushKey(relay: WalletPushRelay)async throws  -> WalletPushRegistration  {
     return
@@ -7285,147 +7127,6 @@ public func FfiConverterTypeConversionRate_lift(_ buf: RustBuffer) throws -> Con
 #endif
 public func FfiConverterTypeConversionRate_lower(_ value: ConversionRate) -> RustBuffer {
     return FfiConverterTypeConversionRate.lower(value)
-}
-
-
-/**
- * A deletion to show the user (Paykit spec 6).
- */
-public struct DeletedRecord {
-    /**
-     * The record the delete named.
-     */
-    public var record: Data
-    /**
-     * The generation of the deletion.
-     */
-    public var generation: UInt64
-    /**
-     * The sequence of the signed deletion in its generation.
-     */
-    public var version: UInt64
-    /**
-     * The authenticated deletion revision.
-     */
-    public var deletion: Data
-    /**
-     * The deleting App ID when the app could prove its predecessor was protected.
-     */
-    public var writer: Data?
-    /**
-     * The verified service time of the original feed page, absent on a listing alone.
-     */
-    public var pageTimeMs: UInt64?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The record the delete named.
-         */record: Data, 
-        /**
-         * The generation of the deletion.
-         */generation: UInt64, 
-        /**
-         * The sequence of the signed deletion in its generation.
-         */version: UInt64, 
-        /**
-         * The authenticated deletion revision.
-         */deletion: Data, 
-        /**
-         * The deleting App ID when the app could prove its predecessor was protected.
-         */writer: Data?, 
-        /**
-         * The verified service time of the original feed page, absent on a listing alone.
-         */pageTimeMs: UInt64?) {
-        self.record = record
-        self.generation = generation
-        self.version = version
-        self.deletion = deletion
-        self.writer = writer
-        self.pageTimeMs = pageTimeMs
-    }
-}
-
-#if compiler(>=6)
-extension DeletedRecord: Sendable {}
-#endif
-
-
-extension DeletedRecord: Equatable, Hashable {
-    public static func ==(lhs: DeletedRecord, rhs: DeletedRecord) -> Bool {
-        if lhs.record != rhs.record {
-            return false
-        }
-        if lhs.generation != rhs.generation {
-            return false
-        }
-        if lhs.version != rhs.version {
-            return false
-        }
-        if lhs.deletion != rhs.deletion {
-            return false
-        }
-        if lhs.writer != rhs.writer {
-            return false
-        }
-        if lhs.pageTimeMs != rhs.pageTimeMs {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(record)
-        hasher.combine(generation)
-        hasher.combine(version)
-        hasher.combine(deletion)
-        hasher.combine(writer)
-        hasher.combine(pageTimeMs)
-    }
-}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDeletedRecord: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DeletedRecord {
-        return
-            try DeletedRecord(
-                record: FfiConverterData.read(from: &buf), 
-                generation: FfiConverterUInt64.read(from: &buf), 
-                version: FfiConverterUInt64.read(from: &buf), 
-                deletion: FfiConverterData.read(from: &buf), 
-                writer: FfiConverterOptionData.read(from: &buf), 
-                pageTimeMs: FfiConverterOptionUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: DeletedRecord, into buf: inout [UInt8]) {
-        FfiConverterData.write(value.record, into: &buf)
-        FfiConverterUInt64.write(value.generation, into: &buf)
-        FfiConverterUInt64.write(value.version, into: &buf)
-        FfiConverterData.write(value.deletion, into: &buf)
-        FfiConverterOptionData.write(value.writer, into: &buf)
-        FfiConverterOptionUInt64.write(value.pageTimeMs, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDeletedRecord_lift(_ buf: RustBuffer) throws -> DeletedRecord {
-    return try FfiConverterTypeDeletedRecord.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDeletedRecord_lower(_ value: DeletedRecord) -> RustBuffer {
-    return FfiConverterTypeDeletedRecord.lower(value)
 }
 
 
@@ -12031,119 +11732,6 @@ public func FfiConverterTypeReceipt_lower(_ value: Receipt) -> RustBuffer {
 
 
 /**
- * A deletion observed for a retained receipt (Paykit spec 6).
- */
-public struct ReceiptDeletion {
-    /**
-     * The signed deletion's item hash (Dispatch wire 6.6).
-     */
-    public var delete: Data
-    /**
-     * The deletion's generation and sequence (Dispatch wire 1.7).
-     */
-    public var version: Version
-    /**
-     * The deleting App ID when the signed predecessor held the receipt (Paykit spec 6).
-     */
-    public var writer: Data?
-    /**
-     * The original verified feed page's service time, in Unix milliseconds (Dispatch spec 8.2).
-     */
-    public var pageTimeMs: UInt64?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(
-        /**
-         * The signed deletion's item hash (Dispatch wire 6.6).
-         */delete: Data, 
-        /**
-         * The deletion's generation and sequence (Dispatch wire 1.7).
-         */version: Version, 
-        /**
-         * The deleting App ID when the signed predecessor held the receipt (Paykit spec 6).
-         */writer: Data?, 
-        /**
-         * The original verified feed page's service time, in Unix milliseconds (Dispatch spec 8.2).
-         */pageTimeMs: UInt64?) {
-        self.delete = delete
-        self.version = version
-        self.writer = writer
-        self.pageTimeMs = pageTimeMs
-    }
-}
-
-#if compiler(>=6)
-extension ReceiptDeletion: Sendable {}
-#endif
-
-
-extension ReceiptDeletion: Equatable, Hashable {
-    public static func ==(lhs: ReceiptDeletion, rhs: ReceiptDeletion) -> Bool {
-        if lhs.delete != rhs.delete {
-            return false
-        }
-        if lhs.version != rhs.version {
-            return false
-        }
-        if lhs.writer != rhs.writer {
-            return false
-        }
-        if lhs.pageTimeMs != rhs.pageTimeMs {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(delete)
-        hasher.combine(version)
-        hasher.combine(writer)
-        hasher.combine(pageTimeMs)
-    }
-}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeReceiptDeletion: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReceiptDeletion {
-        return
-            try ReceiptDeletion(
-                delete: FfiConverterData.read(from: &buf), 
-                version: FfiConverterTypeVersion.read(from: &buf), 
-                writer: FfiConverterOptionData.read(from: &buf), 
-                pageTimeMs: FfiConverterOptionUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: ReceiptDeletion, into buf: inout [UInt8]) {
-        FfiConverterData.write(value.delete, into: &buf)
-        FfiConverterTypeVersion.write(value.version, into: &buf)
-        FfiConverterOptionData.write(value.writer, into: &buf)
-        FfiConverterOptionUInt64.write(value.pageTimeMs, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeReceiptDeletion_lift(_ buf: RustBuffer) throws -> ReceiptDeletion {
-    return try FfiConverterTypeReceiptDeletion.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeReceiptDeletion_lower(_ value: ReceiptDeletion) -> RustBuffer {
-    return FfiConverterTypeReceiptDeletion.lower(value)
-}
-
-
-/**
  * The payee's choices when issuing a Payment Receipt (Paykit wire 4.11, 5.7).
  */
 public struct ReceiptDetails {
@@ -13359,7 +12947,8 @@ public func FfiConverterTypeResendWindow_lower(_ value: ResendWindow) -> RustBuf
 
 
 /**
- * The original signed receipt and the deletions observed for it (Paykit spec 6).
+ * A verified receipt the payee app keeps, with its original signature (Paykit spec 6,
+ * "Verified receipts").
  */
 public struct RetainedReceipt {
     /**
@@ -13370,10 +12959,6 @@ public struct RetainedReceipt {
      * The original verified receipt signed by the payee (Paykit wire 4.11, 5.2).
      */
     public var receipt: SignedReceipt
-    /**
-     * The observed deletions, possibly empty after restoring a receipt (Paykit spec 6).
-     */
-    public var deletions: [ReceiptDeletion]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -13383,13 +12968,9 @@ public struct RetainedReceipt {
          */record: Data, 
         /**
          * The original verified receipt signed by the payee (Paykit wire 4.11, 5.2).
-         */receipt: SignedReceipt, 
-        /**
-         * The observed deletions, possibly empty after restoring a receipt (Paykit spec 6).
-         */deletions: [ReceiptDeletion]) {
+         */receipt: SignedReceipt) {
         self.record = record
         self.receipt = receipt
-        self.deletions = deletions
     }
 }
 
@@ -13406,16 +12987,12 @@ extension RetainedReceipt: Equatable, Hashable {
         if lhs.receipt != rhs.receipt {
             return false
         }
-        if lhs.deletions != rhs.deletions {
-            return false
-        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(record)
         hasher.combine(receipt)
-        hasher.combine(deletions)
     }
 }
 
@@ -13429,15 +13006,13 @@ public struct FfiConverterTypeRetainedReceipt: FfiConverterRustBuffer {
         return
             try RetainedReceipt(
                 record: FfiConverterData.read(from: &buf), 
-                receipt: FfiConverterTypeSignedReceipt.read(from: &buf), 
-                deletions: FfiConverterSequenceTypeReceiptDeletion.read(from: &buf)
+                receipt: FfiConverterTypeSignedReceipt.read(from: &buf)
         )
     }
 
     public static func write(_ value: RetainedReceipt, into buf: inout [UInt8]) {
         FfiConverterData.write(value.record, into: &buf)
         FfiConverterTypeSignedReceipt.write(value.receipt, into: &buf)
-        FfiConverterSequenceTypeReceiptDeletion.write(value.deletions, into: &buf)
     }
 }
 
@@ -26943,31 +26518,6 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeDeletionNotice: FfiConverterRustBuffer {
-    typealias SwiftType = [DeletionNotice]
-
-    public static func write(_ value: [DeletionNotice], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeDeletionNotice.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [DeletionNotice] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [DeletionNotice]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeDeletionNotice.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeDoubtfulAttempt: FfiConverterRustBuffer {
     typealias SwiftType = [DoubtfulAttempt]
 
@@ -27593,31 +27143,6 @@ fileprivate struct FfiConverterSequenceTypeReceipt: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeReceiptDeletion: FfiConverterRustBuffer {
-    typealias SwiftType = [ReceiptDeletion]
-
-    public static func write(_ value: [ReceiptDeletion], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeReceiptDeletion.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ReceiptDeletion] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [ReceiptDeletion]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeReceiptDeletion.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeRecoveryReport: FfiConverterRustBuffer {
     typealias SwiftType = [RecoveryReport]
 
@@ -27987,9 +27512,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_allowancehold_record() != 20838) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_deletionnotice_details() != 58184) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_paykit_checksum_method_dispatchrefusal_kind() != 18912) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -28015,9 +27537,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_acknowledge_notice() != 11690) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_paykit_checksum_method_nativewallet_acknowledge_payee_deletion() != 12322) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_acknowledge_payment_outcome() != 23735) {
@@ -28125,9 +27644,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_payee_activity() != 30041) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_payee_deletion_notices() != 38717) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_paykit_checksum_method_nativewallet_payment_outcomes() != 62686) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -28167,7 +27683,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_refuse_restored_registrations() != 54647) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 17713) {
+    if (uniffi_paykit_checksum_method_nativewallet_register_push() != 57722) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_reject_allowance() != 19005) {
@@ -28185,7 +27701,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_requests() != 55667) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_reregister_push() != 1925) {
+    if (uniffi_paykit_checksum_method_nativewallet_reregister_push() != 58100) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_resolve_confirmed_attempt() != 43875) {
@@ -28203,7 +27719,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_retained_payee_receipts() != 4008) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 24678) {
+    if (uniffi_paykit_checksum_method_nativewallet_rotate_push_key() != 53611) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_send_extension() != 46057) {

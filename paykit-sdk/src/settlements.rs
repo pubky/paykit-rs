@@ -83,7 +83,8 @@ impl Paykit {
             .filter(|record| record.policy == Collection::Settlements.fixed_policy())
         {
             if let Some(bucket) = record.content.value().and_then(|json| {
-                SettlementBucket::bind(json, number, self.app.naming_key(), &key).ok()
+                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), &key)
+                    .ok()
             }) {
                 seen.add(&bucket)?;
             }
@@ -125,6 +126,7 @@ impl Paykit {
                 &tag,
                 kind,
                 occurrence,
+                &self.identity(),
                 self.app.naming_key(),
                 current,
                 &seen,
@@ -215,12 +217,9 @@ impl Paykit {
         if creates_bucket {
             if let pubky_dispatch_core::ops::OpKind::RecordPut(put) = &mut operation {
                 // A covering hosted absence can coexist with a retained pre-loss
-                // value. Create at strict zero with its actual blinded name inputs.
+                // value. Create at strict zero; `record_op` already populated the
+                // blinded record name inputs (Dispatch wire 6.2).
                 put.expected_version = RecordVersion::NONE;
-                put.id_inputs = Some(pubky_dispatch_core::ops::IdInputs {
-                    collection: write.target.collection.name.clone(),
-                    blinded_key: self.app.naming_key().blind(&write.target.natural_key),
-                });
                 conditions.clone_from(&write.conditions);
             }
         }
@@ -381,10 +380,11 @@ mod tests {
 
     #[test]
     fn test_distinct_occurrences_compare_one_settlement_bucket() {
+        let own = [21; 32];
         let naming = NamingKey::from_bytes([23; 32]);
         let tag = settlement_tag(&naming, b"one cleared settlement");
         let number = settlement_bucket(&tag);
-        let key = SettlementBucket::record_key(number, &naming).unwrap();
+        let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let kind = OccurrenceKind::OneTimeRequest;
         let requests = [[1; 32], [2; 32]]
@@ -399,6 +399,7 @@ mod tests {
             &other,
             kind,
             [0; 8],
+            &own,
             &naming,
             CurrentBucket::Absent,
             &seen,
@@ -409,7 +410,7 @@ mod tests {
         };
         let initial = initial.to_json().unwrap();
         let decide = |occurrence, current| {
-            SettlementBucket::decide_credit(&tag, kind, occurrence, &naming, current, &seen)
+            SettlementBucket::decide_credit(&tag, kind, occurrence, &own, &naming, current, &seen)
                 .unwrap()
         };
         for (version, current) in [
@@ -464,6 +465,7 @@ mod tests {
                     &tag,
                     kind,
                     requests[1],
+                    &own,
                     &naming,
                     CurrentBucket::Opened {
                         json: &first,

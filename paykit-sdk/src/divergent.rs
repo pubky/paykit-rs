@@ -2499,13 +2499,13 @@ mod tests {
         else {
             panic!("an acceptance goes into an activity record");
         };
-        let blind = |input: &[u8]| pubky_dispatch_core::enc::hash(input);
+        let keys = state::TestKeyDerivation {
+            identity: bob.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(bob.id(), &bob.cert, &keys);
         let at = target.record_target();
-        let record = pubky_dispatch_core::ident::record_key_from_blinded(
-            &at.collection.name,
-            &blind(&at.natural_key),
-            &at.collection.policy.hash().unwrap(),
-        );
+        let record = binder.record_key(&at).unwrap();
         let kept = DivergentWrite {
             record,
             role: WriteRole::Response,
@@ -2519,7 +2519,6 @@ mod tests {
             &alice.id(),
             &reply.message().msg_id,
         );
-        let binder = state::Binder::new(bob.id(), &bob.cert, &blind);
         let value = state::encode(&kept).unwrap();
         assert!(state::restored::<DivergentWrite>(key.as_bytes(), &value, &binder).is_ok());
         let mut without: serde_json::Value = serde_json::from_slice(&value).unwrap();

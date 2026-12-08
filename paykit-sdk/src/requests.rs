@@ -1038,9 +1038,6 @@ impl Paykit {
         let mut conditions = vec![self.app.record_condition(record).await?];
         let held = self.credit_input(record).await?.ok_or(Refusal::NotFound)?;
         let (target, bound) = self.bound_payee_record(&held)?;
-        if bound.lost_to_delete.is_some() {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
@@ -1057,12 +1054,6 @@ impl Paykit {
         // request decides whether its own destination or the named period details'
         // destination serves this occurrence (Paykit spec 8.2).
         let request_record = self.payee_request_record(&target, &bound).await?;
-        if request_record
-            .as_ref()
-            .is_some_and(|parent| parent.lost_to_delete.is_some())
-        {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let id = &proof.payment_endpoint_identifier;
         let binding = bound.binding()?;
         let payment = match request_record.as_ref() {
@@ -2123,9 +2114,7 @@ impl Paykit {
         // and the block floor holds an open one whatever its status shows.
         let open = live(&status);
         let shared = held;
-        let held = if record.lost_to_delete.is_none()
-            && self.held_with(&mut reads.hold, &record_key, record).await?
-        {
+        let held = if self.held_with(&mut reads.hold, &record_key, record).await? {
             if live(&status) {
                 status = RequestStatus::Held;
             }
@@ -2328,9 +2317,6 @@ impl Paykit {
         }
         if cancelled(record) {
             return Ok(RequestStatus::Cancelled);
-        }
-        if record.lost_to_delete.is_some() {
-            return Ok(RequestStatus::MayBePaid);
         }
         if let Some(view) = view {
             match view.status {

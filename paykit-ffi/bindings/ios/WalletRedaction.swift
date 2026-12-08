@@ -59,12 +59,6 @@ extension ConversionRate: CustomStringConvertible, CustomDebugStringConvertible,
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-extension DeletedRecord: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "DeletedRecord(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
 extension DenyListChange: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "DenyListChange(<redacted>)" }
     public var debugDescription: String { description }
@@ -283,12 +277,6 @@ extension PublicEndpointFailure: CustomStringConvertible, CustomDebugStringConve
 
 extension Receipt: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "Receipt(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
-extension ReceiptDeletion: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "ReceiptDeletion(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

@@ -837,10 +837,7 @@ pub(crate) fn refuse_unless_may_send(
 }
 
 /// Bind a `payment_lists` value held at `key` (Paykit wire 5.4): `key` is the one derived
-/// from its `payee` and `app_id`. A value carrying `lost_to_delete`, a put-back from an older
-/// copy, binds as none: no endpoint of its list is paid automatically (Paykit spec 6, wire
-/// 5), and this revision has no path by hand, so it reads as a record that doesn't read,
-/// never written over and never paid from.
+/// from its `payee` and `app_id`.
 pub(crate) fn bind_list(
     value: &[u8],
     own: &[u8; 32],
@@ -848,9 +845,6 @@ pub(crate) fn bind_list(
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
 ) -> Option<PaymentListRecord> {
     let record = PaymentListRecord::read(value, own).ok()?;
-    if record.lost_to_delete.is_some() {
-        return None;
-    }
     (record_key(&list_target(&record.payee, &record.app_id))? == *key).then_some(record)
 }
 

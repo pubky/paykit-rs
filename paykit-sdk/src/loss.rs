@@ -259,6 +259,38 @@ impl Paykit {
         Ok(self.decisive_loss().await?.is_some())
     }
 
+    /// Whether the history at an absent `payment_lists` key is continuous for `list`
+    /// (Paykit spec 6, "Continuous history"): no rollback alarm, and either no provider loss
+    /// or `list`'s inbox acceptance and signed `created_at` are both at or after the loss's
+    /// `uncertain_until_ms` plus the clock tolerance.
+    pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
+        if self.app.alarm().is_some() {
+            return Ok(false);
+        }
+        if !self.shared_loss_hold().await? {
+            return Ok(true);
+        }
+        let Some(loss) = self.decisive_loss().await? else {
+            return Ok(false);
+        };
+        if loss.boundary.declared_at_ms == 0 {
+            return Ok(false);
+        }
+        if self
+            .local_get::<u64>(key::LOSS_RECORDED)
+            .await?
+            .is_some_and(|recorded| recorded > loss.boundary.generation)
+        {
+            return Ok(false);
+        }
+        let cutoff = loss
+            .boundary
+            .uncertain_until_ms
+            .saturating_add(CLOCK_TOLERANCE_MS);
+        Ok(list.accepted_at().is_some_and(|at| at >= cutoff)
+            && list.message().created_at_ms >= cutoff)
+    }
+
     /// The newest declared loss known to this wallet or its current service.
     pub(crate) async fn settlement_loss(&self) -> Result<Option<LossBoundary>> {
         Ok(self.decisive_loss().await?.map(|loss| loss.boundary))

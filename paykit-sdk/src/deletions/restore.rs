@@ -105,13 +105,6 @@ impl RestoredReceipts {
             if binder.record_key(&target.record_target())? != held.key {
                 continue;
             }
-            if let Some(marker) = activity.lost_to_delete {
-                let h = CreditHold {
-                    record: held.key,
-                    marker,
-                };
-                self.holds.insert(h.key(), h);
-            }
             let Some(e) = ReceiptEvidence::of(
                 ReceiptSource::Bound {
                     record: held.key,
