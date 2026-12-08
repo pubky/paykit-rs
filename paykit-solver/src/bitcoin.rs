@@ -11,6 +11,7 @@
 //! for (`bitcoin`, `testnet`, `signet`, `regtest`), so an endpoint for another network is never
 //! paid. Testnet4 has neither a rail nor a BOLT11 currency, so a Testnet4 wallet routes nothing.
 
+use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -20,7 +21,8 @@ use paykit_lib::{
 };
 
 use crate::rank::{
-    fits_deadline, rank, route_id, Atomicity, Candidate, Group, Mode, Policy, SolverError,
+    fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
+    SolverError,
 };
 
 pub use ::bitcoin::Network;
@@ -93,8 +95,9 @@ pub struct ServiceLeg {
     pub eta_s: Option<u64>,
 }
 
-/// What the wallet knows when it pays a Payee's Bitcoin endpoints.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What the wallet knows when it pays a Payee's Bitcoin endpoints. Its `Debug` leaves out the
+/// destination's digest in each excluded `route_id`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// What the Payee must receive, in millisatoshis. Lightning pays it to the millisatoshi; on
     /// chain and through a service leg it is rounded up once to a whole satoshi (Paykit spec 7.2,
@@ -120,15 +123,15 @@ pub struct Request {
     pub excluded_routes: Vec<String>,
 }
 
-/// The route the solver picked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Route {
     /// The wallet pays this endpoint from its own balance.
     Direct {
         /// The endpoint.
         endpoint: Endpoint,
-        /// What the payment transfers to the endpoint, in millisatoshis: the request's amount, rounded
-        /// up to a whole satoshi on chain.
+        /// What the payment transfers to the endpoint, in millisatoshis: the request's amount,
+        /// rounded up to a whole satoshi on chain.
         amount_msat: u64,
         /// The fees the payment costs, in millisatoshis.
         fee_msat: u64,
@@ -148,6 +151,50 @@ pub enum Route {
         /// Why.
         reason: String,
     },
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let excluded: Vec<_> = self
+            .excluded_routes
+            .iter()
+            .map(|id| LoggedRouteId(id))
+            .collect();
+        f.debug_struct("Request")
+            .field("amount_msat", &self.amount_msat)
+            .field("endpoints", &self.endpoints)
+            .field("lightning", &self.lightning)
+            .field("onchain", &self.onchain)
+            .field("service_legs", &self.service_legs)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("excluded_routes", &excluded)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Route::Direct {
+                endpoint,
+                amount_msat,
+                fee_msat,
+                route_id,
+            } => f
+                .debug_struct("Direct")
+                .field("endpoint", endpoint)
+                .field("amount_msat", amount_msat)
+                .field("fee_msat", fee_msat)
+                .field("route_id", &LoggedRouteId(route_id))
+                .finish(),
+            Route::Service { leg, route_id } => f
+                .debug_struct("Service")
+                .field("leg", leg)
+                .field("route_id", &LoggedRouteId(route_id))
+                .finish(),
+            Route::None { reason } => f.debug_struct("None").field("reason", reason).finish(),
+        }
+    }
 }
 
 /// The rail segment of an on-chain Payment Endpoint Identifier for `network`, as the apps publish
@@ -347,9 +394,9 @@ const QUOTE_FRESHNESS_S: u64 = 5;
 /// The candidates for paying `request`, each with the route it stands for: a direct candidate per
 /// balance that covers the amount and reaches a payable endpoint, and a routed one per service leg
 /// that delivers exactly the amount, rounded up to a whole satoshi, to an on-chain endpoint for
-/// `network` the Payee published,
-/// with a quote that holds at least 5 s past `now_ms`, in milliseconds since the Unix epoch. A candidate that misses
-/// `request.deadline_ms` or is in `request.excluded_routes` is left out.
+/// `network` the Payee published, with a quote that holds at least 5 s past `now_ms`, in
+/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
+/// `request.excluded_routes` is left out.
 pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = request.amount_msat;
     // What on chain and service legs deliver: the amount rounded up once to a whole satoshi.
@@ -1097,6 +1144,36 @@ mod tests {
         let picked = route(request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![]));
         assert!(matches!(picked, Route::Direct { .. }));
         let address = address("btc-regtest-p2wpkh", 0xcd);
-        assert!(!format!("{picked:?}").contains(&address));
+        let Route::Direct { route_id, .. } = &picked else {
+            unreachable!()
+        };
+        let digest = route_id.rsplit_once('/').unwrap().1.to_owned();
+        let failed = Request {
+            excluded_routes: vec![route_id.clone()],
+            ..request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![])
+        };
+        let found = candidates(
+            &request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![]),
+            Network::Regtest,
+            NOW_MS,
+        );
+        assert!(!found.is_empty());
+        for logged in [
+            format!("{picked:?}"),
+            format!("{failed:?}"),
+            format!("{found:?}"),
+        ] {
+            assert!(!logged.contains(&address));
+            assert!(!logged.contains(&digest));
+        }
+        assert!(format!("{picked:?}").contains("btc-regtest-p2wpkh/..."));
+        let legs = vec![leg("btc-regtest-p2wpkh", 20_000, 20_100, 0)];
+        let routed = route(request(&["btc-regtest-p2wpkh"], 0, 0, legs));
+        let Route::Service { route_id, .. } = &routed else {
+            unreachable!()
+        };
+        let digest = route_id.rsplit_once('/').unwrap().1;
+        assert!(!format!("{routed:?}").contains(&address));
+        assert!(!format!("{routed:?}").contains(digest));
     }
 }

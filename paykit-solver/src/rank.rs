@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::fmt;
 
 use paykit_lib::amount::SCALE;
 use paykit_lib::{PaymentAmount, Rate};
@@ -113,8 +114,9 @@ impl EtaBucket {
 }
 
 /// A route the wallet can pay by, with the facts the modes compare (solver-modes Section 2).
-/// The adapter that found the route supplies them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The adapter that found the route supplies them. Its `Debug` leaves out the destination's
+/// digest in `route_id`, which identifies an address anyone can hash.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// Unique within one plan and known before quoting; build it with [`route_id`]. The final
     /// tie-break.
@@ -147,6 +149,41 @@ pub struct Candidate {
     /// Private Payment List entry and a recurring Request's `payment_endpoints` without
     /// `per_period_endpoints`, which serve every period (solver-modes Section 2).
     pub reusable_endpoint: bool,
+}
+
+/// A `route_id` without the digest after the `/` in its destination, its last segment, so a log
+/// never carries a hash that identifies the address paid.
+pub(crate) fn logged_route_id(route_id: &str) -> String {
+    let start = route_id.rfind(':').map_or(0, |colon| colon + 1);
+    match route_id[start..].find('/') {
+        Some(slash) => format!("{}/...", &route_id[..start + slash]),
+        None => route_id.to_owned(),
+    }
+}
+
+/// Prints a `route_id` as [`logged_route_id`] gives it.
+pub(crate) struct LoggedRouteId<'a>(pub(crate) &'a str);
+
+impl fmt::Debug for LoggedRouteId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", logged_route_id(self.0))
+    }
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("route_id", &LoggedRouteId(&self.route_id))
+            .field("group", &self.group)
+            .field("spend", &self.spend)
+            .field("eta_s", &self.eta_s)
+            .field("atomicity", &self.atomicity)
+            .field("custodial", &self.custodial)
+            .field("new_party", &self.new_party)
+            .field("onchain_txs", &self.onchain_txs)
+            .field("reusable_endpoint", &self.reusable_endpoint)
+            .finish()
+    }
 }
 
 impl Candidate {
@@ -227,7 +264,8 @@ impl Policy {
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SolverError {
-    /// Two candidates share a `route_id`, so the final tie-break would not decide.
+    /// Two candidates share a `route_id`, so the final tie-break would not decide. It holds the
+    /// `route_id` without the digest in its destination.
     #[error("two candidates share the route_id {0}")]
     DuplicateRouteId(String),
     /// The amount to pay is zero.
@@ -357,7 +395,9 @@ pub fn rank(
     let mut seen = HashSet::new();
     for candidate in &candidates {
         if !seen.insert(candidate.route_id.as_str()) {
-            return Err(SolverError::DuplicateRouteId(candidate.route_id.clone()));
+            return Err(SolverError::DuplicateRouteId(logged_route_id(
+                &candidate.route_id,
+            )));
         }
     }
     // Rounded down, so the extra spend stays within the stated bound; an overflow means no
@@ -680,9 +720,10 @@ mod tests {
 
     #[test]
     fn test_rank_refuses_duplicate_route_ids() {
+        let same = "direct:onchain:::paykit:btc-bitcoin-p2tr/ab12";
         let twice = vec![
-            routed("same", 1, 1, Atomicity::Hash, false),
-            routed("same", 2, 1, Atomicity::Hash, false),
+            routed(same, 1, 1, Atomicity::Hash, false),
+            routed(same, 2, 1, Atomicity::Hash, false),
         ];
         assert_eq!(
             rank(
@@ -692,7 +733,9 @@ mod tests {
                 &Policy::default(),
                 twice
             ),
-            Err(SolverError::DuplicateRouteId("same".into()))
+            Err(SolverError::DuplicateRouteId(
+                "direct:onchain:::paykit:btc-bitcoin-p2tr/...".into()
+            ))
         );
     }
 
@@ -742,6 +785,14 @@ mod tests {
             "swap:lightning:pk%3A1/app::paykit:btc-bitcoin-p2wpkh"
         );
         assert_eq!(route_id("a", "50%", "", "", "", ""), "a:50%25::::");
+        assert_eq!(
+            logged_route_id("swap:lightning:pk%3A1/app::paykit:btc-bitcoin-p2wpkh"),
+            "swap:lightning:pk%3A1/app::paykit:btc-bitcoin-p2wpkh"
+        );
+        assert_eq!(
+            logged_route_id("direct:onchain:::paykit:btc-bitcoin-p2tr/ab12"),
+            "direct:onchain:::paykit:btc-bitcoin-p2tr/..."
+        );
     }
 
     #[test]
