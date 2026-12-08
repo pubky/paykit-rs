@@ -5282,6 +5282,21 @@ impl Paykit {
             } else {
                 None
             };
+            let known_step = entry
+                .step
+                .filter(|_| !matches!(proof, Some(PaidProof::Original(_))));
+            // A payment made whose step isn't known reads its claim before the record's
+            // update: an attempt the claim shows `failed`, by this app, the user, or the
+            // user's `failed` after `unknown`, which changes the claim alone, is a payment
+            // made after `failed`, which the record and the journal keep (Paykit spec 7.2,
+            // 7.3). Read with every try, so a stop or a failed read before it costs nothing.
+            let shown = match (paid && proof.is_some(), known_step) {
+                (true, None) => Some(self.attempt_state(entry).await?),
+                _ => None,
+            };
+            if matches!(shown, Some(Some((_, Outcome::Failed)))) {
+                entry.failed_on_claim = true;
+            }
             let decision = if paid && proof.is_none() {
                 OutcomeRecord::Held
             } else {
@@ -5305,15 +5320,18 @@ impl Paykit {
                 }
                 OutcomeRecord::Divergent(record) => return Ok(Written::Divergent(record)),
             };
-            let step = match entry
-                .step
-                .filter(|_| !matches!(proof, Some(PaidProof::Original(_))))
-            {
+            let step = match known_step {
                 Some(step) => Some(step),
-                None => match self.attempt_state(entry).await? {
-                    Some((step, Outcome::Open | Outcome::Unknown)) => Some(step),
-                    _ => None,
-                },
+                None => {
+                    let state = match shown {
+                        Some(state) => state,
+                        None => self.attempt_state(entry).await?,
+                    };
+                    match state {
+                        Some((step, Outcome::Open | Outcome::Unknown)) => Some(step),
+                        _ => None,
+                    }
+                }
             };
             let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME);
             if let Some(step) = step {
@@ -6477,28 +6495,9 @@ impl Paykit {
                     entry.step = None;
                     // Opened again, so the outcome's batch is built afresh rather than taken
                     // as done.
+                    // Where neither says it, the claim the outcome reads tells whether the
+                    // attempt was written `failed` ([`Paykit::write_outcome`]).
                     self.learn_paid(&mut entry, proof, paid_at_ms).await?;
-                    // The claim says whether the attempt was written `failed`, where neither
-                    // the method nor the user's word on the entry settles it: with no word,
-                    // or the user's `unknown`, which the user may have resolved `failed`
-                    // since on the claim alone (Paykit spec 7.2, 7.3).
-                    if !entry.failed_on_claim
-                        && entry.offline.is_none()
-                        && matches!(
-                            entry.user_resolved,
-                            None | Some(crate::journal::UserResolution::Unknown)
-                        )
-                    {
-                        match self.attempt_state(&entry).await {
-                            Ok(Some((_, Outcome::Failed))) => {
-                                entry.failed_on_claim = true;
-                                self.save(&entry).await?;
-                            }
-                            Ok(_) => {}
-                            Err(error) if stops_resume(&error) => return Err(error),
-                            Err(_) => {}
-                        }
-                    }
                     out.push(self.report(&mut entry).await?);
                 }
                 // Asking continues after a pending, failed or empty answer while the history
