@@ -35,27 +35,30 @@
   "policies": {
     "cases": [
       {
-        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000a7061796b69745f7061790000000800000000000000010000000a7061796b69745f706179",
+        "delete_scope": "paykit_prune",
+        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000a7061796b69745f7061790000000800000000000000010000000a7061796b69745f7061790000000c64656c6574652d73636f70650000000c7061796b69745f7072756e65",
         "name": "payer_activity",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
         "read_scope": "paykit_pay",
         "write_scopes": [
           "paykit_pay"
         ]
       },
       {
-        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000e7061796b69745f726571756573740000000800000000000000010000000e7061796b69745f72657175657374",
+        "delete_scope": "paykit_prune",
+        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000e7061796b69745f726571756573740000000800000000000000010000000e7061796b69745f726571756573740000000c64656c6574652d73636f70650000000c7061796b69745f7072756e65",
         "name": "payee_activity",
-        "policy_hash": "qKiNUeAuPF0MWUQFVypbSd-2ToqgAUXMN19Uat_ydsQ",
+        "policy_hash": "Dl9Sr_KdppIwOaoCwPDHSDyX7F92is4vbPk77T1Ydd4",
         "read_scope": "paykit_request",
         "write_scopes": [
           "paykit_request"
         ]
       },
       {
-        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000a7061796b69745f7061790000000800000000000000010000000a7061796b69745f706179",
+        "delete_scope": "paykit_prune",
+        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000a7061796b69745f7061790000000800000000000000010000000a7061796b69745f7061790000000c64656c6574652d73636f70650000000c7061796b69745f7072756e65",
         "name": "payment_lists",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
         "read_scope": "paykit_pay",
         "write_scopes": [
           "paykit_pay"
@@ -128,9 +131,10 @@
         ]
       },
       {
-        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c696379000000147061796b69745f726571756573743a73686f7031000000080000000000000001000000147061796b69745f726571756573743a73686f7031",
+        "delete_scope": "paykit_prune",
+        "hashed_bytes_hex": "000000187075626b792d64697370617463682f76312f706f6c696379000000147061796b69745f726571756573743a73686f7031000000080000000000000001000000147061796b69745f726571756573743a73686f70310000000c64656c6574652d73636f70650000000c7061796b69745f7072756e65",
         "name": "payee_activity of a request labelled shop1",
-        "policy_hash": "5PtOcjkBVRrjFYSYf0GLgMk1BGyGc08PZCWHQdTsg7Y",
+        "policy_hash": "cVeGhgLuajnDPnC3Dmjz-8o4j-MFNeGn6O8vTuDueIo",
         "read_scope": "paykit_request:shop1",
         "write_scopes": [
           "paykit_request:shop1"
@@ -142,133 +146,145 @@
   "record_keys": {
     "cases": [
       {
-        "blinded_natural_key": "QdBXZosWC409d0rPllm3SJVkrWgZPt70Y5mU_nhM8xw",
+        "blinded_natural_key": "SaBofIJ79ntpyRfxe49TrJ-tI2C3tW7IOSi2BRZsPjo",
         "collection": "payer_activity",
+        "collection_id": "UlqVbxJamyCYgsHCEJVbWx77erF6mjORI7kVCcNzd0o",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "0000000e70617965725f61637469766974790000002041d057668b160b8d3d774acf9659b7489564ad68193edef4639994fe784cf31c000000202de3b15278dcef8e2f98099aa329b78cb6e91cb7b5bbc2340afca463add9e0dc",
+        "key_material_hex": "00000020525a956f125a9b209882c1c210955b5b1efb7ab17a9a339123b91509c373774a0000002049a0687c827bf67b69c917f17b8f53ac9fad2360b7b56ec83928b605166c3e3a0000002050ec56cb829eb1f91f490d6821826260b090c59ca72a712ebb186bf5b0b6bb34",
         "name": "payer request record",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAIKbpK3SOQu0nze5pS4XixlkZNqs7fEUyl5V7-BNa0Rio",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc0700000020a6e92b748e42ed27cdee694b85e2c6591936ab3b7c453297957bf8135ad118a8",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
-        "record_key": "3zuwLQtQELmSQ1-IaklpKO85T8MTnokobw6TfaY1hLY"
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
+        "record_key": "0U4nvdGEKBSNyE7c8N65xvdK2u-fYtvjNnMHt9bjhy8"
       },
       {
-        "blinded_natural_key": "30oNguvT4W7Y1tTihDlUwt-EfNIJPUySIDho3ErKjk0",
+        "blinded_natural_key": "3XSQfGU19lUM_KaD1OrXF5h5dL7aZZ5srSvS-7l39aU",
         "collection": "payer_activity",
+        "collection_id": "UlqVbxJamyCYgsHCEJVbWx77erF6mjORI7kVCcNzd0o",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "0000000e70617965725f616374697669747900000020df4a0d82ebd3e16ed8d6d4e2843954c2df847cd2093d4c92203868dc4aca8e4d000000202de3b15278dcef8e2f98099aa329b78cb6e91cb7b5bbc2340afca463add9e0dc",
+        "key_material_hex": "00000020525a956f125a9b209882c1c210955b5b1efb7ab17a9a339123b91509c373774a00000020dd74907c6535f6550cfca683d4ead717987974beda659e6cad2bd2fbb977f5a50000002050ec56cb829eb1f91f490d6821826260b090c59ca72a712ebb186bf5b0b6bb34",
         "name": "payer period record (February)",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAIHP8rOJ-IFDSiWtw9d7LMw06ZI_K6nQdtOp_oCDFbs12AAAACAAAAABpojAA",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000002073fcace27e2050d2896b70f5decb330d3a648fcaea741db4ea7fa020c56ecd76000000080000000069a23000",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
-        "record_key": "8NJufBWHjBzBLtRUExze98uHEfl6gmPQIgvq1S7cXio"
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
+        "record_key": "1o62hf8iISde00c8N63t-wmfhZ9uRtKQm8pnyoCw0XE"
       },
       {
-        "blinded_natural_key": "6HqKHyViBYnfrloKVNwim2SNIwr5uMtrSrmqYZM7KzE",
+        "blinded_natural_key": "2lBB-pOcBE_4LRulfXxblTfePT2S76Zo_jrsmeED4R0",
         "collection": "payer_activity",
+        "collection_id": "UlqVbxJamyCYgsHCEJVbWx77erF6mjORI7kVCcNzd0o",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "0000000e70617965725f616374697669747900000020e87a8a1f25620589dfae5a0a54dc229b648d230af9b8cb6b4ab9aa61933b2b31000000202de3b15278dcef8e2f98099aa329b78cb6e91cb7b5bbc2340afca463add9e0dc",
+        "key_material_hex": "00000020525a956f125a9b209882c1c210955b5b1efb7ab17a9a339123b91509c373774a00000020da5041fa939c044ff82d1ba57d7c5b9537de3d3d92efa668fe3aec99e103e11d0000002050ec56cb829eb1f91f490d6821826260b090c59ca72a712ebb186bf5b0b6bb34",
         "name": "payer record of a payment without a request",
         "natural_key": "AAAAIPFJiB6ftbbBb1pw_a4AVVECT_cIlbf9SZ1eNokhtS8MAAAAEJgBXYOf9LVTY5q4Ik1GVuI",
         "natural_key_hex": "00000020f149881e9fb5b6c16f5a70fdae005551024ff70895b7fd499d5e368921b52f0c0000001098015d839ff4b553639ab8224d4656e2",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
-        "record_key": "TIzrKC8qaIlCdY3CL-JHFmUurT3iSq9F0Mq1n6brOR4"
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
+        "record_key": "eLXZcSMuoggHb_BFJ-okID__kxTpUFMoo5V6yJiDFRU"
       },
       {
-        "blinded_natural_key": "aO53UsNZNpEa9P45uSNX_s1qCDymFGQ7pcDkB-m4i78",
+        "blinded_natural_key": "mrSlKOyKDp3d5vS5xu0z2LZmrzMVBcRC7S6GcUCGja0",
         "collection": "payee_activity",
+        "collection_id": "wyr1444bfXVbZ0DTK8ofPxCY5MTNLqKVs_omvv7G5Xo",
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "0000000e70617965655f61637469766974790000002068ee7752c35936911af4fe39b92357fecd6a083ca614643ba5c0e407e9b88bbf00000020a8a88d51e02e3c5d0c594405572a5b49dfb64e8aa00145cc375f546adff276c4",
+        "key_material_hex": "00000020c32af5e38e1b7d755b6740d32bca1f3f1098e4c4cd2ea295b3fa26befec6e57a000000209ab4a528ec8a0e9ddde6f4b9c6ed33d8b666af331505c442ed2e867140868dad000000200e5f52aff29da6923039aa02c0f0c7483c97ec5f768ace2f6cf93bed3d5875de",
         "name": "payee request record",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAIKbpK3SOQu0nze5pS4XixlkZNqs7fEUyl5V7-BNa0Rio",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc0700000020a6e92b748e42ed27cdee694b85e2c6591936ab3b7c453297957bf8135ad118a8",
-        "policy_hash": "qKiNUeAuPF0MWUQFVypbSd-2ToqgAUXMN19Uat_ydsQ",
-        "record_key": "Zzr5DDz4QkTOT8xv2CsCmDWNkCvvkeOaQ90dMj8EKLU"
+        "policy_hash": "Dl9Sr_KdppIwOaoCwPDHSDyX7F92is4vbPk77T1Ydd4",
+        "record_key": "U0MAyK-3nQonfvTgmbijZrOWtyOjl1cm4abQhvORRYQ"
       },
       {
-        "blinded_natural_key": "NpWn4XP7fYhx6hSSNv6pOQCBxKcs-N2x3dqIiMEJ234",
+        "blinded_natural_key": "Dzi65Ngrz4ggIuNM65c2urNo-_iFeqxXwmHYeVurYXI",
         "collection": "payee_activity",
+        "collection_id": "wyr1444bfXVbZ0DTK8ofPxCY5MTNLqKVs_omvv7G5Xo",
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "0000000e70617965655f6163746976697479000000203695a7e173fb7d8871ea149236fea9390081c4a72cf8ddb1ddda8888c109db7e00000020a8a88d51e02e3c5d0c594405572a5b49dfb64e8aa00145cc375f546adff276c4",
+        "key_material_hex": "00000020c32af5e38e1b7d755b6740d32bca1f3f1098e4c4cd2ea295b3fa26befec6e57a000000200f38bae4d82bcf882022e34ceb9736bab368fbf8857aac57c261d8795bab6172000000200e5f52aff29da6923039aa02c0f0c7483c97ec5f768ace2f6cf93bed3d5875de",
         "name": "payee record of a payment without a request",
         "natural_key": "AAAAEmJ0Yy1iaXRjb2luLXAyd3BraAAAAEA0YTVlMWU0YmFhYjg5ZjNhMzI1MThhODhjMzFiYzg3ZjYxOGY3NjY3M2UyY2M3N2FiMjEyN2I3YWZkZWRhMzNi",
         "natural_key_hex": "000000126274632d626974636f696e2d703277706b680000004034613565316534626161623839663361333235313861383863333162633837663631386637363637336532636337376162323132376237616664656461333362",
-        "policy_hash": "qKiNUeAuPF0MWUQFVypbSd-2ToqgAUXMN19Uat_ydsQ",
-        "record_key": "qSbwfTuooHJRcTAzWACUxjFqtXjOa5pjkSLKHb94IfY"
+        "policy_hash": "Dl9Sr_KdppIwOaoCwPDHSDyX7F92is4vbPk77T1Ydd4",
+        "record_key": "YQ1g2ylgDs2HVUqxjPbGYTkhVkso0d5ZjDbcTqeUTnE"
       },
       {
-        "blinded_natural_key": "G6aKPAkLKq6Sm5dkg1uLOlRnKWZ3JQph8Cx-GD5Lxw8",
+        "blinded_natural_key": "DdHUr5hKE-o1K3-Q6v3cqsq1MlsjFZYopC4pe4VkUTc",
         "collection": "payment_lists",
+        "collection_id": "mJ3BVLsO6-YRwjVjAqqRZgLzR5YJPXHdwIwX-e1rUsg",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "0000000d7061796d656e745f6c69737473000000201ba68a3c090b2aae929b9764835b8b3a5467296677250a61f02c7e183e4bc70f000000202de3b15278dcef8e2f98099aa329b78cb6e91cb7b5bbc2340afca463add9e0dc",
+        "key_material_hex": "00000020989dc154bb0eebe611c2356302aa916602f34796093d71ddc08c17f9ed6b52c8000000200dd1d4af984a13ea352b7f90eafddcaacab5325b23159628a42e297b856451370000002050ec56cb829eb1f91f490d6821826260b090c59ca72a712ebb186bf5b0b6bb34",
         "name": "payment_lists record of the shop app",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAEAkJfK_G2RlfVcK6ka07Q0s",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000001009097cafc6d9195f55c2ba91ad3b434b",
-        "policy_hash": "LeOxUnjc744vmAmaoym3jLbpHLe1u8I0CvykY63Z4Nw",
-        "record_key": "5fiRKr6m9kbL1tXEty223xfGNiBlDq68XWmND3_Az9w"
+        "policy_hash": "UOxWy4KesfkfSQ1oIYJiYLCQxZynKnEuuxhr9bC2uzQ",
+        "record_key": "duvEP1t1rhgpkBcMnwDiwRMjikkoPkisO31O87uspkY"
       },
       {
-        "blinded_natural_key": "Fql2amx7ItTm3GGfSktl0981j0HvYt7LsWCqTfdncxo",
+        "blinded_natural_key": "D19aQ6KjB_8JV70SOpeNXPWSxPQbZXWts6Kj3SFvfNs",
         "collection": "allowance_proposals",
+        "collection_id": "hXe3g_q9dbVMfwGRDzNM2LGm1-hBL6FQnZTotXiAkx0",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "00000013616c6c6f77616e63655f70726f706f73616c730000002016a9766a6c7b22d4e6dc619f4a4b65d3df358f41ef62decbb160aa4df767731a00000020cc7c4a3db7dedec813f33ede51c836abb4a5b94c3a230587520dfe33b82fb7d5",
+        "key_material_hex": "000000208577b783fabd75b54c7f01910f334cd8b1a6d7e8412fa1509d94e8b57880931d000000200f5f5a43a2a307ff0957bd123a978d5cf592c4f41b6575adb3a2a3dd216f7cdb00000020cc7c4a3db7dedec813f33ede51c836abb4a5b94c3a230587520dfe33b82fb7d5",
         "name": "pending Allowance proposal",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAJGQwZWZmZmI3LTE5MWItNDcwOS1iNmM3LWUzNDNhZjU1MDBiNA",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000002464306566666662372d313931622d343730392d623663372d653334336166353530306234",
         "policy_hash": "zHxKPbfe3sgT8z7eUcg2q7SluUw6IwWHUg3-M7gvt9U",
-        "record_key": "7doGrMoOJO_oCObG-1crNf-y18ig72w6zsQv5Fb-yVc"
+        "record_key": "uw41sC9i1zN4L-Fe291vscnYmwt0TfmfypTTbg28AZI"
       },
       {
-        "blinded_natural_key": "Fql2amx7ItTm3GGfSktl0981j0HvYt7LsWCqTfdncxo",
+        "blinded_natural_key": "ZY-kEwkwIMRxStXXoQ80Y1BBdFI07BcdIc-aebaWuhA",
         "collection": "allowances",
+        "collection_id": "mqFUD8AZdq09wVkzArkxtU3nLRmdhLv_pf5QJ1LEfko",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "0000000a616c6c6f77616e6365730000002016a9766a6c7b22d4e6dc619f4a4b65d3df358f41ef62decbb160aa4df767731a0000002091d688056e5801f4c14ef4b0538de04a3f49a5a5c074ea20008cfed24dd6687a",
+        "key_material_hex": "000000209aa1540fc01976ad3dc1593302b931b54de72d199d84bbffa5fe502752c47e4a00000020658fa413093020c4714ad5d7a10f34635041745234ec171d21cf9a79b696ba100000002091d688056e5801f4c14ef4b0538de04a3f49a5a5c074ea20008cfed24dd6687a",
         "name": "Allowance record",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAJGQwZWZmZmI3LTE5MWItNDcwOS1iNmM3LWUzNDNhZjU1MDBiNA",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000002464306566666662372d313931622d343730392d623663372d653334336166353530306234",
         "policy_hash": "kdaIBW5YAfTBTvSwU43gSj9JpaXAdOogAIz-0k3WaHo",
-        "record_key": "NVzuzRtwQjwMC1lVxORmQIb8Gk7nz_7hic-lhJD2aPs"
+        "record_key": "V7o8coF3_c1GSzas1MqnR9BvRk5ciT4ge1Rgbol7dRM"
       },
       {
-        "blinded_natural_key": "Fql2amx7ItTm3GGfSktl0981j0HvYt7LsWCqTfdncxo",
+        "blinded_natural_key": "39ilUTGl1FDMYPAmwd7t85uai224A573N7WvCimdX5Y",
         "collection": "allowance_ledgers",
+        "collection_id": "y81sWM-L70SZOMegxvpbOWnJ1j03Cx93Yg5G-s3w52Y",
         "identity": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "key_material_hex": "00000011616c6c6f77616e63655f6c6564676572730000002016a9766a6c7b22d4e6dc619f4a4b65d3df358f41ef62decbb160aa4df767731a00000020675549902495eba9c983d1fcfd7ac649cd6e780e3a082623c80264eab44d3a12",
+        "key_material_hex": "00000020cbcd6c58cf8bef449938c7a0c6fa5b3969c9d63d370b1f77620e46facdf0e76600000020dfd8a55131a5d450cc60f026c1deedf39b9a8b6db8039ef737b5af0a299d5f9600000020675549902495eba9c983d1fcfd7ac649cd6e780e3a082623c80264eab44d3a12",
         "name": "Allowance ledger",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAJGQwZWZmZmI3LTE5MWItNDcwOS1iNmM3LWUzNDNhZjU1MDBiNA",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000002464306566666662372d313931622d343730392d623663372d653334336166353530306234",
         "policy_hash": "Z1VJkCSV66nJg9H8_XrGSc1ueA46CCYjyAJk6rRNOhI",
-        "record_key": "YySJCJXUgutWuOf00xR9Afnw3Yr_4_ucALrmI7paoeU"
+        "record_key": "MfkICrjyhx9Cq_nCmeKkB_TTt8TiJhcAvIcB0wvUTWQ"
       },
       {
-        "blinded_natural_key": "vaf2ZZPSFCTGwLlMpzVtTS4vKhVzCD0jUtJD1xYHigw",
+        "blinded_natural_key": "1nreYtVt7mpiX7tZaJp3bOkAggds789W7tfvmbUVso8",
         "collection": "allowance_ledgers",
+        "collection_id": "IOAGc-b3wUN9ZiPmPOfpcv3EjoP_8vet_dHcM1463T8",
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "00000011616c6c6f77616e63655f6c65646765727300000020bda7f66593d21424c6c0b94ca7356d4d2e2f2a1573083d2352d243d716078a0c00000020675549902495eba9c983d1fcfd7ac649cd6e780e3a082623c80264eab44d3a12",
+        "key_material_hex": "0000002020e00673e6f7c1437d6623e63ce7e972fdc48e83fff2f7adfdd1dc335e3add3f00000020d67ade62d56dee6a625fbb59689a776ce90082076cefcf56eed7ef99b515b28f00000020675549902495eba9c983d1fcfd7ac649cd6e780e3a082623c80264eab44d3a12",
         "name": "Allowance ledger when bob is the payer",
         "natural_key": "AAAAIPFJiB6ftbbBb1pw_a4AVVECT_cIlbf9SZ1eNokhtS8MAAAAJGQwZWZmZmI3LTE5MWItNDcwOS1iNmM3LWUzNDNhZjU1MDBiNA",
         "natural_key_hex": "00000020f149881e9fb5b6c16f5a70fdae005551024ff70895b7fd499d5e368921b52f0c0000002464306566666662372d313931622d343730392d623663372d653334336166353530306234",
         "policy_hash": "Z1VJkCSV66nJg9H8_XrGSc1ueA46CCYjyAJk6rRNOhI",
-        "record_key": "s8yWTd97hKv1bZtHXP6CD0stZaz1YKzhsmiPxrpP4YA"
+        "record_key": "JGKvTuVMfulyyemQqtQGO2J7VBxlZ6AcofWeGd6tNWI"
       },
       {
-        "blinded_natural_key": "JiKiDgoFqCREozBRIdAJ2JXNZLhvZP5OIuHzkBrgCdk",
+        "blinded_natural_key": "VLUOABMqei5_tdO5KTC9ZrpZIbGtJ4phl1wBQSSy1js",
         "collection": "payee_activity",
+        "collection_id": "wyr1444bfXVbZ0DTK8ofPxCY5MTNLqKVs_omvv7G5Xo",
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "0000000e70617965655f6163746976697479000000202622a20e0a05a82444a3305121d009d895cd64b86f64fe4e22e1f3901ae009d900000020e4fb4e723901551ae31584987f418b80c935046c86734f0f64258741d4ec83b6",
+        "key_material_hex": "00000020c32af5e38e1b7d755b6740d32bca1f3f1098e4c4cd2ea295b3fa26befec6e57a0000002054b50e00132a7a2e7fb5d3b92930bd66ba5921b1ad278a61975c014124b2d63b000000207157868602ee6a39c33e70b70e68f3fbca388fe30535e1a7e8ef2f4ee0ee788a",
         "name": "payee request record of the request labelled shop1",
         "natural_key": "AAAAIOt0UWtOhbjKGKId9mJHpQAvJAGOAObxuQeGzwLIILwHAAAAIHOyzq7X7Voyt1ZflNUPK5OdBKg9Z2YM0zFzHH_lhRLh",
         "natural_key_hex": "00000020eb74516b4e85b8ca18a21df66247a5002f24018e00e6f1b90786cf02c820bc070000002073b2ceaed7ed5a32b7565f94d50f2b939d04a83d67660cd331731c7fe58512e1",
-        "policy_hash": "5PtOcjkBVRrjFYSYf0GLgMk1BGyGc08PZCWHQdTsg7Y",
-        "record_key": "vo5MeiVHVx3nrfrmBhEy1vQiJ9bZADUoxzH5sdM0s78"
+        "policy_hash": "cVeGhgLuajnDPnC3Dmjz-8o4j-MFNeGn6O8vTuDueIo",
+        "record_key": "oka5Ezu1TiF76U1GFmQnxliYE_jCTiy_aUIYA4lsRWU"
       },
       {
-        "blinded_natural_key": "AkN_YyH_4lwWkb81n9Sw80JhDqdMYLtcB-IIu4i5oFk",
+        "blinded_natural_key": "CjzaTK38Jncl9m4yrIE2m-79KFym3OK1LZZqnQSW3y8",
         "blinded_settlement_tag_input": "2tupm7X1iDZMEbNoz2ow8UzQHcQ31b1hqnTvv6ZuyUc",
         "bucket": 337,
         "collection": "settlements",
+        "collection_id": "fXz0KFl2kom-63cw_AYDedD1-0LVhSueWAmNTpeT_zI",
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "0000000b736574746c656d656e74730000002002437f6321ffe25c1691bf359fd4b0f342610ea74c60bb5c07e208bb88b9a059000000200c43409fce479fbae4f5ccf9566b5f11c7b986364296a3b5ef737e63051f284a",
+        "key_material_hex": "000000207d7cf42859769289beeb7730fc060379d0f5fb42d5852b9e58098d4e9793ff32000000200a3cda4cadfc267725f66e32ac81369beefd285ca6dce2b52d966a9d0496df2f000000200c43409fce479fbae4f5ccf9566b5f11c7b986364296a3b5ef737e63051f284a",
         "mark_settlement_tag_hex": "6cc2ee7c0373a89e87700093",
         "name": "settlements bucket of the settlement of the payment without a request",
         "natural_key": "AAAACAAAAAAAAAFR",
@@ -277,17 +293,18 @@
         "occurrence_blinded_natural_key": "NpWn4XP7fYhx6hSSNv6pOQCBxKcs-N2x3dqIiMEJ234",
         "occurrence_tag_hex": "3c4b20d07e636568",
         "policy_hash": "DENAn85Hn7rk9cz5VmtfEce5hjZClqO173N-YwUfKEo",
-        "record_key": "xmZMD3OmcbSs2sZKHD3tXiXbiu92v2yZUqLe8ZPt8lI",
+        "record_key": "9KvYSQ2aAO47hqTZbxlFAF7HLBKfsrxGJwMMHr0xC0U",
         "settlement_id": "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
         "settlement_tag_hex": "546c6cc2ee7c0373a89e87700093b34f0563d71e355509ea13667872ddeecfcb",
         "settlement_tag_input_hex": "0000004034613565316534626161623839663361333235313861383863333162633837663631386637363637336532636337376162323132376237616664656461333362"
       },
       {
-        "blinded_natural_key": "YEEuohmu3KGN2bohG-oZdx2ySsyCsmb4AP8zVr38EQ0",
+        "blinded_natural_key": "JHoBGVD0zMvzzJCbUDdYmYgx4k1tz7OXwW4SkFtswIM",
         "collection": "private_list_publications",
+        "collection_id": "Y3GgKKJbSWviluugyHCG0dEMafRRaTQMsbC9m7DCWsw",
         "generation": 1,
         "identity": "7p4fn44qoshcwgfndz5grt7fyyz1eycqyduxdqe8o58of1byzodo",
-        "key_material_hex": "00000019707269766174655f6c6973745f7075626c69636174696f6e730000002060412ea219aedca18dd9ba211bea19771db24acc82b266f800ff3356bdfc110d00000020e9a7ff3b1feef94c8b6c267c4330539fc7fb550d14885e6cc9b22670bda308ab",
+        "key_material_hex": "000000206371a028a25b496be296eba0c87086d1d10c69f45169340cb1b0bd9bb0c25acc00000020247a011950f4cccbf3cc909b503758998831e24d6dcfb397c16e12905b6cc08300000020e9a7ff3b1feef94c8b6c267c4330539fc7fb550d14885e6cc9b22670bda308ab",
         "name": "shop publication for Alice",
         "natural_key": "AAAAEAkJfK_G2RlfVcK6ka07Q0sAAAAg8UmIHp-1tsFvWnD9rgBVUQJP9wiVt_1JnV42iSG1LwwAAAAIAAAAAAAAAAE",
         "natural_key_hex": "0000001009097cafc6d9195f55c2ba91ad3b434b00000020f149881e9fb5b6c16f5a70fdae005551024ff70895b7fd499d5e368921b52f0c000000080000000000000001",
@@ -304,10 +321,10 @@
         "policy_material_hex": "000000187075626b792d64697370617463682f76312f706f6c6963790000000e7061796b69745f726571756573740000000800000000000000010000000e7061796b69745f72657175657374000000097065726d616e656e74000000080000000000000001",
         "publisher": "brrz3m6g5rci6iqnzke44q4djc",
         "recipient": "6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy",
-        "record_key": "VsPGx4tRhBvvZazNA7QPK-wE6wXXJkib-c3vpMWU0sw"
+        "record_key": "g1f_u5dVHv4QtxKWuciYZcfNgTEHl1LZ9lrnafWlzCY"
       }
     ],
-    "description": "Wire 1.5, Dispatch wire 1.5: the record keys of Paykit's natural keys, each in its collection under its policy, blinded with the naming key of the identity whose Dispatch holds it (identity, keys.json): natural_key (and natural_key_hex) is the natural key, blinded_natural_key its blind, derive(\"pubky-dispatch/v1/name\", naming_key, natural_key), key_material_hex the input of the record key, lp(collection, blinded_natural_key, policy_hash), and record_key derive(\"pubky-dispatch/v1/record\", collection, blinded_natural_key, policy_hash). The request hashes are those of messages.json's payment_request, payment_request_recurring (its February period, 1772236800) and payment_request_labelled, whose payee record is under the policy of its label shop1. The last is the settlements bucket of the settlement of the payment without a request, whose settlement ID is the UTF-8 bytes of settlement_id, given as such rather than read from a proof, held at bob's Dispatch: settlement_tag_input_hex is lp(settlement ID), blinded_settlement_tag_input its blind, settlement_tag_hex the settlement's tag, derive(\"paykit/v1/settlement\", \"tag\", blinded_settlement_tag_input), bucket u16_be(tag[0..2]) >> 6, mark_settlement_tag_hex bytes 2 to 13 of the tag, which its mark stores, and natural_key lp(u64(bucket)); occurrence_tag_hex is the first 8 bytes of derive(\"paykit/v1/settlement\", \"occurrence\", occurrence_blinded_natural_key), the blind of the natural key of the occurrence it was credited to, bob's payee record of that payment."
+    "description": "Wire 1.5, Dispatch wire 1.5: the record keys of Paykit's natural keys, each in its collection under its policy, derived with the identity and naming key of the identity whose Dispatch holds it (identity, keys.json): collection_id is derive(\"pubky-dispatch/v1/collection-id\", identity, naming_key, collection), natural_key (and natural_key_hex) is the natural key, blinded_natural_key its collection-scoped blind, derive(\"pubky-dispatch/v1/record-blind\", naming_key, collection_id, natural_key), key_material_hex the input of the record key, lp(collection_id, blinded_natural_key, policy_hash), and record_key derive(\"pubky-dispatch/v1/record\", collection_id, blinded_natural_key, policy_hash). The request hashes are those of messages.json's payment_request, payment_request_recurring (its February period, 1772236800) and payment_request_labelled, whose payee record is under the policy of its label shop1. The settlement bucket case is the settlements bucket of the settlement of the payment without a request, whose settlement ID is the UTF-8 bytes of settlement_id, given as such rather than read from a proof, held at bob's Dispatch: settlement_tag_input_hex is lp(settlement ID), blinded_settlement_tag_input its blind, settlement_tag_hex the settlement's tag, derive(\"paykit/v1/settlement\", \"tag\", blinded_settlement_tag_input), bucket u16_be(tag[0..2]) >> 6, mark_settlement_tag_hex bytes 2 to 13 of the tag, which its mark stores, and natural_key lp(u64(bucket)); occurrence_tag_hex is the first 8 bytes of derive(\"paykit/v1/settlement\", \"occurrence\", occurrence_blinded_natural_key), the plain blind of the natural key of the occurrence it was credited to, bob's payee record of that payment."
   },
   "request_hash": [
     {
