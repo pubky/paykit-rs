@@ -40,8 +40,11 @@ pub struct Endpoint {
     pub identifier: String,
     /// The Payment Endpoint Payload: an invoice, an LNURL or an address.
     pub payload: String,
-    /// Whether it is a reusable public endpoint; `false` for one from a Private Payment List or
-    /// a Payment Request.
+    /// `false` when the Payee gave the endpoint for one payment: a Private Payment List entry
+    /// with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's
+    /// per-period endpoint (`per_period_endpoints: true`). `true` otherwise, including a reusable
+    /// Private Payment List entry and a recurring Request's `payment_endpoints` without
+    /// `per_period_endpoints`, which serve every period.
     pub reusable: bool,
     /// The App ID of the Payee's app that published it.
     pub app_id: String,

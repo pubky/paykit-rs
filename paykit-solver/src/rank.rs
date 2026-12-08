@@ -141,7 +141,11 @@ pub struct Candidate {
     /// On-chain transactions the route publishes that spend the payer's coins or pay the
     /// Payee's endpoint.
     pub onchain_txs: u32,
-    /// Whether the Payee's endpoint is a reusable public one rather than single-use.
+    /// `false` when the Payee gave the endpoint for one payment: a Private Payment List entry
+    /// with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's
+    /// per-period endpoint (`per_period_endpoints: true`). `true` otherwise, including a reusable
+    /// Private Payment List entry and a recurring Request's `payment_endpoints` without
+    /// `per_period_endpoints`, which serve every period (solver-modes Section 2).
     pub reusable_endpoint: bool,
 }
 
@@ -273,7 +277,8 @@ impl Keyed {
 /// The candidate's spend in the requested asset, scaled by 10^18 (solver-modes Section 2.1):
 /// each part as is in the requested asset, else divided by the reference rate for its asset,
 /// rounded up, then summed; `None` when it has no parts, no rate converts a part, or the sum
-/// overflows.
+/// overflows. Only asset-wide rates convert: a rail-qualified one (`btc-lightning`) is ignored,
+/// even when a part's asset is spelled the same.
 fn comparable_spend(
     spend: &[PaymentAmount],
     requested: &PaymentAmount,
@@ -286,7 +291,9 @@ fn comparable_spend(
         let value = if part.asset == requested.asset {
             part.value.scaled()
         } else {
-            let rate = rates.iter().find(|r| *r.asset() == part.asset)?;
+            let rate = rates
+                .iter()
+                .find(|r| !r.asset().as_str().contains('-') && *r.asset() == part.asset)?;
             mul_div(part.value.scaled(), SCALE, rate.value().scaled(), true)?
         };
         total.checked_add(value)
@@ -330,8 +337,8 @@ fn most_private_order(a: &Keyed, b: &Keyed) -> Ordering {
 /// direct candidate before every routed one, each group in the mode's order. `rates` are the
 /// plan's reference rates: the host's current rates for the assets it can spend, each in units of
 /// that asset per unit of the requested asset (Paykit wire 4.4). They only compare spends in other
-/// assets, never the Request's own rates (solver-modes Section 2.1); the first rate for an asset is
-/// used.
+/// assets, never the Request's own rates (solver-modes Section 2.1); the first asset-wide rate for
+/// an asset is used, and a rail-qualified rate (`btc-lightning`) is ignored.
 ///
 /// Rank the candidates that passed the gates to choose a route; rank indicative candidates to
 /// choose whom to ask for a quote ([`Policy::concurrency`]). Ranking admits nothing: the gates
@@ -592,6 +599,18 @@ mod tests {
         // Without a rate the swap is unpriced and ranks after the bridge.
         let unpriced = rank(Mode::Cheapest, &requested, &[], &policy, both).unwrap();
         assert_eq!(ids(&unpriced), ["b-bridge", "a-swap"]);
+        // A rail-qualified rate prices nothing, even for an asset spelled like its selector.
+        let rail_asset = vec![
+            candidate("a-swap", amount("0.00021", "btc-lightning")),
+            candidate("b-bridge", amount("20.04", "usdt")),
+        ];
+        let rail_rate = [Rate::new(
+            Asset::new("btc-lightning").unwrap(),
+            Decimal::new("0.0000106").unwrap(),
+        )
+        .unwrap()];
+        let ignored = rank(Mode::Cheapest, &requested, &rail_rate, &policy, rail_asset).unwrap();
+        assert_eq!(ids(&ignored), ["b-bridge", "a-swap"]);
     }
 
     #[test]
