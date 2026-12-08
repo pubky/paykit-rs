@@ -3386,19 +3386,19 @@ impl Paykit {
 
     /// Keep the method's answer that the failed or `unknown` `attempt` was paid, as the
     /// follow-up of Paykit spec 7.2 would ("An owner that finds a payment it reported failed
-    /// completed after all sends its proof"): an attempt this installation journaled without a proof,
-    /// finished or restored and possibly handed off, is learned paid with the method's proof
-    /// and opened again, so the next resume writes its outcome and sends the proof, the
-    /// payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a restored one is
-    /// refused as paid from that proof from then on; an entry holding a proof is the
-    /// resume's to report, as it is. Any other attempt, another own app's, is kept as a
-    /// sighting of its payment ([`Paykit::saw_paid_unsettled`]). A sighting, and an attempt
-    /// the claim shows `failed` learned paid, name the obligation paid by the claim's
-    /// `deadline`, so the next call stops without asking again, even once the claim no
-    /// longer lists the attempt. An own attempt the claim shows `unknown` (`failed_on_claim`
-    /// false), learned paid, names nothing: its entry at `RailPaid` refuses the next call,
-    /// and the next resume writes its `done` as its owner (Dispatch spec 10.2 row 2), which
-    /// settles the claim.
+    /// completed after all sends its proof"): an attempt this installation journaled
+    /// without a proof, finished or restored and possibly handed off, is learned paid with
+    /// the method's proof and opened again, so the next resume writes its outcome and sends
+    /// the proof, the payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a
+    /// restored one is refused as paid from that proof from then on; an entry holding a
+    /// proof is the resume's to report, as it is. Any other attempt, another own app's, is
+    /// kept as a sighting of its payment ([`Paykit::saw_paid_unsettled`]). A sighting, and
+    /// an attempt the claim shows `failed` learned paid, name the obligation paid by the
+    /// claim's `deadline`, so the next call stops without asking again, even once the claim
+    /// no longer lists the attempt. An own attempt the claim shows `unknown`
+    /// (`failed_on_claim` false), learned paid, names nothing: its entry at `RailPaid`
+    /// refuses the next call, and the next resume writes its `done` as its owner (Dispatch
+    /// spec 10.2 row 2), which settles the claim.
     pub(crate) async fn keep_paid_answer(
         &mut self,
         obligation: &[u8; 32],
