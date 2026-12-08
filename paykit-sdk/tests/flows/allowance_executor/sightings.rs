@@ -455,3 +455,88 @@ async fn test_allowance_sighting_of_a_strong_source_replaces_a_weak_one_kept_bef
     );
     assert_eq!(world.rail.executions(&attempt), 1);
 }
+
+#[tokio::test]
+async fn test_allowance_sighting_independent_of_the_proof_replaces_it_and_outlives_the_entry() {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let (request, attempt) = Box::pin(super::executor_payment_failed(
+        &world, &mut payer, &mut shop, &key,
+    ))
+    .await;
+    let facts_key = format!("jf/{}", attempt.to_text());
+    let source =
+        |facts: Option<Value>| facts.map(|facts| facts["d"]["paid_seen"]["source"].clone());
+    // The failed payment completes after all. A payment by hand finds it paid: the method's
+    // proof is learned on the failed claim, kept as the sighting, and the obligation named
+    // paid.
+    world.rail.complete_after_failure(&attempt);
+    let refused = Box::pin(payer.pay_request(&request, paykit_sdk::PayOptions::default()))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(
+        source(held(&payer, &facts_key).await),
+        Some(json!({ "kind": "method_proof" }))
+    );
+    // The account inventory then shows it paid too: that sighting, independent of the
+    // proof, takes the proof's place, so it keeps the facts while the ledger lists the
+    // attempt (Paykit spec 8.3, `failed` releases).
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    assert_eq!(
+        source(held(&payer, &facts_key).await),
+        Some(json!({ "kind": "paid_history" }))
+    );
+
+    // The proof is sent and the seller receipts it, which ends the entry's wait; the
+    // request's deadline and the 30 days after it pass, and a resume prunes the entry and the
+    // record. The facts stay: the ledger still lists the attempt.
+    Box::pin(payer.resume_payments()).await.unwrap();
+    Box::pin(crate::common::finish_listing(&mut shop)).await;
+    let sale = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sale| sale.attempt_id == Some(attempt))
+        .unwrap();
+    Box::pin(shop.confirm_payment(&sale.record))
+        .await
+        .unwrap()
+        .expect("the seller's receipt");
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    Box::pin(payer.resume_payments()).await.unwrap();
+    world.clock.advance_ms(32 * 24 * crate::common::HOUR_MS);
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(payer
+        .payments()
+        .await
+        .unwrap()
+        .iter()
+        .all(|payment| payment.attempt_id != attempt));
+    let (ledger, _) = only_ledger(&payer).await;
+    assert!(
+        ledger.entries.iter().any(|e| e.attempt_id == attempt),
+        "{ledger:?}"
+    );
+    assert_eq!(
+        source(held(&payer, &facts_key).await),
+        Some(json!({ "kind": "paid_history" }))
+    );
+    // The count still has it, from the kept sighting as from the history.
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}

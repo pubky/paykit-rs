@@ -500,6 +500,22 @@ impl PaidSource {
             Self::ClaimShowsDone | Self::PayerProof { dated: false } => false,
         }
     }
+
+    /// Which of two sightings of one attempt stands: a weak one below the method's proof,
+    /// and the method's proof below a strong source independent of it, which only that kind
+    /// replaces. The independent one keeps the attempt's facts while the Allowance ledger may
+    /// still list the attempt; the method's proof as a sighting, written beside the proof
+    /// where the obligation is named paid after a failure, keeps them only with its entry or
+    /// the record that names it ([`AttemptFacts::keeps_sighting`]). So a history or claim
+    /// read that shows the payment after the proof was learned still keeps it counted once
+    /// both are gone (Paykit spec 8.3, `failed` releases).
+    pub(crate) fn standing(self) -> u8 {
+        match self {
+            _ if !self.is_strong() => 0,
+            Self::MethodProof => 1,
+            _ => 2,
+        }
+    }
 }
 
 /// The first sighting of an attempt's payment made ([`AttemptFacts::paid_seen`]).
@@ -516,13 +532,13 @@ pub(crate) struct PaidSeen {
 }
 
 impl PaidSeen {
-    /// Whether `next` may stand where this sighting is: the same one, or a strong sighting
-    /// of the same obligation in place of a weak one a record kept from before holds
-    /// ([`PaidSource::is_strong`]). A strong sighting is never replaced.
+    /// Whether `next` may stand where this sighting is: the same one, or a sighting of the
+    /// same obligation that stands above it ([`PaidSource::standing`]): a strong one in place
+    /// of a weak one a record kept from before holds, or one independent of the method's
+    /// proof in place of that proof. A sighting independent of the proof is never replaced.
     fn grows_to(&self, next: &Self) -> bool {
         self == next
-            || (!self.source.is_strong()
-                && next.source.is_strong()
+            || (next.source.standing() > self.source.standing()
                 && next.obligation == self.obligation)
     }
 }
@@ -570,9 +586,10 @@ pub(crate) struct AttemptFacts {
     /// The recheck asks the method's history about that failure again, while the history
     /// keeps it. Only the recheck clears it.
     pub(crate) ask_again: bool,
-    /// Where the payment was first seen made. Never changed once set, but for a weak
-    /// sighting a record kept from before holds, which the first strong one replaces
-    /// ([`PaidSource::is_strong`]).
+    /// Where the payment was first seen made. Never changed once set, but by a sighting that
+    /// stands above it ([`PaidSource::standing`]): a weak one a record kept from before holds
+    /// gives way to the first strong one, and the method's proof to the first source
+    /// independent of it.
     pub(crate) paid_seen: Option<PaidSeen>,
     /// An Allowance ledger read this installation accepted no longer lists the attempt: the
     /// sighting is needed no more once the entry goes. Set in the commit that accepts that
@@ -600,14 +617,16 @@ impl AttemptFacts {
     }
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
-    /// payment ([`PaidSource::is_strong`]), and the Allowance ledger may still list the
-    /// attempt (Paykit spec 8.3). A weak one counts for nothing, so it is kept no longer. Nor
-    /// is the method's proof as a sighting, written beside the proof where the obligation is
-    /// named paid after a failure: the entry holds the proof, and the facts go with the entry
-    /// or the record, whichever goes last (`Paykit::prune_journal`).
+    /// payment independent of the method's proof ([`PaidSource::standing`]), and the
+    /// Allowance ledger may still list the attempt (Paykit spec 8.3). A weak one counts for
+    /// nothing, so it is kept no longer. Nor is the method's proof as a sighting, written
+    /// beside the proof where the obligation is named paid after a failure: the entry holds
+    /// the proof, and the facts go with the entry or the record, whichever goes last
+    /// (`Paykit::prune_journal`), unless an independent source shows the payment too, which
+    /// takes its place.
     pub(crate) fn keeps_sighting(&self) -> bool {
         self.paid_seen
-            .is_some_and(|seen| seen.source.is_strong() && seen.source != PaidSource::MethodProof)
+            .is_some_and(|seen| seen.source.standing() == 2)
             && !self.ledger_dropped
     }
 
@@ -635,8 +654,8 @@ impl AttemptFacts {
     /// payment time where either copy holds them (Paykit spec 7.2), and the method's failure
     /// where either says it. The recheck asks again where either still asks and no proof
     /// answers it. Where both hold a sighting of the payment, which must be of the same
-    /// obligation, the strong one over a weak one, else the earlier
-    /// ([`PaidSource::is_strong`]). Copies of two attempts, malformed facts, unequal present
+    /// obligation, the one that stands above the other, else the earlier
+    /// ([`PaidSource::standing`]). Copies of two attempts, malformed facts, unequal present
     /// values for the proof or payment time, or two sightings of different obligations are a
     /// corrupt store. When the proofs agree, `proof_msg_id` is an installation's send record
     /// rather than the method's word, so two healthy stores of one wallet can hold different
@@ -653,9 +672,9 @@ impl AttemptFacts {
             (Some(a), Some(b)) if a.obligation != b.obligation => {
                 return Err(PaykitError::corrupt())
             }
-            (Some(a), Some(b)) => Some(match (a.source.is_strong(), b.source.is_strong()) {
-                (true, false) => a,
-                (false, true) => b,
+            (Some(a), Some(b)) => Some(match a.source.standing().cmp(&b.source.standing()) {
+                std::cmp::Ordering::Greater => a,
+                std::cmp::Ordering::Less => b,
                 _ if b.first_seen_ms < a.first_seen_ms => b,
                 _ => a,
             }),

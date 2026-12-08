@@ -1107,13 +1107,18 @@ impl Paykit {
                     Some(read) => read.clone(),
                     None => self.app.read_claim(&obligation).await?,
                 };
-                let shown_done = read.as_ref().is_some_and(|read| {
-                    read.view.attempt(&id.to_bytes()).is_some_and(|shown| {
-                        shown.outcome == pubky_dispatch_core::claims::Outcome::Done
-                    })
-                });
-                if !shown_done {
-                    let deadline = read.and_then(|read| read.view.deadline);
+                let shown = read
+                    .as_ref()
+                    .and_then(|read| read.view.attempt(&id.to_bytes()));
+                if shown
+                    .is_none_or(|shown| shown.outcome != pubky_dispatch_core::claims::Outcome::Done)
+                {
+                    let own = self
+                        .journal_entry_on(&id, &obligation)
+                        .await?
+                        .map(|entry| entry.deadline);
+                    let claim = read.as_ref().and_then(|read| read.view.deadline);
+                    let deadline = named_deadline(shown.is_some(), claim, own);
                     self.saw_paid_unsettled(&id, obligation, deadline).await?;
                     continue;
                 }
@@ -1351,10 +1356,42 @@ impl Paykit {
     }
 }
 
+/// The deadline the record of an obligation seen paid keeps for an attempt the method's
+/// history shows paid while its claim didn't show it `done` ([`crate::state::ObligationPaidSeen`]):
+/// the claim's, `claim`, only where the claim read `lists` the attempt, and the later of it
+/// and `own`, the deadline of this installation's own entry of the attempt, where it holds
+/// one; none, kept for good, where the claim doesn't list the attempt. A claim rebuilt
+/// without the attempt can carry another pin, and a record pruned by it could go while the
+/// request can still be paid (Paykit spec 7.1, No new attempt once paid).
+fn named_deadline(lists: bool, claim: Option<u64>, own: Option<Option<u64>>) -> Option<u64> {
+    if !lists {
+        return None;
+    }
+    match own {
+        Some(own) => crate::state::stricter_deadline(claim, own),
+        None => claim,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use paykit_lib::allowances::EntryOutcome;
+
+    #[test]
+    fn test_named_deadline_is_the_claims_only_where_it_lists_the_attempt() {
+        // Listed: the claim's, or the later of it and the own entry's.
+        assert_eq!(named_deadline(true, Some(5), None), Some(5));
+        assert_eq!(named_deadline(true, Some(5), Some(Some(9))), Some(9));
+        assert_eq!(named_deadline(true, Some(9), Some(Some(5))), Some(9));
+        assert_eq!(named_deadline(true, Some(5), Some(None)), None);
+        assert_eq!(named_deadline(true, None, Some(Some(5))), None);
+        // Not listed: a pin the claim carries is not the attempt's, so the record is kept
+        // for good, whatever the own entry holds.
+        assert_eq!(named_deadline(false, Some(5), None), None);
+        assert_eq!(named_deadline(false, Some(5), Some(Some(9))), None);
+        assert_eq!(named_deadline(false, None, None), None);
+    }
     use paykit_lib::{Asset, AttemptId, Decimal};
 
     #[test]

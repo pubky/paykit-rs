@@ -1508,7 +1508,9 @@ async fn retry_calls_beside_a_first_named_paid(named: bool) -> u64 {
     w.rail.forget_history(&retry);
     w.clock.advance_ms(20 * 60_000);
     wallet.receive(None).await.unwrap();
-    let _ = wallet.resume_payments().await;
+    // The resume itself goes on: only the repeated handoff is withheld.
+    let resumed = wallet.resume_payments().await;
+    assert!(resumed.is_ok(), "{resumed:?}");
     w.rail.pay_calls(&retry)
 }
 

@@ -924,6 +924,9 @@ pub(crate) fn restore_paykit_layer(
     // lays it, and written for the attempts the restored journal holds.
     let mut facts: std::collections::BTreeMap<paykit_lib::AttemptId, state::StoredFacts> =
         std::collections::BTreeMap::new();
+    // The backup's own strong sightings, each with its obligation, so a record the backup
+    // alone can't bind is told from one the installation brings.
+    let mut backup_sighted = std::collections::BTreeSet::new();
     for (key, value) in state.iter() {
         if let Some(StateKey::AttemptFacts(attempt)) = StateKey::parse(key) {
             let kept =
@@ -935,6 +938,13 @@ pub(crate) fn restore_paykit_layer(
                     " (restore into an empty store, or from another backup)"
                 )
                 })?;
+            if let Some(seen) = kept
+                .facts()
+                .paid_seen
+                .filter(|seen| seen.source.is_strong())
+            {
+                backup_sighted.insert((attempt, seen.obligation));
+            }
             facts.insert(attempt, kept);
         }
     }
@@ -977,6 +987,7 @@ pub(crate) fn restore_paykit_layer(
     // a sighting, into another store, holds neither, as for any fact the backup lacks.
     let mut paid_seen: std::collections::BTreeMap<Vec<u8>, state::ObligationPaidSeen> =
         std::collections::BTreeMap::new();
+    let mut backup_named = std::collections::BTreeSet::new();
     for (key, value) in state.iter() {
         if let Some(StateKey::ObligationPaidSeen(_)) = StateKey::parse(key) {
             let kept = state::restored::<state::ObligationPaidSeen>(key, value, &binder).map_err(
@@ -985,6 +996,11 @@ pub(crate) fn restore_paykit_layer(
                      (restore into an empty store, or from another backup)"
                 },
             )?;
+            for attempt in kept.attempt_ids().map_err(|_| {
+                "Paykit spec 7.1: an obligation found paid in the backup doesn't read"
+            })? {
+                backup_named.insert((key.clone(), attempt));
+            }
             paid_seen.insert(key.clone(), kept);
         }
     }
@@ -1014,11 +1030,18 @@ pub(crate) fn restore_paykit_layer(
                 .and_then(|kept| kept.facts().paid_seen)
                 .filter(|seen| seen.source.is_strong());
             if seen.is_none_or(|seen| seen.obligation != obligation) {
-                return Err(format!(
-                    "Paykit spec 7.1: attempt {} is named paid without its sighting \
-                     (restore into an empty store, or from another backup)",
-                    attempt.to_text()
-                ));
+                // The backup names it without its own sighting: no store makes it whole.
+                // Otherwise the installation's record does, which an empty store drops.
+                return Err(if backup_named.contains(&(key.clone(), attempt))
+                    && !backup_sighted.contains(&(attempt, obligation))
+                {
+                    "Paykit spec 7.1: the backup names an obligation paid without its \
+                         sighting (restore from another backup)"
+                } else {
+                    "Paykit spec 7.1: the installation names an obligation paid without \
+                         its sighting (restore into an empty store, or from another backup)"
+                }
+                .into());
             }
             named.insert(attempt);
         }

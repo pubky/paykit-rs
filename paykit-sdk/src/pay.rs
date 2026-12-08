@@ -2664,9 +2664,12 @@ impl Paykit {
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
     /// the attempt or not: one local commit, never touching a journal entry. Only a strong
-    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. The first
-    /// strong sighting stays, and replaces a weak one a record kept from before holds; a
-    /// later one changes nothing.
+    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. A sighting
+    /// takes the place of one it stands above ([`PaidSource::standing`]): a weak one a record
+    /// kept from before holds, or the method's proof kept as the sighting, which keeps the
+    /// facts no longer than its entry and record, where a source independent of it now shows
+    /// the payment, which keeps them while the Allowance ledger may list the attempt (Paykit
+    /// spec 8.3). Otherwise the first stays, and a later one changes nothing.
     ///
     /// # Errors
     ///
@@ -2674,6 +2677,7 @@ impl Paykit {
     /// held.
     ///
     /// [`PaidSource::is_strong`]: crate::journal::PaidSource::is_strong
+    /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
     pub(crate) async fn saw_paid(
         &mut self,
         attempt: &AttemptId,
@@ -2723,7 +2727,7 @@ impl Paykit {
         let mut changed = false;
         match &held.paid_seen {
             Some(seen) if seen.obligation != obligation => return Err(PaykitError::corrupt()),
-            Some(seen) if seen.source.is_strong() => {}
+            Some(seen) if seen.source.standing() >= source.standing() => {}
             _ => {
                 let next = AttemptFacts {
                     paid_seen: Some(crate::journal::PaidSeen {
@@ -8339,6 +8343,47 @@ mod tests {
         assert!(signed
             .merged(seen(PaidSource::PayerProof { dated: true }, [2; 32], 1))
             .is_err());
+    }
+
+    #[test]
+    fn test_attempt_facts_replace_the_methods_proof_by_an_independent_sighting() {
+        use crate::journal::{AttemptFacts, PaidSeen, PaidSource};
+        let none = AttemptFacts::of(&AttemptId::from_bytes([7; 16]));
+        let seen = |source, obligation, first_seen_ms| AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source,
+                obligation,
+                first_seen_ms,
+            }),
+            ..none.clone()
+        };
+        let proof = seen(PaidSource::MethodProof, [1; 32], 5);
+        let shown = seen(PaidSource::ClaimShowsDone, [1; 32], 3);
+        // The method's proof stands above a weak sighting and below every strong source
+        // independent of it, which replaces it and is never replaced by it; it keeps the
+        // facts no longer than its entry and record, the independent one while the ledger may
+        // list the attempt (Paykit spec 8.3).
+        assert!(shown.grows_to(&proof) && !proof.grows_to(&shown));
+        assert!(!proof.keeps_sighting());
+        for independent in [
+            PaidSource::PaidHistory,
+            PaidSource::SignedDone,
+            PaidSource::PayerProof { dated: true },
+        ] {
+            let other = seen(independent, [1; 32], 10);
+            assert!(proof.grows_to(&other), "{independent:?}");
+            assert!(!other.grows_to(&proof), "{independent:?}");
+            assert!(
+                !proof.grows_to(&seen(independent, [2; 32], 10)),
+                "{independent:?}"
+            );
+            assert!(other.keeps_sighting(), "{independent:?}");
+            // A restore keeps the independent one, whichever was seen first.
+            for (a, b) in [(&proof, &other), (&other, &proof)] {
+                let merged = a.clone().merged(b.clone()).unwrap();
+                assert_eq!(merged.paid_seen, other.paid_seen, "{independent:?}");
+            }
+        }
     }
 
     #[test]

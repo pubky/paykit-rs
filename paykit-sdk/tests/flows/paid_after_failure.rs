@@ -449,9 +449,13 @@ async fn test_paid_after_failure_named_paid_without_its_sighting_is_a_corrupt_st
     let (_, attempt) = handed_off(&w, &mut wallet).await;
     user_resolved_failed(&mut wallet, attempt).await;
     w.rail.settle(&attempt, true);
-    let mut second = w.wallet("second").await;
+    let installed = crate::common::store();
+    let mut second = w
+        .wallet_on("second", std::sync::Arc::clone(&installed))
+        .await;
     second.receive(None).await.unwrap();
     let request = second.requests().await.unwrap()[0].request;
+    let before = second.backup().await.unwrap();
     already_paid(
         second
             .pay_request(&request, PayOptions::default())
@@ -475,6 +479,35 @@ async fn test_paid_after_failure_named_paid_without_its_sighting_is_a_corrupt_st
         .unwrap_err();
     assert!(crate::common::is_corrupt(&error), "{error:?}");
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+
+    // A backup or restore refuses it, saying which side lacks the sighting and naming no
+    // attempt: a backup that names the obligation without it, which no store makes whole;
+    // or the installation's record, under a backup from before the sighting, which an empty
+    // store drops.
+    let refused = |error: String, said: &str| {
+        assert!(error.contains(said), "{error}");
+        assert!(!error.contains(&attempt.to_text()), "{error}");
+    };
+    refused(
+        second.backup().await.err().unwrap().to_string(),
+        "the backup names an obligation paid without its sighting (restore from another backup)",
+    );
+    drop(second);
+    refused(
+        Paykit::restore(
+            w.env(&w.alice, installed),
+            paykit_sdk::PaykitConfig::default(),
+            &before,
+            std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string(),
+        "the installation names an obligation paid without its sighting (restore into an empty \
+         store, or from another backup)",
+    );
 }
 
 /// This wallet's own attempt, failed on its claim, found paid: the proof is learned and the
@@ -584,7 +617,7 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
 #[derive(Default)]
 struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
-    puts: std::sync::Mutex<Vec<Vec<Vec<u8>>>>,
+    puts: std::sync::Mutex<Vec<Vec<(Vec<u8>, Vec<u8>)>>>,
 }
 
 impl RecordingStore {
@@ -594,7 +627,7 @@ impl RecordingStore {
             .writes()
             .iter()
             .filter_map(|write| match write {
-                Write::Put { key, .. } => Some(key.clone()),
+                Write::Put { key, value, .. } => Some((key.clone(), value.clone())),
                 _ => None,
             })
             .collect();
@@ -608,9 +641,25 @@ impl RecordingStore {
             .lock()
             .unwrap()
             .iter()
-            .filter(|keys| keys.iter().any(|key| key.starts_with(&prefix)))
-            .cloned()
+            .filter(|puts| puts.iter().any(|(key, _)| key.starts_with(&prefix)))
+            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
             .collect()
+    }
+
+    /// The keys put by the first batch that puts Paykit's `key` with a value `holds` accepts.
+    fn first_putting(&self, key: &str, holds: impl Fn(&Value) -> bool) -> Option<Vec<Vec<u8>>> {
+        let key = format!("p/paykit/{key}").into_bytes();
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|puts| {
+                puts.iter().any(|(put, value)| {
+                    *put == key
+                        && serde_json::from_slice::<Value>(value).is_ok_and(|value| holds(&value))
+                })
+            })
+            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
     }
 }
 
@@ -698,6 +747,14 @@ async fn test_paid_after_failure_named_in_the_commit_that_first_holds_a_proof_on
     );
     let named = storage.batches_putting("ps/");
     assert_eq!(named.len(), 1, "{named:?}");
+    // The first commit whose facts hold the proof is the one that names it: no earlier one
+    // put proof-bearing facts without the record.
+    let first = storage
+        .first_putting(&format!("jf/{}", attempt.to_text()), |facts| {
+            !facts["d"]["proof"].is_null()
+        })
+        .expect("a commit puts the proof in the facts");
+    assert_eq!(first, named[0]);
     for key in [
         format!("p/paykit/jf/{}", attempt.to_text()),
         format!("p/paykit/{}", crate::local_state::journal(&attempt)),

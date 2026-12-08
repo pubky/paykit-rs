@@ -3264,9 +3264,10 @@ async fn test_allowance_executor_inventory_sighting_while_open_refuses_once_the_
 
 #[tokio::test]
 async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_is_gone() {
-    // A payment the inventory sees settled, by the record's dated proof or a signed `done`,
-    // isn't named: the record's proof refuses a payment of its request, and goes on doing so
-    // once the claim is gone (Paykit spec 7.1).
+    // A payment the inventory sees settled by a signed `done` isn't named: the payer record
+    // holds its proof, which refuses a payment of its request before the claim is read, and
+    // goes on doing so once the claim is gone and with no kept SETTLED mark (Paykit spec
+    // 7.1).
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     world.rail.set_history_payer(payer.identity());
     let first = Box::pin(request_from(
@@ -3294,9 +3295,9 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         .outcome
         .unwrap();
     let facts = crate::local_state::held_json(&payer, &format!("jf/{}", attempt.to_text())).await;
-    let kind = facts["d"]["paid_seen"]["source"]["kind"].clone();
-    assert!(
-        kind == json!("payer_proof") || kind == json!("signed_done"),
+    assert_eq!(
+        facts["d"]["paid_seen"]["source"],
+        json!({ "kind": "signed_done" }),
         "{facts}"
     );
     let obligation = payer
@@ -3309,6 +3310,17 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         .obligation;
     let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
     assert!(!crate::paid_after_failure::holds(&payer, &record).await);
+    // Without the kept SETTLED mark, the payer record's proof alone refuses it.
+    payer
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Delete {
+                key: format!("so/{}", pubky_dispatch_core::enc::b64(&obligation)).into_bytes(),
+            }],
+        )
+        .await
+        .unwrap();
 
     // The request's 24-hour expiry and the 30 days the Dispatch keeps the claim pass.
     world.clock.advance_ms(32 * 24 * HOUR_MS);
@@ -3324,6 +3336,7 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         .await
         .outcome
         .unwrap_err();
+
     assert_eq!(
         error.refusal(),
         Some(&paykit_sdk::Refusal::AlreadyPaid),

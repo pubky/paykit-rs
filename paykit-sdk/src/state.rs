@@ -1105,7 +1105,7 @@ impl ObligationPaidSeen {
 }
 
 /// The later of two deadlines, a deadline not known winning: the one kept longer.
-fn stricter_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+pub(crate) fn stricter_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
         _ => None,
