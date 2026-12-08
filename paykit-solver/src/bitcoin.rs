@@ -242,7 +242,7 @@ fn onchain_endpoints(endpoints: &[Endpoint], network: Network) -> Vec<&Endpoint>
 
 /// Whether an on-chain endpoint can be paid on `network`: its identifier is one of the wallet's
 /// on-chain identifiers for `network`, and its payload parses as an address for `network` of the
-/// type the identifier names.
+/// type the identifier names. A Taproot address must also carry a valid x-only output key.
 pub fn onchain_payable(endpoint: &Endpoint, network: Network) -> bool {
     use ::bitcoin::{Address, AddressType};
     let Some(rail) = network_label(network) else {
@@ -258,7 +258,18 @@ pub fn onchain_payable(endpoint: &Endpoint, network: Network) -> bool {
     Address::from_str(endpoint.payload.trim())
         .ok()
         .and_then(|address| address.require_network(network).ok())
-        .is_some_and(|address| address.address_type() == Some(expected))
+        .is_some_and(|address| {
+            address.address_type() == Some(expected)
+                && (expected != AddressType::P2tr || taproot_key_valid(&address))
+        })
+}
+
+/// Whether a Taproot address's output key is a valid x-only public key: the address type only
+/// checks the witness version and length, and funds sent to an invalid key are unspendable.
+fn taproot_key_valid(address: &::bitcoin::Address) -> bool {
+    address.witness_program().is_some_and(|program| {
+        ::bitcoin::secp256k1::XOnlyPublicKey::from_slice(program.program().as_bytes()).is_ok()
+    })
 }
 
 /// The Lightning endpoint the wallet pays: single-use before reusable, then BOLT11 before LNURL.
@@ -914,6 +925,12 @@ mod tests {
             "not an address".to_string(),
             address("btc-bitcoin-p2tr", 0xcd),
             address("btc-regtest-p2wpkh", 0xab),
+            // A Taproot address whose output key is past the field size, so no key matches it.
+            ::bitcoin::Address::from_witness_program(
+                ::bitcoin::WitnessProgram::new(::bitcoin::WitnessVersion::V1, &[0xff; 32]).unwrap(),
+                ::bitcoin::KnownHrp::Regtest,
+            )
+            .to_string(),
         ];
         for payload in bad {
             let mut malformed = endpoint("btc-regtest-p2tr");
