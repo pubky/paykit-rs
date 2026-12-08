@@ -2,8 +2,9 @@
 //!
 //! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s for paying a
 //! Payee's Bitcoin endpoints: one per direct balance (Lightning, on chain) that can pay a
-//! payable endpoint, and one per service leg that delivers the exact amount to a published
-//! on-chain endpoint, such as a withdrawal from a balance the wallet holds with a service.
+//! payable endpoint, and one per service leg that delivers the amount, rounded up to a whole
+//! satoshi, to a published on-chain endpoint, such as a withdrawal from a balance the wallet holds
+//! with a service.
 //! [`route_payment`] ranks them and returns the route the review screen shows.
 //!
 //! The rail segment of an on-chain Payment Endpoint Identifier names the network the apps publish
@@ -56,10 +57,10 @@ pub struct Endpoint {
 /// A balance the wallet pays a rail from directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirectBalance {
-    /// What the wallet can pay, net of the fees a payment of the amount costs.
-    pub spendable_sat: u64,
-    /// The fees a payment of the amount costs from this balance.
-    pub fee_sat: u64,
+    /// What the wallet can pay, net of the fees a payment of the amount costs, in millisatoshis.
+    pub spendable_msat: u64,
+    /// The fees a payment of the amount costs from this balance, in millisatoshis.
+    pub fee_msat: u64,
     /// Expected seconds to the Payee's settlement evidence: a few seconds over Lightning,
     /// [`BITCOIN_CONFIRMATION_S`] per awaited confirmation on chain.
     pub eta_s: Option<u64>,
@@ -95,8 +96,9 @@ pub struct ServiceLeg {
 /// What the wallet knows when it pays a Payee's Bitcoin endpoints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// What the Payee must receive, in millisatoshis. Only Lightning pays an amount that is not a
-    /// whole number of satoshis.
+    /// What the Payee must receive, in millisatoshis. Lightning pays it to the millisatoshi; on
+    /// chain and through a service leg it is rounded up once to a whole satoshi (Paykit spec 7.2,
+    /// solver-modes Section 2), so 50,000.1 sats is paid as 50,001.
     pub amount_msat: u64,
     /// All of the Payee's current Payment Endpoints. Pass the full list: the solver picks the
     /// endpoint, checking BOLT11 invoices for network, expiry and amount.
@@ -125,8 +127,11 @@ pub enum Route {
     Direct {
         /// The endpoint.
         endpoint: Endpoint,
-        /// The fees the payment costs.
-        fee_sat: u64,
+        /// What the payment transfers to the endpoint, in millisatoshis: the request's amount, rounded
+        /// up to a whole satoshi on chain.
+        amount_msat: u64,
+        /// The fees the payment costs, in millisatoshis.
+        fee_msat: u64,
         /// The route's `route_id`, for [`Request::excluded_routes`] if its attempt fails.
         route_id: String,
     },
@@ -303,8 +308,8 @@ pub fn onchain_endpoint(endpoints: &[Endpoint], network: Network) -> Option<&End
     onchain_endpoints(endpoints, network).into_iter().next()
 }
 
-/// `msat` millisatoshis as a BTC amount, scaled by 10^18. It fits: `u64::MAX` twice over in
-/// millisatoshis is below 2^76, and 10^7 is below 2^24.
+/// `msat` millisatoshis as a BTC amount, scaled by 10^18. It fits: `u64::MAX` satoshis twice over
+/// in millisatoshis is below 2^76, and 10^7 is below 2^24.
 fn msats(msat: u128) -> PaymentAmount {
     PaymentAmount {
         value: Decimal::from_scaled(msat * 10_000_000),
@@ -341,11 +346,14 @@ const QUOTE_FRESHNESS_S: u64 = 5;
 
 /// The candidates for paying `request`, each with the route it stands for: a direct candidate per
 /// balance that covers the amount and reaches a payable endpoint, and a routed one per service leg
-/// that delivers exactly the amount to an on-chain endpoint for `network` the Payee published,
+/// that delivers exactly the amount, rounded up to a whole satoshi, to an on-chain endpoint for
+/// `network` the Payee published,
 /// with a quote that holds at least 5 s past `now_ms`, in milliseconds since the Unix epoch. A candidate that misses
 /// `request.deadline_ms` or is in `request.excluded_routes` is left out.
 pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = request.amount_msat;
+    // What on chain and service legs deliver: the amount rounded up once to a whole satoshi.
+    let onchain_sat = amount.div_ceil(1_000);
     let endpoints = &request.endpoints;
     let mut out = vec![];
     let direct = [
@@ -366,14 +374,18 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         let Some(balance) = balance else {
             continue;
         };
-        // On chain pays whole satoshis only.
-        if rail == "onchain" && !amount.is_multiple_of(1_000) {
+        let paid_msat = if rail == "onchain" {
+            u128::from(onchain_sat) * 1_000
+        } else {
+            u128::from(amount)
+        };
+        if u128::from(balance.spendable_msat) < paid_msat {
             continue;
         }
-        let gross_msat = u128::from(amount) + u128::from(balance.fee_sat) * 1_000;
-        if u128::from(balance.spendable_sat) * 1_000 < u128::from(amount) {
+        let Ok(amount_msat) = u64::try_from(paid_msat) else {
             continue;
-        }
+        };
+        let gross_msat = paid_msat + u128::from(balance.fee_msat);
         // The best endpoint on the rail whose route has not already failed.
         let Some((endpoint, id)) = payable
             .into_iter()
@@ -398,7 +410,8 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         };
         let route = Route::Direct {
             endpoint: endpoint.clone(),
-            fee_sat: balance.fee_sat,
+            amount_msat,
+            fee_msat: balance.fee_msat,
             route_id: id,
         };
         out.push((candidate, route));
@@ -412,7 +425,7 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         });
         if !endpoints.contains(&leg.endpoint)
             || !onchain_payable(&leg.endpoint, network)
-            || u128::from(leg.delivered_sat) * 1_000 != u128::from(amount)
+            || leg.delivered_sat != onchain_sat
             || leg.debit_sat < leg.delivered_sat
             || !live
         {
@@ -565,8 +578,8 @@ mod tests {
 
     fn balance(spendable_sat: u64, fee_sat: u64) -> Option<DirectBalance> {
         Some(DirectBalance {
-            spendable_sat,
-            fee_sat,
+            spendable_msat: spendable_sat.saturating_mul(1_000),
+            fee_msat: fee_sat * 1_000,
             eta_s: None,
         })
     }
@@ -620,7 +633,8 @@ mod tests {
         Route::Direct {
             route_id: route_id("direct", rail, "", "", "paykit", &destination(&endpoint)),
             endpoint,
-            fee_sat,
+            amount_msat: 20_000_000,
+            fee_msat: fee_sat * 1_000,
         }
     }
 
@@ -924,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn test_route_pays_a_millisat_amount_only_over_lightning() {
+    fn test_route_pays_a_millisat_amount_rounded_up_on_chain() {
         let mut request = request(&["btc-regtest-p2wpkh"], 20_001, 20_001, vec![]);
         request.amount_msat = 20_000_100;
         let mut exact = endpoint("btc-lightning-bolt11");
@@ -949,13 +963,40 @@ mod tests {
             panic!("expected the exact invoice");
         };
         assert_eq!(paid, exact);
-        // A Lightning balance of 20,000 sats falls 0.1 short.
-        request.lightning.as_mut().unwrap().spendable_sat = 20_000;
-        assert!(matches!(route(request.clone()), Route::None { .. }));
-        // On chain, and a leg that delivers whole sats, pay whole sats only.
+        // A Lightning balance just short of 20,000.1 sats falls back to on chain, which pays the
+        // amount rounded up to 20,001 sats.
+        request.lightning.as_mut().unwrap().spendable_msat = 20_000_099;
+        let Route::Direct {
+            endpoint: paid,
+            amount_msat,
+            ..
+        } = route(request.clone())
+        else {
+            panic!("expected on chain");
+        };
+        assert_eq!(paid.identifier.as_str(), "btc-regtest-p2wpkh");
+        assert_eq!(amount_msat, 20_001_000);
+        // Exactly 20,000.1 sats pays the invoice.
+        request.lightning.as_mut().unwrap().spendable_msat = 20_000_100;
+        assert!(matches!(
+            route(request.clone()),
+            Route::Direct {
+                amount_msat: 20_000_100,
+                ..
+            }
+        ));
+        // On chain needs the rounded-up amount, and a service leg must deliver it.
         request.lightning = None;
-        request.service_legs = vec![leg("btc-regtest-p2wpkh", 20_000, 20_001, 0)];
-        assert!(matches!(route(request), Route::None { .. }));
+        request.onchain.as_mut().unwrap().spendable_msat = 20_000_100;
+        assert!(matches!(route(request.clone()), Route::None { .. }));
+        request.service_legs = vec![
+            leg("btc-regtest-p2wpkh", 20_000, 20_001, 0),
+            leg("btc-regtest-p2wpkh", 20_001, 20_002, 0),
+        ];
+        let Route::Service { leg, .. } = route(request) else {
+            panic!("expected the leg that delivers 20,001 sats");
+        };
+        assert_eq!(leg.delivered_sat, 20_001);
         assert!(!lightning_payable(
             &endpoint("btc-regtest-p2tr"),
             20_000_000,
@@ -968,7 +1009,7 @@ mod tests {
     fn test_route_prices_the_largest_amounts_without_overflow() {
         let mut request = request(&["btc-regtest-p2wpkh"], 0, u64::MAX, vec![]);
         request.amount_msat = u64::MAX / 1_000 * 1_000;
-        request.onchain.as_mut().unwrap().fee_sat = u64::MAX;
+        request.onchain.as_mut().unwrap().fee_msat = u64::MAX;
         assert!(matches!(route(request), Route::Direct { .. }));
     }
 
