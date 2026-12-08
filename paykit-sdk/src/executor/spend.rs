@@ -77,6 +77,21 @@ pub(crate) struct AllowanceReservation {
     checked: ReconciledLedger,
 }
 
+/// Whether `sightings`, of the ledger's attempts of `obligation`, show it paid. A sighting
+/// of another obligation is a corrupt store, as for the claim's attempts.
+fn seen_paid_for(
+    obligation: &[u8; 32],
+    sightings: &std::collections::BTreeMap<paykit_lib::AttemptId, crate::journal::PaidSeen>,
+) -> Result<bool> {
+    if sightings
+        .values()
+        .any(|seen| &seen.obligation != obligation)
+    {
+        return Err(crate::PaykitError::corrupt());
+    }
+    Ok(!sightings.is_empty())
+}
+
 /// A payment the Allowance's terms don't cover: final for automatic payment, though the
 /// user may still pay it by hand (Paykit spec 8.3).
 fn not_automatic(why: &str) -> crate::PaykitError {
@@ -501,6 +516,36 @@ impl AllowanceReservation {
             .is_some_and(|t| self.checked.at >= t.ms())
     }
 
+    /// Refused as already paid when this Allowance's ledger lists an attempt of
+    /// `obligation` this installation has seen paid ([`Paykit::paid_seen`]). Reading the
+    /// account inventory to build the reservation keeps a payment it shows made
+    /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
+    /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
+    /// failed may still complete").
+    pub(crate) async fn refuse_seen_paid(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
+        let ledger = &self.checked.ledger;
+        let attempts: Vec<_> = ledger
+            .entries
+            .iter()
+            .filter(|entry| &entry.obligation == obligation)
+            .map(|entry| entry.attempt_id)
+            .chain(
+                ledger
+                    .failed
+                    .iter()
+                    .filter(|item| &item.obligation == obligation)
+                    .map(|item| item.attempt_id),
+            )
+            .collect();
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        if seen_paid_for(obligation, &app.paid_seen_of(&attempts).await?)? {
+            return Err(crate::Refusal::AlreadyPaid.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn active_window(&self) -> Option<Condition> {
         let terms = &self.checked.terms;
         let start = terms.active_from.as_ref().map(|t| t.ms());
@@ -912,6 +957,32 @@ impl Paykit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_spend_seen_paid_for_its_obligation_and_refuses_another() {
+        use crate::journal::{PaidSeen, PaidSource};
+        let obligation = [1; 32];
+        let seen = |obligation| PaidSeen {
+            source: PaidSource::PaidHistory,
+            obligation,
+            first_seen_ms: 5,
+        };
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = std::collections::BTreeMap::new();
+        assert!(!seen_paid_for(&obligation, &none).unwrap());
+        let mine = std::collections::BTreeMap::from([(attempt, seen(obligation))]);
+        assert!(seen_paid_for(&obligation, &mine).unwrap());
+        // A sighting kept for another obligation is a corrupt store, not this one paid.
+        let other = std::collections::BTreeMap::from([(attempt, seen([2; 32]))]);
+        assert!(matches!(
+            seen_paid_for(&obligation, &other),
+            Err(crate::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::Store(
+                    pubky_dispatch_client::store::StoreError::Corrupt
+                )
+            ))
+        ));
+    }
 
     #[test]
     fn test_spend_limit_refusal_waits_while_room_can_come_back_whatever_limit_fails_first() {

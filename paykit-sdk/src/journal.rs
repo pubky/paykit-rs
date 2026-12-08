@@ -567,6 +567,12 @@ pub(crate) struct AttemptFacts {
     /// The method said the payment failed. Never cleared: a proof that comes later says the
     /// payment was made after all, and the proof decides.
     pub(crate) method_failed: bool,
+    /// The claim showed the attempt `failed` when the method's proof was learned, so the
+    /// payee's receipt settles it by evidence, or tells the user once the claim is gone
+    /// (Paykit spec 7.2, What a payment method declares). Kept with the proof, and never
+    /// cleared: a copy of the entry from before the proof takes it from here, while a copy
+    /// holding the proof keeps its own flag, which the receipt clears.
+    pub(crate) failed_on_claim: bool,
     /// The recheck asks the method's history about that failure again, while the history
     /// keeps it. Only the recheck clears it.
     pub(crate) ask_again: bool,
@@ -617,6 +623,7 @@ impl AttemptFacts {
             && (self.paid_at_ms.is_none() || next.paid_at_ms == self.paid_at_ms)
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
+            && (!self.failed_on_claim || next.failed_on_claim)
             && match (&self.paid_seen, &next.paid_seen) {
                 (None, _) => true,
                 (Some(held), Some(next)) => held.grows_to(next),
@@ -665,6 +672,7 @@ impl AttemptFacts {
             paid_at_ms,
             proof_msg_id,
             method_failed: self.method_failed || other.method_failed,
+            failed_on_claim: self.failed_on_claim || other.failed_on_claim,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
         })
@@ -676,6 +684,7 @@ impl AttemptFacts {
         if AttemptId::parse(&self.attempt_id).is_err()
             || (self.paid_at_ms.is_some() && self.proof.is_none())
             || (self.proof_msg_id.is_some() && self.proof.is_none())
+            || (self.failed_on_claim && self.proof.is_none())
             || (self.ask_again && self.proof.is_some())
         {
             return Err(PaykitError::corrupt());
@@ -722,8 +731,10 @@ impl JournalEntry {
             self.paid_at_ms = merge_immutable(self.paid_at_ms, facts.paid_at_ms)?;
             self.proof_msg_id = facts.proof_msg_id.clone().or(self.proof_msg_id);
             if !had_proof {
-                // Its outcome is built again on what the claim and the record show now.
+                // Its outcome is built again on what the claim and the record show now,
+                // with the claim's failure the proof was learned with.
                 self.step = None;
+                self.failed_on_claim |= facts.failed_on_claim;
                 self.stage = if self.proof_msg_id.is_none() {
                     Stage::RailPaid
                 } else if self.stage == Stage::AcceptanceOwed || self.owes_acceptance()? {
@@ -1729,6 +1740,37 @@ mod tests {
         let kept = filled.with_facts(Some(&bare_facts)).unwrap();
         assert_eq!(kept.paid_at_ms, Some(5));
         assert_eq!(kept.proof_msg_id.as_deref(), Some("sent"));
+        // A proof learned while the claim showed the attempt `failed`: every copy from before
+        // the proof waits for the receipt as the learning copy did, and a copy holding the
+        // proof keeps its own flag, which the receipt clears.
+        let on_failed_claim = AttemptFacts {
+            failed_on_claim: true,
+            ..paid.clone()
+        };
+        for older in [
+            Stage::Attempted,
+            Stage::Paying,
+            Stage::RailFailed,
+            Stage::Finished,
+        ] {
+            let read = an_entry(older).with_facts(Some(&on_failed_claim)).unwrap();
+            assert!(read.failed_on_claim, "{older:?}");
+            let without = an_entry(older).with_facts(Some(&paid)).unwrap();
+            assert!(!without.failed_on_claim, "{older:?}");
+        }
+        let mut received = an_entry(Stage::Finished);
+        received.rail_proof = Some(proof.clone());
+        received.paid_at_ms = Some(5);
+        received.proof_msg_id = Some("sent".into());
+        assert!(
+            !received
+                .with_facts(Some(&AttemptFacts {
+                    proof_msg_id: Some("sent".into()),
+                    ..on_failed_claim.clone()
+                }))
+                .unwrap()
+                .failed_on_claim
+        );
         // The user's `done` off the claim stays beside a proof laid over it.
         let mut paid_off_claim = an_entry(Stage::Finished);
         paid_off_claim.restored = true;

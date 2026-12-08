@@ -1344,6 +1344,7 @@ impl Paykit {
                 .app
                 .record_key(&crate::allowances::allowance_target(&request.payee, id))?;
             let reservation = Box::pin(self.allowance_reservation(&key, &request.payee)).await?;
+            reservation.refuse_seen_paid(self, &obligation).await?;
             reservation.request(&record, claim.as_ref(), Some(period.start_secs()))?;
             Some(reservation)
         } else {

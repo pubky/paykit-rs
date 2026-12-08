@@ -69,6 +69,7 @@ struct Inner {
     payments: BTreeMap<AttemptId, Paid>,
     history_payer: Option<[u8; 32]>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
     lost_handoff: bool,
     executions: BTreeMap<AttemptId, u64>,
     next: VecDeque<Behaviour>,
@@ -145,6 +146,19 @@ impl FakeRail {
     /// The test wallet routes all of that payer's manual and automatic handoffs here.
     pub fn set_history_payer(&self, payer: [u8; 32]) {
         self.lock().history_payer = Some(payer);
+    }
+
+    /// Keep answering a lookup of `key` ([`crate::rail::Rail::payment`]) with its current
+    /// outcome while the payment, and the account inventory with it, can complete. Returns
+    /// whether it was known.
+    pub fn hold_lookup_outcome(&self, key: &AttemptId) -> bool {
+        let mut inner = self.lock();
+        let Some(payment) = inner.payments.get(key) else {
+            return false;
+        };
+        let outcome = payment.outcome.clone();
+        inner.held_lookup_outcomes.insert(*key, outcome);
+        true
     }
 
     /// Keep reporting the current outcome in the account inventory while the
@@ -624,6 +638,8 @@ impl Rail for FakeRail {
         let keeps_history = inner.declaration.is_none_or(|d| d.history);
         let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
             None
+        } else if let Some(held) = inner.held_lookup_outcomes.get(&idempotency_key) {
+            Some(held.clone())
         } else {
             inner
                 .payments

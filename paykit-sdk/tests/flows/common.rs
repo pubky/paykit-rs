@@ -80,7 +80,7 @@ pub async fn keep_sighting(
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap(),
         _ => serde_json::json!({ "v": 2, "d": {
             "attempt_id": attempt.to_text(), "proof": null, "paid_at_ms": null,
-            "proof_msg_id": null, "method_failed": false, "ask_again": false,
+            "proof_msg_id": null, "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": null, "ledger_dropped": false,
         }}),
     };

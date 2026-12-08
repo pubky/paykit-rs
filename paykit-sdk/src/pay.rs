@@ -2072,6 +2072,7 @@ impl Paykit {
                 return Err(Refusal::ManualOnly.into());
             }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
+            reservation.refuse_seen_paid(self, &obligation).await?;
             reservation.request(&record, claim.as_ref(), None)?;
             let hold = if blocked {
                 Some(AutomaticHold::Blocked)
@@ -3063,10 +3064,7 @@ impl Paykit {
                     .map(|a| a.attempt_id),
             );
         }
-        let pending_at_method = match &view {
-            Some(view) => self.pending_at_method(view).await?,
-            None => Vec::new(),
-        };
+        let pending_at_method = self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
         let before_loss = self.loss_doubt(obligation, Some(request), period).await?;
         if period.is_some() && before_loss.is_some() {
@@ -3119,28 +3117,111 @@ impl Paykit {
     /// (Paykit spec 7.2, What a payment method declares) reports nothing pending, so it isn't
     /// asked.
     ///
+    /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
+    /// made for it, automatically or by hand, whatever the user confirms
+    /// ([`Refusal::AlreadyPaid`]; Paykit spec 7.2, "a payment reported failed may still
+    /// complete", No second execution). Known paid is a payment this installation saw made
+    /// from a strong source, kept beside the attempt ([`Paykit::paid_seen`]), read first, so
+    /// a method that keeps no history, or no longer lists the attempt, doesn't hide it; or the
+    /// method's history answering paid now, an answer kept before the refusal
+    /// ([`Paykit::keep_paid_answer`]), so the payment's proof is sent and the next call
+    /// refuses from it without asking again.
+    ///
     /// # Errors
     ///
-    /// A [`RailError`] when the method's history can't be read now: no attempt is made
-    /// while it may still report one pending.
-    async fn pending_at_method(&self, view: &ClaimView) -> Result<Vec<AttemptId>> {
+    /// [`Refusal::AlreadyPaid`] for a failed attempt known paid. A [`RailError`] when the
+    /// method's history can't be read now: no attempt is made while it may still report one
+    /// pending or paid.
+    async fn pending_at_method(
+        &mut self,
+        obligation: &[u8; 32],
+        view: Option<&ClaimView>,
+    ) -> Result<Vec<AttemptId>> {
+        let failed: Vec<AttemptId> = view
+            .map(|view| {
+                view.attempts
+                    .iter()
+                    .filter(|shown| shown.outcome == Outcome::Failed)
+                    .map(|shown| AttemptId::from_bytes(shown.attempt_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A payment seen made, whatever the method can answer now.
+        for attempt in &failed {
+            if let Some(seen) = self.paid_seen(attempt).await? {
+                if &seen.obligation != obligation {
+                    return Err(PaykitError::corrupt());
+                }
+                return Err(Refusal::AlreadyPaid.into());
+            }
+        }
         let mut pending = Vec::new();
         if !self.rail.declaration().history {
             return Ok(pending);
         }
-        for shown in &view.attempts {
-            if shown.outcome != Outcome::Failed {
-                continue;
-            }
-            let attempt = AttemptId::from_bytes(shown.attempt_id);
+        for attempt in failed {
             match self.rail.payment(attempt).await? {
                 Some(RailOutcome::Pending) => pending.push(attempt),
-                Some(RailOutcome::Paid(_) | RailOutcome::Failed) | None => {}
+                Some(RailOutcome::Paid(paid)) => {
+                    self.keep_paid_answer(obligation, attempt, paid).await?;
+                    return Err(Refusal::AlreadyPaid.into());
+                }
+                Some(RailOutcome::Failed) | None => {}
             }
         }
         pending.sort();
         pending.dedup();
         Ok(pending)
+    }
+
+    /// Keep the method's answer that the failed `attempt` was paid, as the follow-up of
+    /// Paykit spec 7.2 would ("An owner that finds a payment it reported failed completed
+    /// after all sends its proof"): an attempt this installation journaled without a proof,
+    /// finished or restored and possibly handed off, is learned paid with the method's proof
+    /// and opened again, so the next resume writes its outcome and sends the proof, the
+    /// payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a restored one is
+    /// refused as paid from that proof from then on; an entry holding a proof is the
+    /// resume's to report, as it is. Any other attempt, another own app's, is kept as a
+    /// sighting of its payment ([`Paykit::saw_paid`]), which stops the next call without
+    /// asking again.
+    pub(crate) async fn keep_paid_answer(
+        &mut self,
+        obligation: &[u8; 32],
+        attempt: AttemptId,
+        paid: RailPaid,
+    ) -> Result<()> {
+        let Some(mut entry) = self.journal_entry(&attempt).await? else {
+            return self
+                .saw_paid(
+                    &attempt,
+                    *obligation,
+                    crate::journal::PaidSource::PaidHistory,
+                )
+                .await;
+        };
+        if &entry.obligation != obligation {
+            return Err(PaykitError::corrupt());
+        }
+        // A finished entry, or a restored one the method may have been handed: its call
+        // may have been made, or the method answered it failed. An ordinary open entry is a
+        // payment in progress, refused before this check; one at `RailPaid` or
+        // `AcceptanceOwed` holds a proof, and an abandoned one was never attempted.
+        let learns = match entry.stage {
+            Stage::Finished => true,
+            Stage::Recorded | Stage::Attempted | Stage::Paying | Stage::RailFailed => {
+                entry.restored
+            }
+            Stage::RailPaid | Stage::AcceptanceOwed | Stage::Abandoned => false,
+        };
+        if entry.rail_proof.is_some() || !learns {
+            return Ok(());
+        }
+        // The claim just read shows the attempt `failed`, so no claim entry is written, and
+        // the payee's receipt settles it by evidence (Dispatch spec 10.2 row 3).
+        entry.failed_on_claim = true;
+        entry.step = None;
+        self.learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
+            .await
     }
 
     /// Refused when the app the destination of `request` must come from can't give one
@@ -6279,6 +6360,9 @@ impl Paykit {
         updated.failed_by_method = false;
         updated.ask_method = false;
         updated.stage = Stage::RailPaid;
+        // The claim's failure the caller read goes with the proof, so a copy of the entry
+        // from before it, which a kept batch may write back, still has it.
+        let failed_on_claim = updated.failed_on_claim;
         self.learn(&mut updated, |facts| {
             // A proof the facts hold already is this attempt's, and stays as it is; a
             // missing payment time for the same proof may still be learned.
@@ -6289,6 +6373,7 @@ impl Paykit {
                 facts.paid_at_ms = paid_at_ms;
             }
             facts.ask_again = false;
+            facts.failed_on_claim |= failed_on_claim;
         })
         .await?;
         *entry = updated;
@@ -8055,6 +8140,33 @@ mod tests {
             assert!(!sent.grows_to(&lost), "{lost:?}");
         }
         assert!(paid.grows_to(&sent));
+        // The claim's failure the proof was learned with is never taken back, a restore
+        // keeps it from either copy, and it is held only with a proof.
+        let on_failed_claim = AttemptFacts {
+            failed_on_claim: true,
+            ..sent.clone()
+        };
+        assert!(sent.grows_to(&on_failed_claim));
+        assert!(!on_failed_claim.grows_to(&sent));
+        assert!(
+            sent.clone()
+                .merged(on_failed_claim.clone())
+                .unwrap()
+                .failed_on_claim
+        );
+        assert!(
+            on_failed_claim
+                .clone()
+                .merged(none.clone())
+                .unwrap()
+                .failed_on_claim
+        );
+        assert!(AttemptFacts {
+            failed_on_claim: true,
+            ..none.clone()
+        }
+        .check()
+        .is_err());
         // The recheck's own flag may go.
         let asking = AttemptFacts {
             method_failed: true,
