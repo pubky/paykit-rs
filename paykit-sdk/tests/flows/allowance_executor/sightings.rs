@@ -54,8 +54,10 @@ async fn commit(wallet: &mut Paykit, write: LocalWrite) {
 /// it in a later commit, and, where `journaled` is false, the attempt's journal entry goes,
 /// as for an attempt another installation journaled. Returns the facts as they then stand,
 /// once the read that sends the kept batch again is done, and after a later ledger read
-/// this installation accepts. Where `named`, the facts also hold a sighting from the method's
-/// history, and the record of its obligation seen paid (`ps/`) names the attempt.
+/// this installation accepts. The inventory that builds the reservation names the
+/// obligation paid (`ps/`) with the payment's signed `done`. Where `named`, the facts hold a
+/// sighting from the method's history and that record names the attempt with no deadline;
+/// otherwise the record is gone, as once pruned past its deadline.
 async fn facts_once_the_ledger_drops_the_attempt(
     journaled: bool,
     named: bool,
@@ -107,15 +109,17 @@ async fn facts_once_the_ledger_drops_the_attempt(
     let mut facts = held(&payer, &facts_key).await.unwrap();
     facts["d"]["proof_msg_id"] = sent;
     let mut named_record = None;
+    let obligation = only_ledger(&payer)
+        .await
+        .0
+        .entries
+        .iter()
+        .find(|e| e.attempt_id == attempt)
+        .expect("the ledger lists the attempt")
+        .obligation;
+    let record_key = format!("ps/{}", b64(&obligation));
+    assert!(held(&payer, &record_key).await.is_some());
     if named {
-        let obligation = only_ledger(&payer)
-            .await
-            .0
-            .entries
-            .iter()
-            .find(|e| e.attempt_id == attempt)
-            .expect("the ledger lists the attempt")
-            .obligation;
         facts["d"]["paid_seen"] = json!({
             "source": {"kind": "paid_history"},
             "obligation": b64(&obligation),
@@ -123,9 +127,16 @@ async fn facts_once_the_ledger_drops_the_attempt(
         });
         let mut record = facts.clone();
         record["d"] = json!({"attempts": [attempt.to_text()], "deadline": null});
-        let record_key = format!("ps/{}", b64(&obligation));
         put(&mut payer, &record_key, &record).await;
         named_record = Some(record_key);
+    } else {
+        commit(
+            &mut payer,
+            LocalWrite::Delete {
+                key: record_key.into_bytes(),
+            },
+        )
+        .await;
     }
     put(&mut payer, &facts_key, &facts).await;
     if !journaled {

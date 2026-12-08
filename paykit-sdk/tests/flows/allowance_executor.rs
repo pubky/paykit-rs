@@ -3262,12 +3262,296 @@ async fn test_allowance_executor_inventory_sighting_while_open_refuses_once_the_
     assert!(crate::paid_after_failure::holds(&payer, &record).await);
 }
 
+/// A store that can drop the evidence kept of one claim, as an installation restored from
+/// a backup taken before the claim's `done` holds it.
+#[derive(Default)]
+struct ForgetfulStore {
+    inner: pubky_dispatch_client::store::MemoryStore,
+    /// The namespace claims were last kept in.
+    space: std::sync::Mutex<Option<String>>,
+}
+
+impl ForgetfulStore {
+    /// Drop the view and entries kept of the claim at `obligation`.
+    fn forget_claim(&self, obligation: &[u8; 32]) {
+        use pubky_dispatch_client::store::StateStore;
+        let ns = self.space.lock().unwrap().clone().unwrap();
+        let claim = pubky_dispatch_core::enc::b64(obligation);
+        let mut batch = pubky_dispatch_client::store::WriteBatch::new();
+        batch.delete(&ns, format!("claim/{claim}")).unwrap();
+        for entry in self
+            .inner
+            .scan(&ns, format!("clent/{claim}/").as_bytes(), None, 1000)
+            .unwrap()
+        {
+            batch.delete(&ns, entry.0).unwrap();
+        }
+        self.inner.commit(batch).unwrap();
+    }
+
+    fn note(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
+        use pubky_dispatch_client::store::Write;
+        for write in batch.writes() {
+            if let Write::Put { ns, key, .. } = write {
+                if key.starts_with(b"claim/") {
+                    *self.space.lock().unwrap() = Some(ns.clone());
+                }
+            }
+        }
+    }
+}
+
+impl pubky_dispatch_client::store::StateStore for ForgetfulStore {
+    fn get(
+        &self,
+        ns: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
+    {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(
+        &self,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+        self.note(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+    ) -> Result<
+        pubky_dispatch_client::store::AcquireOutcome,
+        pubky_dispatch_client::error::StoreError,
+    > {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
+    {
+        self.note(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_signed_done_named_paid_without_the_records_proof() {
+    // The inventory sees the payment settled by a signed `done`. Then a faulty own app
+    // writes the payer record back without its proof, and this installation holds no
+    // evidence of the claim, no journal entry and no kept SETTLED mark, as one restored from
+    // a backup taken before the payment would. Once the claim is gone, the obligation named
+    // paid with the sighting still refuses a payment by hand, which nothing else here
+    // would (Paykit spec 7.1, No new attempt once paid).
+    let store = std::sync::Arc::new(ForgetfulStore::default());
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    // A request with no deadline: its claim goes only once the Dispatch ages it out.
+    let first = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        crate::paid_after_failure::undated(),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let record = payer
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|view| view.request == first)
+        .unwrap()
+        .record;
+    let unpaid = payer
+        .app()
+        .shared_record(&record)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
+        .value()
+        .unwrap()
+        .to_vec();
+    let attempt = Box::pin(payer.pay_under_allowance(&first, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|payment| payment.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    // The certificates are renewed halfway, so both apps stay current past the 400 days
+    // after which the Dispatch deletes a claim pinned to no deadline.
+    let start = world.clock.now_ms();
+    world.clock.set_ms(start + 200 * 24 * HOUR_MS);
+    for (signer, name, app, scopes) in [
+        (
+            &world.alice,
+            "wallet",
+            &mut payer,
+            AppScopes::new().allowance_execute().build().unwrap(),
+        ),
+        (
+            &world.bob,
+            "shop",
+            &mut shop,
+            AppScopes::new().allowance().request().build().unwrap(),
+        ),
+    ] {
+        let old = app.app().cert().clone();
+        let renewed =
+            crate::certificate::renew_for(&world, signer, name, app.app_id(), &scopes, 1_000);
+        Box::pin(app.receive(None)).await.unwrap();
+        crate::certificate::list_for(signer, app.app_id(), &old, &renewed);
+        Box::pin(app.receive(None)).await.unwrap();
+    }
+    world
+        .clock
+        .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + 24 * HOUR_MS);
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert!(payer
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let target = pubky_dispatch_client::app::RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(
+            paykit_lib::collections::Collection::PayerActivity.name(),
+            paykit_lib::collections::Collection::PayerActivity.fixed_policy(),
+        ),
+        &paykit_lib::derive::natural_key::request_record(&first.payee, &first.request_hash),
+    );
+    Box::pin(crate::allowances::write_record(
+        &mut payer,
+        &target,
+        Some(&unpaid),
+    ))
+    .await;
+    store.forget_claim(&obligation);
+    let held = payer.app().shared_record(&record).await.unwrap().unwrap();
+    let copy = paykit_lib::records::ActivityRecord::read(
+        held.content.value().unwrap(),
+        &payer.identity(),
+        paykit_lib::records::ActivitySide::Payer,
+    )
+    .unwrap();
+    assert!(copy.proof.is_none(), "the record shows no proof");
+    payer
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!("so/{}", pubky_dispatch_core::enc::b64(&obligation)).into_bytes(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!("j/{}", attempt.to_text()).into_bytes(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: format!("po/{}", attempt.to_text()).into_bytes(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let calls = world.rail.all_pay_calls().len();
+    let error = Box::pin(payer.pay_request(&first, paykit_sdk::PayOptions::default()))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        error.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{error:?}"
+    );
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_inventory_sighting_of_another_obligation_is_corrupt() {
+    // An attempt whose facts hold a sighting of another obligation than the one the ledger
+    // lists it for is corrupt state: the inventory neither takes it as already named nor
+    // replaces it, and the payment that reads the inventory fails (Paykit spec 7.1).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let first = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let attempt = Box::pin(payer.pay_under_allowance(&first, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    crate::common::keep_sighting(
+        &mut payer,
+        attempt,
+        [7; 32],
+        json!({ "kind": "signed_done" }),
+        world.clock.now_ms(),
+    )
+    .await;
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let calls = world.rail.all_pay_calls().len();
+    let error = Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(error.to_string().contains("corrupt"), "{error:?}");
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
+}
+
 #[tokio::test]
 async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_is_gone() {
-    // A payment the inventory sees settled by a signed `done` isn't named: the payer record
-    // holds its proof, which refuses a payment of its request before the claim is read, and
-    // goes on doing so once the claim is gone and with no kept SETTLED mark (Paykit spec
-    // 7.1).
+    // A payment the inventory sees settled by a signed `done` is named with its sighting,
+    // by the claim's deadline. The payer record holds its proof too, which refuses a
+    // payment of its request before the claim is read, and goes on doing so once the claim
+    // is gone and with no kept SETTLED mark (Paykit spec 7.1).
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     world.rail.set_history_payer(payer.identity());
     let first = Box::pin(request_from(
@@ -3308,8 +3592,17 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         .find(|payment| payment.attempt_id == attempt)
         .unwrap()
         .obligation;
-    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
-    assert!(!crate::paid_after_failure::holds(&payer, &record).await);
+    let named = crate::local_state::held_json(
+        &payer,
+        &format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation)),
+    )
+    .await;
+    assert_eq!(
+        named["d"]["attempts"],
+        json!([attempt.to_text()]),
+        "{named}"
+    );
+    assert!(named["d"]["deadline"].is_u64(), "{named}");
     // Without the kept SETTLED mark, the payer record's proof alone refuses it.
     payer
         .app_mut()
