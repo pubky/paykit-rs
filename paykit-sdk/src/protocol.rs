@@ -969,6 +969,60 @@ pub(crate) fn restore_paykit_layer(
         };
         facts.insert(attempt, merged);
     }
+    // The obligations seen paid while their claims didn't show it (`ObligationPaidSeen`): the
+    // backup's, and the installation's where an in-place restore replaces one, merged, so a
+    // backup taken before the sighting never drops one the installation holds (Paykit spec
+    // 7.1, No new attempt once paid). Each attempt named keeps its facts below, which must hold a strong
+    // sighting of that obligation, as every read checks. A restore from a backup older than
+    // a sighting, into another store, holds neither, as for any fact the backup lacks.
+    let mut paid_seen: std::collections::BTreeMap<Vec<u8>, state::ObligationPaidSeen> =
+        std::collections::BTreeMap::new();
+    for (key, value) in state.iter() {
+        if let Some(StateKey::ObligationPaidSeen(_)) = StateKey::parse(key) {
+            let kept = state::restored::<state::ObligationPaidSeen>(key, value, &binder).map_err(
+                |_| {
+                    "Paykit spec 7.1: an obligation found paid in the backup doesn't read \
+                     (restore into an empty store, or from another backup)"
+                },
+            )?;
+            paid_seen.insert(key.clone(), kept);
+        }
+    }
+    for (key, value) in restoring
+        .previous_local_scan(key::OBLIGATION_PAID_SEEN.as_bytes())
+        .map_err(|_| "the installation's obligations found paid cannot be read")?
+    {
+        let kept = state::restored::<state::ObligationPaidSeen>(&key, &value, &binder)
+            .map_err(|_| "the installation holds an invalid obligation found paid")?;
+        let merged = match paid_seen.remove(&key) {
+            Some(backup) => backup.merged(kept),
+            None => kept,
+        };
+        paid_seen.insert(key, merged);
+    }
+    let mut named = std::collections::BTreeSet::new();
+    for (key, record) in &paid_seen {
+        let Some(StateKey::ObligationPaidSeen(obligation)) = StateKey::parse(key) else {
+            return Err("an obligation found paid is held at another key".into());
+        };
+        let attempts = record
+            .attempt_ids()
+            .map_err(|_| "an obligation found paid names no readable attempt")?;
+        for attempt in attempts {
+            let seen = facts
+                .get(&attempt)
+                .and_then(|kept| kept.facts().paid_seen)
+                .filter(|seen| seen.source.is_strong());
+            if seen.is_none_or(|seen| seen.obligation != obligation) {
+                return Err(format!(
+                    "Paykit spec 7.1: attempt {} is named paid without its sighting \
+                     (restore into an empty store, or from another backup)",
+                    attempt.to_text()
+                ));
+            }
+            named.insert(attempt);
+        }
+    }
     // An in-place restore keeps payment outcomes already recorded or acknowledged by the
     // running installation, merged with the backup's outcomes (Paykit spec 7.2).
     let mut payment_outcomes: std::collections::BTreeMap<
@@ -1171,7 +1225,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::Journal(attempt) => attempt,
             // Taken above, and written with the journal below.
-            StateKey::AttemptFacts(_) => continue,
+            StateKey::AttemptFacts(_) | StateKey::ObligationPaidSeen(_) => continue,
             StateKey::PaymentOutcome(_) => {
                 let incoming =
                     state::restored::<crate::outcomes::KeptPaymentOutcome>(&key, &value, &binder)
@@ -1774,7 +1828,8 @@ pub(crate) fn restore_paykit_layer(
         // Facts go with their entry, as pruning deletes them with it; a strong sighting of
         // the payment goes without one too, as the Allowance ledger may still list the
         // attempt.
-        if journaled.contains(&attempt) || kept.facts().keeps_sighting() {
+        if journaled.contains(&attempt) || kept.facts().keeps_sighting() || named.contains(&attempt)
+        {
             writes.push(
                 state::local_put(&key::attempt_facts(&attempt), kept.facts())
                     .map_err(|_| "a payment's method facts cannot be written")?,
@@ -1814,6 +1869,11 @@ pub(crate) fn restore_paykit_layer(
     }
     for (key, stop) in previous_stops {
         let value = state::encode(&stop).map_err(|_| "a queued stop cannot be written")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    for (key, record) in paid_seen {
+        let value =
+            state::encode(&record).map_err(|_| "an obligation found paid cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, settled) in previous_settled {

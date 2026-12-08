@@ -601,9 +601,14 @@ impl AttemptFacts {
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
     /// payment ([`PaidSource::is_strong`]), and the Allowance ledger may still list the
-    /// attempt (Paykit spec 8.3). A weak one counts for nothing, so it is kept no longer.
+    /// attempt (Paykit spec 8.3). A weak one counts for nothing, so it is kept no longer. Nor
+    /// is the method's proof as a sighting, written beside the proof where the obligation is
+    /// named paid after a failure: the entry holds the proof, and the facts go with the entry
+    /// or the record, whichever goes last (`Paykit::prune_journal`).
     pub(crate) fn keeps_sighting(&self) -> bool {
-        self.paid_seen.is_some_and(|seen| seen.source.is_strong()) && !self.ledger_dropped
+        self.paid_seen
+            .is_some_and(|seen| seen.source.is_strong() && seen.source != PaidSource::MethodProof)
+            && !self.ledger_dropped
     }
 
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its

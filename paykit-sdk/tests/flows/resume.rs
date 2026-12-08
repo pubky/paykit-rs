@@ -1453,6 +1453,86 @@ async fn slow_repeating_wallet(
     .await
 }
 
+/// How many times a resume hands the retry to the method, once its history is gone, where
+/// the first attempt, failed, is known paid only by a sighting from the method's history that
+/// names its obligation paid (`named`), as an Allowance reservation's inventory read keeps
+/// it, or not at all.
+async fn retry_calls_beside_a_first_named_paid(named: bool) -> u64 {
+    use pubky_dispatch_client::app::LocalWrite;
+    use pubky_dispatch_core::enc::b64;
+    use serde_json::{json, Value};
+
+    let w = World::new();
+    let wallet = slow_repeating_wallet(&w, store()).await;
+    let (mut wallet, _, first, retry) = failed_then_retried_by(&w, wallet).await;
+    if named {
+        let obligation = wallet
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == first)
+            .unwrap()
+            .obligation;
+        let facts_key = format!("jf/{}", first.to_text());
+        let held = wallet
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut facts: Value = serde_json::from_slice(&held).unwrap();
+        facts["d"]["paid_seen"] = json!({
+            "source": {"kind": "paid_history"},
+            "obligation": b64(&obligation),
+            "first_seen_ms": w.clock.now_ms(),
+        });
+        let mut record = facts.clone();
+        record["d"] = json!({"attempts": [first.to_text()], "deadline": null});
+        let put = |key: String, value: &Value| LocalWrite::Put {
+            key: key.into_bytes(),
+            value: serde_json::to_vec(value).unwrap(),
+        };
+        wallet
+            .app_mut()
+            .protocol_commit(
+                "paykit",
+                &[
+                    put(facts_key, &facts),
+                    put(format!("ps/{}", b64(&obligation)), &record),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    w.rail.forget_history(&retry);
+    w.clock.advance_ms(20 * 60_000);
+    wallet.receive(None).await.unwrap();
+    let _ = wallet.resume_payments().await;
+    w.rail.pay_calls(&retry)
+}
+
+#[tokio::test]
+async fn test_resume_never_repeats_a_retry_once_its_obligation_is_named_paid() {
+    // The first attempt failed; this installation later found it paid in the method's
+    // history, with no proof of its own. The retry, whose history is gone, is never handed
+    // to the method again (Paykit spec 7.1, No new attempt once paid; 7.2, "no second
+    // execution").
+    assert_eq!(
+        Box::pin(retry_calls_beside_a_first_named_paid(true)).await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_resume_repeats_a_retry_beside_a_failure_nothing_shows_paid() {
+    // The same retry beside a failure nothing shows paid: the method takes it again.
+    assert_eq!(
+        Box::pin(retry_calls_beside_a_first_named_paid(false)).await,
+        2
+    );
+}
+
 #[tokio::test]
 async fn test_resume_never_repeats_a_retry_beside_a_proof_whose_outcome_is_unwritten() {
     // The first attempt is found made after all, but its outcome's write goes unanswered,

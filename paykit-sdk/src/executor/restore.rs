@@ -1094,6 +1094,30 @@ impl Paykit {
             } else {
                 None
             };
+            // The history's word, while the claim doesn't show the attempt `done`, names the
+            // obligation paid too, by the claim's deadline: a later read of a claim that shows
+            // the attempt `unknown`, or is gone or rebuilt, doesn't hide it, and no
+            // confirmation of a doubt passes it (Paykit spec 7.1, No new attempt once paid).
+            // A dated proof on the record or a signed `done` is the settled payment's own
+            // evidence, and isn't named.
+            if source == Some(PaidSource::PaidHistory) {
+                // A claim the reservation verified without reading it is read for its
+                // deadline.
+                let read = match reads.get(&obligation) {
+                    Some(read) => read.clone(),
+                    None => self.app.read_claim(&obligation).await?,
+                };
+                let shown_done = read.as_ref().is_some_and(|read| {
+                    read.view.attempt(&id.to_bytes()).is_some_and(|shown| {
+                        shown.outcome == pubky_dispatch_core::claims::Outcome::Done
+                    })
+                });
+                if !shown_done {
+                    let deadline = read.and_then(|read| read.view.deadline);
+                    self.saw_paid_unsettled(&id, obligation, deadline).await?;
+                    continue;
+                }
+            }
             if let Some(source) = source {
                 self.saw_paid(&id, obligation, source).await?;
             }

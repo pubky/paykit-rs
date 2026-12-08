@@ -3168,6 +3168,168 @@ async fn test_allowance_executor_makes_no_attempt_once_the_inventory_shows_a_fai
     assert_eq!(only_ledger(&payer).await, ledger);
     assert_eq!(payer.payments().await.unwrap().len(), journal);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
+    // The reservation named the obligation paid with the sighting it kept, so it stays paid
+    // once no claim lists the attempt.
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|payment| payment.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&payer, &record).await);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_inventory_sighting_while_open_refuses_once_the_attempt_is_unknown()
+{
+    // The inventory a later reservation reads shows a payment made while its claim still
+    // shows the attempt open. The attempt is later resolved `unknown`: a payment by hand is
+    // refused as already paid, and confirming the doubt passes nothing (Paykit spec 7.1, No
+    // new attempt once paid).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    // Open long enough for the attempt to be orphaned and resolved first.
+    let first = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms())
+            .with_proposal_expires_at_ms(world.clock.now_ms() + 10 * 24 * HOUR_MS),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(payer.pay_under_allowance(&first, &key))
+        .await
+        .outcome
+        .unwrap();
+    let attempt = pending.attempt_id();
+    world.rail.settle(&attempt, true);
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|payment| payment.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    world.clock.advance_ms(3 * 24 * HOUR_MS);
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt,
+        paykit_sdk::Resolution::Unknown,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    let calls = world.rail.all_pay_calls().len();
+    let mut outcome = Box::pin(payer.pay_request(&first, paykit_sdk::PayOptions::default()))
+        .await
+        .outcome;
+    if let Err(error) = &outcome {
+        if let Some(paykit_sdk::Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) = error.refusal()
+        {
+            let confirmed =
+                paykit_sdk::PayOptions::default().with_may_be_paid_confirmed((**doubt).clone());
+            outcome = Box::pin(payer.pay_request(&first, confirmed)).await.outcome;
+        }
+    }
+    let error = outcome.unwrap_err();
+    assert_eq!(
+        error.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{error:?}"
+    );
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
+    // The reservation's inventory named the obligation paid.
+    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&payer, &record).await);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_is_gone() {
+    // A payment the inventory sees settled, by the record's dated proof or a signed `done`,
+    // isn't named: the record's proof refuses a payment of its request, and goes on doing so
+    // once the claim is gone (Paykit spec 7.1).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let first = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let paid = Box::pin(payer.pay_under_allowance(&first, &key))
+        .await
+        .outcome
+        .unwrap();
+    let attempt = paid.attempt_id();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    let facts = crate::local_state::held_json(&payer, &format!("jf/{}", attempt.to_text())).await;
+    let kind = facts["d"]["paid_seen"]["source"]["kind"].clone();
+    assert!(
+        kind == json!("payer_proof") || kind == json!("signed_done"),
+        "{facts}"
+    );
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|payment| payment.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(!crate::paid_after_failure::holds(&payer, &record).await);
+
+    // The request's 24-hour expiry and the 30 days the Dispatch keeps the claim pass.
+    world.clock.advance_ms(32 * 24 * HOUR_MS);
+    Box::pin(payer.receive(None)).await.unwrap();
+    assert!(payer
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    let calls = world.rail.all_pay_calls().len();
+    let error = Box::pin(payer.pay_request(&first, paykit_sdk::PayOptions::default()))
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        error.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{error:?}"
+    );
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
 }
 
 #[tokio::test]

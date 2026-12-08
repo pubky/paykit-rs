@@ -10,6 +10,7 @@ use paykit_sdk::{PayOutcome, Paykit};
 use pubky_dispatch_client::app::LocalWrite;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::Fault;
+use pubky_dispatch_core::enc::b64;
 use serde_json::{json, Value};
 
 use super::{first_grant, first_grant_in, only_ledger, open_funded_request, terms};
@@ -53,8 +54,12 @@ async fn commit(wallet: &mut Paykit, write: LocalWrite) {
 /// it in a later commit, and, where `journaled` is false, the attempt's journal entry goes,
 /// as for an attempt another installation journaled. Returns the facts as they then stand,
 /// once the read that sends the kept batch again is done, and after a later ledger read
-/// this installation accepts.
-async fn facts_once_the_ledger_drops_the_attempt(journaled: bool) -> [Option<Value>; 3] {
+/// this installation accepts. Where `named`, the facts also hold a sighting from the method's
+/// history, and the record of its obligation seen paid (`ps/`) names the attempt.
+async fn facts_once_the_ledger_drops_the_attempt(
+    journaled: bool,
+    named: bool,
+) -> [Option<Value>; 3] {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     let identity = payer.identity();
     world.rail.set_history_payer(identity);
@@ -101,6 +106,27 @@ async fn facts_once_the_ledger_drops_the_attempt(journaled: bool) -> [Option<Val
     // Before the kept batch is answered, the facts grow: the `msg_id` is recorded.
     let mut facts = held(&payer, &facts_key).await.unwrap();
     facts["d"]["proof_msg_id"] = sent;
+    let mut named_record = None;
+    if named {
+        let obligation = only_ledger(&payer)
+            .await
+            .0
+            .entries
+            .iter()
+            .find(|e| e.attempt_id == attempt)
+            .expect("the ledger lists the attempt")
+            .obligation;
+        facts["d"]["paid_seen"] = json!({
+            "source": {"kind": "paid_history"},
+            "obligation": b64(&obligation),
+            "first_seen_ms": world.clock.now_ms(),
+        });
+        let mut record = facts.clone();
+        record["d"] = json!({"attempts": [attempt.to_text()], "deadline": null});
+        let record_key = format!("ps/{}", b64(&obligation));
+        put(&mut payer, &record_key, &record).await;
+        named_record = Some(record_key);
+    }
     put(&mut payer, &facts_key, &facts).await;
     if !journaled {
         commit(
@@ -127,13 +153,25 @@ async fn facts_once_the_ledger_drops_the_attempt(journaled: bool) -> [Option<Val
         .await
         .unwrap()
         .expect("the ledger reads");
-    [grown, answered, held(&payer, &facts_key).await]
+    let read = held(&payer, &facts_key).await;
+    if let Some(record_key) = named_record {
+        // Once the record's deadline and the 30 days after it are past, a resume deletes it
+        // and the marked facts it named in one commit: neither stays without the other.
+        let mut record = held(&payer, &record_key).await.unwrap();
+        record["d"]["deadline"] = json!(1);
+        put(&mut payer, &record_key, &record).await;
+        Box::pin(payer.resume_payments()).await.unwrap();
+        assert_eq!(held(&payer, &record_key).await, None);
+        assert_eq!(held(&payer, &facts_key).await, None);
+    }
+    [grown, answered, read]
 }
 
 #[tokio::test]
 async fn test_attempt_facts_keep_what_grew_after_a_dropping_write_was_staged() {
     paykit_sdk::with_early_ledger_compaction(async {
-        let [grown, answered, read] = Box::pin(facts_once_the_ledger_drops_the_attempt(true)).await;
+        let [grown, answered, read] =
+            Box::pin(facts_once_the_ledger_drops_the_attempt(true, false)).await;
         // The kept batch carries none of them: what grew while it was kept stays, and the
         // accepted read that no longer lists the attempt marks the facts, keeping all they
         // held, so they go with the journal entry. The read that answers the batch accepts
@@ -148,9 +186,24 @@ async fn test_attempt_facts_keep_what_grew_after_a_dropping_write_was_staged() {
 }
 
 #[tokio::test]
+async fn test_attempt_facts_of_an_unjournaled_sighting_stay_while_their_obligation_is_named_paid() {
+    paykit_sdk::with_early_ledger_compaction(async {
+        let [grown, _, read] = Box::pin(facts_once_the_ledger_drops_the_attempt(false, true)).await;
+        // The record of the obligation seen paid names the attempt: its
+        // facts stay, marked, so the record never names an attempt with no facts, and go
+        // with the record once it is pruned.
+        let mut expected = grown.unwrap();
+        expected["d"]["ledger_dropped"] = json!(true);
+        assert_eq!(read, Some(expected));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_attempt_facts_of_an_unjournaled_sighting_go_once_the_ledger_drops_the_attempt() {
     paykit_sdk::with_early_ledger_compaction(async {
-        let [grown, _, read] = Box::pin(facts_once_the_ledger_drops_the_attempt(false)).await;
+        let [grown, _, read] =
+            Box::pin(facts_once_the_ledger_drops_the_attempt(false, false)).await;
         assert!(grown.is_some());
         // With no journal entry beside them, the facts go at the accepted read that no
         // longer lists the attempt, whichever installation's write dropped it.
