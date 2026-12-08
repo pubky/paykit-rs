@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["paykit-lib", "paykit-sdk", "paykit-ffi"]
+members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"]
 
 [workspace.package]
 version = "0.2.0-rc1"
