@@ -117,8 +117,9 @@ async fn put(wallet: &mut Paykit, key: &str, value: &serde_json::Value) {
         .unwrap();
 }
 
-/// A finished payment whose facts hold a sighting of it made, `dropped` by the Allowance
-/// ledger or not, pruned past its window: returns whether its facts are still kept.
+/// A finished payment by hand whose facts hold a sighting of it made, marked `dropped` by an
+/// Allowance ledger read or not, pruned past its window: returns whether its facts are still
+/// kept.
 async fn sighted_facts_kept_after_pruning(dropped: bool) -> bool {
     let w = World::new();
     let mut wallet = paid(&w, Behaviour::Succeed).await;
@@ -141,9 +142,11 @@ async fn sighted_facts_kept_after_pruning(dropped: bool) -> bool {
 }
 
 #[tokio::test]
-async fn test_pruning_keeps_a_sighting_until_the_allowance_ledger_drops_the_attempt() {
-    // The facts go with their entry, but a sighting of the payment made stays while the
-    // Allowance ledger may still list the attempt, and goes with the entry once it doesn't.
-    assert!(sighted_facts_kept_after_pruning(false).await);
+async fn test_pruning_drops_a_sighting_of_a_payment_under_no_allowance_with_its_entry() {
+    // The facts go with their entry. A sighting of the payment made outlives it only while an
+    // Allowance ledger may list the attempt
+    // (`test_allowance_sighting_independent_of_the_proof_replaces_it_and_outlives_the_entry`);
+    // a payment by hand is in no ledger, so its sighting goes with the entry either way.
+    assert!(!sighted_facts_kept_after_pruning(false).await);
     assert!(!sighted_facts_kept_after_pruning(true).await);
 }

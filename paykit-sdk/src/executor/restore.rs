@@ -1104,7 +1104,7 @@ impl Paykit {
                         .await?
                         .map(|entry| entry.deadline);
                     let claim = read.as_ref().and_then(|read| read.view.deadline);
-                    let deadline = named_deadline(lists, claim, own);
+                    let deadline = crate::state::named_deadline(lists, claim, own);
                     self.saw_paid_unsettled(&id, obligation, deadline).await?;
                 }
                 None => {}
@@ -1378,26 +1378,10 @@ fn inventory_sighting(
     }
 }
 
-/// The deadline the record of an obligation seen paid keeps for an attempt the method's
-/// history shows paid while its claim didn't show it `done` ([`crate::state::ObligationPaidSeen`]):
-/// the claim's, `claim`, only where the claim read `lists` the attempt, and the later of it
-/// and `own`, the deadline of this installation's own entry of the attempt, where it holds
-/// one; none, kept for good, where the claim doesn't list the attempt. A claim rebuilt
-/// without the attempt can carry another pin, and a record pruned by it could go while the
-/// request can still be paid (Paykit spec 7.1, No new attempt once paid).
-fn named_deadline(lists: bool, claim: Option<u64>, own: Option<Option<u64>>) -> Option<u64> {
-    if !lists {
-        return None;
-    }
-    match own {
-        Some(own) => crate::state::stricter_deadline(claim, own),
-        None => claim,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::named_deadline;
     use paykit_lib::allowances::EntryOutcome;
 
     #[test]

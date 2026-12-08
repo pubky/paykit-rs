@@ -776,9 +776,9 @@ async fn test_offline_public_late_recording_on_a_failed_claim_names_its_obligati
     world.clock.advance_ms(600_001);
     wallet.resume_payments().await.unwrap();
     // The commit that first journals the claim's failure is the one that puts it in the
-    // facts and names the obligation.
-    let first = storage
-        .first_putting(&crate::local_state::journal(&id), |entry| {
+    // facts, names the obligation and drops the recording marker.
+    let (first, deleted) = storage
+        .first_writing(&crate::local_state::journal(&id), |entry| {
             entry["d"]["failed_on_claim"] == serde_json::json!(true)
         })
         .expect("a commit journals the claim's failure");
@@ -788,6 +788,8 @@ async fn test_offline_public_late_recording_on_a_failed_claim_names_its_obligati
     ] {
         assert!(first.contains(&key.into_bytes()), "{first:?}");
     }
+    let marker = format!("p/paykit/off/{}", id.to_text()).into_bytes();
+    assert!(deleted.contains(&marker), "{deleted:?}");
     assert!(crate::paid_after_failure::holds(&wallet, &record).await);
     let facts: serde_json::Value = serde_json::from_slice(
         &wallet

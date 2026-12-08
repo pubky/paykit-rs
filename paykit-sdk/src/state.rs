@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -1112,6 +1112,29 @@ pub(crate) fn stricter_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
         _ => None,
+    }
+}
+
+/// The deadline the record of an obligation seen paid keeps for an attempt the method's
+/// history shows paid while its claim didn't show it `done` ([`crate::state::ObligationPaidSeen`]):
+/// the claim's, `claim`, only where the claim read `lists` the attempt, and the later of it
+/// and `own`, the deadline this installation computes for the attempt (its own entry's, or
+/// the request's or Billing Period's), where it has one; none, kept for good, where the
+/// claim doesn't list the attempt. Each app computes the deadline itself, so a pin earlier
+/// than its own never shortens the record (Paykit spec 7.1). A claim rebuilt
+/// without the attempt can carry another pin, and a record pruned by it could go while the
+/// request can still be paid (Paykit spec 7.1, No new attempt once paid).
+pub(crate) fn named_deadline(
+    lists: bool,
+    claim: Option<u64>,
+    own: Option<Option<u64>>,
+) -> Option<u64> {
+    if !lists {
+        return None;
+    }
+    match own {
+        Some(own) => stricter_deadline(claim, own),
+        None => claim,
     }
 }
 
