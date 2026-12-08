@@ -2700,9 +2700,12 @@ impl Paykit {
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
     /// the attempt or not: one local commit, never touching a journal entry. Only a strong
-    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. The first
-    /// strong sighting stays, and replaces a weak one a record kept from before holds; a
-    /// later one changes nothing.
+    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. A sighting
+    /// takes the place of one it stands above ([`PaidSource::standing`]): a weak one a record
+    /// kept from before holds, or the method's proof kept as the sighting, which keeps the
+    /// facts no longer than its entry and record, where a source independent of it now shows
+    /// the payment, which keeps them while the Allowance ledger may list the attempt (Paykit
+    /// spec 8.3). Otherwise the first stays, and a later one changes nothing.
     ///
     /// # Errors
     ///
@@ -2710,11 +2713,44 @@ impl Paykit {
     /// held.
     ///
     /// [`PaidSource::is_strong`]: crate::journal::PaidSource::is_strong
+    /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
     pub(crate) async fn saw_paid(
         &mut self,
         attempt: &AttemptId,
         obligation: [u8; 32],
         source: crate::journal::PaidSource,
+    ) -> Result<()> {
+        self.keep_sighting(attempt, obligation, source, None).await
+    }
+
+    /// [`Paykit::saw_paid`] from the method's history, for an attempt the claim didn't show
+    /// `done`: the obligation is named paid too, by `deadline`, the claim's, in the same
+    /// commit ([`state::ObligationPaidSeen`]), so a claim that later shows the attempt
+    /// `unknown`, or is rebuilt or deleted, doesn't hide the payment, and no confirmation of
+    /// a doubt passes it (Paykit spec 7.1, No new attempt once paid).
+    pub(crate) async fn saw_paid_unsettled(
+        &mut self,
+        attempt: &AttemptId,
+        obligation: [u8; 32],
+        deadline: Option<u64>,
+    ) -> Result<()> {
+        self.keep_sighting(
+            attempt,
+            obligation,
+            crate::journal::PaidSource::PaidHistory,
+            Some(deadline),
+        )
+        .await
+    }
+
+    /// The commit of [`Paykit::saw_paid`], naming the obligation paid by the deadline in
+    /// `named` where it is given.
+    async fn keep_sighting(
+        &mut self,
+        attempt: &AttemptId,
+        obligation: [u8; 32],
+        source: crate::journal::PaidSource,
+        named: Option<Option<u64>>,
     ) -> Result<()> {
         if !source.is_strong() {
             return Ok(());
@@ -2723,29 +2759,94 @@ impl Paykit {
             .attempt_facts(attempt)
             .await?
             .unwrap_or_else(|| AttemptFacts::of(attempt));
-        if let Some(seen) = &held.paid_seen {
-            if seen.obligation != obligation {
+        let mut tx = state::Tx::default();
+        let mut changed = false;
+        match &held.paid_seen {
+            Some(seen) if seen.obligation != obligation => return Err(PaykitError::corrupt()),
+            Some(seen) if seen.source.standing() >= source.standing() => {}
+            _ => {
+                let next = AttemptFacts {
+                    paid_seen: Some(crate::journal::PaidSeen {
+                        source,
+                        obligation,
+                        first_seen_ms: self.now(),
+                    }),
+                    ..held.clone()
+                };
+                next.check()?;
+                if !held.grows_to(&next) {
+                    return Err(PaykitError::corrupt());
+                }
+                tx.put(&key::attempt_facts(attempt), &next)?;
+                changed = true;
+            }
+        }
+        if let Some(deadline) = named {
+            changed |= self
+                .name_seen_paid(&mut tx, &obligation, attempt, deadline)
+                .await?;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.local_commit(tx).await
+    }
+
+    /// Add to `tx` that `attempt` of `obligation` was seen paid while its claim didn't show
+    /// it `done`, by the claim's `deadline` ([`state::ObligationPaidSeen`]): `false` where the record already
+    /// says so. The caller writes the attempt's strong sighting of `obligation` in the same
+    /// commit.
+    async fn name_seen_paid(
+        &self,
+        tx: &mut state::Tx,
+        obligation: &[u8; 32],
+        attempt: &AttemptId,
+        deadline: Option<u64>,
+    ) -> Result<bool> {
+        let key = key::obligation_paid_seen(obligation);
+        let held = self.local_get::<state::ObligationPaidSeen>(&key).await?;
+        let next = state::ObligationPaidSeen::with(held.clone(), attempt, deadline);
+        if held.as_ref() == Some(&next) {
+            return Ok(false);
+        }
+        tx.put(&key, &next)?;
+        Ok(true)
+    }
+
+    /// Whether `obligation` was seen paid while its claim didn't show the attempt `done`
+    /// ([`state::ObligationPaidSeen`]):
+    /// each attempt named must hold a strong sighting of it in its facts, written in the same
+    /// commit, or the store is corrupt.
+    pub(crate) async fn obligation_seen_paid(&self, obligation: &[u8; 32]) -> Result<bool> {
+        let Some(named) = self
+            .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(obligation))
+            .await?
+        else {
+            return Ok(false);
+        };
+        for attempt in named.attempt_ids()? {
+            let seen = self
+                .attempt_facts(&attempt)
+                .await?
+                .and_then(|facts| facts.paid_seen)
+                .filter(|seen| seen.source.is_strong());
+            if seen.is_none_or(|seen| &seen.obligation != obligation) {
                 return Err(PaykitError::corrupt());
             }
-            if seen.source.is_strong() {
-                return Ok(());
-            }
         }
-        let next = AttemptFacts {
-            paid_seen: Some(crate::journal::PaidSeen {
-                source,
-                obligation,
-                first_seen_ms: self.now(),
-            }),
-            ..held.clone()
+        Ok(true)
+    }
+
+    /// Whether the record of an obligation seen paid (`ps/`) names `attempt`, for the
+    /// obligation its facts' sighting is of: such facts stay while it names them.
+    async fn named_seen_paid(&self, attempt: &AttemptId, facts: &AttemptFacts) -> Result<bool> {
+        let Some(seen) = &facts.paid_seen else {
+            return Ok(false);
         };
-        next.check()?;
-        if !held.grows_to(&next) {
-            return Err(PaykitError::corrupt());
-        }
-        let mut tx = state::Tx::default();
-        tx.put(&key::attempt_facts(attempt), &next)?;
-        self.local_commit(tx).await
+        Ok(self
+            .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(&seen.obligation))
+            .await?
+            .is_some_and(|named| named.attempts.contains(&attempt.to_text())))
     }
 
     /// Where `attempt`'s payment was first seen made by a strong source, `None` where none
@@ -2817,6 +2918,10 @@ impl Paykit {
         let Some(stored) = self.local_get::<state::StoredFacts>(&key).await? else {
             return Ok(());
         };
+        // Facts the record of an obligation seen paid (`ps/`) names stay while it names
+        // them, marked, and go with it (`Paykit::prune_journal`): the obligation is paid
+        // whatever the ledger lists.
+        let named = self.named_seen_paid(attempt, stored.facts()).await?;
         // The entry is read through the facts just read, as [`Paykit::journal_entry`] reads
         // it, so an entry the facts don't bind to is still a corrupt store.
         let journaled = self
@@ -2825,7 +2930,7 @@ impl Paykit {
             .map(|entry| entry.with_facts(Some(&stored)))
             .transpose()?
             .is_some();
-        if !journaled {
+        if !journaled && !named {
             tx.delete(&key);
             return Ok(());
         }
@@ -2851,6 +2956,12 @@ impl Paykit {
     /// claim's failure beside a proof. The facts only grow ([`AttemptFacts::grows_to`]): a
     /// change that would lose a proof, the `msg_id` it was sent under or the method's failure
     /// is refused as a corrupt store and writes nothing, in every build.
+    ///
+    /// The commit that first gives the facts a proof learned while the claim showed the
+    /// attempt `failed` (`failed_on_claim`) also names the obligation paid, by the entry's
+    /// deadline, with a strong sighting of it beside the proof
+    /// ([`state::ObligationPaidSeen`]): whichever caller learns it, the obligation stays paid
+    /// once no claim lists the attempt (Paykit spec 7.1, No new attempt once paid).
     pub(crate) async fn learn(
         &mut self,
         entry: &mut JournalEntry,
@@ -2874,16 +2985,37 @@ impl Paykit {
             .unwrap_or_else(|| AttemptFacts::of(&attempt));
         let mut next = held.clone();
         change(&mut next);
+        let on_failed_claim = |facts: &AttemptFacts| facts.proof.is_some() && facts.failed_on_claim;
+        let named = on_failed_claim(&next) && !on_failed_claim(&held);
+        if named {
+            match &next.paid_seen {
+                Some(seen) if seen.obligation != entry.obligation => {
+                    return Err(PaykitError::corrupt())
+                }
+                Some(seen) if seen.source.is_strong() => {}
+                _ => {
+                    next.paid_seen = Some(crate::journal::PaidSeen {
+                        source: crate::journal::PaidSource::MethodProof,
+                        obligation: entry.obligation,
+                        first_seen_ms: self.now(),
+                    });
+                }
+            }
+        }
         next.check()?;
         if !held.grows_to(&next) {
             return Err(PaykitError::corrupt());
         }
         *entry = entry.clone().with_facts(Some(&next))?;
         entry.check_bound(|input| self.app.blind(input))?;
-        let mut writes = vec![
-            state::local_put(&key::journal(&attempt), entry)?,
-            state::local_put(&key::attempt_facts(&attempt), &next)?,
-        ];
+        let mut tx = state::Tx::default();
+        tx.put(&key::journal(&attempt), entry)?
+            .put(&key::attempt_facts(&attempt), &next)?;
+        if named {
+            self.name_seen_paid(&mut tx, &entry.obligation, &attempt, entry.deadline)
+                .await?;
+        }
+        let mut writes = tx.into_writes();
         if let Some(extra) = extra {
             writes.push(extra);
         }
@@ -2978,6 +3110,13 @@ impl Paykit {
     ) -> Result<Option<ClaimView>> {
         const SETTLED_CLAIM_ROLLBACK: &str =
             "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
+        // A payment of the obligation seen made while its claim didn't show it `done`: paid,
+        // whatever the claim shows now or whether it is still there, before any doubt a
+        // confirmation passes
+        // (Paykit spec 7.1, No new attempt once paid).
+        if self.obligation_seen_paid(obligation).await? {
+            return Err(Refusal::AlreadyPaid.into());
+        }
         // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
         // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
         // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
@@ -3164,7 +3303,9 @@ impl Paykit {
             match self.rail.payment(attempt).await? {
                 Some(RailOutcome::Pending) => pending.push(attempt),
                 Some(RailOutcome::Paid(paid)) => {
-                    self.keep_paid_answer(obligation, attempt, paid).await?;
+                    let deadline = view.and_then(|view| view.deadline);
+                    self.keep_paid_answer(obligation, attempt, paid, deadline)
+                        .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
                 Some(RailOutcome::Failed) | None => {}
@@ -3183,21 +3324,19 @@ impl Paykit {
     /// payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a restored one is
     /// refused as paid from that proof from then on; an entry holding a proof is the
     /// resume's to report, as it is. Any other attempt, another own app's, is kept as a
-    /// sighting of its payment ([`Paykit::saw_paid`]), which stops the next call without
-    /// asking again.
+    /// sighting of its payment ([`Paykit::saw_paid_unsettled`]). Either way the
+    /// obligation is named paid by the claim's `deadline`, so the next call stops without
+    /// asking again, even once the claim no longer lists the attempt.
     pub(crate) async fn keep_paid_answer(
         &mut self,
         obligation: &[u8; 32],
         attempt: AttemptId,
         paid: RailPaid,
+        deadline: Option<u64>,
     ) -> Result<()> {
         let Some(mut entry) = self.journal_entry(&attempt).await? else {
             return self
-                .saw_paid(
-                    &attempt,
-                    *obligation,
-                    crate::journal::PaidSource::PaidHistory,
-                )
+                .saw_paid_unsettled(&attempt, *obligation, deadline)
                 .await;
         };
         if &entry.obligation != obligation {
@@ -6442,6 +6581,38 @@ impl Paykit {
         let now = self.now();
         let mut tx = state::Tx::default();
         let mut kept_attempts = std::collections::HashSet::new();
+        // The record of an obligation seen paid goes from its claim's deadline plus the 30
+        // days the Dispatch keeps the claim, past which the obligation can't be paid; without
+        // a deadline it stays. The facts it names stay while it does. Once it goes, they go
+        // only where neither a journal entry nor the Allowance ledger still holds the attempt
+        // ([`AttemptFacts::keeps_sighting`]).
+        let mut named = std::collections::HashSet::new();
+        for (rest, record) in self
+            .local_scan::<state::ObligationPaidSeen>(key::OBLIGATION_PAID_SEEN)
+            .await?
+        {
+            let gone = record.deadline.is_some_and(|deadline| {
+                bound_passed(deadline.saturating_add(RECONCILIATION_MS), service, now)
+            });
+            if gone {
+                tx.delete(&format!("{}{rest}", key::OBLIGATION_PAID_SEEN));
+                // Facts it named that no journal entry holds go with it in this commit,
+                // unless they keep a sighting as any other does; a journaled attempt's go
+                // with its entry below.
+                for attempt in record.attempt_ids()? {
+                    let held = self.attempt_facts(&attempt).await?;
+                    let journaled = self
+                        .local_get::<state::StoredEntry>(&key::journal(&attempt))
+                        .await?
+                        .is_some();
+                    if !journaled && held.is_some_and(|facts| !facts.keeps_sighting()) {
+                        tx.delete(&key::attempt_facts(&attempt));
+                    }
+                }
+            } else {
+                named.extend(record.attempt_ids()?);
+            }
+        }
         for (entry, facts) in self.journal_with_facts().await? {
             let attempt = entry.attempt()?;
             // A user's `done` that no claim settled: with a deadline, the request is refused
@@ -6468,7 +6639,7 @@ impl Paykit {
                 // The facts go with the entry, but a strong sighting of the payment stays until
                 // the Allowance ledger no longer lists the attempt (`Paykit::ledger_dropped`).
                 // An attempt with no facts kept reads as `AttemptFacts::of`: no sighting.
-                if !facts.keeps_sighting() {
+                if !facts.keeps_sighting() && !named.contains(&attempt) {
                     tx.delete(&key::attempt_facts(&attempt));
                 }
                 // Its acknowledged notices and payment outcome go with it; one not
@@ -6729,6 +6900,12 @@ impl Paykit {
                     || other.attempt_id != entry.attempt_id && other.rail_proof.is_some()
             })
         {
+            return Ok(true);
+        }
+        // So is one the record of an obligation seen paid names, whichever installation made
+        // it, or a sighting with no journal entry here: nothing is repeated before money
+        // moves again (Paykit spec 7.1, No new attempt once paid).
+        if self.obligation_seen_paid(&entry.obligation).await? {
             return Ok(true);
         }
         // An earlier-generation handoff is never repeated after a provider loss
@@ -8347,6 +8524,47 @@ mod tests {
         assert!(signed
             .merged(seen(PaidSource::PayerProof { dated: true }, [2; 32], 1))
             .is_err());
+    }
+
+    #[test]
+    fn test_attempt_facts_replace_the_methods_proof_by_an_independent_sighting() {
+        use crate::journal::{AttemptFacts, PaidSeen, PaidSource};
+        let none = AttemptFacts::of(&AttemptId::from_bytes([7; 16]));
+        let seen = |source, obligation, first_seen_ms| AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source,
+                obligation,
+                first_seen_ms,
+            }),
+            ..none.clone()
+        };
+        let proof = seen(PaidSource::MethodProof, [1; 32], 5);
+        let shown = seen(PaidSource::ClaimShowsDone, [1; 32], 3);
+        // The method's proof stands above a weak sighting and below every strong source
+        // independent of it, which replaces it and is never replaced by it; it keeps the
+        // facts no longer than its entry and record, the independent one while the ledger may
+        // list the attempt (Paykit spec 8.3).
+        assert!(shown.grows_to(&proof) && !proof.grows_to(&shown));
+        assert!(!proof.keeps_sighting());
+        for independent in [
+            PaidSource::PaidHistory,
+            PaidSource::SignedDone,
+            PaidSource::PayerProof { dated: true },
+        ] {
+            let other = seen(independent, [1; 32], 10);
+            assert!(proof.grows_to(&other), "{independent:?}");
+            assert!(!other.grows_to(&proof), "{independent:?}");
+            assert!(
+                !proof.grows_to(&seen(independent, [2; 32], 10)),
+                "{independent:?}"
+            );
+            assert!(other.keeps_sighting(), "{independent:?}");
+            // A restore keeps the independent one, whichever was seen first.
+            for (a, b) in [(&proof, &other), (&other, &proof)] {
+                let merged = a.clone().merged(b.clone()).unwrap();
+                assert_eq!(merged.paid_seen, other.paid_seen, "{independent:?}");
+            }
+        }
     }
 
     #[test]

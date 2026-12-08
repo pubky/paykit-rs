@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting, which outlives it until that ledger read; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -47,6 +47,7 @@
 //! | `xa/<record key>/<hold identifier>` | the user approved automatic execution of an Allowance under that hold; only the current hold's approval lets a first grant go without a new confirmation | |
 //! | `pl` | the latest provider-loss boundary followed, retained across restore (`loss.rs`, Paykit spec 7.3) | |
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; the shared post-loss hold stands while it is set (`loss.rs`, Paykit spec 8.1) | |
+//! | `ps/<obligation>` | the payments of this obligation seen made while its claim didn't show the attempt `done` (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit; the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
 //! | `mu` | set by a `missed` item whose end isn't known: every open request is held, as after a restore, until a read that completes bounds the hold by the service time verified then, into `mh`, and clears it (`hold.rs`) | |
@@ -1041,6 +1042,85 @@ impl Stored for SettledObligation {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
             StateKey::SettledObligation(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
+/// The payments of one obligation seen made while its claim didn't show the attempt `done`
+/// (`ps/<obligation>`): the obligation is paid, whatever its claim shows
+/// later or once the claim is gone (Paykit spec 7.1, No new attempt once paid). Each attempt
+/// named holds a strong sighting of this obligation in its facts (`jf/<attempt_id>`), written
+/// in the same commit; no path deletes those facts while this names them: an Allowance ledger
+/// read that no longer lists the attempt marks them, and they go with this record, in its
+/// commit, unless a journal entry or their own sighting keeps them. It is pruned from
+/// the claim's deadline plus the 30 days the Dispatch keeps the claim after it, by verified
+/// service time, past which the obligation can't be paid; with no deadline it is kept for
+/// good, one small key per obligation whose payment this installation saw made while its
+/// claim didn't show it done.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObligationPaidSeen {
+    /// The attempts, as text, sorted and each once; never empty.
+    pub(crate) attempts: Vec<String>,
+    /// The claim's deadline, as the claim pinned it; `None` where none was known.
+    pub(crate) deadline: Option<u64>,
+}
+
+impl ObligationPaidSeen {
+    /// The attempts named, each parsed; a corrupt store for a list that is empty, unsorted,
+    /// repeats an attempt or names one that doesn't parse.
+    pub(crate) fn attempt_ids(&self) -> Result<Vec<AttemptId>> {
+        if self.attempts.is_empty() || !self.attempts.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(PaykitError::corrupt());
+        }
+        self.attempts
+            .iter()
+            .map(|text| AttemptId::parse(text).map_err(|_| PaykitError::corrupt()))
+            .collect()
+    }
+
+    /// `held` with `attempt` named too and the stricter deadline kept: a deadline not
+    /// known, kept for good, wins over a known one, and of two known ones the later wins.
+    pub(crate) fn with(held: Option<Self>, attempt: &AttemptId, deadline: Option<u64>) -> Self {
+        let named = Self {
+            attempts: vec![attempt.to_text()],
+            deadline,
+        };
+        match held {
+            Some(held) => held.merged(named),
+            None => named,
+        }
+    }
+
+    /// Both copies of one obligation's record, for an in-place restore: every attempt
+    /// either names, and the stricter deadline.
+    pub(crate) fn merged(self, other: Self) -> Self {
+        let mut attempts = self.attempts;
+        attempts.extend(other.attempts);
+        attempts.sort();
+        attempts.dedup();
+        Self {
+            attempts,
+            deadline: stricter_deadline(self.deadline, other.deadline),
+        }
+    }
+}
+
+/// The later of two deadlines, a deadline not known winning: the one kept longer.
+pub(crate) fn stricter_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        _ => None,
+    }
+}
+
+impl sealed::Sealed for ObligationPaidSeen {}
+
+impl Stored for ObligationPaidSeen {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::ObligationPaidSeen(_) => self.attempt_ids().map(|_| ()),
             _ => corrupt(),
         }
     }
@@ -2295,6 +2375,10 @@ pub(crate) mod key {
     pub(crate) const ENDPOINT_CHANGE: &str = "ec";
     pub(crate) const NOT_PAID_BEFORE_LOSS: &str = "pn/";
     pub(crate) const SETTLED_OBLIGATION: &str = "so/";
+    /// `ps/<obligation>`: the payments of an obligation seen made while its claim didn't
+    /// show them `done`
+    /// (`ObligationPaidSeen`).
+    pub(crate) const OBLIGATION_PAID_SEEN: &str = "ps/";
     /// A `missed` item's hold whose end isn't known yet (`Paykit::bound_missed_hold`).
     pub(crate) const MISSED_END_UNKNOWN: &str = "mu";
     pub(crate) const HOLD_CONFIRMED: &str = "hc/";
@@ -2825,6 +2909,10 @@ pub(crate) mod key {
         format!("{SETTLED_OBLIGATION}{}", b64(obligation))
     }
 
+    pub(crate) fn obligation_paid_seen(obligation: &[u8; 32]) -> String {
+        format!("{OBLIGATION_PAID_SEEN}{}", b64(obligation))
+    }
+
     pub(crate) fn resent(requester: &[u8; 32], msg_id: &str) -> String {
         format!("rs/{}/{msg_id}", b64(requester))
     }
@@ -2922,6 +3010,9 @@ pub(crate) enum StateKey {
     /// `pn/<obligation>`: not paid before the kept loss.
     NotPaidBeforeLoss([u8; 32]),
     SettledObligation([u8; 32]),
+    /// `ps/<obligation>`: the payments of an obligation seen made while its claim didn't
+    /// show them `done`.
+    ObligationPaidSeen([u8; 32]),
     /// `rh`: the hold a restore set.
     RestoreHold,
     /// `he`: the identity of the latest restore or missed hold.
@@ -3365,6 +3456,7 @@ impl StateKey {
                     }
                     "pn" => Self::NotPaidBeforeLoss(b64_32(rest)?),
                     "so" => Self::SettledObligation(b64_32(rest)?),
+                    "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
                     "lgone" => Self::ListRecordLost(b64_32(rest)?),
@@ -4562,6 +4654,10 @@ mod tests {
                 key::settled_obligation(&pubky),
                 StateKey::SettledObligation(pubky),
             ),
+            (
+                key::obligation_paid_seen(&pubky),
+                StateKey::ObligationPaidSeen(pubky),
+            ),
             (key::MISSED_END_UNKNOWN.into(), StateKey::MissedEndUnknown),
             (key::RECORDS_UNLISTED.into(), StateKey::RecordsUnlisted),
             (key::MISSED_UNLISTED.into(), StateKey::MissedUnlisted),
@@ -4964,6 +5060,42 @@ mod tests {
                 &key::list_ask(&[5; 32], app_id.as_ref()),
                 value
             ));
+        }
+    }
+
+    #[test]
+    fn test_obligation_paid_seen_names_each_attempt_once_and_keeps_the_longer_deadline() {
+        let first = AttemptId::from_bytes([5; 16]);
+        let second = AttemptId::from_bytes([1; 16]);
+        let held = ObligationPaidSeen::with(None, &first, Some(10));
+        assert_eq!(held.attempt_ids().unwrap(), vec![first]);
+        let both = ObligationPaidSeen::with(Some(held.clone()), &second, Some(20));
+        assert_eq!(both.attempt_ids().unwrap(), vec![second, first]);
+        assert_eq!(both.deadline, Some(20));
+        let again = ObligationPaidSeen::with(Some(both.clone()), &first, Some(5));
+        assert_eq!(again, both);
+        // A deadline not known keeps the record for good, whichever copy holds it.
+        let open = ObligationPaidSeen::with(Some(held.clone()), &first, None);
+        assert_eq!(open.deadline, None);
+        assert_eq!(held.clone().merged(open.clone()), open);
+        assert_eq!(open.merged(held).deadline, None);
+    }
+
+    #[test]
+    fn test_obligation_paid_seen_refuses_a_list_it_never_writes() {
+        let text = AttemptId::from_bytes([5; 16]).to_text();
+        let other = AttemptId::from_bytes([1; 16]).to_text();
+        for attempts in [
+            vec![],
+            vec![text.clone(), text.clone()],
+            vec![text.clone(), other],
+            vec!["not an attempt".to_owned()],
+        ] {
+            let record = ObligationPaidSeen {
+                attempts,
+                deadline: None,
+            };
+            assert!(record.attempt_ids().is_err(), "{record:?}");
         }
     }
 }

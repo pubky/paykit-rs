@@ -10,12 +10,27 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
+use pubky_dispatch_core::enc::b64;
+use pubky_dispatch_core::records::DAY_MS;
+
+use serde_json::{json, Value};
+
 use crate::common::{draft, request_from, World};
 
 /// A request `wallet` pays by hand, its method leaving the payment pending.
 async fn handed_off(w: &World, wallet: &mut Paykit) -> (RequestRef, AttemptId) {
     let mut shop = w.shop().await;
-    request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    handed_off_with(w, wallet, &mut shop, draft("3", w.clock.now_ms())).await
+}
+
+/// [`handed_off`], for the request `sent` from `shop`.
+async fn handed_off_with(
+    w: &World,
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    sent: paykit_sdk::RequestDraft,
+) -> (RequestRef, AttemptId) {
+    request_from(shop, w.alice_id(), sent).await;
     wallet.receive(None).await.unwrap();
     let request = wallet.requests().await.unwrap()[0].request;
     w.rail.next(Behaviour::Hang);
@@ -136,6 +151,10 @@ async fn test_paid_after_failure_user_resolved_failure_the_method_answers_paid()
     );
     assert_eq!(claim_of(&mut wallet).await, claim);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+    // The obligation is named paid with the proof, so it stays paid once no claim lists
+    // the attempt.
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    assert!(holds(&wallet, &format!("ps/{}", b64(&obligation))).await);
     let resumed = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -259,4 +278,511 @@ async fn test_paid_after_failure_resolved_unknown_then_failed_sends_the_proof() 
         "{resumed:?}"
     );
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_named_paid_once_its_claim_is_gone() {
+    // A second wallet of the user finds the failed attempt paid in the method's history. The
+    // claim, with no deadline, is later deleted, so no claim lists the attempt any more: the
+    // obligation is still paid, by hand or automatically (Paykit spec 7.1, No new attempt
+    // once paid).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    user_resolved_failed(&mut wallet, attempt).await;
+    w.rail.settle(&attempt, true);
+    let mut second = w.wallet("second").await;
+    second.receive(None).await.unwrap();
+    let request = second.requests().await.unwrap()[0].request;
+    already_paid(
+        second
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    // The apps' certificates are renewed halfway, the payee's too, so all stay current past
+    // the 400 days after which the Dispatch deletes a claim pinned to no deadline: nothing
+    // but the rule stops a second payment.
+    let start = w.clock.now_ms();
+    w.clock.set_ms(start + 200 * DAY_MS);
+    renew_all(
+        &w,
+        &mut [("wallet", &mut wallet), ("second", &mut second)],
+        &mut shop,
+    )
+    .await;
+    w.clock
+        .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+    second.receive(None).await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    assert!(second
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    // A resume keeps what it found: with no deadline, the obligation stays paid for good.
+    second.resume_payments().await.unwrap();
+    for automatic in [false, true] {
+        let outcome = if automatic {
+            second
+                .pay_request_automatically(&request, PayOptions::default())
+                .await
+        } else {
+            second.pay_request(&request, PayOptions::default()).await
+        };
+        already_paid(outcome.outcome);
+    }
+    // A backup carries the record and the sighting it names, and a restore into an empty
+    // store writes both.
+    let backup = second.backup().await.unwrap();
+    let restored = Paykit::restore(
+        w.env(&w.alice, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(holds(&restored, &format!("ps/{}", b64(&obligation))).await);
+    assert!(holds(&restored, &format!("jf/{}", attempt.to_text())).await);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// A request with no deadline: no payment deadline and no proposal expiry.
+fn undated() -> paykit_sdk::RequestDraft {
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt11"),
+        paykit_lib::PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+    );
+    paykit_sdk::RequestDraft::new(
+        crate::common::btc("3"),
+        paykit_lib::PaymentReference::new("order-1").unwrap(),
+        paykit_lib::bodies::RequestDestination::Endpoints(endpoints),
+    )
+}
+
+/// Renew the certificates of alice's `wallets` and of bob's `shop`, so all stay current
+/// across a long clock jump.
+async fn renew_all(w: &World, wallets: &mut [(&str, &mut Paykit)], shop: &mut Paykit) {
+    let pay = paykit_sdk::AppScopes::new().pay().build().unwrap();
+    let request_scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
+    let mut apps: Vec<_> = wallets
+        .iter_mut()
+        .map(|(name, app)| (&w.alice, *name, &mut **app, &pay))
+        .collect();
+    apps.push((&w.bob, "shop", shop, &request_scopes));
+    for (signer, name, app, scopes) in apps {
+        let old = app.app().cert().clone();
+        let renewed = crate::certificate::renew_for(w, signer, name, app.app_id(), scopes, 1_000);
+        app.receive(None).await.unwrap();
+        crate::certificate::list_for(signer, app.app_id(), &old, &renewed);
+        app.receive(None).await.unwrap();
+    }
+}
+
+/// Whether Paykit keeps anything at `key` of `wallet`'s state.
+pub(crate) async fn holds(wallet: &Paykit, key: &str) -> bool {
+    wallet
+        .app()
+        .protocol_get("paykit", key.as_bytes())
+        .await
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_named_paid_goes_once_its_obligation_cannot_be_paid() {
+    // The obligation found paid after a failure has a deadline: the record of it stays until
+    // the 30 days the Dispatch keeps the claim after it are over, and then goes; the
+    // sighting it named stays, as any other strong sighting does.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    // Due before the proposal's expiry, so the payment deadline is the obligation's.
+    let deadline = w.clock.now_ms() + 12 * crate::common::HOUR_MS;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(
+        &w,
+        &mut wallet,
+        &mut shop,
+        draft("3", w.clock.now_ms()).with_payment_deadline_ms(deadline),
+    )
+    .await;
+    user_resolved_failed(&mut wallet, attempt).await;
+    w.rail.settle(&attempt, true);
+    let mut second = w.wallet("second").await;
+    second.receive(None).await.unwrap();
+    let request = second.requests().await.unwrap()[0].request;
+    already_paid(
+        second
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let record = format!("ps/{}", b64(&obligation));
+    let facts = format!("jf/{}", attempt.to_text());
+    assert!(holds(&second, &record).await && holds(&second, &facts).await);
+
+    let bound = deadline + 30 * DAY_MS;
+    w.clock.set_ms(bound - DAY_MS);
+    second.receive(None).await.unwrap();
+    second.resume_payments().await.unwrap();
+    assert!(holds(&second, &record).await && holds(&second, &facts).await);
+
+    w.clock.set_ms(bound + 60_000);
+    second.receive(None).await.unwrap();
+    second.resume_payments().await.unwrap();
+    assert!(!holds(&second, &record).await);
+    assert!(holds(&second, &facts).await);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_named_paid_without_its_sighting_is_a_corrupt_store() {
+    // The record and the sighting it names are written and pruned together, so a record
+    // naming an attempt whose facts are gone is a corrupt store, and nothing is paid.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let (_, attempt) = handed_off(&w, &mut wallet).await;
+    user_resolved_failed(&mut wallet, attempt).await;
+    w.rail.settle(&attempt, true);
+    let installed = crate::common::store();
+    let mut second = w
+        .wallet_on("second", std::sync::Arc::clone(&installed))
+        .await;
+    second.receive(None).await.unwrap();
+    let request = second.requests().await.unwrap()[0].request;
+    let before = second.backup().await.unwrap();
+    already_paid(
+        second
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    second
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Delete {
+                key: format!("jf/{}", attempt.to_text()).into_bytes(),
+            }],
+        )
+        .await
+        .unwrap();
+    let error = second
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(crate::common::is_corrupt(&error), "{error:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+
+    // A backup or restore refuses it, saying which side lacks the sighting and naming no
+    // attempt: a backup that names the obligation without it, which no store makes whole;
+    // or the installation's record, under a backup from before the sighting, which an empty
+    // store drops.
+    let refused = |error: String, said: &str| {
+        assert!(error.contains(said), "{error}");
+        assert!(!error.contains(&attempt.to_text()), "{error}");
+    };
+    refused(
+        second.backup().await.err().unwrap().to_string(),
+        "the backup names an obligation paid without its sighting (restore from another backup)",
+    );
+    drop(second);
+    refused(
+        Paykit::restore(
+            w.env(&w.alice, installed),
+            paykit_sdk::PaykitConfig::default(),
+            &before,
+            std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string(),
+        "the installation names an obligation paid without its sighting (restore into an empty \
+         store, or from another backup)",
+    );
+}
+
+/// This wallet's own attempt, failed on its claim, found paid: the proof is learned and the
+/// obligation named paid by the request's deadline, and the next resume sends the proof.
+/// Where `receipt`, the payee's receipt then settles the claim. The clock then passes the
+/// deadline and the 30 days after it, and a resume prunes. Returns whether the record, the
+/// entry and its facts are then held, and the facts before and after.
+async fn own_entry_past_its_record(
+    receipt: bool,
+    dated: bool,
+) -> ([bool; 3], Value, Option<Value>) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let start = w.clock.now_ms();
+    let deadline = start + 12 * crate::common::HOUR_MS;
+    let sent = if dated {
+        draft("3", start).with_payment_deadline_ms(deadline)
+    } else {
+        undated()
+    };
+    let request = request_from(&mut shop, w.alice_id(), sent).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    user_resolved_failed(&mut wallet, attempt).await;
+    w.rail.settle(&attempt, true);
+    already_paid(
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    wallet.resume_payments().await.unwrap();
+    if receipt {
+        shop.receive(None).await.unwrap();
+        let record = shop.payee_activity().await.unwrap()[0].record;
+        assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+        wallet.receive(None).await.unwrap();
+    }
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let record = format!("ps/{}", b64(&obligation));
+    let facts_key = format!("jf/{}", attempt.to_text());
+    let entry_key = crate::local_state::journal(&attempt);
+    assert!(holds(&wallet, &record).await);
+    let facts = crate::local_state::held_json(&wallet, &facts_key).await;
+    assert!(facts["d"]["proof"].is_object(), "{facts}");
+
+    if dated {
+        w.clock.set_ms(deadline + 30 * DAY_MS + 60_000);
+    } else {
+        // Past the 400 days after which an entry with no deadline is pruned.
+        w.clock.set_ms(start + 200 * DAY_MS);
+        renew_all(&w, &mut [("wallet", &mut wallet)], &mut shop).await;
+        w.clock
+            .set_ms(start + pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + DAY_MS);
+    }
+    wallet.receive(None).await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    if !dated {
+        // Whatever the store holds, the obligation stays paid.
+        already_paid(
+            wallet
+                .pay_request(&request, PayOptions::default())
+                .await
+                .outcome,
+        );
+    }
+    let after = crate::local_state::held(&wallet, &facts_key)
+        .await
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap());
+    (
+        [
+            holds(&wallet, &record).await,
+            holds(&wallet, &entry_key).await,
+            after.is_some(),
+        ],
+        facts,
+        after,
+    )
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_own_entry_outlives_its_record_with_its_facts() {
+    // No receipt comes, so the entry waits for it: once the record goes, the entry and its
+    // facts, with the proof and the claim's failure, stay as they were.
+    let (held, facts, after) = own_entry_past_its_record(false, true).await;
+    assert_eq!(held, [false, true, true]);
+    assert_eq!(facts["d"]["failed_on_claim"], json!(true));
+    assert_eq!(after, Some(facts));
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
+    // The receipt settles the claim: once the deadline and the 30 days after it are past,
+    // the record, the entry and its facts all go; the proof's own sighting keeps nothing.
+    let (held, _, _) = own_entry_past_its_record(true, true).await;
+    assert_eq!(held, [false, false, false]);
+}
+
+/// A store that keeps, for each batch committed, the keys it puts.
+#[derive(Default)]
+struct RecordingStore {
+    inner: pubky_dispatch_client::store::MemoryStore,
+    puts: std::sync::Mutex<Vec<Puts>>,
+}
+
+/// The keys one batch puts, each with its value.
+type Puts = Vec<(Vec<u8>, Vec<u8>)>;
+
+impl RecordingStore {
+    fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
+        use pubky_dispatch_client::store::Write;
+        let keys = batch
+            .writes()
+            .iter()
+            .filter_map(|write| match write {
+                Write::Put { key, value, .. } => Some((key.clone(), value.clone())),
+                _ => None,
+            })
+            .collect();
+        self.puts.lock().unwrap().push(keys);
+    }
+
+    /// The batches that put a key under Paykit's `prefix`, each as the keys it puts.
+    fn batches_putting(&self, prefix: &str) -> Vec<Vec<Vec<u8>>> {
+        let prefix = format!("p/paykit/{prefix}").into_bytes();
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|puts| puts.iter().any(|(key, _)| key.starts_with(&prefix)))
+            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
+            .collect()
+    }
+
+    /// The keys put by the first batch that puts Paykit's `key` with a value `holds` accepts.
+    fn first_putting(&self, key: &str, holds: impl Fn(&Value) -> bool) -> Option<Vec<Vec<u8>>> {
+        let key = format!("p/paykit/{key}").into_bytes();
+        self.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|puts| {
+                puts.iter().any(|(put, value)| {
+                    *put == key
+                        && serde_json::from_slice::<Value>(value).is_ok_and(|value| holds(&value))
+                })
+            })
+            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
+    }
+}
+
+impl pubky_dispatch_client::store::StateStore for RecordingStore {
+    fn get(
+        &self,
+        ns: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.inner.get(ns, key)
+    }
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
+    {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+    fn commit(
+        &self,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+        self.record(&batch);
+        self.inner.commit(batch)
+    }
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+    ) -> Result<
+        pubky_dispatch_client::store::AcquireOutcome,
+        pubky_dispatch_client::error::StoreError,
+    > {
+        self.inner.acquire(ns, owner)
+    }
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
+    {
+        self.record(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_named_in_the_commit_that_first_holds_a_proof_on_a_failed_claim() {
+    // The commit that first gives an attempt's facts a proof learned while its claim showed
+    // it `failed` names the obligation paid in the same batch as the facts and the entry, so
+    // a crash can't leave one without the other. A later commit of the same facts, and a
+    // proof learned with no failure on its claim, name nothing.
+    let w = World::new();
+    let storage = std::sync::Arc::new(RecordingStore::default());
+    let mut wallet = w
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&storage)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    let other = request_from(&mut shop, w.alice_id(), draft("4", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    user_resolved_failed(&mut wallet, attempt).await;
+    w.rail.settle(&attempt, true);
+    assert!(storage.batches_putting("ps/").is_empty());
+    already_paid(
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    let named = storage.batches_putting("ps/");
+    assert_eq!(named.len(), 1, "{named:?}");
+    // The first commit whose facts hold the proof is the one that names it: no earlier one
+    // put proof-bearing facts without the record.
+    let first = storage
+        .first_putting(&format!("jf/{}", attempt.to_text()), |facts| {
+            !facts["d"]["proof"].is_null()
+        })
+        .expect("a commit puts the proof in the facts");
+    assert_eq!(first, named[0]);
+    for key in [
+        format!("p/paykit/jf/{}", attempt.to_text()),
+        format!("p/paykit/{}", crate::local_state::journal(&attempt)),
+    ] {
+        assert!(named[0].contains(&key.into_bytes()), "{named:?}");
+    }
+
+    // The resume learns the `msg_id` the proof was sent under, through the same facts.
+    wallet.resume_payments().await.unwrap();
+    // A payment of another request, paid at once: its proof comes with no failure.
+    let paid = wallet
+        .pay_request(&other, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(storage.batches_putting("ps/"), named);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_undated_own_entry_pruned_keeps_the_named_facts() {
+    // With no deadline the record is kept for good. The settled entry is pruned after 400
+    // days, but the facts the record names stay, so it still reads, and the obligation stays
+    // paid.
+    let (held, _, _) = own_entry_past_its_record(true, false).await;
+    assert_eq!(held, [true, false, true]);
 }
