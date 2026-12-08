@@ -1500,7 +1500,7 @@ impl BoundRead for BoundNote {
 /// through [`StoredEntry::with_facts`], with what a store read gave of its attempt
 /// ([`StoredFacts`]), so no read can skip the method's word; before that, only what the store
 /// itself is judged by can be asked of it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct StoredEntry(JournalEntry);
 

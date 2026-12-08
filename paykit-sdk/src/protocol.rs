@@ -1768,16 +1768,23 @@ pub(crate) fn restore_paykit_layer(
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
-        // The user's `done` never displaces a proof: where the backup's entry, with the
-        // method's word, holds the attempt's proof, that proof shows the payment made, and the
-        // backup's entry is kept with the message that sent it (`proof_msg_id`), which the
-        // method's word may not hold yet, so no second proof is sent (Paykit spec 7.2).
+        // The installation's copy with the user's `done` the backup's lacks is kept, unless
+        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
+        // read through the method's word: the method's proof alone doesn't show it sent, so
+        // the copy that records the send is the one kept, and no second proof is signed. The
+        // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
         let (mut entry, installed) = match installed {
-            Some(copy) if copy.user_paid() && !backup.user_paid && backup.rail_proof.is_none() => (
-                copy.with_facts(facts.get(&attempt))
-                    .map_err(|_| disagree())?,
-                None,
-            ),
+            Some(copy) if copy.user_paid() && !backup.user_paid => {
+                let kept = copy
+                    .clone()
+                    .with_facts(facts.get(&attempt))
+                    .map_err(|_| disagree())?;
+                if backup.proof_msg_id.is_some() && kept.proof_msg_id.is_none() {
+                    (backup, Some(copy))
+                } else {
+                    (kept, None)
+                }
+            }
             other => (backup, other),
         };
         // An app has one payment of an obligation in progress at a time; an entry an earlier

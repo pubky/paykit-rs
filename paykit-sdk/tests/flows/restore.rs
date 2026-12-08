@@ -4709,6 +4709,110 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
 }
 
 #[tokio::test]
+async fn test_restore_in_place_of_an_older_backup_keeps_the_installations_sent_proof() {
+    // The backup holds the payment open. The installation then learned the method's proof
+    // and sent it, its entry recording the message that sent it, which the method's word
+    // doesn't hold yet, beside the user's `done`. Restored in place, the installation's entry
+    // is kept: the method's proof the backup's entry takes from the facts doesn't show the
+    // proof sent, and no second proof is signed (Paykit spec 7.2).
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let open = wallet.backup().await.unwrap();
+    w.rail.settle(&attempt_id, true);
+    let sent = wallet
+        .resume_payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|o| match o {
+            PayOutcome::Paid {
+                attempt_id: paid,
+                proof_msg_id: Some(sent),
+                ..
+            } if paid == attempt_id => Some(sent),
+            _ => None,
+        })
+        .expect("paid, its proof sent");
+    let entry_key = format!("j/{}", attempt_id.to_text()).into_bytes();
+    let facts_key = format!("jf/{}", attempt_id.to_text()).into_bytes();
+    let read = async |app: &Paykit, key: &[u8]| -> serde_json::Value {
+        serde_json::from_slice(
+            &app.app()
+                .protocol_get("paykit", key)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let mut entry = read(&wallet, &entry_key).await;
+    assert_eq!(entry["d"]["proof_msg_id"], serde_json::json!(sent));
+    let d = &mut entry["d"];
+    d["restored"] = serde_json::json!(true);
+    d["user_paid"] = serde_json::json!(true);
+    d["user_resolved"] = serde_json::json!("done");
+    let mut facts = read(&wallet, &facts_key).await;
+    facts["d"].as_object_mut().unwrap().remove("proof_msg_id");
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: entry_key.clone(),
+                    value: serde_json::to_vec(&entry).unwrap(),
+                },
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: facts_key,
+                    value: serde_json::to_vec(&facts).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+    let mut again = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &open,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    again.receive(None).await.unwrap();
+    again.reconcile().await.unwrap();
+    again.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let outcomes = again.resume_payments().await.unwrap();
+    assert!(
+        outcomes.iter().all(|o| match o {
+            PayOutcome::Paid { proof_msg_id, .. } => proof_msg_id.as_deref() == Some(&*sent),
+            _ => true,
+        }),
+        "{outcomes:?}"
+    );
+    let kept = read(&again, &entry_key).await;
+    assert_eq!(kept["d"]["proof_msg_id"], serde_json::json!(sent), "{kept}");
+    assert_eq!(kept["d"]["user_paid"], true, "{kept}");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_restore_user_unknown_with_no_claim_refused() {
     // With no claim to mark it on, `unknown` is refused, and the payment stays open as
     // potentially paid (Paykit spec 7.3).
