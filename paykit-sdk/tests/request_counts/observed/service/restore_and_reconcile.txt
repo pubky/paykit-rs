@@ -17,8 +17,8 @@ totals
   virtual time: 1280 ms
   rounds: 16
   wire bytes: up 0, down 34852
-  store calls: get 244, scan 215, commit 38, commit_if 0, acquire 0
-  store bytes: read 108525, scanned 79975, written 176689
+  store calls: get 245, scan 214, commit 38, commit_if 0, acquire 0
+  store bytes: read 109335, scanned 71017, written 178327
   timers armed: none
   rail calls: none
 
@@ -87,7 +87,7 @@ store bytes scanned by key family
   parked/: 0
   proct/: 132
   rcread/: 0
-  rec/: 76704
+  rec/: 67746
   recp/: 0
   sent/: 0
   sentt/: 0

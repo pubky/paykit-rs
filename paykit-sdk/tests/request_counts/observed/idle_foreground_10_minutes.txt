@@ -15,8 +15,8 @@ totals
   long-polls: 24, 2.4 per minute
   other requests: 3
   wire bytes: up 0, down 7331
-  store calls: get 103, scan 72, commit 9, commit_if 0, acquire 0
-  store bytes: read 4475, scanned 9699, written 3613
+  store calls: get 104, scan 71, commit 9, commit_if 0, acquire 0
+  store bytes: read 4475, scanned 132, written 3613
   timers armed: none
   rail calls: none
 
@@ -68,7 +68,6 @@ store bytes scanned by key family
   p/paykit/ud/: 0
   proct/: 132
   rcread/: 0
-  rec/: 9567
   sent/: 0
 
 calls in order
