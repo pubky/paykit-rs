@@ -62,7 +62,8 @@ pub struct PriorPaymentDoubt {
     pub pending_at_method: Vec<String>,
     /// Attempts recorded failed that another of the user's apps made. Only that app's
     /// payment method can say whether their money moved, and its answer doesn't reach this
-    /// app, so another device's payment may still complete.
+    /// app: that app may already have paid, or its payment may still complete, so paying
+    /// again could pay twice.
     pub other_app_failed: Vec<String>,
     /// The activity record or its history diverges.
     pub divergent: bool,
