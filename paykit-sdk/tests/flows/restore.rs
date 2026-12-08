@@ -5295,6 +5295,8 @@ async fn claim_failure_after_the_backup(
     let learned = entry_of(&wallet, &attempt_id).await.unwrap();
     assert!(learned["d"]["rail_proof"].is_object(), "{learned}");
     assert_eq!(learned["d"]["failed_on_claim"], false, "{learned}");
+    let named = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(!crate::paid_after_failure::holds(&wallet, &named).await);
     let with_proof = wallet.backup().await.unwrap();
     // The kept batch, and so the outcome's after it, doesn't go through.
     w.alice.dispatch().fail_next(unreachable("/ops"));
@@ -5309,6 +5311,9 @@ async fn claim_failure_after_the_backup(
     );
     let read = entry_of(&wallet, &attempt_id).await.unwrap();
     assert_eq!(read["d"]["failed_on_claim"], true, "{read}");
+    // The outcome that read the claim's failure beside the proof named the obligation paid
+    // (Paykit spec 7.1, No new attempt once paid).
+    assert!(crate::paid_after_failure::holds(&wallet, &named).await);
     (wallet, shop, attempt_id, open, with_proof)
 }
 
@@ -5445,9 +5450,33 @@ async fn test_restore_in_place_gives_no_claim_failure_to_a_copy_without_the_proo
         )
         .await
         .unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
     drop(wallet);
     let again = restored_in_place(&w, storage, &open).await;
     let restored = entry_of(&again, &attempt_id).await.unwrap();
     assert!(restored["d"]["rail_proof"].is_null(), "{restored}");
     assert_eq!(restored["d"]["failed_on_claim"], false, "{restored}");
+    // The installation's record of the obligation found paid stays, with the facts it names,
+    // though the backup was taken before either.
+    let named = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&again, &named).await);
+    let facts = entry_of_facts(&again, &attempt_id).await;
+    assert_eq!(
+        facts["d"]["paid_seen"]["source"],
+        serde_json::json!({ "kind": "method_proof" }),
+        "{facts}"
+    );
+}
+
+/// The attempt's facts (`jf/`) as `wallet` keeps them.
+async fn entry_of_facts(wallet: &Paykit, attempt_id: &paykit_lib::AttemptId) -> serde_json::Value {
+    serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", format!("jf/{}", attempt_id.to_text()).as_bytes())
+            .await
+            .unwrap()
+            .expect("the facts the record names"),
+    )
+    .unwrap()
 }
