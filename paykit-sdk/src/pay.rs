@@ -2029,9 +2029,9 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
-        // A payment of the obligation seen made while its claim didn't show it `done`: paid,
-        // whatever the claim shows now or whether it is still there, and read before any
-        // warning a user could confirm (Paykit spec 7.1, No new attempt once paid).
+        // A payment of the obligation seen made: paid, whatever the claim shows now or whether
+        // it is still there, and read before any warning a user could confirm (Paykit spec
+        // 7.1, No new attempt once paid).
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if self.obligation_seen_paid(&obligation).await? {
             return Err(Refusal::AlreadyPaid.into());
@@ -2714,13 +2714,17 @@ impl Paykit {
 
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
-    /// the attempt or not: one local commit, never touching a journal entry. Only a strong
-    /// source is kept ([`PaidSource::is_strong`]): a weak one changes nothing. A sighting
-    /// takes the place of one it stands above ([`PaidSource::standing`]): a weak one a record
-    /// kept from before holds, or the method's proof kept as the sighting, which keeps the
-    /// facts no longer than its entry and record, where a source independent of it now shows
-    /// the payment, which keeps them while the Allowance ledger may list the attempt (Paykit
-    /// spec 8.3). Otherwise the first stays, and a later one changes nothing.
+    /// the attempt or not, and name the obligation paid, by `deadline`, in the same local
+    /// commit ([`state::ObligationPaidSeen`]), never touching a journal entry: a claim that
+    /// later shows the attempt `unknown`, or is rebuilt or deleted, a payer record written
+    /// again without its proof, or a SETTLED mark no longer kept, doesn't hide the payment,
+    /// and no confirmation of a doubt passes it (Paykit spec 7.1, No new attempt once paid).
+    /// Only a strong source is kept ([`PaidSource::is_strong`]): a weak one changes nothing.
+    /// A sighting takes the place of one it stands above ([`PaidSource::standing`]): a weak
+    /// one a record kept from before holds, or the method's proof kept as the sighting, which
+    /// keeps the facts no longer than its entry and record, where a source independent of it
+    /// now shows the payment, which keeps them while the Allowance ledger may list the
+    /// attempt (Paykit spec 8.3). Otherwise the first stays.
     ///
     /// # Errors
     ///
@@ -2734,38 +2738,7 @@ impl Paykit {
         attempt: &AttemptId,
         obligation: [u8; 32],
         source: crate::journal::PaidSource,
-    ) -> Result<()> {
-        self.keep_sighting(attempt, obligation, source, None).await
-    }
-
-    /// [`Paykit::saw_paid`] from the method's history, for an attempt the claim didn't show
-    /// `done`: the obligation is named paid too, by `deadline`, the claim's, in the same
-    /// commit ([`state::ObligationPaidSeen`]), so a claim that later shows the attempt
-    /// `unknown`, or is rebuilt or deleted, doesn't hide the payment, and no confirmation of
-    /// a doubt passes it (Paykit spec 7.1, No new attempt once paid).
-    pub(crate) async fn saw_paid_unsettled(
-        &mut self,
-        attempt: &AttemptId,
-        obligation: [u8; 32],
         deadline: Option<u64>,
-    ) -> Result<()> {
-        self.keep_sighting(
-            attempt,
-            obligation,
-            crate::journal::PaidSource::PaidHistory,
-            Some(deadline),
-        )
-        .await
-    }
-
-    /// The commit of [`Paykit::saw_paid`], naming the obligation paid by the deadline in
-    /// `named` where it is given.
-    async fn keep_sighting(
-        &mut self,
-        attempt: &AttemptId,
-        obligation: [u8; 32],
-        source: crate::journal::PaidSource,
-        named: Option<Option<u64>>,
     ) -> Result<()> {
         if !source.is_strong() {
             return Ok(());
@@ -2796,21 +2769,44 @@ impl Paykit {
                 changed = true;
             }
         }
-        if let Some(deadline) = named {
-            changed |= self
-                .name_seen_paid(&mut tx, &obligation, attempt, deadline)
-                .await?;
-        }
+        changed |= self
+            .name_seen_paid(&mut tx, &obligation, attempt, deadline)
+            .await?;
         if !changed {
             return Ok(());
         }
         self.local_commit(tx).await
     }
 
-    /// Add to `tx` that `attempt` of `obligation` was seen paid while its claim didn't show
-    /// it `done`, by the claim's `deadline` ([`state::ObligationPaidSeen`]): `false` where the record already
-    /// says so. The caller writes the attempt's strong sighting of `obligation` in the same
-    /// commit.
+    /// Whether `attempt`'s facts already hold a sighting of `obligation` standing at least
+    /// as high as `source` ([`PaidSource::standing`]), which [`Paykit::saw_paid`] wouldn't
+    /// replace.
+    ///
+    /// # Errors
+    ///
+    /// A store failure; a corrupt store for a sighting of another obligation.
+    ///
+    /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
+    pub(crate) async fn sighting_held(
+        &self,
+        attempt: &AttemptId,
+        obligation: [u8; 32],
+        source: crate::journal::PaidSource,
+    ) -> Result<bool> {
+        match self
+            .attempt_facts(attempt)
+            .await?
+            .and_then(|facts| facts.paid_seen)
+        {
+            Some(seen) if seen.obligation != obligation => Err(PaykitError::corrupt()),
+            Some(seen) => Ok(seen.source.standing() >= source.standing()),
+            None => Ok(false),
+        }
+    }
+
+    /// Add to `tx` that `attempt` of `obligation` was seen paid, by the claim's `deadline`
+    /// ([`state::ObligationPaidSeen`]): `false` where the record already says so. The caller
+    /// writes the attempt's strong sighting of `obligation` in the same commit.
     async fn name_seen_paid(
         &self,
         tx: &mut state::Tx,
@@ -2828,10 +2824,9 @@ impl Paykit {
         Ok(true)
     }
 
-    /// Whether `obligation` was seen paid while its claim didn't show the attempt `done`
-    /// ([`state::ObligationPaidSeen`]):
-    /// each attempt named must hold a strong sighting of it in its facts, written in the same
-    /// commit, or the store is corrupt.
+    /// Whether `obligation` was named seen paid ([`state::ObligationPaidSeen`]): each attempt
+    /// named must hold a strong sighting of it in its facts, written in the same commit, or
+    /// the store is corrupt.
     pub(crate) async fn obligation_seen_paid(&self, obligation: &[u8; 32]) -> Result<bool> {
         let Some(named) = self
             .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(obligation))
@@ -3392,7 +3387,7 @@ impl Paykit {
     /// the proof, the payee's receipt correcting the claim ([`Paykit::learn_paid`]), and a
     /// restored one is refused as paid from that proof from then on; an entry holding a
     /// proof is the resume's to report, as it is. Any other attempt, another own app's, is
-    /// kept as a sighting of its payment ([`Paykit::saw_paid_unsettled`]). A sighting, and
+    /// kept as a sighting of its payment ([`Paykit::saw_paid`]). A sighting, and
     /// an attempt the claim shows `failed` learned paid, name the obligation paid by the
     /// claim's `deadline`, so the next call stops without asking again, even once the claim
     /// no longer lists the attempt. An own attempt the claim shows `unknown`
@@ -3409,7 +3404,12 @@ impl Paykit {
     ) -> Result<()> {
         let Some(mut entry) = self.journal_entry(&attempt).await? else {
             return self
-                .saw_paid_unsettled(&attempt, *obligation, deadline)
+                .saw_paid(
+                    &attempt,
+                    *obligation,
+                    crate::journal::PaidSource::PaidHistory,
+                    deadline,
+                )
                 .await;
         };
         if &entry.obligation != obligation {

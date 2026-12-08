@@ -560,8 +560,9 @@ impl PaidSeen {
 /// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
 /// at that attempt's key. It also keeps where the payment was first seen made, which an
 /// attempt this installation didn't journal can hold too, and which outlives the entry.
-/// Deleted with its entry; holding a strong sighting, once the entry is gone and the
-/// Allowance ledger no longer lists the attempt (Paykit spec 7.2, 8.3).
+/// Deleted with its entry; holding a strong sighting, once the entry is gone, the
+/// Allowance ledger no longer lists the attempt and no record of its obligation seen paid
+/// names it (Paykit spec 7.1, 7.2, 8.3).
 ///
 /// [`Paykit::learn`]: crate::Paykit
 /// [`Paykit::saw_paid`]: crate::Paykit

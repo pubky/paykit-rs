@@ -384,8 +384,13 @@ impl Paykit {
                                 read.as_ref().and_then(|read| read.view.deadline),
                                 Some(own),
                             );
-                            self.saw_paid_unsettled(&id, obligation.claim_key, deadline)
-                                .await?;
+                            self.saw_paid(
+                                &id,
+                                obligation.claim_key,
+                                crate::journal::PaidSource::PaidHistory,
+                                deadline,
+                            )
+                            .await?;
                             if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.

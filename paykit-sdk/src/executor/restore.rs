@@ -1075,40 +1075,47 @@ impl Paykit {
         // count reads first what was ever seen: a later read, an expired claim or a deleted
         // record can't take it back (Paykit spec 8.3, `failed` releases). A weak source, an
         // undated proof or a claim read showing `done` unsigned, counts while a read shows
-        // it and is not kept ([`crate::journal::PaidSource::is_strong`]).
+        // it and is not kept ([`crate::journal::PaidSource::is_strong`]). The obligation is
+        // named paid with the sighting, in the same commit, whatever showed the payment:
+        // what the app has seen is kept for the obligation, not only while the claim, the
+        // payer record or the SETTLED mark still shows it (Paykit spec 7.1, No new attempt
+        // once paid).
         for (id, obligation) in ledger_attempts(&ledger) {
-            let sighting = inventory_sighting(
+            let Some(source) = inventory_sighting(
                 facts.get(&id).is_some_and(|fact| fact.paid),
                 claims.get(&id).map(|claim| claim.state),
                 unverified.get(&id).copied(),
                 handed_off
                     .get(&id)
                     .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_))),
-            );
-            match sighting {
-                Some(InventorySighting::Kept(source)) => {
-                    self.saw_paid(&id, obligation, source).await?;
-                }
-                Some(InventorySighting::Named) => {
-                    // A claim the reservation verified without reading it is read for its
-                    // deadline.
-                    let read = match reads.get(&obligation) {
-                        Some(read) => read.clone(),
-                        None => self.app.read_claim(&obligation).await?,
-                    };
-                    let lists = read
-                        .as_ref()
-                        .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
-                    let own = self
-                        .journal_entry_on(&id, &obligation)
-                        .await?
-                        .map(|entry| entry.deadline);
-                    let claim = read.as_ref().and_then(|read| read.view.deadline);
-                    let deadline = crate::state::named_deadline(lists, claim, own);
-                    self.saw_paid_unsettled(&id, obligation, deadline).await?;
-                }
-                None => {}
+            ) else {
+                continue;
+            };
+            // An attempt already seen this way reads nothing more. Every sighting is written
+            // with its name, in one commit, and a restore keeps a name either copy holds. A
+            // sighting stands without its name only once the name was pruned, from its
+            // deadline plus 30 days, while a journal entry or the Allowance ledger keeps the
+            // facts, as a backup can carry them: past that time the obligation can't be paid,
+            // and naming it again from a claim that is gone would keep the key for good.
+            if self.sighting_held(&id, obligation, source).await? {
+                continue;
             }
+            // A claim the reservation verified without reading it is read for its
+            // deadline.
+            let read = match reads.get(&obligation) {
+                Some(read) => read.clone(),
+                None => self.app.read_claim(&obligation).await?,
+            };
+            let lists = read
+                .as_ref()
+                .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
+            let own = self
+                .journal_entry_on(&id, &obligation)
+                .await?
+                .map(|entry| entry.deadline);
+            let claim = read.as_ref().and_then(|read| read.view.deadline);
+            let deadline = crate::state::named_deadline(lists, claim, own);
+            self.saw_paid(&id, obligation, source, deadline).await?;
         }
         let sighted = self
             .sighted_of(&ledger, |entry| {
@@ -1339,40 +1346,31 @@ impl Paykit {
     }
 }
 
-/// What the account inventory keeps of an attempt the Allowance ledger lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InventorySighting {
-    /// The settled payment's own evidence, kept as the attempt's sighting.
-    Kept(crate::journal::PaidSource),
-    /// The method's history, kept as the sighting with the obligation named paid
-    /// ([`crate::state::ObligationPaidSeen`]).
-    Named,
-}
-
-/// What the inventory keeps of an attempt from what it holds: `paid_on_record`, a proof on
-/// a dated write of the payer record; `verified`, the claim state verified against the
-/// attempt's signed entries; `shown`, what an unverified read shows; and `history_paid`,
-/// the method's history listing it paid. A dated proof on the record or a signed `done` is
-/// the settled payment's own evidence, and names nothing. The history's word alone names
-/// the obligation paid, whatever the claim shows, a `done` nothing signed verifies
-/// included: a later read that shows the attempt `unknown`, or a claim that is gone or
-/// rebuilt, doesn't hide it, and no confirmation of a doubt passes it (Paykit spec 7.1,
-/// No new attempt once paid; 8.3).
+/// What the inventory keeps as the sighting of an attempt from what it holds:
+/// `paid_on_record`, a proof on a dated write of the payer record; `verified`, the claim
+/// state the reservation established, from the attempt's signed entries, or `done` for a
+/// handed-off payment the method's history shows paid on a claim settled after the ledger
+/// accepted it; `shown`, what an unverified read shows; and `history_paid`, the method's
+/// history listing it paid. A dated proof on the
+/// record, then a `done` the reservation established, kept as a signed `done`, then the
+/// history's word, whatever the claim shows: a `done` nothing established is no sighting of
+/// its own. Each names the obligation paid, so a
+/// later read that shows the attempt `unknown`, a claim that is gone or rebuilt, or a record
+/// written again without its proof doesn't hide it, and no confirmation of a doubt passes it
+/// (Paykit spec 7.1, No new attempt once paid; 8.3).
 fn inventory_sighting(
     paid_on_record: bool,
     verified: Option<ClaimState>,
     shown: Option<super::ClaimShows>,
     history_paid: bool,
-) -> Option<InventorySighting> {
+) -> Option<crate::journal::PaidSource> {
     use crate::journal::PaidSource;
     if paid_on_record {
-        Some(InventorySighting::Kept(PaidSource::PayerProof {
-            dated: true,
-        }))
+        Some(PaidSource::PayerProof { dated: true })
     } else if verified == Some(ClaimState::Done) || shown == Some(super::ClaimShows::SignedDone) {
-        Some(InventorySighting::Kept(PaidSource::SignedDone))
+        Some(PaidSource::SignedDone)
     } else if history_paid {
-        Some(InventorySighting::Named)
+        Some(PaidSource::PaidHistory)
     } else {
         None
     }
@@ -1385,40 +1383,38 @@ mod tests {
     use paykit_lib::allowances::EntryOutcome;
 
     #[test]
-    fn test_inventory_sighting_names_the_historys_word_unless_the_payment_is_settled() {
+    fn test_inventory_sighting_takes_the_settled_evidence_before_the_history() {
         use super::super::ClaimShows;
         use crate::journal::PaidSource;
-        let named = Some(InventorySighting::Named);
-        // The history's word names the obligation whatever the claim shows: a `done`
-        // nothing signed verifies, open, `unknown`, `failed`, or no listing at all.
+        let history = Some(PaidSource::PaidHistory);
+        // The history's word whatever the claim shows: a `done` nothing signed verifies,
+        // open, `unknown`, `failed`, or no listing at all.
         assert_eq!(
             inventory_sighting(false, None, Some(ClaimShows::ShownDone), true),
-            named
+            history
         );
-        assert_eq!(inventory_sighting(false, None, None, true), named);
+        assert_eq!(inventory_sighting(false, None, None, true), history);
         for state in [
             ClaimState::Open,
             ClaimState::Unknown,
             ClaimState::Failed { by_owner: true },
             ClaimState::Failed { by_owner: false },
         ] {
-            assert_eq!(inventory_sighting(false, Some(state), None, true), named);
+            assert_eq!(inventory_sighting(false, Some(state), None, true), history);
         }
         // A dated proof on the record, or a signed or verified `done`, is the settled
-        // payment's own evidence and names nothing.
+        // payment's own evidence, taken before the history.
         assert_eq!(
             inventory_sighting(true, None, Some(ClaimShows::ShownDone), true),
-            Some(InventorySighting::Kept(PaidSource::PayerProof {
-                dated: true
-            }))
+            Some(PaidSource::PayerProof { dated: true })
         );
-        let signed = Some(InventorySighting::Kept(PaidSource::SignedDone));
+        let signed = Some(PaidSource::SignedDone);
         assert_eq!(
             inventory_sighting(false, Some(ClaimState::Done), None, true),
             signed
         );
         assert_eq!(
-            inventory_sighting(false, None, Some(ClaimShows::SignedDone), true),
+            inventory_sighting(false, None, Some(ClaimShows::SignedDone), false),
             signed
         );
         // Nothing shows it paid: nothing is kept.
