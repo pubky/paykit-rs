@@ -194,27 +194,6 @@ pub(crate) async fn record_value(
 }
 
 #[tokio::test]
-async fn test_outcome_record_deleted_is_rebuilt_with_done() {
-    let w = World::new();
-    let (mut wallet, mut phone, request, attempt_id) = in_flight(&w).await;
-    phone_writes(&mut phone, &request, None).await;
-
-    w.rail.settle(&attempt_id, true);
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
-        "{resumed:?}"
-    );
-    // `done` went with the record, rebuilt from the journal: the request, the acceptance and
-    // the proof.
-    assert_eq!(claim_outcome(&mut wallet, &attempt_id).await, Outcome::Done);
-    let value = record_value(&mut wallet, &request).await.unwrap();
-    assert!(!value["request"].is_null(), "{value}");
-    assert!(!value["response"].is_null(), "{value}");
-    assert!(!value["proof"].is_null(), "{value}");
-}
-
-#[tokio::test]
 async fn test_outcome_record_invalid_value_over_one_seen_is_written_over_with_done() {
     // The wallet saw the record read: the phone's value that doesn't read is refused as a
     // regression of it (Dispatch spec 8.2), the wallet keeps what it saw, and its outcome
@@ -289,20 +268,6 @@ async fn resolve_done(wallet: &mut Paykit, attempt_id: AttemptId) -> paykit_sdk:
 }
 
 #[tokio::test]
-async fn test_outcome_record_user_done_with_the_record_deleted_rebuilds_it() {
-    let w = World::new();
-    let (mut wallet, mut phone, request, attempt_id) = in_flight(&w).await;
-    phone_writes(&mut phone, &request, None).await;
-    wallet.receive(None).await.unwrap();
-
-    resolve_done(&mut wallet, attempt_id).await.unwrap();
-    assert_eq!(claim_outcome(&mut wallet, &attempt_id).await, Outcome::Done);
-    let value = record_value(&mut wallet, &request).await.unwrap();
-    assert!(!value["request"].is_null(), "{value}");
-    assert_eq!(value["status"], "paid", "{value}");
-}
-
-#[tokio::test]
 async fn test_outcome_record_user_done_over_an_invalid_value_holds() {
     let w = World::new();
     let store = Arc::new(NoSeenMarks::default());
@@ -323,37 +288,6 @@ async fn test_outcome_record_user_done_over_an_invalid_value_holds() {
         wallet.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Paying
     );
-}
-
-#[tokio::test]
-async fn test_outcome_record_user_done_of_a_payment_made_places_its_proof() {
-    // The method reported the payment made, and its outcome waits on a record that doesn't
-    // read; the record is then deleted, and the user resolves it as paid: the outcome is
-    // written with the rebuilt record and the proof.
-    let w = World::new();
-    let store = Arc::new(NoSeenMarks::default());
-    let (mut wallet, mut phone, request, attempt_id) =
-        in_flight_on(&w, Arc::clone(&store) as Arc<dyn StateStore>).await;
-    store.armed.store(true, Ordering::SeqCst);
-    phone_writes(&mut phone, &request, Some(INVALID)).await;
-    w.rail.settle(&attempt_id, true);
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::RecordHeld { .. }]),
-        "{resumed:?}"
-    );
-    assert_eq!(resumed[0].attempt_id(), attempt_id);
-    phone.receive(None).await.unwrap();
-    phone_writes(&mut phone, &request, None).await;
-    wallet.receive(None).await.unwrap();
-
-    resolve_done(&mut wallet, attempt_id).await.unwrap();
-    assert_eq!(claim_outcome(&mut wallet, &attempt_id).await, Outcome::Done);
-    let value = record_value(&mut wallet, &request).await.unwrap();
-    assert!(!value["proof"].is_null(), "{value}");
-    let payment = wallet.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Finished);
-    assert!(!payment.record_held);
 }
 
 #[tokio::test]
@@ -457,22 +391,6 @@ async fn test_outcome_record_repair_places_the_acceptance_with_the_proof() {
     let (mut wallet, _phone, request, attempt_id) = made_without_its_acceptance(&w, &store).await;
     let repaired = wallet.repair_activity_record(&attempt_id).await.unwrap();
     assert!(matches!(repaired, PayOutcome::Paid { .. }), "{repaired:?}");
-    let value = record_value(&mut wallet, &request).await.unwrap();
-    assert!(!value["response"].is_null(), "{value}");
-    assert!(!value["proof"].is_null(), "{value}");
-}
-
-#[tokio::test]
-async fn test_outcome_record_user_done_places_the_acceptance_with_the_proof() {
-    // The same, settled by the user's `done` once the record is deleted and rebuilt.
-    let w = World::new();
-    let store = Arc::new(NoSeenMarks::default());
-    let (mut wallet, mut phone, request, attempt_id) =
-        made_without_its_acceptance(&w, &store).await;
-    phone.receive(None).await.unwrap();
-    phone_writes(&mut phone, &request, None).await;
-    wallet.receive(None).await.unwrap();
-    resolve_done(&mut wallet, attempt_id).await.unwrap();
     let value = record_value(&mut wallet, &request).await.unwrap();
     assert!(!value["response"].is_null(), "{value}");
     assert!(!value["proof"].is_null(), "{value}");

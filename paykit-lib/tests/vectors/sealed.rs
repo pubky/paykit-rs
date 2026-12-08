@@ -769,14 +769,6 @@ fn activity_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
             b.payee_request.clone(),
             &b.payee_request,
         ),
-        keyed(
-            "a payee's request record put back from an older copy",
-            ActivityRecord {
-                lost_to_delete: Some([7; 32]),
-                ..b.payee_request.clone()
-            },
-            &b.payee_request,
-        ),
     ];
     let refused = vec![
         keyed(
@@ -1249,38 +1241,12 @@ fn written_member_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>
             base_key(keys, record),
         )
     };
-    vec![
-        case(
-            "manual_only false in a payer's period record",
-            &b.period,
-            "manual_only",
-            serde_json::json!(false),
-        ),
-        case(
-            "a null delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            Value::Null,
-        ),
-        case(
-            "a boolean delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!(true),
-        ),
-        case(
-            "a short delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!("AA"),
-        ),
-        case(
-            "a padded delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!(format!("{}=", b64(&[7; 32]))),
-        ),
-    ]
+    vec![case(
+        "manual_only false in a payer's period record",
+        &b.period,
+        "manual_only",
+        serde_json::json!(false),
+    )]
 }
 
 /// A later-write case of `activity_records`: its name, whether the write builds on the
@@ -4134,60 +4100,24 @@ fn test_payment_list_record_later_write_keeps_used_entries() {
 }
 
 #[test]
-fn test_payment_list_record_reads_and_writes_lost_to_delete() {
+fn test_payment_list_record_keeps_lost_to_delete_as_unknown_member() {
     let keys = Keys::from_seeds();
     let (held, _) = list_case(&keys, 0);
     let alice = pubky(ALICE);
-    let hash = [7u8; 32];
-    let marked = PaymentListRecord {
-        lost_to_delete: Some(hash),
-        ..held.clone()
-    };
-    // Written as read, and read back: the marker survives a rewrite (Paykit wire 5).
-    let json = marked.to_json().unwrap();
-    let back = PaymentListRecord::read(&json, &alice).unwrap();
-    assert_eq!(back.lost_to_delete, Some(hash));
-    // Absent is the only value meaning no restriction, and a record without it writes none.
-    let plain = PaymentListRecord::read(&held.to_json().unwrap(), &alice).unwrap();
-    assert_eq!(plain.lost_to_delete, None);
-    let written: Value = serde_json::from_slice(&held.to_json().unwrap()).unwrap();
-    assert!(written.get("lost_to_delete").is_none());
-    // Deletion data that doesn't read makes the record invalid (Paykit wire 5).
+    let json = held.to_json().unwrap();
     let mut value: Value = serde_json::from_slice(&json).unwrap();
-    for bad in [
+    for marker in [
         Value::Null,
         Value::Bool(true),
         Value::String("AA".into()),
-        Value::String(format!("{}=", pubky_dispatch_core::enc::b64(&hash))),
+        Value::String(pubky_dispatch_core::enc::b64(&[7u8; 32])),
     ] {
-        value["lost_to_delete"] = bad.clone();
+        value["lost_to_delete"] = marker.clone();
         let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(
-            PaymentListRecord::read(&bytes, &alice).is_err(),
-            "{bad} read"
-        );
+        let read = PaymentListRecord::read(&bytes, &alice).unwrap();
+        let written: Value = serde_json::from_slice(&read.to_json().unwrap()).unwrap();
+        assert_eq!(written["lost_to_delete"], marker);
     }
-}
-
-#[test]
-fn test_payment_list_record_later_write_keeps_lost_to_delete() {
-    let keys = Keys::from_seeds();
-    let (held, _) = list_case(&keys, 0);
-    let marked = PaymentListRecord {
-        lost_to_delete: Some([7; 32]),
-        ..held.clone()
-    };
-    // A later write that drops the marker is refused (Paykit wire 5).
-    let error = marked.check_later_write(&held).unwrap_err().to_string();
-    assert!(error.contains("drops lost_to_delete"), "{error}");
-    // One that keeps or changes it is taken ("Repeated deletes"), and one adding it too.
-    marked.check_later_write(&marked).unwrap();
-    let changed = PaymentListRecord {
-        lost_to_delete: Some([8; 32]),
-        ..held.clone()
-    };
-    marked.check_later_write(&changed).unwrap();
-    held.check_later_write(&marked).unwrap();
 }
 
 #[test]
@@ -4336,144 +4266,6 @@ fn test_record_transitions_compare_versions_of_one_record() {
     };
     assert!(ended.check_later_history(&swapped).is_err());
     assert!(ended.check_later_write(&swapped).is_err());
-}
-
-#[test]
-fn test_issued_payee_receipt_preserves_independent_deletion_restrictions() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let delete = [1; 32];
-    let prior = [2; 32];
-    let eager = ActivityRecord {
-        lost_to_delete: Some(delete),
-        receipt: None,
-        ..paid.clone()
-    };
-    let repaired = paid
-        .merge_issued_payee_receipt(&eager, &delete, true)
-        .unwrap();
-    assert_eq!(repaired.to_json().unwrap(), paid.to_json().unwrap());
-    let indirect = paid
-        .merge_issued_payee_receipt(&eager, &delete, false)
-        .unwrap();
-    assert_eq!(indirect.lost_to_delete, Some(delete));
-    let restricted = ActivityRecord {
-        lost_to_delete: Some(prior),
-        ..paid
-    };
-    let repaired = restricted
-        .merge_issued_payee_receipt(&eager, &delete, true)
-        .unwrap();
-    assert_eq!(repaired.to_json().unwrap(), restricted.to_json().unwrap());
-    assert!(restricted
-        .merge_issued_payee_receipt(&eager, &delete, false)
-        .is_err());
-}
-
-#[test]
-fn test_issued_payee_receipt_merges_notes_and_refuses_conflicting_values() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let note = |field: &str, value: &str, nested_field: &str, nested_value: &str| {
-        let mut json = written(&paid);
-        json[field] = serde_json::json!(value);
-        json["proof"]["cert"][nested_field] = serde_json::json!(nested_value);
-        ActivityRecord::read(
-            &serde_json::to_vec(&json).unwrap(),
-            &pubky(BOB),
-            ActivitySide::Payee,
-        )
-        .unwrap()
-    };
-    let original = note(
-        "merchant_note",
-        "collected",
-        "merchant_reference",
-        "order 5",
-    );
-    let current = note("shipping_note", "delivered", "shipping_reference", "item 8");
-    let merged = original
-        .merge_issued_payee_receipt(&current, &[7; 32], false)
-        .unwrap();
-    let value = written(&merged);
-    assert_eq!(value["merchant_note"], "collected");
-    assert_eq!(value["shipping_note"], "delivered");
-    assert_eq!(value["proof"]["cert"]["merchant_reference"], "order 5");
-    assert_eq!(value["proof"]["cert"]["shipping_reference"], "item 8");
-    assert_eq!(value["receipt"], written(&paid)["receipt"]);
-    assert!(original
-        .merge_issued_payee_receipt(
-            &note("merchant_note", "refunded", "merchant_reference", "order 5"),
-            &[7; 32],
-            false
-        )
-        .is_err());
-    assert!(original
-        .merge_issued_payee_receipt(
-            &note(
-                "shipping_note",
-                "delivered",
-                "merchant_reference",
-                "order 6"
-            ),
-            &[7; 32],
-            false
-        )
-        .is_err());
-}
-
-#[test]
-fn test_issued_receipt_publication_keeps_members_of_each_record_and_nested_object() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let read = |json: &Value| {
-        ActivityRecord::read(
-            &serde_json::to_vec(json).unwrap(),
-            &pubky(BOB),
-            ActivitySide::Payee,
-        )
-        .unwrap()
-    };
-    let mut prior = written(&paid);
-    prior["merchant_reference"] = "order 5".into();
-    prior["proof"]["cert"]["merchant_note"] = "collected".into();
-    let mut eager = written(&paid);
-    eager["shipping_reference"] = "item 8".into();
-    eager["proof"]["cert"]["shipping_note"] = "delivered".into();
-    let mut union = prior.clone();
-    union["shipping_reference"] = eager["shipping_reference"].clone();
-    union["proof"]["cert"]["shipping_note"] = eager["proof"]["cert"]["shipping_note"].clone();
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&eager)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&eager))
-        .is_err());
-    union["proof"]["cert"]["shipping_note"] = "returned".into();
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&eager)
-        .check_receipt_publication(&read(&union))
-        .is_err());
 }
 
 #[test]
@@ -5507,7 +5299,7 @@ fn settlement_marks(keys: &Keys) -> Value {
             "Paykit wire 5.7: the record isn't at the key of its bucket".into()
         )
     );
-    refused.push(json!({
+    let mut wrong_policy = json!({
         "bucket": unrequested.0,
         "name": "the payment without a request's bucket under payee_activity's policy",
         "policy_hash": b64(&other.hash().unwrap()),
@@ -5516,7 +5308,11 @@ fn settlement_marks(keys: &Keys) -> Value {
         "record_key": b64(&other_key),
         "value": String::from_utf8(value).unwrap(),
         "write_scopes": other.write_scopes,
-    }));
+    });
+    if let Some(scope) = &other.delete_scope {
+        wrong_policy["delete_scope"] = json!(scope);
+    }
+    refused.push(wrong_policy);
     json!({
         "accepted": accepted,
         "merges": settlement_mark_merges(&nk, &marks, &twice, one_time.occurrence),
@@ -5784,7 +5580,11 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
         let error = match case.get("record_key") {
             None => bucket_at(&nk, value).unwrap_err(),
             Some(key) => {
-                let policy = Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
+                let mut policy =
+                    Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
+                if let Some(scope) = case.get("delete_scope").and_then(Value::as_str) {
+                    policy = policy.with_delete_scope(scope);
+                }
                 assert_eq!(
                     Collection::Settlements.policy_label(&policy),
                     None,

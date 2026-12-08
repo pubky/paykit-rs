@@ -505,6 +505,10 @@ pub struct Paykit {
     /// is built, at a load, a join or a restore, so each certificate is verified in full the
     /// first time this handle reads it.
     pub(crate) certificates: std::sync::Mutex<crate::records::Certificates>,
+    /// Whether this installation has witnessed an unproved stretch of the chain
+    /// (`AppEvent::ContinuityUnverified`, persisted in `key::CHAIN_GAP`; Paykit spec 6,
+    /// "Continuous history"). Cached in memory so warm paths make no extra store read.
+    pub(crate) chain_gap: bool,
 }
 
 impl std::fmt::Debug for Paykit {
@@ -558,7 +562,7 @@ impl Paykit {
         rail: Arc<dyn Rail>,
         timer: Arc<dyn Timer>,
     ) -> Self {
-        Self {
+        let paykit = Self {
             clock: app.clock(),
             homeserver: app.homeserver_reader(),
             app,
@@ -585,7 +589,10 @@ impl Paykit {
             #[cfg(feature = "test-support")]
             activity_binds: std::sync::atomic::AtomicU64::new(0),
             certificates: std::sync::Mutex::default(),
-        }
+            chain_gap: false,
+        };
+        paykit.sync_continuity();
+        paykit
     }
 
     /// How many activity records this handle has bound since it was built: each bind checks
@@ -870,6 +877,8 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        self.chain_gap = self.local_get::<bool>(key::CHAIN_GAP).await?.is_some();
+        self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
@@ -952,6 +961,8 @@ impl Paykit {
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            paykit.chain_gap = paykit.local_get::<bool>(key::CHAIN_GAP).await?.is_some();
+            paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
             // An app restored opens as one loaded does.
@@ -975,9 +986,6 @@ impl Paykit {
         // as the hold (`crate::floor`), whatever the receive that met it got to, under a
         // refused certificate too: it is this app's own state.
         on_heap(|| self.keep_held_floor()).await?;
-        // So does the loss marker of a list record the client holds, read before the receive
-        // that would keep it (`Paykit::place_held_lists`).
-        on_heap(|| self.keep_list_loss_markers()).await?;
         Ok(PaykitBackup {
             app: self.app.backup_layered().await?,
         })
@@ -994,10 +1002,7 @@ impl Paykit {
     /// The client's app, mutable, for what Paykit doesn't wrap, such as contacts and invite
     /// codes. Calls made through it bypass Paykit's gates, such as the refusal of every
     /// Paykit action under a certificate Paykit refuses ([`Paykit::certificate_refused`]):
-    /// a host that flushes the client's outbox itself sends what is queued in it, and a
-    /// `payment_lists` value naming a delete that the host reads itself is sure to be kept
-    /// as a hold only once the next [`Paykit::receive`] or [`Paykit::backup`] has run
-    /// (Paykit spec 6). After a
+    /// a host that flushes the client's outbox itself sends what is queued in it. After a
     /// restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
     /// before such calls; Paykit's outgoing methods make that first read themselves (Dispatch
     /// spec 12.4). Calls through it bypass
@@ -1103,7 +1108,16 @@ impl Paykit {
         check_own_certificate(self.app.cert())?;
         self.protocol
             .set_own(self.app.identity(), self.app.cert().clone());
+        self.sync_continuity();
         Ok(())
+    }
+
+    pub(crate) fn sync_continuity(&self) {
+        self.protocol.set_continuity(crate::loss::Continuity {
+            recovery_from: self.app.own_identity().body().recovery_from,
+            alarm: self.app.alarm().is_some(),
+            chain_gap: self.chain_gap,
+        });
     }
 
     /// Note a counterparty with Paykit activity, for re-sends after a `missed` item or a
@@ -1260,7 +1274,9 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
+        self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received
             .as_ref()
@@ -1289,6 +1305,11 @@ impl Paykit {
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
                 self.keep_settled_mark(claim_key).await?;
+            }
+            if matches!(event, AppEvent::ContinuityUnverified { .. }) {
+                self.local_put(key::CHAIN_GAP, &true).await?;
+                self.chain_gap = true;
+                self.sync_continuity();
             }
         }
         // A deny change or gap the read told takes effect before the sends that follow it.

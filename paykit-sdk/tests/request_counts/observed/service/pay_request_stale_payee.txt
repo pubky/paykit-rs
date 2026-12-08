@@ -16,9 +16,9 @@ totals
   requests still open at the end: 0
   virtual time: 880 ms
   rounds: 11
-  wire bytes: up 19704, down 28317
+  wire bytes: up 19784, down 28437
   store calls: get 300, scan 92, commit 38, commit_if 0, acquire 0
-  store bytes: read 410374, scanned 215228, written 239978
+  store bytes: read 412894, scanned 215442, written 240332
   timers armed: none
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
@@ -31,7 +31,7 @@ marks
 store bytes scanned by key family
   chain/: 0
   ocert/: 4265
-  opq/: 83564
+  opq/: 83778
   out/: 13603
   p/paykit/bk/: 0
   p/paykit/bw/: 0
@@ -49,16 +49,16 @@ calls in order
   round 3, 160 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
   round 4, 240 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
   round 5, 320 ms | wallet -> peer-dispatch GET /v1/{seller}/identity [get_identity] -> 200, up 0, down 819
-  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6707
-  round 6, 400 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 5269, down 2634
-  round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6709
+  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6747
+  round 6, 400 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 5309, down 2634
+  round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6749
   560 ms | rail transfer
-  round 8, 560 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6709
+  round 8, 560 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id2} [get_record] -> 200, up 0, down 6749
   640 ms | rail transfer
   640 ms | mark money_can_move
   640 ms | rail pay
   640 ms | mark user_sees_result
   round 9, 640 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
-  round 10, 720 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 12387, down 2586
+  round 10, 720 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 12427, down 2586
   round 11, 800 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
   880 ms | mark background_done

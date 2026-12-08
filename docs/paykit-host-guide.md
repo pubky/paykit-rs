@@ -765,8 +765,8 @@ The wallet that holds the identity key can restore the signer on a new installat
 
 ## Notices and errors
 
-Read `notices` and `payee_deletion_notices` by their stable identities. Acknowledge
-each through its matching SDK API after recording or showing it.
+Read `notices` by their stable identities. Acknowledge each through its matching SDK API
+after recording or showing it.
 
 Notices through a restore. Identity notices (`BlockFloorHeld`, `FloorRaiseWaiting`,
 `AutomaticPaymentsHeld`) aren't restored: the restored wallet tells them again while

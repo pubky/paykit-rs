@@ -40,9 +40,8 @@ use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
     decode_local_state, AppBackup, AppError, Collection as DispatchCollection, Effect, LocalView,
     LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer,
-    ProviderLoss, PutBack, PutBackSuccessor, ReceiveContext, ReceivedMessage, RecordDeletion,
-    RecordExpiry, RecordMarkContext, RecordRepair, RecordSuccessor, RecordTarget, ResendNeeded,
-    RestoreContext, StoreFailure, WriteBase,
+    ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry,
+    RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
 use pubky_dispatch_client::error::StoreError;
@@ -63,7 +62,7 @@ use crate::pay::ListAsk;
 use crate::rail::Rail;
 use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
-use crate::state::{self, key, LostListRecord, StateKey};
+use crate::state::{self, key, StateKey};
 
 /// The kinds this SDK handles (Paykit wire 4.3): the one-time request flow, recurring
 /// requests' acceptance and period details, payments without a request, Private Payment Lists,
@@ -131,6 +130,7 @@ struct Own {
 /// context, a [`LocalView`]), and never hold the naming key: they blind through the client.
 pub struct PaykitProtocol {
     own: RwLock<Option<Own>>,
+    continuity: RwLock<crate::loss::Continuity>,
     /// Whether the app publishes its record, which decides whether it holds public
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
     /// set it, as for a protocol a host registers itself, when only the scopes decide.
@@ -169,6 +169,7 @@ impl PaykitProtocol {
     pub fn new() -> Self {
         Self {
             own: RwLock::new(None),
+            continuity: RwLock::new(crate::loss::Continuity::default()),
             publishes_record: std::sync::atomic::AtomicU8::new(PUBLISHES_UNKNOWN),
             rail: None,
             extensions: Vec::new(),
@@ -260,6 +261,22 @@ impl PaykitProtocol {
         *own = Some(Own { identity, cert });
     }
 
+    /// Mirror the Dispatch client's continuity state for receive-step intake checks
+    /// (Paykit spec 6, "Continuous history").
+    pub(crate) fn set_continuity(&self, continuity: crate::loss::Continuity) {
+        *self
+            .continuity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = continuity;
+    }
+
+    fn continuity(&self) -> crate::loss::Continuity {
+        *self
+            .continuity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn own(&self) -> Option<Own> {
         self.own
             .read()
@@ -344,27 +361,6 @@ pub(crate) fn body_label(message: &Message) -> Option<Label> {
 /// be encoded is the store failing for the entry.
 fn local_write<T: serde::Serialize>(key: &str, value: &T) -> Result<LocalWrite, StoreFailure> {
     state::local_put(key, value).map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))
-}
-
-/// The `lost_to_delete` member of a `payment_lists` value, as written, if present (Paykit
-/// wire 5, 5.4).
-/// A `payment_lists` value as the client's seen-mark hooks judge it: its list and marks,
-/// read without its `lost_to_delete`. A marker that doesn't read is still a marker (Paykit
-/// wire 5, "Deletion data that doesn't read"): the value is taken, so Paykit observes it and
-/// keeps its hold, and becomes the mark, so a later write that drops it is shown with its
-/// writer. The hooks compare only the marker's presence ([`list_loss_marker`]); the list
-/// and its marks follow the rules of wire 5.4.
-fn list_for_marks(value: &[u8], own: &[u8; 32]) -> Option<PaymentListRecord> {
-    let mut members: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(value).ok()?;
-    members.remove("lost_to_delete");
-    let unmarked = serde_json::to_vec(&members).ok()?;
-    PaymentListRecord::read(&unmarked, own).ok()
-}
-
-pub(crate) fn list_loss_marker(value: &[u8]) -> Option<serde_json::Value> {
-    let members: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(value).ok()?;
-    members.get("lost_to_delete").cloned()
 }
 
 /// A failure of the client's store as a protocol call's failure.
@@ -502,6 +498,26 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// Whether the installation an in-place restore replaces has recorded an unproved chain gap
+/// (`cg`; Paykit spec 6, "Continuous history"). A fresh destination has none.
+fn previous_chain_gap(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<bool, String> {
+    let mut gap = false;
+    for (k, value) in restoring
+        .previous_local_scan(key::CHAIN_GAP.as_bytes())
+        .map_err(|_| "the installation's continuity gap marker cannot be read")?
+    {
+        if k == key::CHAIN_GAP.as_bytes() {
+            let _ = state::restored::<bool>(&k, &value, binder)
+                .map_err(|_| "invalid continuity gap marker")?;
+            gap = true;
+        }
+    }
+    Ok(gap)
+}
+
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
 /// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
@@ -522,14 +538,11 @@ fn previous_floor_kept(
             );
         }
     }
-    let policy = Collection::BlockFloor.fixed_policy();
-    let target = RecordTarget::new(
-        DispatchCollection::new(Collection::BlockFloor.name(), policy.clone()),
-        &paykit_lib::derive::natural_key::block_floor(&restoring.identity()),
-    );
+    let target = crate::floor::floor_target(&restoring.identity());
     let floor_key = restoring
         .record_key(&target)
-        .map_err(|_| "the block floor policy cannot be hashed")?;
+        .map_err(|_| "the block floor key cannot be derived")?;
+    let policy = target.collection.policy;
     for held in restoring.previous_records_of(Collection::BlockFloor.name()) {
         let held = held.map_err(|_| "the installation's block floor cannot be read")?;
         if held.key == floor_key && held.policy == policy {
@@ -684,11 +697,7 @@ pub(crate) fn restore_paykit_layer(
         delivery_notices.insert(key, notice);
     }
     let mut history = crate::deletions::RestoredReceipts::default();
-    for prefix in [
-        key::PAYEE_DELETIONS,
-        key::RETAINED_RECEIPTS,
-        key::CREDIT_HOLDS,
-    ] {
+    for prefix in [key::RETAINED_RECEIPTS, key::CREDIT_HOLDS] {
         let previous = restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's payee history cannot be read")?;
@@ -781,58 +790,7 @@ pub(crate) fn restore_paykit_layer(
     // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
     // (Paykit spec 8.1, wire 5.6).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
-    // A backup taken before a `payment_lists` delete was seen cannot discharge the
-    // installation's knowledge of it either (Paykit spec 6).
-    let mut lists_lost: std::collections::BTreeMap<Vec<u8>, LostListRecord> =
-        std::collections::BTreeMap::new();
-    let mut keep_lost = |k: Vec<u8>, lost: LostListRecord| match lists_lost.remove(&k) {
-        Some(held) => lists_lost.insert(k, held.merge(lost)),
-        None => lists_lost.insert(k, lost),
-    };
-    for (k, value) in restoring
-        .previous_local_scan(key::LISTS_LOST.as_bytes())
-        .map_err(|_| "the installation's deleted list records cannot be read")?
-    {
-        if !matches!(StateKey::parse(&k), Some(StateKey::ListRecordLost(_))) {
-            return Err("the installation holds an invalid deleted list record".into());
-        }
-        let lost = state::restored::<LostListRecord>(&k, &value, &binder)
-            .map_err(|_| "the installation holds an invalid deleted list record")?;
-        keep_lost(k, lost);
-    }
-    // And its holds over unread `payment_lists` records: a later absence of one holds its
-    // list too, which a backup taken before the hold doesn't know (Paykit spec 6).
-    let mut lists_unread = std::collections::BTreeSet::new();
-    for (k, value) in restoring
-        .previous_local_scan(key::LISTS_UNREAD.as_bytes())
-        .map_err(|_| "the installation's unread list records cannot be read")?
-    {
-        if !matches!(StateKey::parse(&k), Some(StateKey::ListRecordUnread(_))) {
-            return Err("the installation holds an invalid unread list record".into());
-        }
-        state::restored::<bool>(&k, &value, &binder)
-            .map_err(|_| "the installation holds an invalid unread list record")?;
-        lists_unread.insert(k);
-    }
-    // And the marker of a `payment_lists` value the installation's client holds but never
-    // showed Paykit, such as a recovery upload with no proof of its version: an earlier
-    // backup lacks it, and a later value dropping it is still never taken (Paykit spec 6;
-    // wire 5).
-    for record in restoring.previous_records_of(Collection::PaymentLists.name()) {
-        let record = record.map_err(|_| "the installation's list records cannot be read")?;
-        let Some(value) = record.content.value() else {
-            continue;
-        };
-        if list_loss_marker(value).is_none() {
-            continue;
-        }
-        let marked = receive::marked_entry(value, &record.key, record.version, None, |t| {
-            binder.record_key(t).ok()
-        });
-        if let Some(lost) = marked {
-            keep_lost(key::list_record_lost(&record.key).into_bytes(), lost);
-        }
-    }
+    let mut chain_gap = previous_chain_gap(restoring, &binder)?;
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec
     // 8.1, 9).
@@ -1200,6 +1158,11 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::Flagged
             | StateKey::StoredNote { .. }
             | StateKey::Taken(_) => continue,
+            StateKey::ChainGap => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                chain_gap = true;
+                continue;
+            }
             // The client omits its kept batches on restore: no batch of the later write is
             // kept by the restored app.
             StateKey::HeldWrite { .. } => continue,
@@ -1567,17 +1530,6 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            StateKey::ListRecordLost(_) => {
-                let lost = state::restored::<LostListRecord>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                keep_lost(key, lost);
-                continue;
-            }
-            StateKey::ListRecordUnread(_) => {
-                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                lists_unread.insert(key);
-                continue;
-            }
             StateKey::HeldList(_) => {
                 state::restored::<KeptMessage>(&key, &value, &binder).map_err(|_| {
                     String::from("Paykit wire 5.4: a held list in the backup doesn't verify")
@@ -1672,9 +1624,7 @@ pub(crate) fn restore_paykit_layer(
                 settlement_marks.insert(key, value);
                 continue;
             }
-            family @ (StateKey::PayeeDeletion { .. }
-            | StateKey::RetainedReceipt(..)
-            | StateKey::CreditHold(_)) => {
+            family @ (StateKey::RetainedReceipt(..) | StateKey::CreditHold(_)) => {
                 history
                     .local(&key, &value, &family, &binder, settlement, false)
                     .map_err(|err| {
@@ -2036,17 +1986,11 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the recorded provider loss cannot be written")?,
         );
     }
-    for key in lists_unread {
-        writes.push(LocalWrite::Put {
-            key,
-            value: state::encode(&true).map_err(|_| "an unread list record cannot be written")?,
-        });
-    }
-    for (key, lost) in lists_lost {
-        writes.push(LocalWrite::Put {
-            key,
-            value: state::encode(&lost).map_err(|_| "a deleted list record cannot be written")?,
-        });
+    if chain_gap {
+        writes.push(
+            state::local_put(key::CHAIN_GAP, &true)
+                .map_err(|_| "the continuity gap marker cannot be written")?,
+        );
     }
     if !floor_kept.is_empty() {
         writes.push(
@@ -2766,9 +2710,13 @@ impl Protocol for PaykitProtocol {
                     return crate::extensions::extension_effect(cx, message);
                 }
                 let stored = stored_copy(message).map_err(Fail::Drop)?;
-                receive::effect(cx, &stored, message.position(), &|endpoint, proof| {
-                    self.settlement_id(endpoint, proof)
-                })
+                receive::effect(
+                    cx,
+                    &stored,
+                    message.position(),
+                    self.continuity(),
+                    &|endpoint, proof| self.settlement_id(endpoint, proof),
+                )
                 .map(|()| Outcome::Apply(Effect::default()))
             });
         match effect {
@@ -2957,10 +2905,7 @@ impl Protocol for PaykitProtocol {
     fn collections(&self) -> Vec<DispatchCollection> {
         let mut collections = crate::hold::RecordSide::All.collections();
         collections.push(crate::publish::collection());
-        collections.push(DispatchCollection::new(
-            Collection::RecoveryUploads.name(),
-            Collection::RecoveryUploads.fixed_policy(),
-        ));
+        collections.push(crate::activity::family(Collection::RecoveryUploads));
         collections
     }
 
@@ -2972,9 +2917,13 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::AllowanceProposals.name() {
             return crate::allowances::observe_reopened(observation, context);
         }
+        if observation.record.collection == Collection::PayeeActivity.name() {
+            return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
+                self.settlement_id(endpoint, proof)
+            });
+        }
         let mut writes = crate::settlement_marks::observe(observation, context)?;
         writes.extend(crate::publish::history::observe(observation, context)?);
-        writes.extend(crate::receive::observe_list_record(observation, context)?);
         Ok(writes)
     }
 
@@ -3025,7 +2974,9 @@ impl Protocol for PaykitProtocol {
             // here to the key its payee and app derive (Paykit wire 5.4), and another payee
             // app's valid record written at a key becomes the mark there, against which the
             // real payee app's lists are then refused. Binding needs the key from the client.
-            (Collection::PaymentLists, Some(v)) => list_for_marks(v, &own.identity).is_some(),
+            (Collection::PaymentLists, Some(v)) => {
+                PaymentListRecord::read(v, &own.identity).is_ok()
+            }
             (Collection::BlockFloor, Some(v)) => BlockFloorRecord::read(v).is_ok(),
             (Collection::Allowances, Some(v)) => AllowanceRecord::read(v, &own.identity).is_ok(),
             _ => false,
@@ -3036,6 +2987,13 @@ impl Protocol for PaykitProtocol {
         }
     }
 
+    fn delete_forbidden(&self, collection: &str) -> bool {
+        matches!(
+            Collection::from_name(collection),
+            Some(Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists)
+        )
+    }
+
     fn record_put_back(
         &self,
         deletion: &RecordDeletion<'_>,
@@ -3043,38 +3001,10 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Option<PutBack>, StoreFailure> {
         // `block_floor` is permanent (Paykit wire 5.1, 5.6): the client refuses a delete of it,
         // so none comes here.
-        if deletion.collection == paykit_lib::collections::Collection::PaymentLists.name() {
-            // The delete is kept as seen in the commit that observes it, from the feed or a
-            // read: no later absence or value places a list there (Paykit spec 6; wire 5,
-            // "Incomplete protected-record contract").
-            //
-            // The limit: the client reports only another app's delete here, so a delete by
-            // another installation of this App ID, which only a faulty own app writes, is
-            // seen as a delete only by a list arriving over it ([`crate::receive`]
-            // `hold_list`), until the client reports it.
-            return Ok(Some(PutBack::Observe {
-                observed: crate::receive::list_record_deleted(
-                    cx,
-                    deletion.key,
-                    deletion.version,
-                    Some(deletion.item_hash),
-                )?,
-            }));
-        }
-        crate::deletions::observe_payee_deletion(deletion, cx, &|endpoint, proof| {
-            self.settlement_id(endpoint, proof)
-        })
-    }
-
-    fn record_put_back_successor(
-        &self,
-        deletion: &RecordDeletion<'_>,
-        successor: &RecordSuccessor<'_>,
-        cx: &ReceiveContext<'_>,
-    ) -> Result<PutBackSuccessor, StoreFailure> {
-        crate::deletions::receipt_publication(deletion, successor, cx, &|endpoint, proof| {
-            self.settlement_id(endpoint, proof)
-        })
+        // Neither `payment_lists` nor activity records are ever deleted in v0.2 once their
+        // policies name `paykit_prune` (Paykit spec 6, "No deletes in v0.2"): nothing is put back.
+        let _ = (deletion, cx);
+        Ok(None)
     }
 
     /// Whether a newer write goes back on what the app saw (Paykit wire 5.3, 5.4): drops or
@@ -3104,7 +3034,7 @@ impl Protocol for PaykitProtocol {
             );
         }
         // Nothing seen of the record yet, as at its first read: nothing to go back on.
-        self.regression(collection, seen?, value, base.held, base.repair.as_ref())
+        self.regression(collection, seen?, value, base.held)
     }
 }
 
@@ -3161,7 +3091,6 @@ impl PaykitProtocol {
         seen: &[u8],
         value: Option<&[u8]>,
         built_on: bool,
-        repair: Option<&RecordRepair>,
     ) -> Option<String> {
         let own = self.own()?;
         let value = value?;
@@ -3176,17 +3105,6 @@ impl PaykitProtocol {
                 let Some(later) = activity::read(Some(value), &own.identity, side) else {
                     return Some("Paykit wire 5.3: an activity record that doesn't read".into());
                 };
-                if side == ActivitySide::Payee
-                    && held.lost_to_delete.is_some()
-                    && later.lost_to_delete != held.lost_to_delete
-                    && !repair.is_some_and(|r| {
-                        crate::deletions::restores_payee_marker(r, seen, &later, &own.identity)
-                    })
-                {
-                    return Some(
-                        "Paykit wire 5: a later write drops the deletion restriction".into(),
-                    );
-                }
                 // The mark is the value the app saw. A write built on the version the app
                 // holds is checked as by a reader holding it, the reassociation rule of that
                 // version included; one built on a version it never took, such as one it
@@ -3201,15 +3119,8 @@ impl PaykitProtocol {
                 checked.err().map(|e| e.to_string())
             }
             Collection::PaymentLists => {
-                // Wire 5: a reader that has seen `lost_to_delete` ignores, and shows with its
-                // writer, a later write that drops it, whether or not the marker it saw reads
-                // (wire 5, "Deletion data that doesn't read"). One that changes it is taken: a
-                // put-back answering a later delete names that delete ("Repeated deletes").
-                if list_loss_marker(seen).is_some() && list_loss_marker(value).is_none() {
-                    return Some("Paykit wire 5: a later write drops lost_to_delete".into());
-                }
-                let held = list_for_marks(seen, &own.identity)?;
-                let Some(later) = list_for_marks(value, &own.identity) else {
+                let held = PaymentListRecord::read(seen, &own.identity).ok()?;
+                let Ok(later) = PaymentListRecord::read(value, &own.identity) else {
                     return Some(
                         "Paykit wire 5.4: a payment_lists record that doesn't read".into(),
                     );
@@ -3393,13 +3304,7 @@ mod tests {
             None
         );
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                b"{}",
-                Some(b"{}"),
-                false,
-                None
-            ),
+            p.regression(Collection::PayerActivity.name(), b"{}", Some(b"{}"), false),
             None
         );
     }
@@ -3638,18 +3543,11 @@ mod receive_tests {
         };
         let first = request_key(&request);
         let second = request_key(&other);
-        let naming = payee.key.naming_key();
-        let owner = payee.id();
-        let key = |target: &RecordTarget| {
-            let cid =
-                pubky_dispatch_core::ident::collection_id(&owner, &naming, &target.collection.name);
-            let blinded = naming.record_blind(&cid, &target.natural_key);
-            pubky_dispatch_core::ident::record_key_from_blinded(
-                &cid,
-                &blinded,
-                &target.collection.policy.hash().unwrap(),
-            )
+        let keys = state::TestKeyDerivation {
+            identity: payee.id(),
+            naming: payee.key.naming_key().clone(),
         };
+        let key = |target: &RecordTarget| state::KeyDerivation::record_key(&keys, target).unwrap();
         let mut activity = ActivityRecord::new(ActivitySide::Payee, payer.id());
         activity.request = Some(request);
         activity.proof = Some(proof);
@@ -3962,55 +3860,36 @@ mod receive_tests {
         };
         let (seen, moved) = (seen.to_json().unwrap(), moved.to_json().unwrap());
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(&moved),
-                false,
-                None
-            ),
+            p.regression(Collection::PayerActivity.name(), &seen, Some(&moved), false),
             None
         );
         // Built on the version the app holds, the one that attempted the period, the same
         // write moves an attempted period: a regression.
         assert!(p
-            .regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(&moved),
-                true,
-                None
-            )
+            .regression(Collection::PayerActivity.name(), &seen, Some(&moved), true)
             .is_some());
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(&moved),
-                false,
-                None
-            ),
+            p.regression(Collection::PayerActivity.name(), &seen, Some(&moved), false),
             None
         );
         // Dropping the entry again is a regression.
         assert!(p
-            .regression(
-                Collection::PayerActivity.name(),
-                &moved,
-                Some(&seen),
-                false,
-                None
-            )
+            .regression(Collection::PayerActivity.name(), &moved, Some(&seen), false)
             .is_some());
     }
 
-    /// The record key of `target` under `party`'s naming key, as the client derives it.
-    fn party_record_key(party: &Party, target: &RecordTarget) -> [u8; 32] {
+    /// A stand-in naming key for unit-testing restore binding.
+    fn fake_naming() -> pubky_dispatch_core::ident::NamingKey {
+        pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32])
+    }
+
+    /// The record key of `target` under [`fake_naming`], as the client derives it.
+    fn fake_key(party: &Party, target: &RecordTarget) -> [u8; 32] {
         let keys = state::TestKeyDerivation {
             identity: party.id(),
-            naming: party.key.naming_key(),
+            naming: fake_naming(),
         };
-        <state::TestKeyDerivation as state::KeyDerivation>::record_key(&keys, target).unwrap()
+        state::KeyDerivation::record_key(&keys, target).unwrap()
     }
 
     /// Whether `value` at `key` restores at `party`'s app, bound to its key as a runtime read
@@ -4018,7 +3897,7 @@ mod receive_tests {
     fn restores<T: state::Stored>(party: &Party, key: &[u8], value: &[u8]) -> bool {
         let keys = state::TestKeyDerivation {
             identity: party.id(),
-            naming: party.key.naming_key(),
+            naming: fake_naming(),
         };
         state::restored::<T>(
             key,
@@ -4046,7 +3925,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payee(natural_key::request_record(&bob.id(), &[4; 32]), None);
-        (reply, value, party_record_key(bob, &target.record_target()))
+        (reply, value, fake_key(bob, &target.record_target()))
     }
 
     #[test]
@@ -4107,12 +3986,12 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&party_record_key(&alice, &target), &end.message().msg_id);
+        let key = key::allowance_end(&fake_key(&alice, &target), &end.message().msg_id);
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
         assert!(restores::<KeptMessage>(&alice, key.as_bytes(), &value));
         // Under another `msg_id` of the same record: refused.
         let other = key::allowance_end(
-            &party_record_key(&alice, &target),
+            &fake_key(&alice, &target),
             "0d6f5b9e-3c1a-4e8b-9f2d-7a4c1e5b8d30",
         );
         assert!(!restores::<KeptMessage>(&alice, other.as_bytes(), &value));
@@ -4129,10 +4008,7 @@ mod receive_tests {
             panic!("a proposal");
         };
         let target = allowance_target(&bob.id(), &body.allowance_id);
-        let key = key::allowance_end(
-            &party_record_key(&alice, &target),
-            &proposal.message().msg_id,
-        );
+        let key = key::allowance_end(&fake_key(&alice, &target), &proposal.message().msg_id);
         let proposal = state::encode(&KeptMessage::of(&proposal)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &proposal));
     }
@@ -4143,7 +4019,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let kept = state::encode(&KeptMessage::taken(&proposal, 1)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &kept));
@@ -4195,13 +4071,7 @@ mod receive_tests {
         let seen = open(None);
         let ended = open(Some(end));
         assert_eq!(
-            p.regression(
-                Collection::Allowances.name(),
-                &seen,
-                Some(&ended),
-                false,
-                None
-            ),
+            p.regression(Collection::Allowances.name(), &seen, Some(&ended), false),
             None
         );
         assert_eq!(
@@ -4210,22 +4080,10 @@ mod receive_tests {
         );
         // A later write that drops the end seen is refused, as is one that doesn't read.
         assert!(p
-            .regression(
-                Collection::Allowances.name(),
-                &ended,
-                Some(&seen),
-                false,
-                None
-            )
+            .regression(Collection::Allowances.name(), &ended, Some(&seen), false)
             .is_some());
         assert!(p
-            .regression(
-                Collection::Allowances.name(),
-                &seen,
-                Some(b"{}"),
-                false,
-                None
-            )
+            .regression(Collection::Allowances.name(), &seen, Some(b"{}"), false)
             .is_some());
     }
 
@@ -4375,7 +4233,6 @@ mod receive_tests {
             &seen.to_json().unwrap(),
             Some(&later.to_json().unwrap()),
             false,
-            None,
         )
     }
 
@@ -4512,7 +4369,7 @@ mod receive_tests {
         let Body::AllowanceAcceptance(body) = answer.body() else {
             panic!("an acceptance");
         };
-        let record = party_record_key(bob, &allowance_target(&alice.id(), &body.allowance_id));
+        let record = fake_key(bob, &allowance_target(&alice.id(), &body.allowance_id));
         let at = pubky_dispatch_client::app::FeedPosition {
             generation: 1,
             seq: 1,
@@ -4572,7 +4429,7 @@ mod receive_tests {
             panic!("an end");
         };
         let target = allowance_target(&bob.id(), &reply.allowance_id);
-        let key = key::allowance_end(&party_record_key(&alice, &target), &end.message().msg_id);
+        let key = key::allowance_end(&fake_key(&alice, &target), &end.message().msg_id);
         let unordered = state::encode(&KeptMessage::of(&end)).unwrap();
         assert!(!restores::<KeptMessage>(&alice, key.as_bytes(), &unordered));
         let alice = Party::new(
@@ -4618,7 +4475,7 @@ mod receive_tests {
         );
         let target = ActivityTarget::payer(natural_key::request_record(&shop.id(), &[4; 32]));
         let key = key::kept_cancellation(
-            &party_record_key(&wallet, &target.record_target()),
+            &fake_key(&wallet, &target.record_target()),
             &shop.cert.hash(),
             1,
         );
@@ -4637,7 +4494,7 @@ mod receive_tests {
             panic!("an end");
         };
         let key = key::allowance_end(
-            &party_record_key(&alice, &allowance_target(&bob.id(), &reply.allowance_id)),
+            &fake_key(&alice, &allowance_target(&bob.id(), &reply.allowance_id)),
             &end.message().msg_id,
         );
         let value = state::encode(&KeptMessage::taken(&end, 0)).unwrap();
@@ -4656,7 +4513,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let entry = crate::allowances::ConsentEntry::new(
             bob.id(),
             &body.allowance_id,
@@ -4705,7 +4562,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let record = party_record_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
+        let record = fake_key(&alice, &allowance_target(&bob.id(), &body.allowance_id));
         let at = key::conflict(&record);
         let response = bob.message(
             &alice,
@@ -4751,7 +4608,7 @@ mod receive_tests {
             })),
         );
         let target = crate::records::list_target(&bob.id(), &list.message().from.app_id);
-        let at = key::held_list(&party_record_key(&alice, &target));
+        let at = key::held_list(&fake_key(&alice, &target));
         let value = state::encode(&KeptMessage::of(&list)).unwrap();
         assert!(restores::<KeptMessage>(&alice, at.as_bytes(), &value));
         assert!(!restores::<KeptMessage>(
@@ -4770,7 +4627,7 @@ mod receive_tests {
         let Body::AllowanceProposal(body) = proposal.body() else {
             panic!("a proposal");
         };
-        let at = key::conflict(&party_record_key(
+        let at = key::conflict(&fake_key(
             &alice,
             &allowance_target(&bob.id(), &body.allowance_id),
         ));
@@ -4876,7 +4733,7 @@ mod receive_tests {
         ))
         .unwrap();
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = party_record_key(alice, &target.record_target());
+        let record = fake_key(alice, &target.record_target());
         (
             key::kept_cancellation(&record, &bob.cert.hash(), 1).into_bytes(),
             value,
@@ -4908,7 +4765,7 @@ mod receive_tests {
         assert!(!restores::<KeptMessage>(&alice, &other, &value));
         // A renewal of the same app can grant different selling scopes.
         let target = ActivityTarget::payer(natural_key::request_record(&bob.id(), &[4; 32]));
-        let record = party_record_key(&alice, &target.record_target());
+        let record = fake_key(&alice, &target.record_target());
         let other_cert = key::kept_cancellation(&record, &[6; 32], 1).into_bytes();
         assert!(!restores::<KeptMessage>(&alice, &other_cert, &value));
         let other_generation = key::kept_cancellation(&record, &bob.cert.hash(), 2);
@@ -5193,13 +5050,7 @@ mod receive_tests {
         let seen = seen.to_json().unwrap();
         // The same record and one with more are fine.
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(&seen),
-                false,
-                None
-            ),
+            p.regression(Collection::PayerActivity.name(), &seen, Some(&seen), false),
             None
         );
         let cancel = bob.message(
@@ -5212,13 +5063,7 @@ mod receive_tests {
         activity::place(&mut more, activity::Role::Cancellation, cancel);
         let more = more.to_json().unwrap();
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(&more),
-                false,
-                None
-            ),
+            p.regression(Collection::PayerActivity.name(), &seen, Some(&more), false),
             None
         );
         // Dropping the request is a regression; so is a value that doesn't read.
@@ -5230,22 +5075,15 @@ mod receive_tests {
                 Collection::PayerActivity.name(),
                 &more,
                 Some(&dropped),
-                false,
-                None
+                false
             )
             .is_some());
         assert!(p
-            .regression(
-                Collection::PayerActivity.name(),
-                &seen,
-                Some(b"{}"),
-                false,
-                None
-            )
+            .regression(Collection::PayerActivity.name(), &seen, Some(b"{}"), false)
             .is_some());
         // A delete isn't one.
         assert_eq!(
-            p.regression(Collection::PayerActivity.name(), &seen, None, false, None),
+            p.regression(Collection::PayerActivity.name(), &seen, None, false),
             None
         );
         // The mark follows the newest value that reads.

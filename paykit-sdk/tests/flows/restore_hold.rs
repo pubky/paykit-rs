@@ -1041,63 +1041,6 @@ async fn test_restore_hold_missed_item_asks_wait_while_the_records_are_not_liste
 }
 
 #[tokio::test]
-async fn test_restore_hold_missed_item_deleted_record_decides_nothing_until_the_listing() {
-    // The phone deleted the wallet's record of bob's request. A `missed` item comes, Paykit's
-    // listing fails, and bob's cancellation of the request follows in the same read: the
-    // delete the copy holds decides nothing while the copy may lack records, so the
-    // cancellation is held, then taken once Paykit lists (Paykit spec 8.1).
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    crate::outcome_record::phone_writes(&mut phone, &request, None).await;
-    wallet.receive(None).await.unwrap();
-    missed(&w);
-    let body = paykit_lib::bodies::RequestReply {
-        reason: None,
-        label: None,
-    }
-    .to_body()
-    .unwrap();
-    let cancellation = w.inject(
-        &w.bob,
-        "shop",
-        &w.alice,
-        &[wallet.app_id()],
-        "paykit.payment_request_cancellation",
-        vec![request.request_hash],
-        body,
-    );
-    fail_paykit_listing(&w);
-    let got = wallet.receive(None).await.unwrap();
-    assert!(got.records_unlisted.is_some(), "{got:?}");
-    assert!(!got.applied.contains(&cancellation), "{got:?}");
-    assert!(wallet
-        .app()
-        .protocol_scan("paykit", b"kc/")
-        .await
-        .unwrap()
-        .is_empty());
-    // The next receive's read still holds it, and its end lists; the one after takes it.
-    let got = wallet.receive(None).await.unwrap();
-    assert!(got.records_unlisted.is_none(), "{got:?}");
-    let got = wallet.receive(None).await.unwrap();
-    assert!(got.applied.contains(&cancellation), "{got:?}");
-    assert_eq!(
-        wallet
-            .app()
-            .protocol_scan("paykit", b"kc/")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
 async fn test_restore_hold_missed_item_mark_naming_another_time_refused_as_corrupt() {
     // A `missed` item's mark whose value isn't the time its key names is a corrupt store:
     // the receive fails rather than ask from the wrong time and drop the mark (Paykit spec 9).
@@ -1465,50 +1408,6 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
     let verified = wallet.app().highest_service_time().unwrap();
     assert_eq!(missed_hold(&wallet).await, (Some(verified), false));
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Held);
-}
-
-#[tokio::test]
-async fn test_restore_hold_request_sent_again_over_its_seen_deleted_record_changes_nothing() {
-    // The wallet took bob's request; alice's phone then deletes its record. Past the 30
-    // days the wallet keeps the request as processed, the same request comes again: the
-    // wallet saw the record's messages, so it takes the request as one for the record it
-    // saw and writes nothing over the delete (Paykit spec 8.1, "Records not listed yet").
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let _shop = w.shop().await;
-    let request = signed_request(&w, "order-1");
-    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &request);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Open);
-    phone.receive(None).await.unwrap();
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            paykit_lib::collections::Collection::PayerActivity.name(),
-            paykit_lib::collections::Collection::PayerActivity.policy(None),
-        ),
-        &paykit_lib::derive::natural_key::request_record(&w.bob_id(), &request.hash()),
-    );
-    phone
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    w.clock
-        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
-    wallet.receive(None).await.unwrap();
-    let written = w.record_writes(&w.alice, &key);
-    w.deliver(&w.bob, "shop", &w.alice, &[wallet.app_id()], &request);
-    let got = wallet.receive(None).await.unwrap();
-    assert_eq!(got.applied.len(), 1, "{got:?}");
-    assert_eq!(w.record_writes(&w.alice, &key), written);
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(
-        held.content,
-        pubky_dispatch_client::app::RecordContent::Deleted
-    );
 }
 
 use pubky_dispatch_client::app::HeldCursor;

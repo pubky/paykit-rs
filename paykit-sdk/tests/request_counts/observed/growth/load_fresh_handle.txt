@@ -12,9 +12,9 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 95 at N, 109 at 8N
+  store calls: 96 at N, 110 at 8N
   entries read or scanned: 85 at N, 225 at 8N
-  store bytes scanned: 539133 at N, 1834507 at 8N
+  store bytes scanned: 541373 at N, 1844587 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -53,6 +53,7 @@ axis: records
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/cg: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
     p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -75,7 +76,7 @@ axis: records
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 531928 at N, 1825272 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 534168 at N, 1835352 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -92,15 +93,15 @@ axis: records
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
-  verdict: slope of 1.0 store calls, 10.0 entries and 92526.7 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 10.0 entries and 93086.7 bytes scanned per item added
 
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 95 at N, 109 at 8N
+  store calls: 96 at N, 110 at 8N
   entries read or scanned: 91 at N, 273 at 8N
-  store bytes scanned: 606957 at N, 2376715 at 8N
+  store bytes scanned: 609197 at N, 2386795 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -139,6 +140,7 @@ axis: messages
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/cg: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
     p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -161,7 +163,7 @@ axis: messages
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 597704 at N, 2351096 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 599944 at N, 2361176 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -178,15 +180,15 @@ axis: messages
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
-  verdict: slope of 1.0 store calls, 13.0 entries and 126411.2 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 13.0 entries and 126971.2 bytes scanned per item added
 
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
-  store calls: 95 at N, 109 at 8N
+  store calls: 96 at N, 110 at 8N
   entries read or scanned: 101 at N, 288 at 8N
-  store bytes scanned: 706751 at N, 3169678 at 8N
+  store bytes scanned: 708991 at N, 3179758 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -225,6 +227,7 @@ axis: journal
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/cg: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
     p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -247,7 +250,7 @@ axis: journal
     protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
     rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 694536 at N, 3125952 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 696776 at N, 3136032 at 8N
     record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
     reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -264,4 +267,4 @@ axis: journal
     service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
     sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 49 at 8N
-  verdict: slope of 1.0 store calls, 13.3 entries and 175923.3 bytes scanned per item added
+  verdict: slope of 1.0 store calls, 13.3 entries and 176483.3 bytes scanned per item added

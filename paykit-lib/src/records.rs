@@ -566,7 +566,6 @@ static ACTIVITY_SHAPE: Shape = Shape {
         ("attempted_periods", Member::Leaf),
         ("reassociations", Member::Array(&REASSOCIATION)),
         ("manual_only", Member::Leaf),
-        ("lost_to_delete", Member::Leaf),
     ],
 };
 
@@ -593,7 +592,6 @@ static LIST_SHAPE: Shape = Shape {
         ("list", Member::Object(&STORED)),
         ("used", Member::Array(&USED)),
         ("msg_ids", Member::Leaf),
-        ("lost_to_delete", Member::Leaf),
     ],
 };
 
@@ -1056,8 +1054,6 @@ pub struct ActivityRecord {
     /// request and no app pays one of its Billing Periods automatically (Paykit spec 8.2,
     /// 8.3). Never lifted once set.
     pub manual_only: bool,
-    /// The signed item hash of the delete answered with an older copy (Paykit wire 5).
-    pub lost_to_delete: Option<[u8; 32]>,
     /// The members the writer doesn't know, kept as read (Paykit wire 5).
     pub unknown: UnknownMembers,
 }
@@ -1131,8 +1127,6 @@ struct ActivityOut<'a> {
     reassociations: Vec<ReassociationOut<'a>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     manual_only: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lost_to_delete: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1359,7 +1353,6 @@ impl ActivityRecord {
             earlier_details: Vec::new(),
             reassociations: Vec::new(),
             manual_only: false,
-            lost_to_delete: None,
             unknown: UnknownMembers::default(),
         }
     }
@@ -1525,10 +1518,6 @@ impl ActivityRecord {
             earlier_details,
             reassociations: read_reassociations(&obj)?,
             manual_only,
-            lost_to_delete: obj
-                .has("lost_to_delete")
-                .then(|| obj.req_b64("lost_to_delete"))
-                .transpose()?,
             unknown: UnknownMembers::read(&map, &ACTIVITY_SHAPE).0,
         };
         let mut record = record;
@@ -2150,14 +2139,6 @@ impl ActivityRecord {
             later.reassociations.starts_with(&self.reassociations),
             "Paykit wire 5.3: a later write changes or drops a reassociation seen",
         )?;
-        // A different deletion can replace this marker. Its absence would make a
-        // payer record with permanently lost history payable again (Paykit wire 5).
-        ensure(
-            self.side != ActivitySide::Payer
-                || self.lost_to_delete.is_none()
-                || later.lost_to_delete.is_some(),
-            "Paykit wire 5: a later payer write drops the deletion restriction",
-        )?;
         ensure(
             !self.manual_only || later.manual_only,
             "Paykit wire 5.3: a later write drops the manual_only seen",
@@ -2205,92 +2186,6 @@ impl ActivityRecord {
                 && self.binding()? == later.binding()?
                 && self.attempt_id.is_none_or(|a| later.attempt_id == Some(a)),
             "Paykit wire 5.3: a later write is another record's",
-        )
-    }
-
-    /// Merge the signed roles of an already issued one-time payee receipt into a
-    /// later publication of its record (Paykit wire 5, Publishing an issued one-time payee receipt).
-    /// `answers_delete` means the caller verified that the current write signed
-    /// the exact deletion condition for the original complete predecessor.
-    ///
-    /// # Errors
-    ///
-    /// The records identify different payments, a signed role or opaque member
-    /// conflicts, or one value cannot preserve both deletion restrictions.
-    pub fn merge_issued_payee_receipt(
-        &self,
-        current: &Self,
-        delete: &[u8; 32],
-        answers_delete: bool,
-    ) -> Result<Self> {
-        ensure(
-            self.side == ActivitySide::Payee
-                && matches!(self.request.as_ref().map(StoredMessage::body),
-                    Some(Body::PaymentRequest(request)) if request.recurrence.is_none())
-                && self.proof.is_some() && self.receipt.is_some(),
-            "Paykit wire 5: receipt publication requires a one-time payee request, proof and receipt",
-        )?;
-        self.check_same_record(current)?;
-        let mut merged = current.clone();
-        for (slot, prior) in [
-            (&mut merged.response, &self.response),
-            (&mut merged.cancellation, &self.cancellation),
-            (&mut merged.proof, &self.proof),
-            (&mut merged.receipt, &self.receipt),
-        ] {
-            if slot.is_none() {
-                slot.clone_from(prior);
-            }
-        }
-        let current_loss = current
-            .lost_to_delete
-            .filter(|marker| !(answers_delete && marker == delete));
-        ensure(
-            self.lost_to_delete.is_none()
-                || current_loss.is_none()
-                || self.lost_to_delete == current_loss,
-            "Paykit wire 5: different deletion restrictions cannot be merged into one marker",
-        )?;
-        merged.lost_to_delete = self.lost_to_delete.or(current_loss);
-        self.check_later_write(&merged)?;
-        current.check_later_write(&merged)?;
-        let later_members = std::mem::take(&mut merged.unknown);
-        merged.unknown =
-            self.unknown
-                .merge_identified(&later_members, &merged.to_json()?, &ACTIVITY_SHAPE)?;
-        merged.msg_ids = bounded_msg_ids(&merged.stored_msg_ids(), &current.msg_ids);
-        Ok(merged)
-    }
-
-    /// Check the signed roles and opaque members a publication of an issued one-time
-    /// payee receipt must preserve from this record (Paykit wire 5). The caller checks
-    /// the record key, the receipt's occurrence, and the deletion restrictions.
-    ///
-    /// # Errors
-    ///
-    /// The publication is for a different record, lacks the signed payment or drops
-    /// or changes a retained member, including a member of a nested object.
-    pub fn check_receipt_publication(&self, later: &Self) -> Result<()> {
-        self.check_later_write(later)?;
-        ensure(
-            self.side == ActivitySide::Payee
-                && matches!(later.request.as_ref().map(StoredMessage::body),
-                    Some(Body::PaymentRequest(request)) if request.recurrence.is_none())
-                && later.receipt.is_some() && later.proof.is_some(),
-            "Paykit wire 5: the publication must carry the one-time payee request, proof and receipt",
-        )?;
-        ensure(
-            self.unknown.held.iter().all(|prior| {
-                later.unknown.held.iter().any(|current| {
-                    current.anchor == prior.anchor
-                        && current.path == prior.path
-                        && prior
-                            .members
-                            .iter()
-                            .all(|(name, value)| current.members.get(name) == Some(value))
-                })
-            }),
-            "Paykit wire 5: the publication drops or changes a retained opaque member",
         )
     }
 
@@ -2403,7 +2298,6 @@ impl ActivityRecord {
                 })
                 .collect(),
             manual_only: self.manual_only,
-            lost_to_delete: self.lost_to_delete.as_ref().map(|hash| b64(hash)),
         };
         let json = serde_json::to_vec(&out)
             .map_err(|_| Error::Invalid(format!("{ACTIVITY}: can't be written")))?;
@@ -2463,11 +2357,6 @@ pub struct PaymentListRecord {
     pub used: Vec<UsedEndpoint>,
     /// The `msg_id`s the record reflects.
     pub msg_ids: Vec<String>,
-    /// The item hash (Dispatch wire 6.6) of the delete a write-back from an older copy
-    /// answered, if any (Paykit wire 5, `lost_to_delete`). A record carrying it is at its
-    /// least permissive state: its list is never paid automatically, and every single-use
-    /// endpoint of a list version at or below its list's counts as used (Paykit spec 6).
-    pub lost_to_delete: Option<[u8; 32]>,
     /// The members the writer doesn't know, kept as read (Paykit wire 5).
     pub unknown: UnknownMembers,
 }
@@ -2482,8 +2371,6 @@ struct ListOut<'a> {
     list: StoredOut,
     used: Vec<UsedOut>,
     msg_ids: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lost_to_delete: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2519,20 +2406,12 @@ impl PaymentListRecord {
                 origin: origins.at(&format!("/used/{i}")),
             });
         }
-        // Only an absent member means no restriction: `null`, another type or a hash that
-        // doesn't decode makes the record invalid (Paykit wire 5, "Deletion data that
-        // doesn't read").
-        let lost_to_delete = obj
-            .has("lost_to_delete")
-            .then(|| obj.req_b64("lost_to_delete"))
-            .transpose()?;
         let record = Self {
             payee,
             app_id,
             list,
             used,
             msg_ids,
-            lost_to_delete,
             unknown,
         };
         record.check()?;
@@ -2565,10 +2444,8 @@ impl PaymentListRecord {
     /// 8.2): a reader that holds `self` ignores, and shows with its writer, a later write of
     /// another payee app or recipient, or one whose list is older than the one it holds, or of
     /// the same `version` but another message, by hash; and one that drops a single-use
-    /// endpoint it saw used, at any version, which could then be paid twice; and one that drops
-    /// a `lost_to_delete` it saw (Paykit wire 5). A later write holding the same list, its
-    /// `used` grown, or a list of a greater `version`, is taken, and so is one that changes
-    /// `lost_to_delete`.
+    /// endpoint it saw used, at any version, which could then be paid twice. A later write
+    /// holding the same list, its `used` grown, or a list of a greater `version`, is taken.
     ///
     /// Security: a publishing app's versions only grow per recipient (Paykit wire 4.13), so two
     /// lists of one version with other content are an equivocation; neither replaces the one
@@ -2603,17 +2480,11 @@ impl PaymentListRecord {
         ensure(
             self.used.iter().all(|u| later.used.contains(u)),
             "Paykit wire 5.4: a later write drops a single-use endpoint seen used",
-        )?;
-        // A write that changes the marker is taken: a put-back answering a later delete names
-        // that delete (Paykit wire 5, "Repeated deletes").
-        ensure(
-            self.lost_to_delete.is_none() || later.lost_to_delete.is_some(),
-            "Paykit wire 5: a later write drops lost_to_delete",
         )
     }
 
-    /// The record key, with the reader's own naming key (Paykit wire 1.5): `lp(payee,
-    /// app ID)` in `payment_lists`.
+    /// The record key, for `own` with the reader's own naming key (Paykit wire 1.5):
+    /// `lp(payee, app ID)` in `payment_lists`.
     ///
     /// # Errors
     ///
@@ -2673,7 +2544,6 @@ impl PaymentListRecord {
                 })
                 .collect(),
             msg_ids: &msg_ids,
-            lost_to_delete: self.lost_to_delete.as_ref().map(|hash| b64(hash)),
         };
         let json = serde_json::to_vec(&out)
             .map_err(|_| Error::Invalid(format!("{LISTS}: can't be written")))?;
@@ -3671,7 +3541,7 @@ impl SettlementBucket {
         Self::read(json, bucket)
     }
 
-    /// Bind a bucket using the host's opaque record-key derivation for `settlements`
+    /// Bind a bucket using a caller-supplied record-key derivation for the bucket's natural key
     /// (Paykit wire 5.7, Dispatch spec 13.3).
     ///
     /// # Errors
@@ -3687,9 +3557,11 @@ impl SettlementBucket {
             bucket < SETTLEMENT_BUCKETS,
             "Paykit wire 5.7: invalid settlement bucket number",
         )?;
-        let expected = record_key(&natural_key::settlement_bucket(bucket));
+        let expected = record_key(&natural_key::settlement_bucket(bucket)).ok_or_else(|| {
+            Error::Validation("Paykit wire 5.7: cannot derive the settlement bucket key".into())
+        })?;
         ensure(
-            expected.as_ref() == Some(key),
+            &expected == key,
             "Paykit wire 5.7: the record isn't at the key of its bucket",
         )?;
         Self::read(json, bucket)

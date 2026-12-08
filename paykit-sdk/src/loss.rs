@@ -49,7 +49,7 @@
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::StoredMessage;
 use pubky_dispatch_client::app::{
-    LocalView, LocalWrite, ProviderLoss, StoreFailure, UserConfirmed,
+    LocalView, LocalWrite, ProviderLoss, ReceiveContext, StoreFailure, UserConfirmed,
 };
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
@@ -216,7 +216,64 @@ fn statement_refused(decisive: Option<Decisive>, loss: &LossBoundary) -> Option<
     }
 }
 
+/// Continuity snapshot of the Dispatch client's in-memory state, mirrored onto
+/// [`crate::PaykitProtocol`] so receive-step intake can check history continuity
+/// (Paykit spec 6, "Continuous history" and "Missing history").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Continuity {
+    /// `identity.json`'s `recovery_from`, if any.
+    pub(crate) recovery_from: Option<u64>,
+    /// Whether the Dispatch client currently holds any alarm (including rollback).
+    pub(crate) alarm: bool,
+    /// Whether an unproved stretch of the chain left history continuity unverified
+    /// (`AppEvent::ContinuityUnverified`, persisted in `key::CHAIN_GAP`).
+    pub(crate) chain_gap: bool,
+}
+
+/// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
+/// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
+/// Paykit spec 7.3).
+///
+/// Requires no alarm, no unverified chain gap, complete listing, and either no provider loss
+/// or a known `LossBoundary` covering the recorded loss and `identity.json`'s `recovery_from`
+/// whose residual window (`accepted_at >= uncertain_until_ms` and
+/// `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`) `list` is past.
+pub(crate) fn continuous_history_for_list_in_cx(
+    cx: &ReceiveContext<'_>,
+    continuity: Continuity,
+    list: &StoredMessage,
+) -> std::result::Result<bool, crate::receive::Fail> {
+    if continuity.alarm || continuity.chain_gap {
+        return Ok(false);
+    }
+    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
+    let has_loss = continuity.recovery_from.is_some() || recorded.is_some() || kept.is_some();
+    if !has_loss {
+        return Ok(true);
+    }
+    let Some(boundary) = kept else {
+        return Ok(false);
+    };
+    if recorded.is_some_and(|gen| gen > boundary.generation) {
+        return Ok(false);
+    }
+    if continuity
+        .recovery_from
+        .is_some_and(|from| boundary.generation <= from)
+    {
+        return Ok(false);
+    }
+    Ok(!boundary.uncertain(Some(list)))
+}
+
 impl Paykit {
+    /// Whether an unproved stretch of the chain left history continuity unverified
+    /// (Paykit spec 6, "Continuous history"; Dispatch spec 8.3).
+    pub(crate) fn chain_gap(&self) -> bool {
+        self.chain_gap
+    }
+
     async fn decisive_loss(&self) -> Result<Option<Decisive>> {
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
         let following = self
@@ -224,7 +281,7 @@ impl Paykit {
             .recovery_info()
             .await?
             .map(|info| LossBoundary::of(&info.loss));
-        Ok(match (kept, following) {
+        let mut best = match (kept, following) {
             (Some(kept), Some(following)) if following.generation > kept.generation => {
                 Some(Decisive {
                     boundary: following,
@@ -240,7 +297,35 @@ impl Paykit {
                 statements_count: false,
             }),
             (None, None) => None,
-        })
+        };
+        let recovery_from = self.app.own_identity().body().recovery_from;
+        let uncovered_identity = recovery_from
+            .is_some_and(|from| best.as_ref().is_none_or(|d| d.boundary.generation <= from));
+        // Only check `p/rl` when a boundary or identity recovery is already known, avoiding an
+        // extra store read on warm non-loss paths.
+        let recorded = if best.is_some() || recovery_from.is_some() {
+            self.local_get::<u64>(key::LOSS_RECORDED).await?
+        } else {
+            None
+        };
+        let uncovered_recorded =
+            recorded.is_some_and(|gen| best.as_ref().is_none_or(|d| d.boundary.generation < gen));
+        if uncovered_identity || uncovered_recorded || self.chain_gap {
+            let generation = self
+                .app
+                .own_identity()
+                .generation()
+                .max(recorded.unwrap_or(0));
+            best = Some(Decisive {
+                boundary: LossBoundary {
+                    generation,
+                    declared_at_ms: 0,
+                    uncertain_until_ms: 0,
+                },
+                statements_count: false,
+            });
+        }
+        Ok(best)
     }
 
     /// Whether the shared post-loss hold stands (module docs): the newest own `identity.json`
@@ -257,6 +342,46 @@ impl Paykit {
             return Ok(true);
         }
         Ok(self.decisive_loss().await?.is_some())
+    }
+
+    /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
+    /// (Paykit spec 6, "Continuous history" and "Missing history"; Paykit spec 7.3): no
+    /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
+    /// and either no provider loss or `list`'s inbox acceptance is at or after
+    /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
+    /// plus the clock tolerance.
+    pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
+        if self.app.alarm().is_some() || self.chain_gap() {
+            return Ok(false);
+        }
+        if self.side_unlisted(crate::hold::RecordSide::Payer).await?
+            || self.app.listing_owed().await?
+        {
+            return Ok(false);
+        }
+        if !self.shared_loss_hold().await? {
+            return Ok(true);
+        }
+        let Some(loss) = self.decisive_loss().await? else {
+            return Ok(false);
+        };
+        if self
+            .local_get::<u64>(key::LOSS_RECORDED)
+            .await?
+            .is_some_and(|recorded| recorded > loss.boundary.generation)
+        {
+            return Ok(false);
+        }
+        if self
+            .app
+            .own_identity()
+            .body()
+            .recovery_from
+            .is_some_and(|from| loss.boundary.generation <= from)
+        {
+            return Ok(false);
+        }
+        Ok(!loss.boundary.uncertain(Some(list)))
     }
 
     /// The newest declared loss known to this wallet or its current service.

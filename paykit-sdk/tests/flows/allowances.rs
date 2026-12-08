@@ -14320,11 +14320,7 @@ async fn test_pending_capacity_waits_for_a_fresh_listing_after_a_delayed_page() 
         .await
         .unwrap()
         .is_some());
-    let collection_id = pubky_dispatch_core::ident::collection_id(
-        &wallet.identity(),
-        wallet.app().naming_key(),
-        kind.name(),
-    );
+    let collection_id = wallet.app().collection_id(kind.name());
     let page_path = format!(
         "records?collection={}",
         pubky_dispatch_core::enc::b64(&collection_id)

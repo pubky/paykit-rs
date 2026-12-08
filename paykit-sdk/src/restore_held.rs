@@ -921,12 +921,8 @@ impl Paykit {
         {
             return Ok(Fresh::Unreadable);
         }
-        // A record that carries `lost_to_delete` is decided on what it holds. Paykit spec
-        // 7.2 asks only that "the record read afresh ... holds that exact message" (and no
-        // receipt for its attempt, or no stop of the counterparty's). The loss marker's
-        // rule is about paying through the record: a reader takes a payer's record "as one
-        // whose occurrence ... is paid never, automatically or by hand" (Paykit wire 5,
-        // `lost_to_delete`). Releasing the original proof or stop pays nothing again.
+        // A readable, authenticated, undisputed record is decided on what it holds (Paykit spec
+        // 7.2): releasing the original proof or stop pays nothing again.
         if let Some(held) = self.app.shared_record(&key).await? {
             if !held.authenticated
                 || held.flagged

@@ -12,9 +12,9 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 217 at N, 217 at 8N
-  entries read or scanned: 44 at N, 72 at 8N
-  store bytes scanned: 63832 at N, 227348 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 40 at N, 54 at 8N
+  store bytes scanned: 7500 at N, 9348 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -101,22 +101,22 @@ axis: records
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 67824 at N, 229492 at 8N
+    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
     rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 3 at N, 3 at 8N; 6 at N, 6 at 8N; 6129 at N, 6129 at 8N
-  verdict: known gap: the store work grows with unrelated history, in proct/, rec/
+  verdict: known gap: the store work grows with unrelated history, in proct/
 
 axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 217 at N, 217 at 8N
-  entries read or scanned: 50 at N, 120 at 8N
-  store bytes scanned: 77328 at N, 335268 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 46 at N, 102 at 8N
+  store bytes scanned: 12774 at N, 51540 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -203,22 +203,22 @@ axis: messages
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 76046 at N, 295220 at 8N
+    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
     rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 3 at N, 3 at 8N; 12 at N, 54 at 8N; 11403 at N, 48321 at 8N
-  verdict: known gap: the store work grows with unrelated history, in proct/, rec/, sent/
+  verdict: known gap: the store work grows with unrelated history, in proct/, sent/
 
 axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 217 at N, 217 at 8N
-  entries read or scanned: 56 at N, 168 at 8N
-  store bytes scanned: 96416 at N, 487994 at 8N
+  store calls: 216 at N, 216 at 8N
+  entries read or scanned: 52 at N, 150 at 8N
+  store bytes scanned: 19758 at N, 107412 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -305,11 +305,11 @@ axis: journal
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 88150 at N, 392082 at 8N
+    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11570 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
     rhelda: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rmem: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     sent/: 3 at N, 3 at 8N; 18 at N, 102 at 8N; 18387 at N, 104193 at 8N
-  verdict: known gap: the store work grows with unrelated history, in proct/, rec/, sent/
+  verdict: known gap: the store work grows with unrelated history, in proct/, sent/

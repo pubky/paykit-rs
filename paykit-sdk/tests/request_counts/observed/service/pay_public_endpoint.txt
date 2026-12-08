@@ -16,9 +16,9 @@ totals
   requests still open at the end: 0
   virtual time: 800 ms
   rounds: 10
-  wire bytes: up 11187, down 13344
+  wire bytes: up 11267, down 13344
   store calls: get 185, scan 65, commit 27, commit_if 0, acquire 0
-  store bytes: read 81561, scanned 87153, written 136538
+  store bytes: read 82191, scanned 87474, written 136892
   timers armed: 2000 ms (not fired)
   rail calls: select_endpoints, transfer, transfer, transfer, pay
 
@@ -31,7 +31,7 @@ marks
 store bytes scanned by key family
   chain/: 206
   ocert/: 1706
-  opq/: 75729
+  opq/: 76050
   out/: 7202
   p/paykit/bk/: 0
   p/paykit/bw/: 0
@@ -49,13 +49,13 @@ calls in order
   240 ms | rail transfer
   round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id1} [get_claim] -> 404, up 0, down 53
   round 5, 320 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
-  round 6, 400 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 2433, down 2678
+  round 6, 400 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 2473, down 2678
   480 ms | rail transfer
   480 ms | rail transfer
   480 ms | mark money_can_move
   480 ms | rail pay
   480 ms | mark user_sees_result
-  round 7, 480 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 6925, down 2636
+  round 7, 480 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 6965, down 2636
   round 8, 560 ms | wallet -> peer-dispatch PUT /v1/{seller}/peers [put_peers] -> 200, up 805, down 31
   round 9, 640 ms | wallet -> peer-dispatch GET /v1/{seller}/directory [directory] -> 200, up 0, down 3272
   round 10, 720 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
