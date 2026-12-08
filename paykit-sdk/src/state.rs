@@ -1541,6 +1541,13 @@ impl StoredEntry {
         self.0.user_paid
     }
 
+    /// Whether the entry, as written, waits for the payee's receipt because the claim showed
+    /// its attempt `failed` when the payment was found made; the receipt clears it, so it is
+    /// read without the method's word, which only grows.
+    pub(crate) fn failed_on_claim(&self) -> bool {
+        self.0.failed_on_claim
+    }
+
     /// Whether the entry, as written, holds the acceptance at `msg_id` withdrawn: a mark the
     /// method's word never changes, so it is read without it.
     pub(crate) fn withdrew_acceptance(&self, msg_id: &str) -> bool {

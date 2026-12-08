@@ -1787,6 +1787,19 @@ pub(crate) fn restore_paykit_layer(
             }
             other => (backup, other),
         };
+        // The backup's copy taken over the installation's, holding the proof, keeps the
+        // installation's word that the claim showed the attempt `failed` when the payment was
+        // found made, so the payee's receipt still tells the user once the claim is gone
+        // (Paykit spec 7.2, What a payment method declares). Taken from the installation's
+        // entry, not the facts: the facts only grow, so they would set it again over a copy
+        // whose receipt already cleared it. A copy without the proof takes nothing here.
+        if entry.rail_proof.is_some()
+            && installed
+                .as_ref()
+                .is_some_and(|copy| copy.failed_on_claim())
+        {
+            entry.failed_on_claim = true;
+        }
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
         // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged

@@ -5197,3 +5197,257 @@ async fn test_restore_older_in_place_keeps_a_kept_payee_cancellation() {
     let paid = app.pay_request(&next, options).await.outcome.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
+
+/// The store's journal entry of `attempt`, as written.
+async fn entry_of(app: &Paykit, attempt: &paykit_lib::AttemptId) -> Option<serde_json::Value> {
+    app.app()
+        .protocol_get("paykit", format!("j/{}", attempt.to_text()).as_bytes())
+        .await
+        .unwrap()
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A payment found made after the user's `unknown`, then `failed`, whose claim showed it
+/// `failed` only once the backup holding its proof was taken. Alice's wallet, on `storage`,
+/// pays bob's request; the method gives no word, and the user resolves the attempt `unknown`,
+/// then `failed`, whose batch applies with its answer lost and stays kept. The method then
+/// shows the payment made: the proof is learned while the claim can't be read, and
+/// `with_proof` is taken. The outcome then reads `failed` on the claim, while its batch
+/// can't go. Returns the wallet, the shop, the attempt, a backup taken while the payment was
+/// open and `with_proof`.
+async fn claim_failure_after_the_backup(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (
+    Paykit,
+    Paykit,
+    paykit_lib::AttemptId,
+    PaykitBackup,
+    PaykitBackup,
+) {
+    use paykit_sdk::Resolution;
+    use pubky_dispatch_client::testing::Fault;
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut wallet = w
+        .wallet_with("wallet", storage, PaykitConfig::default())
+        .await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let open = wallet.backup().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // `unknown` is for an attempt orphaned on its claim.
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let unreachable = |path: &str| Fault::Unreachable {
+        path: path.into(),
+        after: 0,
+    };
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    w.alice.dispatch().fail_next(unreachable("/ops"));
+    let kept = wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await;
+    assert!(kept.is_err(), "{kept:?}");
+    w.rail.settle(&attempt_id, true);
+    w.alice.dispatch().fail_next(unreachable("claims"));
+    let _ = wallet.resume_payments().await;
+    let learned = entry_of(&wallet, &attempt_id).await.unwrap();
+    assert!(learned["d"]["rail_proof"].is_object(), "{learned}");
+    assert_eq!(learned["d"]["failed_on_claim"], false, "{learned}");
+    let with_proof = wallet.backup().await.unwrap();
+    // The kept batch, and so the outcome's after it, doesn't go through.
+    w.alice.dispatch().fail_next(unreachable("/ops"));
+    w.alice.dispatch().fail_next(unreachable("/ops"));
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [PayOutcome::PaidOutcomeUnwritten { attempt_id: unwritten, .. }] if *unwritten == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    let read = entry_of(&wallet, &attempt_id).await.unwrap();
+    assert_eq!(read["d"]["failed_on_claim"], true, "{read}");
+    (wallet, shop, attempt_id, open, with_proof)
+}
+
+/// `backup` restored in place over `storage`, out of reconcile.
+async fn restored_in_place(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    backup: &PaykitBackup,
+) -> Paykit {
+    let mut again = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    again.receive(None).await.unwrap();
+    again.reconcile().await.unwrap();
+    again.end_reconcile(UserConfirmed::new()).await.unwrap();
+    again
+}
+
+#[tokio::test]
+async fn test_restore_in_place_keeps_the_installations_claim_failure_over_an_older_proof() {
+    // The backup holds the proof, taken before the claim was read `failed`; the
+    // installation's entry holds that failure. Restored in place, the backup's copy is
+    // taken with the installation's word, so once the claim is gone the payee's receipt
+    // still tells the user it was paid after `failed` (Paykit spec 7.2, 7.3).
+    let w = World::new();
+    let storage = store();
+    let (wallet, mut shop, attempt_id, _open, with_proof) =
+        claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+    w.clock
+        .advance_ms(32 * pubky_dispatch_core::records::DAY_MS);
+    let mut again = restored_in_place(&w, storage, &with_proof).await;
+    let restored = entry_of(&again, &attempt_id).await;
+    assert_eq!(
+        restored
+            .as_ref()
+            .map(|entry| entry["d"]["failed_on_claim"].clone()),
+        Some(serde_json::json!(true)),
+        "{restored:?}"
+    );
+    again.app_mut().prune_claim_evidence().await.unwrap();
+    assert!(again
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    again.resume_payments().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    again.receive(None).await.unwrap();
+    let notices = again.notices().await.unwrap();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].kind, paykit_sdk::NoticeKind::PaidAfterFailed);
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_takes_no_claim_failure_the_receipt_cleared() {
+    // The installation's receipt cleared the claim's failure; the older backup's copy holds
+    // the proof without it. Restored in place, the copy stays without it: the attempt's facts,
+    // which only grow, still hold it, and taken from there it would wait again for a receipt
+    // that already came (Paykit spec 7.2).
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, mut shop, attempt_id, _open, with_proof) =
+        claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed.iter().any(
+            |o| matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id)
+        ),
+        "{resumed:?}"
+    );
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    wallet.receive(None).await.unwrap();
+    let received = entry_of(&wallet, &attempt_id).await.unwrap();
+    assert_eq!(received["d"]["failed_on_claim"], false, "{received}");
+    drop(wallet);
+    let mut again = restored_in_place(&w, storage, &with_proof).await;
+    let restored = entry_of(&again, &attempt_id).await.unwrap();
+    assert_eq!(restored["d"]["failed_on_claim"], false, "{restored}");
+    again.resume_payments().await.unwrap();
+    again.receive(None).await.unwrap();
+    let notices = again.notices().await.unwrap();
+    assert!(notices.len() <= 1, "{notices:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_gives_no_claim_failure_to_a_copy_without_the_proof() {
+    // The installation's entry holds the claim's failure, but what the method said holds no
+    // proof, and the backup's copy is still open. Restored in place, that copy takes no
+    // claim failure: it waits for no receipt of a payment it doesn't know made (Paykit spec
+    // 7.2).
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, _shop, attempt_id, open, _with_proof) =
+        claim_failure_after_the_backup(&w, Arc::clone(&storage)).await;
+    let facts_key = format!("jf/{}", attempt_id.to_text()).into_bytes();
+    let mut facts: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", &facts_key)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let d = &mut facts["d"];
+    d["proof"] = serde_json::Value::Null;
+    d["paid_at_ms"] = serde_json::Value::Null;
+    d["proof_msg_id"] = serde_json::Value::Null;
+    d["failed_on_claim"] = serde_json::json!(false);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: facts_key,
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+    let again = restored_in_place(&w, storage, &open).await;
+    let restored = entry_of(&again, &attempt_id).await.unwrap();
+    assert!(restored["d"]["rail_proof"].is_null(), "{restored}");
+    assert_eq!(restored["d"]["failed_on_claim"], false, "{restored}");
+}
