@@ -5,10 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Markdown files whose broken links are fixed on the spec branch, not here.
-const LINK_EXCEPTIONS: &[&str] = &[
-    // Links to library files that do not exist on this branch; spec files change on master.
-    "specs/payment-endpoint-identifier.md",
+/// Broken links, as `(file, target)`, that are fixed on the spec branch, not here.
+const LINK_EXCEPTIONS: &[(&str, &str)] = &[
+    // Library files that do not exist on this branch; spec files change on master.
+    (
+        "specs/payment-endpoint-identifier.md",
+        "../paykit-lib/src/payment_endpoint.rs",
+    ),
+    (
+        "specs/payment-endpoint-identifier.md",
+        "../paykit-lib/README.md",
+    ),
 ];
 
 fn root() -> PathBuf {
@@ -53,7 +60,11 @@ fn relative_links(text: &str) -> Vec<(usize, String)> {
             .match_indices("](")
             .map(|(i, _)| prose.split_at(i + 2))
         {
-            let target = rest.split([')', ' ']).next().unwrap_or("");
+            // An angle-bracket destination `<path>` may hold spaces and ends at `>`.
+            let target = match rest.strip_prefix('<') {
+                Some(inner) => inner.split('>').next().unwrap_or(""),
+                None => rest.split([')', ' ']).next().unwrap_or(""),
+            };
             let skip = target.is_empty()
                 || target.starts_with('#')
                 || target.starts_with("http://")
@@ -74,7 +85,7 @@ fn test_repository_relative_markdown_links_resolve() {
     let mut broken = Vec::new();
     let documents: Vec<String> = tracked_files()
         .into_iter()
-        .filter(|p| p.ends_with(".md") && !LINK_EXCEPTIONS.contains(&p.as_str()))
+        .filter(|p| p.ends_with(".md"))
         .collect();
     assert!(documents.iter().any(|p| p == "README.md"));
     for path in documents {
@@ -86,7 +97,7 @@ fn test_repository_relative_markdown_links_resolve() {
                 Some(from_root) => root.join(from_root),
                 None => root.join(dir).join(file),
             };
-            if !resolved.exists() {
+            if !resolved.exists() && !LINK_EXCEPTIONS.contains(&(path.as_str(), target.as_str())) {
                 broken.push(format!("{path}:{line}: {target}"));
             }
         }
@@ -101,9 +112,9 @@ fn test_repository_relative_markdown_links_resolve() {
 #[test]
 fn test_repository_link_reader_skips_code_and_external_links() {
     let text = "[a](docs/x.md#part) and `[b](code.md)` [c](https://e.com) [d](#top)\n\
-                ```\n[e](fenced.md)\n```\n[f](../g.md \"title\")\n";
+                ```\n[e](fenced.md)\n```\n[f](../g.md \"title\") [h](<my file.md>)\n";
     let links: Vec<String> = relative_links(text).into_iter().map(|(_, t)| t).collect();
-    assert_eq!(links, vec!["docs/x.md#part", "../g.md"]);
+    assert_eq!(links, vec!["docs/x.md#part", "../g.md", "my file.md"]);
 }
 
 #[test]
@@ -112,9 +123,11 @@ fn test_repository_code_and_config_files_are_ascii() {
     let checked: Vec<String> = tracked_files()
         .into_iter()
         .filter(|p| {
-            [".rs", ".toml", ".yml", ".yaml", ".sh"]
-                .iter()
-                .any(|e| p.ends_with(e))
+            [
+                ".rs", ".toml", ".yml", ".yaml", ".sh", ".py", ".swift", ".kt", ".kts",
+            ]
+            .iter()
+            .any(|e| p.ends_with(e))
                 || p == "AGENTS.md"
                 || p == "README.md"
         })

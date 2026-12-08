@@ -7,6 +7,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// This target reads only the dependency lists and members; the rest serves `workspace.rs`.
+#[allow(dead_code)]
+#[path = "support/manifest.rs"]
+mod manifest;
+
+use manifest::{members, root, Kind, Manifest};
+
 /// Crates that would bring a runtime, network, database or filesystem into `paykit-lib`, or
 /// another Paykit crate, which `paykit-lib` never depends on.
 const FORBIDDEN_LIB_DEPENDENCIES: &[&str] = &[
@@ -21,7 +28,12 @@ const FORBIDDEN_LIB_DEPENDENCIES: &[&str] = &[
     "ureq",
     "sqlx",
     "rusqlite",
+    "diesel",
+    "postgres",
+    "tokio-postgres",
     "tempfile",
+    "chrono",
+    "time",
     "pubky",
     "pubky-dispatch-client",
     "pubky-dispatch-harness",
@@ -51,37 +63,18 @@ const FORBIDDEN_LIB_CODE: &[&str] = &[
     "LazyLock",
     "LazyCell",
     "thread_local",
+    "println!",
+    "eprintln!",
+    "print!",
+    "eprint!",
+    "dbg!",
 ];
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("paykit-lib sits in the workspace root")
-        .to_path_buf()
-}
+/// The std modules that do I/O or reach the process environment.
+const FORBIDDEN_STD_MODULES: &[&str] = &["fs", "net", "env", "process", "thread"];
 
-/// The dependency names of a manifest's `[dependencies]` and `[target.*.dependencies]`.
-fn normal_dependency_names(manifest: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut in_deps = false;
-    for line in manifest.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some(header) = line.strip_prefix('[') {
-            let header = header.trim_end_matches(']');
-            in_deps = header == "dependencies"
-                || (header.starts_with("target.") && header.ends_with(".dependencies"));
-            if let Some(name) = header.strip_prefix("dependencies.") {
-                names.push(name.to_string());
-            }
-        } else if in_deps {
-            if let Some((name, _)) = line.split_once('=') {
-                // A dotted key such as `serde.workspace` names the dependency before the dot.
-                names.push(name.split('.').next().unwrap_or("").trim().to_string());
-            }
-        }
-    }
-    names
-}
+/// Interior-mutable types that make a `static` global state.
+const FORBIDDEN_STATIC_TYPES: &[&str] = &["Atomic", "Mutex", "RwLock", "RefCell"];
 
 /// Rust source with comments removed, and a mask marking the characters inside string and
 /// character literals.
@@ -112,11 +105,16 @@ fn strip_comments(src: &str) -> (Vec<char>, Vec<bool>) {
                     i += 1;
                 }
             }
+            // A comment between two tokens still separates them.
+            code.push(' ');
+            literal.push(false);
         } else if s[i] == 'r'
-            && (i == 0 || !ident(s[i - 1]) || (s[i - 1] == 'b' && (i < 2 || !ident(s[i - 2]))))
+            && (i == 0
+                || !ident(s[i - 1])
+                || (matches!(s[i - 1], 'b' | 'c') && (i < 2 || !ident(s[i - 2]))))
             && matches!(next, Some('"') | Some('#'))
         {
-            // A raw string: `r"..."` or `r#"..."#`, also after `b`.
+            // A raw string: `r"..."` or `r#"..."#`, also after `b` or `c`.
             let mut j = i + 1;
             while s.get(j) == Some(&'#') {
                 j += 1;
@@ -223,16 +221,10 @@ fn code_contains(code: &str, mask: &[bool], needle: &str) -> bool {
     })
 }
 
+/// Every `.rs` file under `dir`.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read source directory") {
         let path = entry.expect("source entry").path();
-        // Unit test modules kept in their own files are test code.
-        if path
-            .file_name()
-            .is_some_and(|n| n == "tests" || n == "tests.rs")
-        {
-            continue;
-        }
         if path.is_dir() {
             rust_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
@@ -241,28 +233,141 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn workspace_members() -> Vec<String> {
-    let root = fs::read_to_string(workspace_root().join("Cargo.toml")).expect("root manifest");
-    let line = root
-        .lines()
-        .find(|l| l.trim_start().starts_with("members"))
-        .expect("workspace members");
-    line.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
-        .collect()
+/// The modules `file` declares under `#[cfg(test)]` as `mod name;`.
+fn test_module_names(src: &str) -> Vec<String> {
+    let code: String = strip_comments(src).0.into_iter().collect();
+    let mut names = Vec::new();
+    for (at, attr) in code.match_indices("#[cfg(test)]") {
+        let mut rest = code[at + attr.len()..].trim_start();
+        while rest.starts_with("#[") {
+            rest = rest[rest.find(']').map_or(rest.len(), |e| e + 1)..].trim_start();
+        }
+        if let Some(after) = rest.strip_prefix("pub") {
+            rest = after.trim_start();
+            if rest.starts_with('(') {
+                rest = rest[rest.find(')').map_or(rest.len(), |e| e + 1)..].trim_start();
+            }
+        }
+        let Some(after) = rest.strip_prefix("mod ") else {
+            continue;
+        };
+        let after = after.trim_start();
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if after[name.len()..].trim_start().starts_with(';') {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The non-test sources of one crate: every file under `src` except the files and directories
+/// of modules declared under `#[cfg(test)]`.
+fn production_files(src_dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    rust_files(src_dir, &mut files);
+    let mut test_paths = Vec::new();
+    for file in &files {
+        let parent = file.parent().expect("a source directory");
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let module_dir = if matches!(stem, "lib" | "main" | "mod") {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        for name in test_module_names(&fs::read_to_string(file).expect("read source")) {
+            test_paths.push(module_dir.join(format!("{name}.rs")));
+            test_paths.push(module_dir.join(name));
+        }
+    }
+    files.retain(|f| !test_paths.iter().any(|t| f.starts_with(t)));
+    files
+}
+
+/// The std modules a grouped import such as `use std::{fs, io}` names.
+fn grouped_std_modules(code: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    for (at, group) in code.match_indices("std::{") {
+        let mut depth = 1;
+        let mut item = String::new();
+        for c in code[at + group.len()..].chars() {
+            match c {
+                '{' => depth += 1,
+                '}' | ',' if depth == 1 => {
+                    let first = item.trim().split([':', ' ']).next().unwrap_or("");
+                    modules.push(first.to_string());
+                    item.clear();
+                    if c == '}' {
+                        break;
+                    }
+                }
+                '}' => depth -= 1,
+                _ if depth == 1 => item.push(c),
+                _ => {}
+            }
+        }
+    }
+    modules
+}
+
+/// The `static` items whose type holds interior-mutable state.
+fn mutable_statics(code: &str, mask: &[bool]) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let pattern: Vec<char> = "static".chars().collect();
+    // A `'` before it makes a `'static` lifetime, not an item.
+    let joined =
+        |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '\'');
+    let mut found = Vec::new();
+    for at in 0..chars.len() {
+        if mask[at]
+            || !chars[at..].starts_with(&pattern)
+            || (at > 0 && joined(chars.get(at - 1)))
+            || joined(chars.get(at + pattern.len()))
+        {
+            continue;
+        }
+        let item: String = chars[at..]
+            .iter()
+            .take_while(|c| **c != '=' && **c != ';')
+            .collect();
+        if FORBIDDEN_STATIC_TYPES.iter().any(|t| item.contains(t)) {
+            found.push(item.trim().to_string());
+        }
+    }
+    found
+}
+
+/// What in one source breaks the library's purity.
+fn purity_violations(src: &str) -> Vec<String> {
+    let (code, mask) = production_code(src);
+    let mut found: Vec<String> = FORBIDDEN_LIB_CODE
+        .iter()
+        .filter(|needle| code_contains(&code, &mask, needle))
+        .map(|needle| needle.to_string())
+        .collect();
+    for module in grouped_std_modules(&code) {
+        if FORBIDDEN_STD_MODULES.contains(&module.as_str()) {
+            found.push(format!("std::{{{module}}}"));
+        }
+    }
+    found.extend(mutable_statics(&code, &mask));
+    found
 }
 
 #[test]
 fn test_purity_lib_manifest_has_no_runtime_io_or_paykit_dependency() {
-    let manifest = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
-        .expect("paykit-lib manifest");
-    let names = normal_dependency_names(&manifest);
-    assert!(names.iter().any(|n| n == "pubky-dispatch-core"));
+    let manifest = Manifest::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+    let names: Vec<&str> = manifest
+        .of(Kind::Normal)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert!(names.contains(&"pubky-dispatch-core"));
     for forbidden in FORBIDDEN_LIB_DEPENDENCIES {
         assert!(
-            !names.iter().any(|n| n == forbidden),
+            !names.contains(forbidden),
             "paykit-lib [dependencies] names {forbidden}: the library is pure (Paykit spec 1)"
         );
     }
@@ -270,31 +375,25 @@ fn test_purity_lib_manifest_has_no_runtime_io_or_paykit_dependency() {
 
 #[test]
 fn test_purity_lib_source_has_no_async_clock_io_or_global_state() {
-    let mut files = Vec::new();
-    rust_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut files,
-    );
+    let files = production_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
     assert!(files.len() > 5, "expected paykit-lib sources");
     for path in files {
-        let (code, mask) = production_code(&fs::read_to_string(&path).expect("read source"));
-        for needle in FORBIDDEN_LIB_CODE {
-            assert!(
-                !code_contains(&code, &mask, needle),
-                "{} uses {needle:?}: paykit-lib does no I/O, reads no clock and holds no global \
-                 state",
-                path.display()
-            );
-        }
+        let found = purity_violations(&fs::read_to_string(&path).expect("read source"));
+        assert!(
+            found.is_empty(),
+            "{} uses {found:?}: paykit-lib does no I/O, reads no clock and holds no global state",
+            path.display()
+        );
     }
 }
 
 #[test]
 fn test_purity_no_paykit_source_uses_a_dispatch_label() {
-    let root = workspace_root();
+    let root = root();
+    let members = members(&fs::read_to_string(root.join("Cargo.toml")).expect("root manifest"));
     let mut files = Vec::new();
-    for member in workspace_members() {
-        rust_files(&root.join(member).join("src"), &mut files);
+    for member in members {
+        files.extend(production_files(&root.join(member).join("src")));
     }
     assert!(!files.is_empty(), "expected Paykit sources");
     for path in files {
@@ -311,29 +410,52 @@ fn test_purity_no_paykit_source_uses_a_dispatch_label() {
 #[test]
 fn test_purity_scanner_ignores_comments_literals_and_test_items() {
     let src = "/// async fn\n// std::fs\n/* SystemTime /* nested */ */\nfn a() -> &'static str \
-               { \"std::env\" }\nconst Q: char = '\"';\n#[cfg(test)]\nmod tests { fn b() { \
+               { \"std::env\" }\nconst Q: char = '\"';\nconst R: &CStr = cr#\"println!(\"x\")\"#;\n\
+               static S: &'static str = \"Mutex\";\n#[cfg(test)]\nmod tests { fn b() { \
                async {}; } }\nfn c() {}\n";
-    let (code, mask) = production_code(src);
-    for needle in FORBIDDEN_LIB_CODE {
-        assert!(!code_contains(&code, &mask, needle), "{needle} in {code}");
-    }
+    assert!(
+        purity_violations(src).is_empty(),
+        "{:?}",
+        purity_violations(src)
+    );
+    let (code, _) = production_code(src);
     assert!(code.contains("fn c()") && code.contains("\"std::env\""));
 }
 
 #[test]
 fn test_purity_scanner_finds_code_constructs() {
-    let src = "use std::time::SystemTime;\nstatic mut X: u8 = 0;\nasync fn f() { g().await }\n\
-               fn h() -> &'static str { r#\"x\"# }\nuse std::fs;\n";
-    let (code, mask) = production_code(src);
-    for needle in ["SystemTime", "static mut", "async", ".await", "std::fs"] {
-        assert!(code_contains(&code, &mask, needle), "{needle} missed");
+    let src = "use std::time::SystemTime;\nstatic mut X: u8 = 0;\npub/**/async fn f() { \
+               g().await }\nfn h() -> &'static str { r#\"x\"# }\nuse std::fs as files;\n\
+               use std::{io, net::TcpStream, env as e};\nfn d() { dbg!(1); eprintln!(\"x\"); }\n\
+               static COUNT: AtomicU64 = AtomicU64::new(0);\n\
+               pub(crate) static CACHE: Mutex<Vec<u8>> = Mutex::new(Vec::new());\n";
+    let found = purity_violations(src);
+    for needle in [
+        "SystemTime",
+        "static mut",
+        "async",
+        ".await",
+        "std::fs",
+        "std::{net}",
+        "std::{env}",
+        "dbg!",
+        "eprintln!",
+        "static COUNT: AtomicU64",
+        "static CACHE: Mutex<Vec<u8>>",
+    ] {
+        assert!(
+            found.iter().any(|f| f == needle),
+            "{needle} missed: {found:?}"
+        );
     }
-    assert!(!code_contains(&code, &mask, "Instant"));
+    assert!(!found
+        .iter()
+        .any(|f| f == "Instant" || f == "println!" || f == "std::{io}"));
 }
 
 #[test]
-fn test_purity_manifest_reader_takes_only_normal_dependencies() {
-    let manifest = "[dependencies]\nserde.workspace = true\ntokio = \"1\" # runtime\n\
-                    [dev-dependencies]\ntempfile = \"3\"\n";
-    assert_eq!(normal_dependency_names(manifest), vec!["serde", "tokio"]);
+fn test_purity_test_modules_come_from_their_declarations() {
+    let src = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod \
+               fixtures;\nmod helpers;\n#[cfg(test)]\nmod inline {}\n";
+    assert_eq!(test_module_names(src), vec!["tests", "fixtures"]);
 }

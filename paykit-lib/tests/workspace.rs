@@ -1,10 +1,12 @@
 //! Dependencies point one way, and test-only features and the Dispatch harness stay out of
 //! every production build.
-//!
-//! The manifests are read as plain text: each dependency and feature fits on one line.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+
+#[path = "support/manifest.rs"]
+mod manifest;
+
+use manifest::{enabled_features, is_true, members, quoted, root, Kind, Manifest};
 
 /// The test-only features, by the crate that declares them. No crate's normal dependencies, no
 /// workspace dependency and no other feature turns one on.
@@ -12,134 +14,148 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("paykit-lib", "test-vectors"),
     ("paykit-sdk", "test-support"),
     ("paykit-ffi", "test-wallet"),
+    ("pubky-dispatch", "test-util"),
     ("pubky-dispatch-core", "test-vectors"),
     ("pubky-dispatch-client", "test-support"),
+    ("tokio", "test-util"),
 ];
 
 /// The Dispatch's test service crate, which only tests and test-only features pull in.
 const HARNESS: &str = "pubky-dispatch-harness";
 
-/// The Paykit crates of the workspace.
-const PAYKIT_CRATES: &[&str] = &["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"];
+/// The Paykit crates this file states rules for; every member is inspected.
+const KNOWN_CRATES: &[&str] = &["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"];
 
-/// One manifest, as `(section, key, value)` lines.
-struct Manifest(Vec<(String, String, String)>);
-
-impl Manifest {
-    fn read(path: &Path) -> Self {
-        let text = fs::read_to_string(path).expect("read manifest");
-        let mut section = String::new();
-        let mut lines = Vec::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
-            if let Some(header) = line.strip_prefix('[') {
-                section = header.trim_end_matches(']').to_string();
-            } else if let Some((key, value)) = line.split_once('=') {
-                // A dotted key such as `paykit-lib.workspace` names the dependency before the dot.
-                let key = key.split('.').next().unwrap_or("").trim();
-                lines.push((section.clone(), key.to_string(), value.to_string()));
-            }
-        }
-        Manifest(lines)
+fn workspace_members() -> Vec<String> {
+    let members = members(&fs::read_to_string(root().join("Cargo.toml")).expect("root manifest"));
+    for known in KNOWN_CRATES {
+        assert!(members.iter().any(|m| m == known), "{known} is a member");
     }
-
-    /// `(name, spec)` of each entry in a dependency section matching `wanted`.
-    fn dependencies(&self, wanted: impl Fn(&str) -> bool) -> Vec<(&str, &str)> {
-        self.0
-            .iter()
-            .filter(|(section, _, _)| wanted(section))
-            .map(|(_, key, value)| (key.as_str(), value.as_str()))
-            .collect()
-    }
-
-    /// Entries of `[dependencies]` and `[target.*.dependencies]`.
-    fn normal(&self) -> Vec<(&str, &str)> {
-        self.dependencies(|s| {
-            s == "dependencies" || (s.starts_with("target.") && s.ends_with(".dependencies"))
-        })
-    }
-
-    /// Entries of every dependency section, dev and build ones included.
-    fn all(&self) -> Vec<(&str, &str)> {
-        self.dependencies(|s| s.ends_with("dependencies") && s != "workspace.dependencies")
-    }
-
-    /// `(name, enabled)` of each entry of `[features]`.
-    fn features(&self) -> Vec<(&str, &str)> {
-        self.dependencies(|s| s == "features")
-    }
-}
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("paykit-lib sits in the workspace root")
-        .to_path_buf()
+    members
 }
 
 fn member(name: &str) -> Manifest {
     Manifest::read(&root().join(name).join("Cargo.toml"))
 }
 
-/// The quoted strings of a TOML value, such as the members of a `features` array.
-fn quoted(value: &str) -> Vec<&str> {
-    value.split('"').skip(1).step_by(2).collect()
-}
-
-/// The quoted features a dependency spec turns on.
-fn enabled_features(spec: &str) -> Vec<&str> {
-    spec.split_once("features")
-        .map(|(_, rest)| quoted(rest.split(']').next().unwrap_or("")))
-        .unwrap_or_default()
+/// Every dependency name of a manifest, dev and build ones included.
+fn all_dependencies(manifest: &Manifest) -> Vec<&str> {
+    [Kind::Normal, Kind::Dev]
+        .into_iter()
+        .flat_map(|kind| manifest.of(kind))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 fn is_test_only(krate: &str, feature: &str) -> bool {
     TEST_ONLY_FEATURES.contains(&(krate, feature))
 }
 
+/// The problems in one manifest's normal dependencies and features.
+fn production_problems(krate: &str, manifest: &Manifest) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, spec) in manifest.of(Kind::Normal) {
+        for feature in enabled_features(spec) {
+            if is_test_only(name, feature) {
+                problems.push(format!(
+                    "[dependencies] turns on test-only {name}/{feature}"
+                ));
+            }
+        }
+        if name == HARNESS && !is_true(spec, "optional") {
+            problems.push(format!("[dependencies] pulls in {HARNESS} in every build"));
+        }
+    }
+    for (feature, value) in manifest.of(Kind::Features) {
+        if is_test_only(krate, feature) {
+            continue;
+        }
+        for enabled in quoted(value) {
+            let target = enabled.strip_prefix("dep:").unwrap_or(enabled);
+            let (dep, dep_feature) = target.split_once('/').unwrap_or((krate, target));
+            let dep = dep.trim_end_matches('?');
+            // `"name"` and `"dep:name"` both turn on an optional dependency.
+            if dep == HARNESS || dep_feature == HARNESS {
+                problems.push(format!("feature {feature} pulls in {HARNESS}"));
+            } else if is_test_only(dep, dep_feature) {
+                problems.push(format!("feature {feature} turns on test-only {enabled}"));
+            }
+        }
+    }
+    problems
+}
+
 #[test]
 fn test_workspace_dependencies_point_one_way() {
+    let paykit = workspace_members();
     let lib = member("paykit-lib");
-    for (name, _) in lib.all() {
+    for name in all_dependencies(&lib) {
         assert!(
-            name == "paykit-lib" || !PAYKIT_CRATES.contains(&name),
+            name == "paykit-lib" || !paykit.iter().any(|m| m == name),
             "paykit-lib depends on {name}: it depends on no other Paykit crate"
         );
     }
     let sdk = member("paykit-sdk");
-    let sdk_normal: Vec<&str> = sdk.normal().into_iter().map(|(n, _)| n).collect();
+    let sdk_normal: Vec<&str> = sdk.of(Kind::Normal).into_iter().map(|(n, _)| n).collect();
     assert!(
         sdk_normal.contains(&"paykit-lib"),
         "paykit-sdk builds on paykit-lib"
     );
-    for (name, _) in sdk.all() {
+    for name in all_dependencies(&sdk) {
         assert_ne!(name, "paykit-ffi", "paykit-sdk never depends on paykit-ffi");
+        // Routing is a layer above the protocol (specs/v0.2/capabilities-and-routing.md).
+        assert_ne!(
+            name, "paykit-solver",
+            "paykit-sdk never depends on paykit-solver"
+        );
     }
 }
 
-#[test]
-fn test_workspace_test_features_are_declared_where_listed() {
-    for (krate, feature) in TEST_ONLY_FEATURES {
-        if PAYKIT_CRATES.contains(krate) {
-            assert!(
-                member(krate)
-                    .features()
-                    .iter()
-                    .any(|(name, _)| name == feature),
-                "{krate} no longer declares {feature}; update TEST_ONLY_FEATURES"
-            );
+/// Where a crate's declared `test-` features and the list disagree.
+fn inventory_problems(krate: &str, manifest: &Manifest) -> Vec<String> {
+    let declared: Vec<&str> = manifest
+        .of(Kind::Features)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let mut problems: Vec<String> = declared
+        .iter()
+        .filter(|f| f.starts_with("test-") && !is_test_only(krate, f))
+        .map(|f| format!("{f} is not in TEST_ONLY_FEATURES"))
+        .collect();
+    for (owner, feature) in TEST_ONLY_FEATURES {
+        if *owner == krate && !declared.contains(feature) {
+            problems.push(format!("{feature} is no longer declared"));
         }
     }
+    problems
+}
+
+#[test]
+fn test_workspace_test_features_match_the_list() {
+    for krate in workspace_members() {
+        let problems = inventory_problems(&krate, &member(&krate));
+        assert!(problems.is_empty(), "{krate}: {problems:?}");
+    }
+    let manifest = Manifest::parse(
+        "[features]
+test-extra = []
+",
+    );
+    assert_eq!(
+        inventory_problems("paykit-lib", &manifest),
+        vec![
+            "test-extra is not in TEST_ONLY_FEATURES",
+            "test-vectors is no longer declared"
+        ]
+    );
 }
 
 #[test]
 fn test_workspace_production_builds_enable_no_test_feature_or_harness() {
     let root_manifest = Manifest::read(&root().join("Cargo.toml"));
     // Members that say `workspace = true` take these features too.
-    for (name, spec) in root_manifest.dependencies(|s| s == "workspace.dependencies") {
+    for (name, spec) in root_manifest.of(Kind::Workspace) {
         for feature in enabled_features(spec) {
             assert!(
                 !is_test_only(name, feature),
@@ -147,50 +163,61 @@ fn test_workspace_production_builds_enable_no_test_feature_or_harness() {
             );
         }
     }
-    for krate in PAYKIT_CRATES {
-        let manifest = member(krate);
-        for (name, spec) in manifest.normal() {
-            for feature in enabled_features(spec) {
-                assert!(
-                    !is_test_only(name, feature),
-                    "{krate} [dependencies] turns on test-only {name}/{feature}"
-                );
-            }
-            if name == HARNESS {
-                assert!(
-                    spec.contains("optional = true"),
-                    "{krate} [dependencies] pulls in {HARNESS} in every build"
-                );
-            }
-        }
-        for (feature, value) in manifest.features() {
-            if is_test_only(krate, feature) {
-                continue;
-            }
-            for enabled in quoted(value) {
-                let (dep, dep_feature) = enabled.split_once('/').unwrap_or((krate, enabled));
-                let dep = dep.trim_end_matches('?');
-                assert!(
-                    !is_test_only(dep, dep_feature),
-                    "{krate} feature {feature} turns on test-only {enabled}"
-                );
-                assert_ne!(
-                    enabled.strip_prefix("dep:"),
-                    Some(HARNESS),
-                    "{krate} feature {feature} pulls in {HARNESS}"
-                );
-            }
-        }
+    for krate in workspace_members() {
+        let problems = production_problems(&krate, &member(&krate));
+        assert!(problems.is_empty(), "{krate}: {problems:?}");
     }
 }
 
 #[test]
-fn test_workspace_feature_parsing_reads_specs() {
-    assert_eq!(
-        enabled_features(r#"{ workspace = true, features = ["test-support", "x"] }"#),
-        vec!["test-support", "x"]
+fn test_workspace_manifest_reader_finds_every_shape() {
+    let manifest = Manifest::parse(
+        "[dependencies]\nrt = { package = 'tokio', features = [\n  \"rt\",\n  'test-util',\n] }\n\
+         paykit-lib.workspace = true # comment\n\
+         [dependencies.pubky-dispatch-harness]\nworkspace = true\n\
+         [build-dependencies]\nchrono = \"0.4\"\n\
+         [target.'cfg(unix)'.dependencies]\npubky-dispatch-client = { features = [\"test-support\"] }\n\
+         [target.'cfg(unix)'.dependencies.renamed]\npackage = \"pubky-dispatch-core\"\n\
+         [dev-dependencies]\ntempfile = \"3\"\n\
+         [features]\nextra = [\"pubky-dispatch-harness\"]\ntools = [\"dep:pubky-dispatch-harness\"]\n\
+         [[bin]]\nname = \"x\"\n",
     );
-    assert!(enabled_features(r#"{ workspace = true, optional = true }"#).is_empty());
-    assert!(is_test_only("paykit-lib", "test-vectors"));
-    assert!(!is_test_only("paykit-lib", "signer"));
+    let normal: Vec<&str> = manifest
+        .of(Kind::Normal)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(
+        normal,
+        vec![
+            "tokio",
+            "paykit-lib",
+            HARNESS,
+            "chrono",
+            "pubky-dispatch-client",
+            "pubky-dispatch-core"
+        ]
+    );
+    let problems = production_problems("x", &manifest);
+    for expected in [
+        "[dependencies] turns on test-only tokio/test-util",
+        "[dependencies] turns on test-only pubky-dispatch-client/test-support",
+        "[dependencies] pulls in pubky-dispatch-harness in every build",
+        "feature extra pulls in pubky-dispatch-harness",
+        "feature tools pulls in pubky-dispatch-harness",
+    ] {
+        assert!(
+            problems.iter().any(|p| p == expected),
+            "{expected}: {problems:?}"
+        );
+    }
+
+    let optional = Manifest::parse("[dependencies]\npubky-dispatch-harness={optional=true}\n");
+    assert!(production_problems("x", &optional).is_empty());
+    let root = Manifest::parse("[workspace.dependencies.serde]\nversion = \"1\"\n");
+    assert_eq!(root.of(Kind::Workspace)[0].0, "serde");
+    assert_eq!(
+        members("[workspace]\nmembers = [\n  \"a\", # first\n  'b',\n]\n"),
+        vec!["a", "b"]
+    );
 }
