@@ -6233,6 +6233,9 @@ impl Paykit {
         updated.paid_at_ms = paid_at_ms;
         updated.failed_by_method = false;
         updated.stage = Stage::RailPaid;
+        // The claim's failure the caller read goes with the proof, so a copy of the entry
+        // from before it, which a kept batch may write back, still has it.
+        let failed_on_claim = updated.failed_on_claim;
         self.learn(&mut updated, |facts| {
             // A proof the facts hold already is this attempt's, and stays as it is; a
             // missing payment time for the same proof may still be learned.
@@ -6243,6 +6246,7 @@ impl Paykit {
                 facts.paid_at_ms = paid_at_ms;
             }
             facts.ask_again = false;
+            facts.failed_on_claim |= failed_on_claim;
         })
         .await?;
         *entry = updated;
@@ -7980,6 +7984,33 @@ mod tests {
             assert!(!sent.grows_to(&lost), "{lost:?}");
         }
         assert!(paid.grows_to(&sent));
+        // The claim's failure the proof was learned with is never taken back, a restore
+        // keeps it from either copy, and it is held only with a proof.
+        let on_failed_claim = AttemptFacts {
+            failed_on_claim: true,
+            ..sent.clone()
+        };
+        assert!(sent.grows_to(&on_failed_claim));
+        assert!(!on_failed_claim.grows_to(&sent));
+        assert!(
+            sent.clone()
+                .merged(on_failed_claim.clone())
+                .unwrap()
+                .failed_on_claim
+        );
+        assert!(
+            on_failed_claim
+                .clone()
+                .merged(none.clone())
+                .unwrap()
+                .failed_on_claim
+        );
+        assert!(AttemptFacts {
+            failed_on_claim: true,
+            ..none.clone()
+        }
+        .check()
+        .is_err());
         // The recheck's own flag may go.
         let asking = AttemptFacts {
             method_failed: true,

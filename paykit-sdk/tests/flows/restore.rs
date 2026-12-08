@@ -262,6 +262,85 @@ async fn test_restore_restored_failure_found_paid_stays_paid_once_the_history_fo
 }
 
 #[tokio::test]
+async fn test_restore_restored_failure_found_paid_keeps_its_claim_failure_through_a_replayed_write()
+{
+    // The restored app's write of the method's failure reaches the Dispatch but its answer
+    // is lost, so the batch stays kept with the entry as it was before the payment was found
+    // made. The next payment call finds it made and keeps that answer; the resume then
+    // sends the kept batch again, which writes that older copy back. The payment still
+    // reads as made after `failed` was on its claim: a receipt that comes once the claim is
+    // gone tells the user (Paykit spec 7.2, What a payment method declares).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut app = restored(&w, &backup).await;
+    app.reconcile().await.unwrap();
+    app.end_reconcile(UserConfirmed::new()).await.unwrap();
+    w.rail.settle(&attempt_id, false);
+    // The failure's write applies with its answer lost, and its retry doesn't go through.
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+            path: "/ops".into(),
+        });
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    let _ = app.resume_payments().await;
+    w.rail.complete_after_failure(&attempt_id);
+    let refused = app
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    let resumed = app.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
+        "{resumed:?}"
+    );
+    shop.receive(None).await.unwrap();
+    w.clock
+        .advance_ms(32 * pubky_dispatch_core::records::DAY_MS);
+    app.receive(None).await.unwrap();
+    app.app_mut().prune_claim_evidence().await.unwrap();
+    app.resume_payments().await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
+    app.receive(None).await.unwrap();
+    let notices: Vec<_> = app
+        .notices()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|notice| notice.kind == paykit_sdk::NoticeKind::PaidAfterFailed)
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].attempt_id, Some(attempt_id));
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn test_restore_unresolvable_attempt_stays_doubtful() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2357,6 +2436,7 @@ async fn test_restore_keeps_a_sighting_of_a_payment_this_installation_did_not_jo
             "paid_at_ms": null,
             "proof_msg_id": null,
             "method_failed": false,
+            "failed_on_claim": false,
             "ask_again": false,
             "paid_seen": sighted.then(|| serde_json::json!({
                 "source": { "kind": "paid_history" },

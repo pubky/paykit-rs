@@ -602,6 +602,7 @@ async fn test_local_state_users_resolution_beside_a_proof_the_recheck_found_read
         "paid_at_ms": null,
         "proof_msg_id": null,
         "method_failed": true,
+        "failed_on_claim": false,
         "ask_again": true,
         "paid_seen": null,
         "ledger_dropped": false,
