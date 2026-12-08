@@ -366,6 +366,26 @@ impl Paykit {
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
                         })) => {
+                            // That the payment was made is kept for its obligation first,
+                            // whether or not an entry can be rebuilt: a doubt left for want
+                            // of a destination never lets a confirmed payment go again. It is
+                            // kept by the later of the claim's pin and the deadline this app
+                            // computes from the request or its Billing Period, none (a
+                            // payment without a request) keeping it for good (Paykit spec
+                            // 7.1, No new attempt once paid).
+                            let own = match request_of(&obligation.record) {
+                                Some((_, body)) => {
+                                    body.attempt_deadline(obligation.period.as_ref())?
+                                }
+                                None => None,
+                            };
+                            let deadline = crate::state::named_deadline(
+                                true,
+                                read.as_ref().and_then(|read| read.view.deadline),
+                                Some(own),
+                            );
+                            self.saw_paid_unsettled(&id, obligation.claim_key, deadline)
+                                .await?;
                             if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
@@ -406,6 +426,12 @@ impl Paykit {
             let settled = read
                 .as_ref()
                 .is_some_and(|read| read.view.status == ClaimStatus::Settled);
+            // A claim read SETTLED keeps its mark, after this obligation's own work, as the
+            // feed's read of it does: it outlasts the claim and the client's evidence of it
+            // (Paykit spec 7.2, Kept proofs).
+            if settled {
+                self.keep_settled_mark(&obligation.claim_key).await?;
+            }
             let before_loss = if settled {
                 None
             } else {
@@ -926,6 +952,14 @@ impl Paykit {
             .filter(|_| on_claim && basis == Basis::Owner && resolution != Resolution::Unknown)
         {
             on_heap(|| self.keep_executor_reply(own, &applied.proofs)).await?;
+        }
+        // The user's `done` applied: its answer's SETTLED proof is kept as the obligation's
+        // mark now, not at the next read of the feed (Paykit spec 7.2, Kept proofs). A batch
+        // kept unanswered or refused returns above and marks nothing. It goes last: the
+        // `done` is applied and finished whatever happens here, so a failure to keep the mark
+        // leaves only the mark, which the next read of the feed keeps, and is not the call's.
+        if on_claim && resolution == Resolution::Done {
+            let _ = self.keep_settled_mark(obligation).await;
         }
         Ok(())
     }

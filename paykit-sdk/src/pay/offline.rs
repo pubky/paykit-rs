@@ -226,12 +226,21 @@ impl Paykit {
             entry.step = (claim.is_some()
                 && matches!(shown.outcome, Outcome::Open | Outcome::Unknown))
             .then_some(view.step);
-            entry.failed_on_claim = shown.outcome == Outcome::Failed;
+            let failed = shown.outcome == Outcome::Failed;
+            entry.failed_on_claim = failed;
             entry.offline = Some(OfflineRecording::Applied);
-            let mut tx = state::Tx::default();
-            entry.check_bound(|input| self.app.blind(input))?;
-            tx.put(&key::journal(&attempt), entry)?.delete(&marker);
-            self.local_commit(tx).await?;
+            // The claim's failure goes into the facts beside the proof, through `learn`, in
+            // the commit that journals it and drops the recording marker: that commit names
+            // the obligation paid too (Paykit spec 7.1, No new attempt once paid).
+            let marker = LocalWrite::Delete {
+                key: marker.into_bytes(),
+            };
+            self.learn_with(entry, Some(marker), |facts| {
+                if facts.proof.is_some() {
+                    facts.failed_on_claim |= failed;
+                }
+            })
+            .await?;
             return Ok(true);
         }
         if matches!(entry.offline, Some(OfflineRecording::Applied)) {

@@ -2391,6 +2391,54 @@ async fn test_period_payments_paid_after_failure_no_second_payment_by_policy_or_
 }
 
 #[tokio::test]
+async fn test_period_payments_named_paid_refused_before_divergent_records_warn() {
+    // The policy's payment of the period is confirmed failed, then answered paid, and the
+    // answer is kept for the period's obligation. The request record and the period record
+    // are then shown divergent, a warning the user could confirm: the payment by hand is
+    // refused as paid at once, without it (Paykit spec 7.1, No new attempt once paid).
+    let w = World::new();
+    let base = store();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    w.rail.next(Behaviour::Hang);
+    let first = by_policy(&mut wallet, &request, january()).await.unwrap();
+    let attempt = first.attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt, true);
+    let automatic = by_policy(&mut wallet, &request, january())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&automatic), Refusal::AlreadyPaid);
+    assert!(
+        crate::paid_after_failure::holds(
+            &wallet,
+            &format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation))
+        )
+        .await
+    );
+    let request_key = wallet.request(&request).await.unwrap().record;
+    let january_record = period_key(&wallet, &request, january());
+    for record in [request_key, january_record] {
+        crate::divergent::set_divergent(&base, &wallet, &record, true);
+    }
+    let manual = by_user(&mut wallet, &request, january(), PayOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&manual), Refusal::AlreadyPaid, "{manual:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
 async fn test_period_payments_by_policy_wait_while_a_failed_attempt_is_pending_at_the_method() {
     // The policy's payment of the period is left pending by the method, and the user
     // confirms it failed: while the method still reports it pending, the policy pays

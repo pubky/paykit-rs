@@ -1288,20 +1288,7 @@ impl Paykit {
         // (Paykit spec 7.2, Kept proofs).
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
-                if let Some(evidence) = self.app.claim_evidence(claim_key).await? {
-                    if let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) {
-                        let slot = crate::state::key::settled_obligation(claim_key);
-                        let existing = self
-                            .local_get::<crate::state::SettledObligation>(&slot)
-                            .await?;
-                        let merged =
-                            crate::state::SettledObligation::merge_opt(existing, Some(seen))
-                                .unwrap_or(seen);
-                        if existing != Some(merged) {
-                            self.local_put(&slot, &merged).await?;
-                        }
-                    }
-                }
+                self.keep_settled_mark(claim_key).await?;
             }
         }
         // A deny change or gap the read told takes effect before the sends that follow it.

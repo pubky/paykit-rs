@@ -2020,6 +2020,13 @@ impl Paykit {
         if cancelled(&record) || self.kept_stop(&target).await? {
             return Err(Refusal::Cancelled.into());
         }
+        // A payment of the obligation seen made while its claim didn't show it `done`: paid,
+        // whatever the claim shows now or whether it is still there, and read before any
+        // warning a user could confirm (Paykit spec 7.1, No new attempt once paid).
+        let obligation = self.obligation(&request.payee, &request.request_hash, 0);
+        if self.obligation_seen_paid(&obligation).await? {
+            return Err(Refusal::AlreadyPaid.into());
+        }
         // Held after a restore: paid only once the user has seen the payee may have
         // cancelled it, which ends the hold (Paykit spec 7.2, "What a restore loses").
         let record_key = self.activity_key(&target)?;
@@ -2052,7 +2059,6 @@ impl Paykit {
             .await?;
         // A blocked payee's request is paid only once the user confirms it (Paykit spec 8.1).
         let blocked = self.denied_for_user(&request.payee).await?;
-        let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         let restored = self.restored_attempts(&obligation).await?;
         let claim = self
             .payable_claim(&obligation, &stored, None, deadline, restored, &options, by)
@@ -3086,6 +3092,31 @@ impl Paykit {
         Ok(restored)
     }
 
+    /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
+    /// it, where that shows the claim SETTLED: a proof from the answer to this app's own
+    /// write or a feed item, or the signed answer of a read (Paykit spec 7.2, Kept proofs;
+    /// Dispatch wire 6.8). The mark keeps the later of the bounds the two give, so a claim
+    /// later shown FREE or gone stays paid. Nothing is written where the evidence doesn't
+    /// show the claim SETTLED, so no mark stands without a settled claim behind it.
+    pub(crate) async fn keep_settled_mark(&mut self, claim_key: &[u8; 32]) -> Result<()> {
+        let Some(evidence) = self.app.claim_evidence(claim_key).await? else {
+            return Ok(());
+        };
+        let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) else {
+            return Ok(());
+        };
+        let slot = key::settled_obligation(claim_key);
+        let existing = self
+            .local_get::<crate::state::SettledObligation>(&slot)
+            .await?;
+        let merged =
+            crate::state::SettledObligation::merge_opt(existing, Some(seen)).unwrap_or(seen);
+        if existing != Some(merged) {
+            self.local_put(&slot, &merged).await?;
+        }
+        Ok(())
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
@@ -3096,7 +3127,8 @@ impl Paykit {
     /// named by `period`, read now: a doubtful one is refused with it ([`PaymentDoubt`])
     /// unless the user confirmed exactly it, and one a provider loss leaves in doubt is
     /// refused an automatic payment `by` whatever was confirmed. A Billing Period with
-    /// unresolved pre-loss history also holds a manual payment.
+    /// unresolved pre-loss history also holds a manual payment. Its callers have already
+    /// refused an obligation seen paid ([`Paykit::obligation_seen_paid`]), before any warning.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn payable_claim(
         &mut self,
@@ -3110,13 +3142,6 @@ impl Paykit {
     ) -> Result<Option<ClaimView>> {
         const SETTLED_CLAIM_ROLLBACK: &str =
             "Paykit spec 7.2: claim shown FREE while kept SETTLED evidence is within its retention";
-        // A payment of the obligation seen made while its claim didn't show it `done`: paid,
-        // whatever the claim shows now or whether it is still there, before any doubt a
-        // confirmation passes
-        // (Paykit spec 7.1, No new attempt once paid).
-        if self.obligation_seen_paid(obligation).await? {
-            return Err(Refusal::AlreadyPaid.into());
-        }
         // Snapshot both Paykit's durable settled-obligation mark and Dispatch's kept claim
         // evidence before `read_claim` so a recreated FREE claim at step >= a kept proofless
         // SETTLED tombstone view cannot overwrite it before we check it (Paykit spec 7.2, Kept
@@ -6638,8 +6663,11 @@ impl Paykit {
                     .delete(&key::offline_batch(&attempt));
                 // The facts go with the entry, but a strong sighting of the payment stays until
                 // the Allowance ledger no longer lists the attempt (`Paykit::ledger_dropped`).
-                // An attempt with no facts kept reads as `AttemptFacts::of`: no sighting.
-                if !facts.keeps_sighting() && !named.contains(&attempt) {
+                // An attempt made under no Allowance is in no ledger: its facts go with its
+                // entry once no `ps/` record names them. An attempt with no facts kept reads as
+                // `AttemptFacts::of`: no sighting.
+                let in_ledger = entry.allowance.is_some() && facts.keeps_sighting();
+                if !in_ledger && !named.contains(&attempt) {
                     tx.delete(&key::attempt_facts(&attempt));
                 }
                 // Its acknowledged notices and payment outcome go with it; one not

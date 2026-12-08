@@ -352,7 +352,7 @@ async fn test_paid_after_failure_named_paid_once_its_claim_is_gone() {
 }
 
 /// A request with no deadline: no payment deadline and no proposal expiry.
-fn undated() -> paykit_sdk::RequestDraft {
+pub(crate) fn undated() -> paykit_sdk::RequestDraft {
     let mut endpoints = std::collections::BTreeMap::new();
     endpoints.insert(
         crate::common::endpoint("btc-lightning-bolt11"),
@@ -367,7 +367,7 @@ fn undated() -> paykit_sdk::RequestDraft {
 
 /// Renew the certificates of alice's `wallets` and of bob's `shop`, so all stay current
 /// across a long clock jump.
-async fn renew_all(w: &World, wallets: &mut [(&str, &mut Paykit)], shop: &mut Paykit) {
+pub(crate) async fn renew_all(w: &World, wallets: &mut [(&str, &mut Paykit)], shop: &mut Paykit) {
     let pay = paykit_sdk::AppScopes::new().pay().build().unwrap();
     let request_scopes = paykit_sdk::AppScopes::new().request().build().unwrap();
     let mut apps: Vec<_> = wallets
@@ -613,56 +613,82 @@ async fn test_paid_after_failure_own_entry_settled_goes_with_its_record() {
     assert_eq!(held, [false, false, false]);
 }
 
-/// A store that keeps, for each batch committed, the keys it puts.
+/// A store that keeps, for each batch committed, the keys it puts and deletes.
 #[derive(Default)]
-struct RecordingStore {
+pub(crate) struct RecordingStore {
     inner: pubky_dispatch_client::store::MemoryStore,
-    puts: std::sync::Mutex<Vec<Puts>>,
+    puts: std::sync::Mutex<Vec<Recorded>>,
 }
 
-/// The keys one batch puts, each with its value.
-type Puts = Vec<(Vec<u8>, Vec<u8>)>;
+/// Store keys, in the order a batch writes them.
+type Keys = Vec<Vec<u8>>;
+
+/// The keys one batch puts, each with its value, and the keys it deletes.
+#[derive(Default)]
+struct Recorded {
+    puts: Vec<(Vec<u8>, Vec<u8>)>,
+    deletes: Keys,
+}
 
 impl RecordingStore {
     fn record(&self, batch: &pubky_dispatch_client::store::WriteBatch) {
         use pubky_dispatch_client::store::Write;
-        let keys = batch
-            .writes()
-            .iter()
-            .filter_map(|write| match write {
-                Write::Put { key, value, .. } => Some((key.clone(), value.clone())),
-                _ => None,
-            })
-            .collect();
-        self.puts.lock().unwrap().push(keys);
+        let mut recorded = Recorded::default();
+        for write in batch.writes() {
+            match write {
+                Write::Put { key, value, .. } => recorded.puts.push((key.clone(), value.clone())),
+                Write::Delete { key, .. } => recorded.deletes.push(key.clone()),
+                _ => {}
+            }
+        }
+        self.puts.lock().unwrap().push(recorded);
     }
 
     /// The batches that put a key under Paykit's `prefix`, each as the keys it puts.
-    fn batches_putting(&self, prefix: &str) -> Vec<Vec<Vec<u8>>> {
+    pub(crate) fn batches_putting(&self, prefix: &str) -> Vec<Vec<Vec<u8>>> {
         let prefix = format!("p/paykit/{prefix}").into_bytes();
         self.puts
             .lock()
             .unwrap()
             .iter()
-            .filter(|puts| puts.iter().any(|(key, _)| key.starts_with(&prefix)))
-            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
+            .filter(|batch| batch.puts.iter().any(|(key, _)| key.starts_with(&prefix)))
+            .map(|batch| batch.puts.iter().map(|(key, _)| key.clone()).collect())
             .collect()
     }
 
     /// The keys put by the first batch that puts Paykit's `key` with a value `holds` accepts.
-    fn first_putting(&self, key: &str, holds: impl Fn(&Value) -> bool) -> Option<Vec<Vec<u8>>> {
+    pub(crate) fn first_putting(
+        &self,
+        key: &str,
+        holds: impl Fn(&Value) -> bool,
+    ) -> Option<Vec<Vec<u8>>> {
+        self.first_writing(key, holds).map(|(puts, _)| puts)
+    }
+
+    /// The keys put and the keys deleted by the first batch that puts Paykit's `key` with a
+    /// value `holds` accepts.
+    pub(crate) fn first_writing(
+        &self,
+        key: &str,
+        holds: impl Fn(&Value) -> bool,
+    ) -> Option<(Keys, Keys)> {
         let key = format!("p/paykit/{key}").into_bytes();
         self.puts
             .lock()
             .unwrap()
             .iter()
-            .find(|puts| {
-                puts.iter().any(|(put, value)| {
+            .find(|batch| {
+                batch.puts.iter().any(|(put, value)| {
                     *put == key
                         && serde_json::from_slice::<Value>(value).is_ok_and(|value| holds(&value))
                 })
             })
-            .map(|puts| puts.iter().map(|(key, _)| key.clone()).collect())
+            .map(|batch| {
+                (
+                    batch.puts.iter().map(|(key, _)| key.clone()).collect(),
+                    batch.deletes.clone(),
+                )
+            })
     }
 }
 
@@ -785,4 +811,141 @@ async fn test_paid_after_failure_undated_own_entry_pruned_keeps_the_named_facts(
     // paid.
     let (held, _, _) = own_entry_past_its_record(true, false).await;
     assert_eq!(held, [true, false, true]);
+}
+
+#[tokio::test]
+async fn test_settled_mark_kept_from_the_answer_to_the_users_done() {
+    // The user's `done` on the claim applies: the obligation's SETTLED mark is kept from its
+    // answer at once, not at a later read of the feed (Paykit spec 7.2, Kept proofs).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    assert!(!holds(&wallet, &mark).await);
+    wallet
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(holds(&wallet, &mark).await);
+}
+
+#[tokio::test]
+async fn test_settled_mark_never_kept_from_a_users_done_not_applied() {
+    // A `done` the Dispatch refuses, or answers with a conflict, applied nothing: no mark is
+    // kept, so none refuses a payment that was never made. One whose answer is lost is kept
+    // unanswered and marks nothing until the answer to its retry comes (Paykit spec 7.2,
+    // Kept proofs).
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::http::ErrorCode;
+    for code in [ErrorCode::Conflict, ErrorCode::PermissionMissing] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let mark = format!("so/{}", b64(&obligation));
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code,
+            current: serde_json::Value::Null,
+        });
+        let refused = wallet
+            .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+            .await;
+        assert!(refused.is_err(), "{code:?}: {refused:?}");
+        assert!(!holds(&wallet, &mark).await, "{code:?}");
+    }
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let unanswered = wallet
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await;
+    assert!(unanswered.is_err(), "{unanswered:?}");
+    assert!(!holds(&wallet, &mark).await);
+    // The retry is answered: the mark comes with it.
+    wallet.receive(None).await.unwrap();
+    assert!(holds(&wallet, &mark).await);
+}
+
+#[tokio::test]
+async fn test_settled_mark_failing_to_store_leaves_the_users_done_finished() {
+    // The store fails as the mark is put after the user's `done` applied: what the `done`
+    // finished stays finished, the user's resolution kept as the payment's outcome, and the
+    // next read of the feed keeps the mark (Paykit spec 7.2, Kept proofs).
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+    let w = World::new();
+    let storage = std::sync::Arc::new(FaultStore::new(crate::common::store(), StoreFault::None));
+    let mut wallet = w
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&storage) as std::sync::Arc<dyn StateStore>,
+        )
+        .await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    storage.fail_put_once(b"p/paykit/so/");
+    wallet
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(!holds(&wallet, &mark).await);
+    let outcome: Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", format!("po/{}", attempt.to_text()).as_bytes())
+            .await
+            .unwrap()
+            .expect("the user's resolution is kept as the outcome"),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome["d"]["outcome"]["kind"],
+        json!("resolved"),
+        "{outcome}"
+    );
+    wallet.receive(None).await.unwrap();
+    assert!(holds(&wallet, &mark).await);
+}
+
+#[tokio::test]
+async fn test_paid_after_failure_named_paid_refused_before_a_divergent_request_warns() {
+    // The method answers paid after the payment's failure was written, and the answer is kept
+    // for the obligation. The request record is then shown divergent, a warning the user
+    // could confirm: the payment by hand is refused as paid at once, without it (Paykit spec
+    // 7.1, No new attempt once paid).
+    let w = World::new();
+    let base = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&base)).await;
+    let (request, attempt) = handed_off(&w, &mut wallet).await;
+    w.rail.settle(&attempt, false);
+    wallet.resume_payments().await.unwrap();
+    w.rail.complete_after_failure(&attempt);
+    already_paid(
+        wallet
+            .pay_request_automatically(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    assert!(holds(&wallet, &format!("ps/{}", b64(&obligation))).await);
+    let record = wallet.request(&request).await.unwrap().record;
+    crate::divergent::set_divergent(&base, &wallet, &record, true);
+    already_paid(
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }

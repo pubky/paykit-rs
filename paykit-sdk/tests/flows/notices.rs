@@ -664,6 +664,10 @@ async fn test_notices_receipt_within_the_claim_settles_it_and_raises_none() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.view.status, ClaimStatus::Settled);
+    // The `done` the receipt settled it with keeps the SETTLED mark from its answer, in the
+    // same receive (Paykit spec 7.2, Kept proofs).
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::paid_after_failure::holds(&wallet, &mark).await);
 }
 
 #[tokio::test]
