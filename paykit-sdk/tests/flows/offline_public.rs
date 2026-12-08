@@ -471,8 +471,22 @@ async fn in_place_restore_after_a_submitted_recording(answered: bool) {
     use std::sync::Arc;
     let world = World::new();
     let storage = store();
-    let mut wallet = world
+    let wallet = world
         .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let seen = Arc::new(SeenOps {
+        inner: Arc::clone(&world.router),
+        bodies: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut wallet = world
+        .load_with_transport(
+            &world.alice,
+            Arc::clone(&storage),
+            app_id,
+            Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
         .await;
     let _shop = shop_with_endpoint(&world).await;
     wallet.receive(None).await.unwrap();
@@ -523,9 +537,12 @@ async fn in_place_restore_after_a_submitted_recording(answered: bool) {
             .is_some());
         assert_eq!(offline(&wallet).await, "AwaitingRecording");
     }
+    assert_eq!(seen.recordings(&id), 1);
     drop(wallet);
-    let restored = Paykit::restore(
-        world.env(&world.alice, storage),
+    let mut env = world.env(&world.alice, storage);
+    env.transport = Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>;
+    let mut restored = Paykit::restore(
+        env,
         PaykitConfig::default(),
         &backup,
         Arc::clone(&world.rail) as Arc<dyn Rail>,
@@ -534,6 +551,13 @@ async fn in_place_restore_after_a_submitted_recording(answered: bool) {
     .await
     .unwrap();
     assert_eq!(offline(&restored).await, "AwaitingRecording");
+    // Nothing records the attempt again: the recording submitted before is the only one.
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.resume_payments().await.unwrap();
+    restored.resume_payments().await.unwrap();
+    assert_eq!(seen.recordings(&id), 1);
     assert_eq!(world.rail.executions(&id), 1);
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
@@ -622,4 +646,71 @@ async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
     assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+/// The bodies of every batch sent to a Dispatch, as they go.
+struct SeenOps {
+    inner: std::sync::Arc<pubky_dispatch_client::testing::Router>,
+    bodies: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl SeenOps {
+    /// How many batches carried a claim `attempt` op of `attempt`: a kept batch sent again
+    /// counts once.
+    fn recordings(&self, attempt: &paykit_lib::AttemptId) -> usize {
+        let mut batches = std::collections::BTreeSet::new();
+        for body in self.bodies.lock().unwrap().iter() {
+            let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
+            for op in sent["ops"].as_array().unwrap() {
+                let Some(signed) = op["body"].as_str() else {
+                    continue;
+                };
+                let op: serde_json::Value =
+                    serde_json::from_slice(&pubky_dispatch_core::enc::unb64(signed).unwrap())
+                        .unwrap();
+                if op["op"] == "claim"
+                    && op["type"] == "attempt"
+                    && op["attempt_id"] == attempt.to_text()
+                {
+                    batches.insert(op["batch"]["id"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        batches.len()
+    }
+}
+
+impl pubky_dispatch_client::transport::Transport for SeenOps {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: pubky_dispatch_client::transport::Request,
+        first: &'a pubky_dispatch_client::transport::FirstSend,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        'a,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send_before(request, first)
+    }
 }

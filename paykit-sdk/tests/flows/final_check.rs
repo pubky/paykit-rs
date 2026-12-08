@@ -3618,6 +3618,14 @@ async fn resolved_then_stopped(
         )
         .await;
     if interrupt == Interrupt::Conflict {
+        assert_eq!(
+            resolved
+                .as_ref()
+                .err()
+                .and_then(paykit_sdk::PaykitError::code),
+            Some(pubky_dispatch_core::http::ErrorCode::Conflict),
+            "{resolved:?}"
+        );
         assert_ne!(
             wallet.payments().await.unwrap()[0].stage,
             paykit_sdk::Stage::Finished,
@@ -3653,7 +3661,10 @@ async fn resolved_then_stopped(
     let outcomes = wallet.resume_payments().await.unwrap();
     let paid = outcomes
         .iter()
-        .filter(|o| matches!(o, PayOutcome::Paid { attempt_id: paid, .. } if *paid == attempt_id))
+        .filter(|o| {
+            matches!(o, PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. }
+                if *paid == attempt_id)
+        })
         .count();
     assert_eq!(
         paid, 1,
