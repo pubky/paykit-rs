@@ -271,6 +271,9 @@ pub enum SolverError {
     /// The amount to pay is zero.
     #[error("the amount must be positive")]
     ZeroAmount,
+    /// A `btc` amount was given to the token adapter; the Bitcoin adapter routes it.
+    #[error("a btc amount is routed by the bitcoin adapter")]
+    BitcoinAmount,
 }
 
 /// A candidate with what its ranking needs, computed once.

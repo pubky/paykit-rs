@@ -373,7 +373,7 @@ fn btc() -> Asset {
 /// The `<destination>` part of a `route_id`: the endpoint's identifier and the SHA-256 of its
 /// payload in lowercase hex, so a replacement invoice or address gets its own ID. Bech32 payloads
 /// (BOLT11, LNURL, segwit addresses) are lowercased first, so a change of case keeps the ID.
-fn destination(endpoint: &Endpoint) -> String {
+pub(crate) fn destination(endpoint: &Endpoint) -> String {
     use ::bitcoin::hashes::{sha256, Hash as _};
     let bech32 = ["lightning-bolt11", "lightning-lnurl", "-p2wpkh", "-p2tr"]
         .iter()
@@ -389,7 +389,7 @@ fn destination(endpoint: &Endpoint) -> String {
 }
 
 /// How long a quote must still hold to be used (capabilities-and-routing Gate 8).
-const QUOTE_FRESHNESS_S: u64 = 5;
+pub(crate) const QUOTE_FRESHNESS_S: u64 = 5;
 
 /// The candidates for paying `request`, each with the route it stands for: a direct candidate per
 /// balance that covers the amount and reaches a payable endpoint, and a routed one per service leg

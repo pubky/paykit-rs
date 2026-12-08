@@ -1,0 +1,629 @@
+//! Token rail candidates: paying a Payee's endpoint for an asset other than `btc`, such as a
+//! `usdt-arbitrum-address` endpoint, as bitkit-core's `paykit_route` module pays it.
+//!
+//! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s: one per balance
+//! of the requested asset on an endpoint's rail (direct), and one per service leg that delivers
+//! exactly the requested amount to a published endpoint of that asset, such as a withdrawal that
+//! debits sats and delivers USDT. [`route_payment`] ranks them and returns the route the review
+//! screen shows.
+//!
+//! A leg's debit in another asset than the requested one is priced only by the host's reference
+//! rates (solver-modes Section 2.1): without a rate for it, the leg is unpriced, and ranks by its
+//! other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
+//! needs its checks, and on-chain amounts round to whole satoshis.
+
+use std::fmt;
+
+use paykit_lib::{PaymentAmount, Rate};
+
+use crate::bitcoin::{destination, Endpoint, QUOTE_FRESHNESS_S};
+use crate::rank::{
+    fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
+    SolverError,
+};
+
+/// A balance the wallet pays a token rail from directly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectBalance {
+    /// The rail segment of the Payment Endpoint Identifiers it pays, such as `arbitrum`. A
+    /// request holds at most one balance per rail: a later one on the same rail is ignored.
+    pub rail: String,
+    /// The format segments of the identifiers it pays on that rail, such as `address`.
+    pub formats: Vec<String>,
+    /// What the wallet can pay, net of the fees a payment of the amount costs.
+    pub spendable: PaymentAmount,
+    /// The fees a payment of the amount costs from this balance, one amount per asset, such as
+    /// gas in `eth`; empty when it costs none.
+    pub fees: Vec<PaymentAmount>,
+    /// Expected seconds to the Payee's settlement evidence.
+    pub eta_s: Option<u64>,
+}
+
+/// A one-leg route through a service the wallet holds a balance on, delivering the requested
+/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only once no
+/// direct candidate passes (solver-modes Section 3 item 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceLeg {
+    /// The service, such as `spark`.
+    pub service: String,
+    /// The service's name for the quoted offer, so two quotes from one service to one endpoint
+    /// get their own `route_id`s.
+    pub offer: String,
+    /// The Payee endpoint the service delivers to. It must be one the Payee published.
+    pub endpoint: Endpoint,
+    /// What the Payee receives.
+    pub delivered: PaymentAmount,
+    /// What the wallet's balance on the service is debited, one amount per asset, which may be
+    /// other assets than the delivered one (sats for USDT, say).
+    pub debit: Vec<PaymentAmount>,
+    /// Who the wallet trusts to complete the leg.
+    pub atomicity: Atomicity,
+    /// Whether the service holds the funds mid-route with no exit the wallet can take alone.
+    pub custodial: bool,
+    /// When the quote stops holding, in seconds since the Unix epoch; `None` only when the
+    /// service says the quote does not expire.
+    pub valid_until_unix: Option<u64>,
+    /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
+    pub eta_s: Option<u64>,
+}
+
+/// What the wallet knows when it pays a Payee's token endpoints. Its `Debug` leaves out the
+/// destination's digest in each excluded `route_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Request {
+    /// What the Payee must receive, in an asset other than `btc`.
+    pub amount: PaymentAmount,
+    /// All of the Payee's current Payment Endpoints.
+    pub endpoints: Vec<Endpoint>,
+    /// The wallet's balances that pay token rails directly.
+    pub balances: Vec<DirectBalance>,
+    /// Service legs, each already quoted.
+    pub service_legs: Vec<ServiceLeg>,
+    /// The host's reference rates (solver-modes Section 2.1), which price spends in other assets.
+    pub rates: Vec<Rate>,
+    /// When the payment must have settled, in milliseconds since the Unix epoch; `None` when it
+    /// has no deadline.
+    pub deadline_ms: Option<u64>,
+    /// The `route_id`s of routes whose attempts already failed for this payment.
+    pub excluded_routes: Vec<String>,
+}
+
+/// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Route {
+    /// The wallet pays this endpoint from its balance on `rail`.
+    Direct {
+        /// The endpoint.
+        endpoint: Endpoint,
+        /// The rail of the balance that pays it.
+        rail: String,
+        /// The route's `route_id`, for [`Request::excluded_routes`] if its attempt fails.
+        route_id: String,
+    },
+    /// A service the wallet holds a balance on delivers to the Payee.
+    Service {
+        /// The leg.
+        leg: ServiceLeg,
+        /// The route's `route_id`, for [`Request::excluded_routes`] if its attempt fails.
+        route_id: String,
+    },
+    /// Nothing can pay this Payee. `reason` is English detail for logs; the app shows its own
+    /// text.
+    None {
+        /// Why.
+        reason: String,
+    },
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let excluded: Vec<_> = self
+            .excluded_routes
+            .iter()
+            .map(|id| LoggedRouteId(id))
+            .collect();
+        f.debug_struct("Request")
+            .field("amount", &self.amount)
+            .field("endpoints", &self.endpoints)
+            .field("balances", &self.balances)
+            .field("service_legs", &self.service_legs)
+            .field("rates", &self.rates)
+            .field("deadline_ms", &self.deadline_ms)
+            .field("excluded_routes", &excluded)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Route::Direct {
+                endpoint,
+                rail,
+                route_id,
+            } => f
+                .debug_struct("Direct")
+                .field("endpoint", endpoint)
+                .field("rail", rail)
+                .field("route_id", &LoggedRouteId(route_id))
+                .finish(),
+            Route::Service { leg, route_id } => f
+                .debug_struct("Service")
+                .field("leg", leg)
+                .field("route_id", &LoggedRouteId(route_id))
+                .finish(),
+            Route::None { reason } => f.debug_struct("None").field("reason", reason).finish(),
+        }
+    }
+}
+
+/// The asset, rail and format segments of an endpoint's identifier in the recommended form
+/// `<asset>-<rail>-<format>` (Paykit wire 1.4), when it has a payload to pay to.
+fn segments(endpoint: &Endpoint) -> Option<(&str, &str, &str)> {
+    if endpoint.payload.as_str().trim().is_empty() || !endpoint.identifier.is_recommended_form() {
+        return None;
+    }
+    let mut parts = endpoint.identifier.as_str().split('-');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+/// The rail and format of a token endpoint that pays `asset`: the identifier's asset segment is
+/// `asset`, its rail is not Lightning, and it has a payload.
+fn pays<'a>(endpoint: &'a Endpoint, asset: &str) -> Option<(&'a str, &'a str)> {
+    segments(endpoint)
+        .filter(|(a, rail, _)| *a == asset && *rail != "lightning")
+        .map(|(_, rail, format)| (rail, format))
+}
+
+/// Whether a leg's debit is a gross spend: every part above zero, and the parts in the delivered
+/// asset, if any, at least the delivered amount, as a debit holds the delivered amount plus fees.
+fn debit_covers(leg: &ServiceLeg) -> bool {
+    if leg.debit.is_empty() || leg.debit.iter().any(|part| part.value.is_zero()) {
+        return false;
+    }
+    let same: Option<u128> = leg
+        .debit
+        .iter()
+        .filter(|part| part.asset == leg.delivered.asset)
+        .try_fold(0u128, |total, part| total.checked_add(part.value.scaled()));
+    match same {
+        Some(0) => true,
+        Some(total) => total >= leg.delivered.value.scaled(),
+        None => false,
+    }
+}
+
+/// The candidates for paying `request`, each with the route it stands for: a direct candidate
+/// per balance of the requested asset whose rail a published endpoint of that asset names, and a
+/// routed one per service leg that delivers exactly the amount to a published endpoint of that
+/// asset, with a quote that holds at least 5 s past `now_ms`, in milliseconds since the Unix
+/// epoch. A candidate that misses `request.deadline_ms` or is in `request.excluded_routes` is
+/// left out. A zero or `btc` amount has none.
+pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
+    let amount = &request.amount;
+    let asset = amount.asset.as_str();
+    let mut out = vec![];
+    if amount.value.is_zero() || asset == "btc" {
+        return out;
+    }
+    for (i, balance) in request.balances.iter().enumerate() {
+        let repeated = request.balances[..i].iter().any(|b| b.rail == balance.rail);
+        if repeated
+            || balance.spendable.asset != amount.asset
+            || balance.spendable.value < amount.value
+        {
+            continue;
+        }
+        // The first endpoint on the balance's rail, single-use first, whose route has not
+        // already failed.
+        let mut on_rail: Vec<&Endpoint> = request
+            .endpoints
+            .iter()
+            .filter(|e| {
+                pays(e, asset).is_some_and(|(rail, format)| {
+                    rail == balance.rail && balance.formats.iter().any(|f| f == format)
+                })
+            })
+            .collect();
+        on_rail.sort_by_key(|e| e.reusable);
+        let found = on_rail
+            .into_iter()
+            .map(|e| {
+                let id = route_id("direct", &balance.rail, "", "", &e.app_id, &destination(e));
+                (e, id)
+            })
+            .find(|(_, id)| !request.excluded_routes.contains(id));
+        let Some((endpoint, id)) = found else {
+            continue;
+        };
+        let mut spend = vec![amount.clone()];
+        spend.extend(balance.fees.iter().cloned());
+        let candidate = Candidate {
+            route_id: id.clone(),
+            group: Group::Direct,
+            spend,
+            eta_s: balance.eta_s,
+            atomicity: Atomicity::Direct,
+            custodial: false,
+            new_party: false,
+            onchain_txs: 1,
+            reusable_endpoint: endpoint.reusable,
+        };
+        let route = Route::Direct {
+            endpoint: endpoint.clone(),
+            rail: balance.rail.clone(),
+            route_id: id,
+        };
+        out.push((candidate, route));
+    }
+    for leg in &request.service_legs {
+        let live = leg.valid_until_unix.is_none_or(|until| {
+            until
+                .checked_mul(1_000)
+                .zip(now_ms.checked_add(QUOTE_FRESHNESS_S * 1_000))
+                .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms)
+        });
+        if !request.endpoints.contains(&leg.endpoint)
+            || pays(&leg.endpoint, asset).is_none()
+            || leg.delivered != *amount
+            || !debit_covers(leg)
+            || !live
+        {
+            continue;
+        }
+        let candidate = Candidate {
+            route_id: route_id(
+                "service",
+                &leg.service,
+                &leg.service,
+                &leg.offer,
+                &leg.endpoint.app_id,
+                &destination(&leg.endpoint),
+            ),
+            group: Group::Routed,
+            spend: leg.debit.clone(),
+            eta_s: leg.eta_s,
+            atomicity: leg.atomicity,
+            custodial: leg.custodial,
+            new_party: false,
+            onchain_txs: 1,
+            reusable_endpoint: leg.endpoint.reusable,
+        };
+        let route = Route::Service {
+            leg: leg.clone(),
+            route_id: candidate.route_id.clone(),
+        };
+        out.push((candidate, route));
+    }
+    out.retain(|(c, _)| {
+        fits_deadline(now_ms, c.eta_s, request.deadline_ms)
+            && !request.excluded_routes.contains(&c.route_id)
+    });
+    out
+}
+
+/// The route for paying `request.amount` in `mode` at `now_ms`: the first of [`candidates`] as
+/// [`rank`] orders them with the request's reference rates, or [`Route::None`].
+///
+/// # Errors
+///
+/// [`SolverError::ZeroAmount`] for a zero amount, [`SolverError::BitcoinAmount`] for a `btc`
+/// amount, which [`crate::bitcoin::route_payment`] routes, and [`SolverError::DuplicateRouteId`]
+/// when two service legs share a service, offer and endpoint.
+pub fn route_payment(
+    request: &Request,
+    mode: Mode,
+    policy: &Policy,
+    now_ms: u64,
+) -> Result<Route, SolverError> {
+    if request.amount.value.is_zero() {
+        return Err(SolverError::ZeroAmount);
+    }
+    if request.amount.asset.as_str() == "btc" {
+        return Err(SolverError::BitcoinAmount);
+    }
+    let mut found = candidates(request, now_ms);
+    if found.is_empty() {
+        return Ok(Route::None {
+            reason: "No balance can reach an endpoint this Payee accepts.".into(),
+        });
+    }
+    let ranked = rank(
+        mode,
+        &request.amount,
+        &request.rates,
+        policy,
+        found.iter().map(|(c, _)| c.clone()).collect(),
+    )?;
+    let first = &ranked[0].route_id;
+    let index = found
+        .iter()
+        .position(|(c, _)| c.route_id == *first)
+        .unwrap_or_default();
+    Ok(found.swap_remove(index).1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paykit_lib::{Asset, Decimal, PaymentEndpointIdentifier, PaymentEndpointPayload};
+
+    const NOW: u64 = 1_000;
+    const NOW_MS: u64 = NOW * 1_000;
+
+    fn amount(value: &str, asset: &str) -> PaymentAmount {
+        PaymentAmount {
+            value: Decimal::new(value).unwrap(),
+            asset: Asset::new(asset).unwrap(),
+        }
+    }
+
+    fn endpoint(identifier: &str, payload: &str) -> Endpoint {
+        Endpoint {
+            identifier: PaymentEndpointIdentifier::new(identifier).unwrap(),
+            payload: PaymentEndpointPayload::new(payload).unwrap(),
+            reusable: true,
+            app_id: "paykit".into(),
+        }
+    }
+
+    fn arbitrum() -> Endpoint {
+        endpoint(
+            "usdt-arbitrum-address",
+            "0x1111111111111111111111111111111111111111",
+        )
+    }
+
+    fn balance(spendable: &str) -> DirectBalance {
+        DirectBalance {
+            rail: "arbitrum".into(),
+            formats: vec!["address".into()],
+            spendable: amount(spendable, "usdt"),
+            fees: vec![],
+            eta_s: Some(10),
+        }
+    }
+
+    fn leg(offer: &str, delivered: &str, debit: PaymentAmount, until: Option<u64>) -> ServiceLeg {
+        ServiceLeg {
+            service: "spark".into(),
+            offer: offer.into(),
+            endpoint: arbitrum(),
+            delivered: amount(delivered, "usdt"),
+            debit: vec![debit],
+            atomicity: Atomicity::Operator,
+            custodial: true,
+            valid_until_unix: until,
+            eta_s: None,
+        }
+    }
+
+    fn request(balances: Vec<DirectBalance>, legs: Vec<ServiceLeg>) -> Request {
+        Request {
+            amount: amount("5", "usdt"),
+            endpoints: vec![arbitrum()],
+            balances,
+            service_legs: legs,
+            rates: vec![],
+            deadline_ms: None,
+            excluded_routes: vec![],
+        }
+    }
+
+    fn route(request: &Request) -> Route {
+        route_payment(request, Mode::Cheapest, &Policy::default(), NOW_MS).unwrap()
+    }
+
+    fn service_offer(route: Route) -> String {
+        let Route::Service { leg, .. } = route else {
+            panic!("expected a service route, got {route:?}");
+        };
+        leg.offer
+    }
+
+    #[test]
+    fn test_token_pays_directly_from_a_balance_on_the_endpoint_rail() {
+        let legs = vec![leg("cheap", "5", amount("0.00001", "btc"), None)];
+        let paid = request(vec![balance("5")], legs.clone());
+        let Route::Direct { endpoint, rail, .. } = route(&paid) else {
+            panic!("expected a direct route");
+        };
+        assert_eq!((endpoint, rail.as_str()), (arbitrum(), "arbitrum"));
+        // Short of the amount, or on another rail, the leg pays.
+        let short = request(vec![balance("4.999999")], legs.clone());
+        assert_eq!(service_offer(route(&short)), "cheap");
+        let mut other_rail = balance("5");
+        other_rail.rail = "ethereum".into();
+        assert_eq!(
+            service_offer(route(&request(vec![other_rail], legs))),
+            "cheap"
+        );
+    }
+
+    #[test]
+    fn test_token_ranks_sats_debits_by_the_reference_rate() {
+        let legs = vec![
+            leg("a-dear", "5", amount("0.00009", "btc"), None),
+            leg("b-cheap", "5", amount("0.00006", "btc"), None),
+        ];
+        let mut priced = request(vec![], legs);
+        // Without a btc rate both legs are unpriced: the route ID decides.
+        assert_eq!(service_offer(route(&priced)), "a-dear");
+        // 0.00001 btc per usdt: 6 usdt against 9.
+        priced.rates =
+            vec![Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap()).unwrap()];
+        assert_eq!(service_offer(route(&priced)), "b-cheap");
+        // A leg debiting the requested asset is priced without a rate, so it beats an unpriced
+        // sats leg.
+        priced.rates.clear();
+        priced
+            .service_legs
+            .push(leg("c-usdt", "5", amount("5.2", "usdt"), None));
+        assert_eq!(service_offer(route(&priced)), "c-usdt");
+    }
+
+    #[test]
+    fn test_token_leaves_out_legs_and_endpoints_it_cannot_pay() {
+        let sats = || amount("0.00006", "btc");
+        let unpublished = ServiceLeg {
+            endpoint: endpoint(
+                "usdt-arbitrum-address",
+                "0x2222222222222222222222222222222222222222",
+            ),
+            ..leg("unpublished", "5", sats(), None)
+        };
+        let lightning = endpoint("usdt-lightning-invoice", "lnbc1");
+        let to_lightning = ServiceLeg {
+            endpoint: lightning.clone(),
+            ..leg("lightning", "5", sats(), None)
+        };
+        let legs = vec![
+            unpublished,
+            to_lightning,
+            leg("short", "4.99", sats(), None),
+            leg("expiring", "5", sats(), Some(NOW + 4)),
+            ServiceLeg {
+                debit: vec![],
+                ..leg("free", "5", sats(), None)
+            },
+        ];
+        let mut nothing = request(vec![], legs);
+        nothing.endpoints.push(lightning);
+        assert!(matches!(route(&nothing), Route::None { .. }));
+        nothing
+            .service_legs
+            .push(leg("fresh", "5", sats(), Some(NOW + 5)));
+        assert_eq!(service_offer(route(&nothing)), "fresh");
+        // A bitcoin amount is the bitcoin adapter's, and a zero amount is refused.
+        let mut btc = request(vec![], vec![]);
+        btc.amount = amount("0.0001", "btc");
+        let refused = |r: &Request| route_payment(r, Mode::Cheapest, &Policy::default(), NOW_MS);
+        assert_eq!(refused(&btc), Err(SolverError::BitcoinAmount));
+        btc.amount = amount("0", "usdt");
+        assert_eq!(refused(&btc), Err(SolverError::ZeroAmount));
+    }
+
+    #[test]
+    fn test_token_leaves_out_failed_routes_and_ones_past_the_deadline() {
+        let legs = vec![leg("leg", "5", amount("0.00006", "btc"), None)];
+        let mut both = request(vec![balance("5")], legs);
+        let Route::Direct { route_id, .. } = route(&both) else {
+            panic!("expected a direct route");
+        };
+        both.excluded_routes = vec![route_id];
+        assert_eq!(service_offer(route(&both)), "leg");
+        both.excluded_routes.clear();
+        both.deadline_ms = Some(NOW_MS + 9_999);
+        // The balance settles in 10 s and the leg's time is unknown: neither fits.
+        assert!(matches!(route(&both), Route::None { .. }));
+    }
+
+    #[test]
+    fn test_token_most_private_takes_a_dearer_non_custodial_leg() {
+        let custodial = leg("a-custodial", "5", amount("5.1", "usdt"), None);
+        let hash = ServiceLeg {
+            atomicity: Atomicity::Hash,
+            custodial: false,
+            ..leg("b-hash", "5", amount("5.3", "usdt"), None)
+        };
+        let both = request(vec![], vec![custodial, hash]);
+        assert_eq!(service_offer(route(&both)), "a-custodial");
+        let private = route_payment(&both, Mode::MostPrivate, &Policy::default(), NOW_MS).unwrap();
+        assert_eq!(service_offer(private), "b-hash");
+    }
+
+    fn usdt_rate_btc() -> Rate {
+        Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_token_direct_checks_asset_format_payload_and_rail_order() {
+        let direct = |r: &Request| match route(r) {
+            Route::Direct { endpoint, .. } => Some(endpoint),
+            _ => None,
+        };
+        // A balance of another asset, an unpaid format, a blank payload or an identifier outside
+        // the recommended form pays nothing directly.
+        let mut wrong_asset = balance("5");
+        wrong_asset.spendable = amount("5", "usdc");
+        assert_eq!(direct(&request(vec![wrong_asset], vec![])), None);
+        let mut no_format = balance("5");
+        no_format.formats = vec!["invoice".into()];
+        assert_eq!(direct(&request(vec![no_format], vec![])), None);
+        let mut odd = request(vec![balance("5")], vec![]);
+        odd.endpoints = vec![
+            endpoint("usdt-arbitrum-address", " "),
+            endpoint("USDT-arbitrum-address", "0x3"),
+            endpoint("usdt_arbitrum_address", "0x4"),
+        ];
+        assert_eq!(direct(&odd), None);
+        // A single-use endpoint goes first, and a failed route falls back to the next one.
+        let mut single = endpoint("usdt-arbitrum-address", "0x5");
+        single.reusable = false;
+        let mut both = request(vec![balance("5")], vec![]);
+        both.endpoints.push(single.clone());
+        assert_eq!(direct(&both), Some(single.clone()));
+        let Route::Direct { route_id, .. } = route(&both) else {
+            unreachable!()
+        };
+        both.excluded_routes = vec![route_id];
+        assert_eq!(direct(&both), Some(arbitrum()));
+        // A second balance on the same rail is ignored, not a duplicate route.
+        both.balances.push(balance("9"));
+        assert_eq!(direct(&both), Some(arbitrum()));
+    }
+
+    #[test]
+    fn test_token_prices_direct_fees_and_refuses_debits_below_the_delivery() {
+        // Gas in eth is priced only with an eth rate; a direct route still ranks first.
+        let mut gas = balance("5");
+        gas.fees = vec![amount("0.0001", "eth")];
+        let paid = request(
+            vec![gas],
+            vec![leg("leg", "5", amount("5.1", "usdt"), None)],
+        );
+        assert!(matches!(route(&paid), Route::Direct { .. }));
+        let candidates = candidates(&paid, NOW_MS);
+        assert_eq!(candidates[0].0.spend.len(), 2);
+        // A zero debit, or one in the delivered asset below the delivery, is no quote.
+        let legs = vec![
+            leg("zero", "5", amount("0", "btc"), None),
+            leg("under", "5", amount("4.99", "usdt"), None),
+        ];
+        assert!(matches!(route(&request(vec![], legs)), Route::None { .. }));
+        let mut priced = request(
+            vec![],
+            vec![leg("sats", "5", amount("0.00006", "btc"), None)],
+        );
+        priced.rates = vec![usdt_rate_btc()];
+        assert_eq!(service_offer(route(&priced)), "sats");
+        // Two legs with one service, offer and endpoint can't be ranked.
+        priced.service_legs.push(priced.service_legs[0].clone());
+        assert!(matches!(
+            route_payment(&priced, Mode::Cheapest, &Policy::default(), NOW_MS),
+            Err(SolverError::DuplicateRouteId(_))
+        ));
+        // A zero or bitcoin amount has no candidates.
+        priced.service_legs.pop();
+        priced.amount = amount("0", "usdt");
+        assert!(super::candidates(&priced, NOW_MS).is_empty());
+    }
+
+    #[test]
+    fn test_token_a_logged_route_never_prints_the_destination() {
+        let paid = request(vec![balance("5")], vec![]);
+        let picked = route(&paid);
+        let Route::Direct { route_id, .. } = &picked else {
+            panic!("expected a direct route");
+        };
+        let digest = route_id.rsplit_once('/').unwrap().1.to_owned();
+        let failed = Request {
+            excluded_routes: vec![route_id.clone()],
+            ..paid
+        };
+        for logged in [format!("{picked:?}"), format!("{failed:?}")] {
+            assert!(!logged.contains(&digest));
+            assert!(!logged.contains("0x1111"));
+        }
+    }
+}
