@@ -1091,8 +1091,12 @@ impl Paykit {
             ) else {
                 continue;
             };
-            // A sighting standing as high was written with its name, in one commit, so an
-            // attempt already seen this way is named and reads nothing more.
+            // An attempt already seen this way reads nothing more. Every sighting is written
+            // with its name, in one commit, and a restore keeps a name either copy holds. A
+            // sighting stands without its name only once the name was pruned, from its
+            // deadline plus 30 days, while a journal entry or the Allowance ledger keeps the
+            // facts, as a backup can carry them: past that time the obligation can't be paid,
+            // and naming it again from a claim that is gone would keep the key for good.
             if self.sighting_held(&id, obligation, source).await? {
                 continue;
             }
@@ -1344,10 +1348,13 @@ impl Paykit {
 
 /// What the inventory keeps as the sighting of an attempt from what it holds:
 /// `paid_on_record`, a proof on a dated write of the payer record; `verified`, the claim
-/// state verified against the attempt's signed entries; `shown`, what an unverified read
-/// shows; and `history_paid`, the method's history listing it paid. A dated proof on the
-/// record, then a signed `done`, then the history's word, whatever the claim shows: a `done`
-/// nothing signed verifies is no sighting of its own. Each names the obligation paid, so a
+/// state the reservation established, from the attempt's signed entries, or `done` for a
+/// handed-off payment the method's history shows paid on a claim settled after the ledger
+/// accepted it; `shown`, what an unverified read shows; and `history_paid`, the method's
+/// history listing it paid. A dated proof on the
+/// record, then a `done` the reservation established, kept as a signed `done`, then the
+/// history's word, whatever the claim shows: a `done` nothing established is no sighting of
+/// its own. Each names the obligation paid, so a
 /// later read that shows the attempt `unknown`, a claim that is gone or rebuilt, or a record
 /// written again without its proof doesn't hide it, and no confirmation of a doubt passes it
 /// (Paykit spec 7.1, No new attempt once paid; 8.3).

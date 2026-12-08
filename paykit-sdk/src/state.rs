@@ -47,7 +47,7 @@
 //! | `xa/<record key>/<hold identifier>` | the user approved automatic execution of an Allowance under that hold; only the current hold's approval lets a first grant go without a new confirmation | |
 //! | `pl` | the latest provider-loss boundary followed, retained across restore (`loss.rs`, Paykit spec 7.3) | |
 //! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; the shared post-loss hold stands while it is set (`loss.rs`, Paykit spec 8.1) | |
-//! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included, and every one the method's history or a proof learned on a `failed` claim shows; the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
+//! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
 //! | `mu` | set by a `missed` item whose end isn't known: every open request is held, as after a restore, until a read that completes bounds the hold by the service time verified then, into `mh`, and clears it (`hold.rs`) | |
@@ -1051,8 +1051,11 @@ impl Stored for SettledObligation {
 /// obligation is paid, whatever its claim shows later or once the claim is gone, and
 /// whatever the payer record or a SETTLED mark still shows (Paykit spec 7.1, No new attempt
 /// once paid). The Allowance inventory names every payment it keeps a sighting of, a signed
-/// `done` included; the pay path and a reconciliation name one the method's history shows
-/// paid, and learning a proof on a `failed` claim names that one. Each attempt
+/// `done` included; the pay path names one the method's history shows paid that this
+/// installation didn't journal, and a reconciliation one it finds paid; learning a proof while
+/// the claim shows the attempt `failed` names that one. An own attempt the claim shows
+/// `unknown`, learned paid, names nothing: its journal entry holds the proof, and its `done`
+/// is written as its owner's. Each attempt
 /// named holds a strong sighting of this obligation in its facts (`jf/<attempt_id>`), written
 /// in the same commit; no path deletes those facts while this names them: an Allowance ledger
 /// read that no longer lists the attempt marks them, and they go with this record, in its

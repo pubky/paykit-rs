@@ -3602,7 +3602,24 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         json!([attempt.to_text()]),
         "{named}"
     );
-    assert!(named["d"]["deadline"].is_u64(), "{named}");
+    // The later of the claim's pin and the deadline this installation computes for the
+    // attempt, its journal entry's.
+    let pinned = payer
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .deadline
+        .unwrap();
+    let entry = crate::local_state::held_json(&payer, &format!("j/{}", attempt.to_text())).await;
+    let own = entry["d"]["deadline"].as_u64().unwrap();
+    assert_eq!(
+        named["d"]["deadline"],
+        json!(pinned.max(own)),
+        "{named} {entry}"
+    );
     // Without the kept SETTLED mark, the payer record's proof alone refuses it.
     payer
         .app_mut()
@@ -3636,6 +3653,94 @@ async fn test_allowance_executor_settled_sighting_still_refuses_once_the_claim_i
         "{error:?}"
     );
     assert_eq!(world.rail.all_pay_calls().len(), calls);
+}
+
+#[tokio::test]
+async fn test_allowance_executor_inventory_names_nothing_again_once_the_name_is_pruned() {
+    // The inventory names a payment's obligation with its sighting. Once the name is pruned
+    // past its deadline while the journal entry keeps the facts, a later inventory that
+    // still sees the payment names nothing again: past that time the obligation can't be
+    // paid (Paykit spec 7.1, No new attempt once paid).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let first = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let attempt = Box::pin(payer.pay_under_allowance(&first, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    let obligation = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|payment| payment.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    let name = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    let facts = format!("jf/{}", attempt.to_text());
+    let mut record = crate::local_state::held_json(&payer, &name).await;
+    // Its deadline long past: the next resume prunes it, and the facts stay with the entry.
+    record["d"]["deadline"] = json!(1);
+    payer
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: name.clone().into_bytes(),
+                value: serde_json::to_vec(&record).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(!crate::paid_after_failure::holds(&payer, &name).await);
+    let sighted = crate::local_state::held_json(&payer, &facts).await;
+    assert_eq!(
+        sighted["d"]["paid_seen"]["source"],
+        json!({ "kind": "signed_done" }),
+        "{sighted}"
+    );
+
+    // The next reservation's inventory still sees the payment, and names nothing.
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("2", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert!(only_ledger(&payer)
+        .await
+        .0
+        .entries
+        .iter()
+        .any(|entry| entry.attempt_id == attempt));
+    assert!(!crate::paid_after_failure::holds(&payer, &name).await);
+    assert_eq!(crate::local_state::held_json(&payer, &facts).await, sighted);
 }
 
 #[tokio::test]
