@@ -918,6 +918,12 @@ impl Paykit {
             batch = batch.local(self.journal_write(entry)?);
         }
         let applied = self.submit(batch).await?;
+        // The user's `done` applied: its answer's SETTLED proof is kept as the obligation's
+        // mark now, not at the next read of the feed (Paykit spec 7.2, Kept proofs). A batch
+        // kept unanswered or refused returns above and marks nothing.
+        if on_claim && resolution == Resolution::Done {
+            self.keep_settled_mark(obligation).await?;
+        }
         if finished_here {
             self.mark_user_resolved_outcome(attempt, resolved).await?;
         }

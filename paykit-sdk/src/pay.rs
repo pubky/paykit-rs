@@ -3086,6 +3086,31 @@ impl Paykit {
         Ok(restored)
     }
 
+    /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
+    /// it, where that shows the claim SETTLED: a proof from the answer to this app's own
+    /// write or a feed item, or the signed answer of a read (Paykit spec 7.2, Kept proofs;
+    /// Dispatch wire 6.8). The mark keeps the later of the bounds the two give, so a claim
+    /// later shown FREE or gone stays paid. Nothing is written where the evidence doesn't
+    /// show the claim SETTLED, so no mark stands without a settled claim behind it.
+    pub(crate) async fn keep_settled_mark(&mut self, claim_key: &[u8; 32]) -> Result<()> {
+        let Some(evidence) = self.app.claim_evidence(claim_key).await? else {
+            return Ok(());
+        };
+        let Some(seen) = crate::state::SettledObligation::from_evidence(&evidence) else {
+            return Ok(());
+        };
+        let slot = key::settled_obligation(claim_key);
+        let existing = self
+            .local_get::<crate::state::SettledObligation>(&slot)
+            .await?;
+        let merged =
+            crate::state::SettledObligation::merge_opt(existing, Some(seen)).unwrap_or(seen);
+        if existing != Some(merged) {
+            self.local_put(&slot, &merged).await?;
+        }
+        Ok(())
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),

@@ -790,3 +790,66 @@ async fn test_paid_after_failure_undated_own_entry_pruned_keeps_the_named_facts(
     let (held, _, _) = own_entry_past_its_record(true, false).await;
     assert_eq!(held, [true, false, true]);
 }
+
+#[tokio::test]
+async fn test_settled_mark_kept_from_the_answer_to_the_users_done() {
+    // The user's `done` on the claim applies: the obligation's SETTLED mark is kept from its
+    // answer at once, not at a later read of the feed (Paykit spec 7.2, Kept proofs).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    assert!(!holds(&wallet, &mark).await);
+    wallet
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(holds(&wallet, &mark).await);
+}
+
+#[tokio::test]
+async fn test_settled_mark_never_kept_from_a_users_done_not_applied() {
+    // A `done` the Dispatch refuses, or answers with a conflict, applied nothing: no mark is
+    // kept, so none refuses a payment that was never made. One whose answer is lost is kept
+    // unanswered and marks nothing until the answer to its retry comes (Paykit spec 7.2,
+    // Kept proofs).
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::http::ErrorCode;
+    for code in [ErrorCode::Conflict, ErrorCode::PermissionMissing] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let mark = format!("so/{}", b64(&obligation));
+        w.alice.dispatch().fail_next(Fault::Error {
+            path: "/ops".into(),
+            code,
+            current: serde_json::Value::Null,
+        });
+        let refused = wallet
+            .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+            .await;
+        assert!(refused.is_err(), "{code:?}: {refused:?}");
+        assert!(!holds(&wallet, &mark).await, "{code:?}");
+    }
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let (_, attempt) = handed_off_with(&w, &mut wallet, &mut shop, undated()).await;
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let unanswered = wallet
+        .resolve_attempt(&obligation, attempt, Resolution::Done, UserConfirmed::new())
+        .await;
+    assert!(unanswered.is_err(), "{unanswered:?}");
+    assert!(!holds(&wallet, &mark).await);
+    // The retry is answered: the mark comes with it.
+    wallet.receive(None).await.unwrap();
+    assert!(holds(&wallet, &mark).await);
+}
