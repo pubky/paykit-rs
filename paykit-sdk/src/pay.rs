@@ -5379,13 +5379,19 @@ impl Paykit {
             if matches!(shown, Some(Some((_, Outcome::Failed)))) {
                 entry.failed_on_claim = true;
                 // Kept with the proof in the attempt's facts, in a local commit before the
-                // outcome's batch: a kept batch that writes back a copy of the entry from
-                // before the proof takes it from there ([`AttemptFacts::failed_on_claim`]).
+                // outcome's batch: an outcome whose batch doesn't go keeps it once the claim
+                // is gone, and a copy of the entry from before the proof takes it from there
+                // ([`AttemptFacts::failed_on_claim`]). Facts without the proof keep nothing,
+                // so the flag stays in the entry alone and the outcome goes on.
                 let attempt = entry.attempt()?;
                 let held = self.attempt_facts(&attempt).await?;
                 if !held.is_some_and(|facts| facts.failed_on_claim) {
-                    self.learn(entry, |facts| facts.failed_on_claim = true)
-                        .await?;
+                    self.learn(entry, |facts| {
+                        if facts.proof.is_some() {
+                            facts.failed_on_claim = true;
+                        }
+                    })
+                    .await?;
                 }
             }
             let decision = if paid && proof.is_none() {
