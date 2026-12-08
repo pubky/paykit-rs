@@ -307,18 +307,20 @@ pub(crate) struct Continuity {
 /// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
 /// Paykit spec 7.3).
 ///
-/// Requires no alarm, no active reconcile mode or unverified chain gap (read directly from
-/// `cx` so mid-receive transitions such as a provider move's chain gap take effect in the
-/// same `App::receive`), complete listing, and either no provider loss or a known
-/// `LossBoundary` covering the recorded loss and `identity.json`'s `recovery_from` whose
-/// residual window (`accepted_at >= uncertain_until_ms` and
-/// `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`) `list` is past.
+/// Requires no alarm, no unverified chain gap (read directly from `cx` so mid-receive
+/// transitions such as a provider move's chain gap take effect in the same `App::receive`),
+/// complete listing, and either no provider loss or a known `LossBoundary` covering the
+/// recorded loss and `identity.json`'s `recovery_from` whose residual window
+/// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
+/// `list` is past. Note: a clean backup restore without a chain gap or provider loss still
+/// has continuous history (`Paykit spec 6, "First creation"`), so we check `cx.chain_gap()`
+/// rather than `cx.reconcile_mode()`.
 pub(crate) fn continuous_history_for_list_in_cx(
     cx: &ReceiveContext<'_>,
     continuity: Continuity,
     list: &StoredMessage,
 ) -> std::result::Result<bool, crate::receive::Fail> {
-    if continuity.alarm || cx.reconcile_mode() || cx.chain_gap() {
+    if continuity.alarm || cx.chain_gap() {
         return Ok(false);
     }
     let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
@@ -423,12 +425,12 @@ impl Paykit {
 
     /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
     /// (Paykit spec 6, "Continuous history" and "Missing history"; Paykit spec 7.3): no
-    /// rollback/other alarm, no active reconcile mode or unverified chain gap, complete
-    /// listing of the payer's side, and either no provider loss or `list`'s inbox acceptance
-    /// is at or after `uncertain_until_ms` and its signed `created_at` is at or after
-    /// `uncertain_until_ms` plus the clock tolerance.
+    /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
+    /// and either no provider loss or `list`'s inbox acceptance is at or after
+    /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
+    /// plus the clock tolerance.
     pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
-        if self.app.alarm().is_some() || self.app.reconcile_mode() || self.chain_gap() {
+        if self.app.alarm().is_some() || self.chain_gap() {
             return Ok(false);
         }
         if self.side_unlisted(crate::hold::RecordSide::Payer).await?
