@@ -12,8 +12,9 @@ func checkPublic(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     guard case .published = published, own == [endpoint] else {
         preconditionFailure("the public Payment Endpoint was not published")
     }
-    // No record base is left unread: the user's go-ahead changes nothing (Dispatch spec 4.2).
-    try await wallet.buildOnHeldRecord()
+    // No record base is left unread: the user's go-ahead changes nothing, and the event ID
+    // it names is not looked at (Dispatch spec 4.2).
+    try await wallet.buildOnHeldRecord(told: Data(count: 24))
     let kept = try await wallet.ownPublicEndpoints()
     precondition(kept == [endpoint])
     let removed = try await wallet.removePublicEndpoint(identifier: endpoint.identifier)

@@ -2,7 +2,7 @@
 
 use super::{
     method::Account,
-    payee::refused,
+    payee::{invalid, refused},
     refusal::categorized,
     signer,
     wallet::{configured_host, enrolled_payer, host, run},
@@ -17,7 +17,11 @@ use paykit_lib::{
     PaymentReference,
 };
 use paykit_sdk::{AppScopes, Paykit, RequestDestination, RequestDraft};
-use pubky_dispatch_client::{app::Publication, store::MemoryStore, transport::TransportError};
+use pubky_dispatch_client::{
+    app::{Publication, EVENT_ID_LEN},
+    store::MemoryStore,
+    transport::TransportError,
+};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
@@ -139,7 +143,8 @@ async fn base_unread_told(wallet: &NativeWallet) -> Result<bool, Box<dyn Error>>
 
 /// Going on from the record held is the user's choice over an entry at the Dispatch that
 /// doesn't verify (Dispatch spec 4.2). With no base left unread the call changes nothing,
-/// and after a restore it waits for the first read, which here takes the base.
+/// and after a restore it waits for the first read, which here takes the base. Bytes that
+/// are not an event ID are refused before the wallet looks at anything.
 async fn build_on_held_record(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
@@ -160,8 +165,12 @@ async fn build_on_held_record(world: &World) -> TestResult {
         Some(config.clone()),
     ))
     .await?;
+    // No base is unread anywhere in this journey, so the client never looks at the event
+    // ID it is given: any well-formed one will do.
+    let told = || vec![0; EVENT_ID_LEN];
+    invalid(wallet.build_on_held_record(vec![0; 3]).await, "event id");
     // No restore: no base is unread, and nothing changes.
-    wallet.build_on_held_record().await?;
+    wallet.build_on_held_record(told()).await?;
     let offer = endpoint(IDENTIFIER, "lnbc1public");
     assert_eq!(
         wallet
@@ -178,7 +187,7 @@ async fn build_on_held_record(world: &World) -> TestResult {
         .await?;
     // Before the restore's first read, that read comes first.
     refused(
-        restored.build_on_held_record().await,
+        restored.build_on_held_record(told()).await,
         "needs_user",
         "client_not_now",
     )?;
@@ -186,7 +195,7 @@ async fn build_on_held_record(world: &World) -> TestResult {
     // call changes nothing, and the record changes as before.
     read_through(&restored).await?;
     assert!(!base_unread_told(&restored).await?);
-    restored.build_on_held_record().await?;
+    restored.build_on_held_record(told()).await?;
     assert_eq!(restored.own_public_endpoints().await?, [offer]);
     assert_eq!(
         restored.remove_public_endpoint(IDENTIFIER.into()).await?,

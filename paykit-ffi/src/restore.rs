@@ -2,6 +2,7 @@ use crate::{
     fixed, CursorStatus, DispatchAlarm, NativeWallet, ProviderLossBoundary, WalletError, WalletHost,
 };
 use paykit_sdk::{Paykit, PaykitBackup, UserConfirmed};
+use pubky_dispatch_client::app::EventId;
 use std::sync::Arc;
 
 /// Whether the user can still account for the source device (Dispatch spec 12.4).
@@ -197,23 +198,36 @@ impl NativeWallet {
     }
 
     /// Go on from the record this device holds, after a restore whose read found the app's
-    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`,
-    /// Dispatch spec 4.2): the next change of the app's record builds on the held one and
-    /// replaces that entry. Call it only when the user chose it. An entry this build can't
-    /// read may hold a record another build of the app signed later, and that change
-    /// replaces it.
+    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`): the
+    /// next change of the app's record builds on the held one and replaces that entry
+    /// (Dispatch spec 4.2, 12.4). Call it only when the user chose it, never unasked. An
+    /// entry this build can't read may hold a record another build of the app signed later,
+    /// and that change replaces it.
     ///
-    /// The choice is kept in memory only and sends nothing. It ends when a read finds the
-    /// entry verifying or gone, when the app's provider changes, when the client loads its
-    /// state again after a failed store write, and when the wallet is opened again.
-    /// `RecordBaseUnread` is then reported again while the base is still unread, and the
-    /// user is asked again. Nothing changes when no base is unread.
+    /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`
+    /// with `EntryUnverified`, the one the user was shown and answered. The go-ahead is for
+    /// the entry that event names only. Acknowledging the event does not end its ID.
     ///
-    /// Refused as `client_not_now` after a restore whose first read is still to be made, and
-    /// as `client_usage` when the base is unread for another cause.
-    pub async fn build_on_held_record(&self) -> Result<(), WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move { Ok(app.app_mut().build_on_held_record().await?) })
+    /// The go-ahead is kept in memory only and sends nothing. It ends when a read finds the
+    /// entry verifying or gone, when a read finds another entry that doesn't verify, when
+    /// the app's provider changes, and when the client loads its state again after a failed
+    /// store write. While the base is still unread, `RecordBaseUnread` is then reported
+    /// again with a new ID: show it and ask the user again. Opening the wallet again never
+    /// restores the go-ahead. While the event is unacknowledged it is handed back among the
+    /// unacknowledged events and its ID still answers it; only once it was acknowledged is a
+    /// new event reported and the old ID refused. A host that wants the user asked after
+    /// every restart asks before it calls. Nothing changes when no base is unread.
+    ///
+    /// Bytes that are not an event ID fail as `InvalidInput` (`event id`), checked first,
+    /// even when no base is unread. Refused as `client_not_now` after a restore whose first
+    /// read is still to be made, for an ID that is not of the newest event reported for the
+    /// entry (receive, show the newest event and ask again), and after a store written by an
+    /// earlier build until a receive reports the entry. Refused as `client_usage` when the
+    /// base is unread for another cause, or for an ID of another store.
+    pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
+        let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.app_mut().build_on_held_record(told).await?) })
         })
         .await
     }
