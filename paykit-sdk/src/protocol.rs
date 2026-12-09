@@ -2990,10 +2990,14 @@ impl Protocol for PaykitProtocol {
     /// refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
-    /// The version is judged by the mark of what the app saw. Activity and `payment_lists`
-    /// records are never held deleted, since the client refuses every delete of one
-    /// (`delete_forbidden`; Paykit spec 6, "No deletes in v0.2"), so no write of one is
-    /// judged as built on a delete.
+    /// The version is judged by the mark of what the app saw. The client refuses every
+    /// delete of an activity or `payment_lists` record that it is asked to make or reads now
+    /// (`delete_forbidden`; Paykit spec 6, "No deletes in v0.2"), but a copy written before
+    /// deletes were refused can still hold one deleted. For activity records the client
+    /// counts a create over a record it holds deleted as built on what it holds, so such a
+    /// write is judged against the mark from before the delete: stricter than the wire
+    /// format's reader holding the version built on, which a delete leaves with no attempted
+    /// period.
     fn record_regression(
         &self,
         collection: &str,
