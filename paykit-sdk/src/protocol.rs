@@ -127,9 +127,17 @@ struct Own {
 /// One instance per app: it learns the app's identity and certificate once the app has
 /// joined or loaded ([`PaykitProtocol::set_own`]); [`crate::Paykit`] does both. Its
 /// callbacks read Paykit's own local state through what the client hands them (the receive
-/// context, a [`LocalView`]), and never hold the naming key: they blind through the client.
+/// context, a [`LocalView`]), and the client's continuity state through the copy
+/// [`crate::Paykit`] mirrors in; they never hold the naming key: they blind through the
+/// client.
 pub struct PaykitProtocol {
     own: RwLock<Option<Own>>,
+    /// A copy of the client's continuity state (`identity.json`'s `recovery_from` and
+    /// whether the client holds an alarm), which the receive step reads to judge whether the
+    /// history is continuous (Paykit spec 6, "Continuous history"). [`crate::Paykit`] sets
+    /// it when it opens the app, before each call that writes or sends, and before and after
+    /// each receive (`Paykit::sync_continuity`); a protocol a host registers itself keeps the
+    /// default: no `recovery_from` and no alarm.
     continuity: RwLock<crate::loss::Continuity>,
     /// Whether the app publishes its record, which decides whether it holds public
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
@@ -2544,11 +2552,12 @@ impl Protocol for PaykitProtocol {
     /// (`Paykit::held_change_settled_before_read`), and those don't sign the record over a
     /// change the host wasn't told of (Paykit spec 4, "Changes saved and not yet signed").
     /// Not every request is gated: any other request to the own Dispatch can still take a
-    /// certificate while a change is untold, and that gate names examples. The callback still
-    /// signs the member this device holds as signed, with this run's own changes, and never a
-    /// change held aside (Dispatch spec 4.2): a held change, a withdrawal included, has no
-    /// effect on what it signs. It reads nothing else, so nothing of a held change can reach
-    /// it.
+    /// certificate while a change is untold, and that gate names examples. The client still
+    /// hands this callback the member of the record it builds on, with this run's own
+    /// changes, and never a change held aside: after a load or a restore it takes no renewal
+    /// before it has read the record the Dispatch holds for the app, and builds on what that
+    /// read found (Dispatch spec 4.2). A held change, a withdrawal included, has no effect on
+    /// what it signs. It reads nothing else, so nothing of a held change can reach it.
     fn member_for(
         &self,
         member: Option<&Map<String, Value>>,
@@ -2969,7 +2978,7 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Option<PutBack>, StoreFailure> {
         // `block_floor` is permanent (Paykit wire 5.1, 5.6): the client refuses a delete of it,
         // so none comes here.
-        // Neither `payment_lists` nor activity records are ever deleted in v0.2 once their
+        // Neither `payment_lists` nor activity records are ever deleted in v0.2, since their
         // policies name `paykit_prune` (Paykit spec 6, "No deletes in v0.2"): nothing is put back.
         let _ = (deletion, cx);
         Ok(None)
@@ -2982,11 +2991,10 @@ impl Protocol for PaykitProtocol {
     /// refused too. A delete isn't such a write. A write built on the
     /// version this app holds is judged as by a reader holding it, which also refuses a
     /// reassociation at or before a period it attempted (Paykit wire 5.3 "Seen Allowance").
-    /// The version is judged by the mark of what the app saw. For activity records the
-    /// client counts a create over a record it holds deleted as built on what it
-    /// holds, so such a write is judged against the mark from before the delete: stricter
-    /// than the wire format's reader holding the version built on, which a delete leaves with
-    /// no attempted period.
+    /// The version is judged by the mark of what the app saw. Activity and `payment_lists`
+    /// records are never held deleted, since the client refuses every delete of one
+    /// (`delete_forbidden`; Paykit spec 6, "No deletes in v0.2"), so no write of one is
+    /// judged as built on a delete.
     fn record_regression(
         &self,
         collection: &str,

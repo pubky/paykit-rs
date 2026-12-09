@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/c2b19c95f5f60937df3995efda13e477e9b1ff47/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/a0d32a9f1975e96832692cf89de16fc2a0175ec0/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -210,13 +210,14 @@ Until then a withdrawn endpoint stays published, and the upkeep keeps renewing
 the record that holds it.
 
 A limit remains. When a renewed certificate is taken, the client signs the app
-record as this device last held it signed, never the held change (Dispatch spec
-4.2). That record can be older than one another installation of the app had
-accepted, when the certificate is taken before this device has read that
-record. Paykit tells the change before the reads that take a certificate in the
-ordinary course: a receive's reads, its listings of the shared records and the
-flush of a held message. A call tries the telling before it reads, and can end
-on it, when it is a `receive`, when it makes a restore's first read (every
+record again, never with the held change. After a load or a restore it takes no
+renewed certificate before it has read the record the Dispatch holds for the
+app, and the record it signs under the renewal builds on what that read found,
+with this run's own changes (Dispatch spec 4.2). Paykit tells the change before
+the reads that take a certificate in the ordinary course: a receive's reads, its
+listings of the shared records and the flush of a held message. A call tries
+the telling before it reads, and can end on it, when it is a `receive`, when it
+makes a restore's first read (every
 write that waits for that read does, a `block` included), when it lists the
 app's shared records, such as `reconcile`, and when it proposes an Allowance
 (`propose_allowance` and `propose_executable_allowance`). Any other request to
