@@ -1336,11 +1336,13 @@ impl Paykit {
     /// the endpoints `classes` names, if known ([`NoticeKind::PublicEndpointChangeNotPublished`]).
     /// Each telling is at a key of its own, the ID of what it keeps: told again,
     /// as after a crash before its clear, it is the same notice, left as it is, acknowledged
-    /// or not, and acknowledging one telling never takes another's.
+    /// or not, and acknowledging one telling never takes another's. A value at that key that
+    /// doesn't read, or isn't the notice its key names, is written over, as the held ask's
+    /// own key treats one (`Paykit::settle_held_endpoint_change`).
     ///
     /// # Errors
     ///
-    /// A store failure, or a kept notice that doesn't read.
+    /// A store failure.
     pub(crate) async fn endpoint_change_not_published(
         &mut self,
         telling: crate::own_record::Telling,
@@ -1349,8 +1351,17 @@ impl Paykit {
         let classes = classes.filter(|classes| !classes.is_empty());
         let id = crate::own_record::telling_id(&telling.base, &telling.target, classes.as_ref());
         let key = key::endpoint_change_notice(&id);
-        if self.kept_notice(&key).await?.is_some() {
-            return Ok(());
+        // Audit: writing over a value that doesn't read is safe. The key is the telling ID, a
+        // hash of base, target and classes, so the notice written there is fully determined
+        // by this telling, and no other telling's notice can live at it. Kept, such a value
+        // would fail this telling, and every call gated on it, each time, with nothing to
+        // clear it. Only a value that doesn't read is written over: a store failure is
+        // returned, so a notice kept, acknowledged or not, is never lost to a failed read.
+        match self.kept_notice(&key).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if error.is_corrupt_state() => {}
+            Err(error) => return Err(error),
         }
         let kind = NoticeKind::PublicEndpointChangeNotPublished;
         let notice = KeptNotice {
