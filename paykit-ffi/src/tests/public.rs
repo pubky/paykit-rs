@@ -489,7 +489,8 @@ async fn another_event_id(world: &World) -> TestResult {
     restored.build_on_held_record(first.clone()).await?;
 
     entry.show(unverifiable_key_b());
-    read_restored(world, &restored).await?;
+    // Each receive reads the own entry again while the base is unread: one reports the new entry.
+    Box::pin(restored.receive()).await?;
     // The first event stays unacknowledged; the newest one reports the entry shown now.
     let told = entry_unverified_told(&restored).await?;
     assert_eq!(told.len(), 2, "{told:?}");

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use paykit_sdk::{Paykit, PaykitError};
 use pubky_dispatch_client::app::{AppError, AppEvent, EventId, RecordBaseCause, Refusal};
 use pubky_dispatch_client::error::TransportError;
-use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport};
+use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use pubky_dispatch_core::enc::{b64, zbase32_encode};
 use pubky_dispatch_core::http::{
     header, sign_response, BodyField, ReceivedHeaders, ReceivedRequest, ResponseParts,
@@ -91,6 +91,14 @@ impl Transport for UnverifiableEntry {
             }
             Ok(response)
         })
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.inner.send_before(request, first)
     }
 }
 
