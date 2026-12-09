@@ -1166,8 +1166,9 @@ project_event_families! {
         /// every change of the app's record and its publication are refused with
         /// `client_not_now`; each receive looks again. While the base is still unread, it can
         /// be reported again with a new ID, for example when the cause changes or when a read
-        /// shows another entry that doesn't verify. Each newer report replaces the one before,
-        /// whose ID `build_on_held_record` then refuses. Show the user the newest report; for
+        /// shows another entry that doesn't verify. An older report stays among the
+        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID.
+        /// Show the user the newest report, the last in the order the events are reported; for
         /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
         /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
         /// says when it is reported again (Dispatch spec 4.2, 12.4).

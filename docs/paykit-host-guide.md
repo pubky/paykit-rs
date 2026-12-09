@@ -267,14 +267,15 @@ The bindings report `RecordBaseUnread` as an `AccountEvent` with its cause
 Acknowledging the event doesn't end its ID. The go-ahead is for the entry
 that event reported only, and is kept in memory only. It ends when a read
 finds the entry verifying or gone, when a read shows another entry that
-doesn't verify, when the app's provider changes, and when the client loads
-its state again after a failed store write. While the base is still unread,
-the event is then reported again with a new ID: show it and ask the user
-again. The event can be reported again with a new ID at other times too, with
-or without a go-ahead: for example, when the client loads its state again after
-a failed store write once the report was acknowledged. Each newer report
-replaces the one before, whose ID is then refused, so the newest report is
-always the one to show and answer.
+doesn't verify or another cause, when the app's provider changes, and when the
+client loads its state again after a failed store write. While the base is
+still unread, the event is then reported again with a new ID: show it and ask
+the user again. The event can be reported again with a new ID at other times
+too, with or without a go-ahead: for example, when the client loads its state
+again after a failed store write once the report was acknowledged. An older
+report stays among the unacknowledged events until it is acknowledged, but its
+ID is refused: show and answer the newest one, which is the last
+`RecordBaseUnread` with `EntryUnverified` in the order the events are reported.
 Opening the wallet again never restores a go-ahead. If the event is
 still unacknowledged, the wallet hands the same event back and its ID still
 answers it; if it was acknowledged, a new event is reported and the old ID is
@@ -1091,7 +1092,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `own_recovery_required` | `ClientError::OwnRecoveryRequired` | `Recovery` | A recovery notice holds writes to this service. `receive` clears one that isn't permanent; one that stays needs the recovery. |
 | `approval_refused` | `AppRefusal::Approval` | `Permanent` | The approval doesn't pass its checks: ask for a new one. |
 | `backup_naming_key` | `AppRefusal::BackupNamingKey` | `Recovery` | The backup's naming key couldn't be authenticated (Dispatch spec 12.4): restore from a backup carrying a signed part, ask the signer for a fresh key bundle, or recover with the identity key and approve the app again. |
-| `client_not_now` | `AppRefusal::NotNow`: reconcile mode, the clocks apart, a read still owed, a go-ahead naming an event that is not the newest, a push registration that kept changing, a push rotation with no registration | `NeedsUser` | Provisional. The Dispatch client gives a text reason only, which the bindings don't pass on: finish the reconciliation, check the device clock, `receive`, or, for a push rotation with no registration, `registerPush` first; then call again. For `buildOnHeldRecord`, `receive`, show the newest `RecordBaseUnread` with `EntryUnverified`, ask the user again and pass that event's `id`. |
+| `client_not_now` | `AppRefusal::NotNow`: reconcile mode, the clocks apart, a read still owed, a go-ahead naming an event that is not the newest, a go-ahead before a receive has reported the entry (a store written by an earlier build), a push registration that kept changing, a push rotation with no registration | `NeedsUser` | Provisional. The Dispatch client gives a text reason only, which the bindings don't pass on: finish the reconciliation, check the device clock, `receive`, or, for a push rotation with no registration, `registerPush` first; then call again. For `buildOnHeldRecord`, `receive`, show the newest `RecordBaseUnread` with `EntryUnverified`, ask the user again and pass that event's `id`. |
 | `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch was kept unsent behind earlier kept batches, which the wallet sends in order over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. |
 | `client_usage` | `AppRefusal::Usage`, `ClientError::Usage` | `NotSent` | A value given breaks a Dispatch rule: fix the call. |
 | `carried_too_large` | `AppRefusal::CarriedTooLarge` | `NotSent` | Acknowledge the duty events acted on, then restore again. |
