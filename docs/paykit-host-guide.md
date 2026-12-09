@@ -210,25 +210,25 @@ Until then a withdrawn endpoint stays published, and the upkeep keeps renewing
 the record that holds it.
 
 A limit remains. When a renewed certificate is taken, the client signs the app
-record as this device last held it signed, never the held change (Dispatch spec
-4.2). That record can be older than one another installation of the app had
-accepted, when the certificate is taken before this device has read that
-record. Paykit tells the change before the reads that take a certificate in the
-ordinary course: a receive's reads, its listings of the shared records and the
-flush of a held message. A call tries the telling before it reads, and can end
-on it, when it is a `receive`, when it makes a restore's first read (every
-write that waits for that read does, a `block` included), when it lists the
-app's shared records, such as `reconcile`, and when it proposes an Allowance
-(`propose_allowance` and `propose_executable_allowance`). Any other request to
-the app's own Dispatch can still take a certificate while the change is untold,
-when its answer shows that the identity moved or isn't hosted there and the
-client then reads the own `identity.json`. Examples are the refresh of the deny
-and allow lists before a send or a flush, the refresh of the own
-`identity.json` before a payment or a send and for a loss report
-(`recovery_members`), the reads of the own directory during sends, the calls of
-a provider move or a provider loss, and any call the host makes through
-`Paykit::app_mut`. This lasts from a failed telling at the open until a call
-that tells the change, or a call that signs, tells it.
+record again, never with the held change. After a load or a restore it takes no
+renewed certificate before it has read the record the Dispatch holds for the
+app, and the record it signs under the renewal builds on the base that read
+settles, with this run's own changes (Dispatch spec 4.2). Paykit tells the
+change before the reads that take a certificate in the ordinary course: a
+receive's reads, its listings of the shared records and the flush of a held
+message. A call tries the telling before it reads, and can end on it, when it is
+a `receive`, when it makes a restore's first read (every write that waits for
+that read does, a `block` included), when it lists the app's shared records,
+such as `reconcile`, and when it proposes an Allowance (`propose_allowance` and
+`propose_executable_allowance`). Any other request to the app's own Dispatch can
+still take a certificate while the change is untold, when its answer shows that
+the identity moved or isn't hosted there and the client then reads the own
+`identity.json`. Examples are the refresh of the deny and allow lists before a
+send or a flush, the refresh of the own `identity.json` before a payment or a
+send and for a loss report (`recovery_members`), the reads of the own directory
+during sends, the calls of a provider move or a provider loss, and any call the
+host makes through `Paykit::app_mut`. This lasts from a failed telling at the
+open until a call that tells the change, or a call that signs, tells it.
 
 After restoring a backup, drive the wallet's first receive: until it has read
 the record the Dispatch holds for the app, the record isn't changed or
@@ -884,7 +884,7 @@ A restore holds the Paykit messages it can't tell are still wanted: those the ba
 
 A stop or a proof is released with its original bytes while the record, read afresh and not paused as divergent, still holds it: a stop with no stop of the counterparty's, a proof with no receipt for its attempt. It still passes the normal delivery checks, and it adds no reply grant. While the record can't be read, waits for a key, is paused until the user confirms it, or has a counterparty's stop or receipt kept and not placed in it yet, the message stays held. An original that can't be read, or whose body doesn't parse, is withdrawn and told.
 
-After a restore, Paykit decides every held message of its own kinds, a hold of one message included: a host holds a counterparty (`hold_queued`), not a message. The bindings offer no hold of one message.
+After a restore, Paykit decides the held messages of its own kinds that the restore itself holds (Paykit spec 7.2). A message the host held with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held both ways, such as one the host held after the restore, Paykit's release lifts only the restore's hold, and its withdrawal ends the delivery and every hold with it. One exception: the first time it decides held messages after the restore, Paykit also withdraws a carried Private Payment List that the restore doesn't hold, whether the host holds it or nothing does, unless the host's choice since the restore made that exact issue the current one, and records the fresh withdrawal owed to its recipient first. A list the restore holds is withdrawn like every other held list. A host's hold of a message (`hold_message`) or of its counterparty (`hold_queued`) never stops Paykit giving up a queued message that Paykit spec 8.1 ("Messages already queued") has it give up past its 30 days, before a restore or after one: that rule checks neither hold. For the restore's own decisions, then, a host holds a counterparty (`hold_queued`), not one of Paykit's messages (`hold_message`), and releases or withdraws Paykit's messages only through Paykit. The bindings offer no hold of one message.
 
 | Held message | What happens and what the host shows |
 | --- | --- |

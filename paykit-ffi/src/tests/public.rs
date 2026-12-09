@@ -1012,9 +1012,9 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
     }
 }
 
-/// After a restore, Paykit decides every held message of its own kinds, a hold of one message
-/// included (Paykit spec 7.2; the host guide, "Messages held at restore"). The bindings offer a
-/// host no hold of one message: a binding that adds one needs that rule settled first.
+/// The bindings offer a host no hold of one message. A binding that adds a hold or release of
+/// one message must keep the rule in the host guide section "Messages held at restore"
+/// (Paykit spec 7.2, 8.1).
 #[test]
 fn test_bindings_expose_no_hold_of_one_message() {
     fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
