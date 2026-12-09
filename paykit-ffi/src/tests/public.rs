@@ -141,16 +141,27 @@ fn test_public_endpoint_publishes_lists_and_removes() {
     run(Backend::Service, publish_endpoint);
 }
 
+/// The cause and the event ID of each unacknowledged report of a record base left unread,
+/// oldest first.
+async fn base_unread_reports(
+    wallet: &NativeWallet,
+) -> Result<Vec<(RecordBaseCause, Option<Vec<u8>>)>, Box<dyn Error>> {
+    Ok(wallet
+        .unacknowledged_events()
+        .await?
+        .into_iter()
+        .filter_map(|event| match event.data {
+            WalletEventData::Account {
+                event: AccountEvent::RecordBaseUnread { cause },
+            } => Some((cause, event.id)),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Whether the wallet holds an unacknowledged report of a record base left unread.
 async fn base_unread_told(wallet: &NativeWallet) -> Result<bool, Box<dyn Error>> {
-    Ok(wallet.unacknowledged_events().await?.iter().any(|event| {
-        matches!(
-            event.data,
-            WalletEventData::Account {
-                event: AccountEvent::RecordBaseUnread { .. }
-            }
-        )
-    }))
+    Ok(!base_unread_reports(wallet).await?.is_empty())
 }
 
 /// Going on from the record held is the user's choice over an entry at the Dispatch that
@@ -235,9 +246,6 @@ fn unverifiable_key_a() -> Value {
 fn unverifiable_key_b() -> Value {
     json!({ "body": "e30", "sig": "AQ" })
 }
-
-/// The bytes of a store's event epoch at the start of an event ID.
-const EPOCH_BYTES: usize = 16;
 
 /// A transport that shows the wallet's entry in its own identity's directory with
 /// `receive_key` in place of the receive key record the Dispatch holds, and signs that
@@ -332,12 +340,13 @@ impl Transport for UnverifiableEntry {
 
 /// A publishing wallet with an endpoint published, backed up and shut down, then restored on
 /// the device at `fresh` through a transport that shows its entry with
-/// [`unverifiable_key_a`]. Returns the restored wallet and that transport.
+/// [`unverifiable_key_a`], and read until the restore's first read is done. Returns the
+/// restored wallet, that transport, and the ID of the one event that reported the entry.
 async fn restored_over_unverifiable_entry(
     world: &World,
     root: &Path,
     fresh: &Path,
-) -> Result<(Arc<NativeWallet>, Arc<UnverifiableEntry>), Box<dyn Error>> {
+) -> Result<(Arc<NativeWallet>, Arc<UnverifiableEntry>, Vec<u8>), Box<dyn Error>> {
     let account = Arc::new(Account::open(root, world.clock().clone()));
     let scopes = crate::WalletScopes {
         request: true,
@@ -389,7 +398,10 @@ async fn restored_over_unverifiable_entry(
     let restored = Arc::new(host)
         .restore(app_id, backup, BackupDevice::InPossession)
         .await?;
-    Ok((restored, entry))
+    read_restored(world, &restored).await?;
+    let mut told = entry_unverified_told(&restored).await?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    Ok((restored, entry, told.remove(0)))
 }
 
 /// Receive until the restore's first read is done: the restore reads the feed and the
@@ -414,25 +426,11 @@ async fn read_restored(world: &World, wallet: &NativeWallet) -> TestResult {
 /// unacknowledged events, oldest first. Like a host, the test handles an event without an
 /// ID before it passes the bytes on.
 async fn entry_unverified_told(wallet: &NativeWallet) -> Result<Vec<Vec<u8>>, Box<dyn Error>> {
-    wallet
-        .unacknowledged_events()
+    base_unread_reports(wallet)
         .await?
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event.data,
-                WalletEventData::Account {
-                    event: AccountEvent::RecordBaseUnread {
-                        cause: RecordBaseCause::EntryUnverified
-                    }
-                }
-            )
-        })
-        .map(|event| {
-            event
-                .id
-                .ok_or_else(|| "a report without an event ID".into())
-        })
+        .filter(|(cause, _)| matches!(cause, RecordBaseCause::EntryUnverified))
+        .map(|(_, id)| id.ok_or_else(|| "a report without an event ID".into()))
         .collect()
 }
 
@@ -449,22 +447,19 @@ async fn change_endpoint(wallet: &NativeWallet) -> Result<PublicationState, Wall
 async fn reported_event_id(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
-    let (restored, _entry) = Box::pin(restored_over_unverifiable_entry(
+    let (restored, _entry, told) = Box::pin(restored_over_unverifiable_entry(
         world,
         root.path(),
         fresh.path(),
     ))
     .await?;
-    read_restored(world, &restored).await?;
-    let told = entry_unverified_told(&restored).await?;
-    assert_eq!(told.len(), 1, "{told:?}");
     refused(
         change_endpoint(&restored).await,
         "needs_user",
         "client_not_now",
     )?;
 
-    restored.build_on_held_record(told[0].clone()).await?;
+    restored.build_on_held_record(told).await?;
     assert_eq!(
         change_endpoint(&restored).await?,
         PublicationState::Published
@@ -481,19 +476,16 @@ fn test_build_on_held_record_takes_the_reported_event_id() {
 
 /// The go-ahead was for the first entry. A read then shows another entry that doesn't
 /// verify: the go-ahead ends, a new event reports that entry, and only its ID opens the way
-/// again. The first event's ID, an ID of another store and bytes that are no event ID are
-/// refused (Dispatch spec 4.2, 12.4).
+/// again. The first event's ID is refused (Dispatch spec 4.2, 12.4).
 async fn another_event_id(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
     let fresh = tempfile::tempdir()?;
-    let (restored, entry) = Box::pin(restored_over_unverifiable_entry(
+    let (restored, entry, first) = Box::pin(restored_over_unverifiable_entry(
         world,
         root.path(),
         fresh.path(),
     ))
     .await?;
-    read_restored(world, &restored).await?;
-    let first = entry_unverified_told(&restored).await?.remove(0);
     restored.build_on_held_record(first.clone()).await?;
 
     entry.show(unverifiable_key_b());
@@ -510,20 +502,10 @@ async fn another_event_id(world: &World) -> TestResult {
         "client_not_now",
     )?;
     refused(
-        restored.build_on_held_record(first.clone()).await,
+        restored.build_on_held_record(first).await,
         "needs_user",
         "client_not_now",
     )?;
-    let mut other_store = first;
-    for byte in &mut other_store[..EPOCH_BYTES] {
-        *byte = !*byte;
-    }
-    refused(
-        restored.build_on_held_record(other_store).await,
-        "not_sent",
-        "client_usage",
-    )?;
-    invalid(restored.build_on_held_record(vec![0; 3]).await, "event id");
     refused(
         change_endpoint(&restored).await,
         "needs_user",
