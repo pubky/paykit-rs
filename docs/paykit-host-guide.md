@@ -270,7 +270,12 @@ finds the entry verifying or gone, when a read shows another entry that
 doesn't verify, when the app's provider changes, and when the client loads
 its state again after a failed store write. While the base is still unread,
 the event is then reported again with a new ID: show it and ask the user
-again. Opening the wallet again never restores a go-ahead. If the event is
+again. The event can be reported again with a new ID at other times too, with
+or without a go-ahead: for example, when the client loads its state again after
+a failed store write once the report was acknowledged. Each newer report
+replaces the one before, whose ID is then refused, so the newest report is
+always the one to show and answer.
+Opening the wallet again never restores a go-ahead. If the event is
 still unacknowledged, the wallet hands the same event back and its ID still
 answers it; if it was acknowledged, a new event is reported and the old ID is
 refused. A host that wants the user asked after every restart asks before it

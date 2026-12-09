@@ -212,10 +212,11 @@ impl NativeWallet {
     ///
     /// Bytes that are not an event ID fail as `InvalidInput` (`event id`), checked first,
     /// even when no base is unread. Refused as `client_not_now` before a restore's first
-    /// read and for an ID that is not of the newest event reported for the entry (receive,
-    /// show the newest event and ask again). Refused as `client_usage` when the base is
-    /// unread for another cause, or for an ID of another store. Nothing changes when no base
-    /// is unread.
+    /// read, before a receive has reported the entry (a store written by an earlier build),
+    /// and for an ID that is not of the newest report of the entry: in each case receive,
+    /// show the newest report and ask the user again. Refused as `client_usage` when the base
+    /// is unread for another cause, and, once the entry was reported, for an ID of another
+    /// store. Nothing changes when no base is unread.
     pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
         let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
         self.with_wallet(move |app| {

@@ -1164,12 +1164,13 @@ project_event_families! {
         /// After a restore, a read couldn't take the record the Dispatch holds for the app as
         /// the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
         /// every change of the app's record and its publication are refused with
-        /// `client_not_now`; each receive looks again. Reported again, with a new ID, when the
-        /// cause changes, when a read shows another entry that doesn't verify, when the user's
-        /// go-ahead ends while the base is still unread, and when the wallet is opened again
-        /// after the newest report was acknowledged. Show the user; for `EntryUnverified` they
-        /// may choose `build_on_held_record`, which takes the ID of the `WalletEvent` that
-        /// carried the newest report (Dispatch spec 4.2, 12.4).
+        /// `client_not_now`; each receive looks again. While the base is still unread, it can
+        /// be reported again with a new ID, for example when the cause changes or when a read
+        /// shows another entry that doesn't verify. Each newer report replaces the one before,
+        /// whose ID `build_on_held_record` then refuses. Show the user the newest report; for
+        /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
+        /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
+        /// says when it is reported again (Dispatch spec 4.2, 12.4).
         RecordBaseUnread {
             /// Why the record wasn't taken.
             cause: RecordBaseCause => cause.into(),
