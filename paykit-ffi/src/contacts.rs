@@ -151,19 +151,19 @@ impl From<ClientAllowList> for AllowList {
 #[uniffi::export]
 impl NativeWallet {
     /// Fetch the signed Dispatch admission lists (`GET /allow`, requires `paykit_contacts` /
-    /// `lists.read`) and refresh the local copy (Dispatch spec 7; Dispatch wire 7.4.6).
+    /// `lists.read`) with Paykit's effective deny list, including owed provider-loss deny
+    /// entries and pending local block/unblock changes (Dispatch spec 7; Paykit spec 8.1).
     pub async fn allow_list(&self) -> Result<AllowList, WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move { Ok(app.app_mut().allow_list().await?.into()) })
-        })
-        .await
+        self.with_wallet(|app| Box::pin(async move { Ok(app.allow_list().await?.into()) }))
+            .await
     }
 
     /// Check locally whether `peer` is currently admitted (kept or holding a reply grant) and
-    /// not denied (Dispatch spec 7).
+    /// not denied under Paykit's effective block state, including pending local blocks and
+    /// provider-loss deny entries (Dispatch spec 7; Paykit spec 8.1).
     pub async fn admits(&self, peer: Vec<u8>) -> Result<bool, WalletError> {
         let identity = fixed(peer, "peer identity")?;
-        self.with_wallet(move |app| Box::pin(async move { Ok(app.app().admits(&identity).await?) }))
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.admits(&identity).await?) }))
             .await
     }
 

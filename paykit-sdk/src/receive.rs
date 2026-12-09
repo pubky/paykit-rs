@@ -3915,6 +3915,50 @@ impl Paykit {
         Ok(lists)
     }
 
+    /// Fetch the Dispatch admission lists (`GET /allow`, requires `lists.read`) with Paykit's
+    /// effective deny list: the service's deny list plus any owed provider-loss deny entries
+    /// ([`App::recovery_deny_entries`], or saved local denies before a loss's list step) and
+    /// this app's pending own block/unblock changes (`bk/`, Paykit spec 8.1).
+    ///
+    /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
+    pub async fn allow_list(
+        &mut self,
+    ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
+        let mut lists = self.allow_list_with_owed_denies().await?;
+        if self.loss_lists().await? == LossLists::Before {
+            if let Some(saved) = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await? {
+                lists.deny.extend(saved);
+            }
+        }
+        let (mut deny, _) = self.judged_deny(lists.deny).await?;
+        deny.sort_unstable();
+        deny.dedup();
+        lists.deny = deny;
+        Ok(lists)
+    }
+
+    /// Whether `pubky` is currently admitted (kept or holding a reply grant) and not denied
+    /// under Paykit's effective block state, including pending local blocks (`bk/`, Paykit
+    /// spec 8.1) and provider-loss deny entries.
+    pub async fn admits(&self, pubky: &[u8; 32]) -> crate::error::Result<bool> {
+        if let Some(mark) = self
+            .local_get::<OwnBlockMark>(&key::own_block(pubky))
+            .await?
+        {
+            if self.own_change(&mark).await? == Some(true) {
+                return Ok(false);
+            }
+        }
+        if self.loss_lists().await? == LossLists::Before {
+            if let Some(saved) = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await? {
+                if saved.contains(pubky) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(self.app.admits(pubky).await?)
+    }
+
     /// Record a payer's observed unblock together with the shared floor it requires.
     pub(crate) async fn record_lists(
         &mut self,

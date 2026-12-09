@@ -7,9 +7,12 @@ use super::{
     wallet::{enrolled_wallet, host, run},
     TestResult,
 };
-use crate::{BackupDevice, ReplyOrigin, WalletError, WalletScopes};
+use crate::{BackupDevice, ReplyOrigin, WalletError, WalletHost, WalletScopes};
+use pubky_dispatch_client::transport::{
+    BoxFuture, FirstSend, Request, Response, Transport, TransportError,
+};
 use pubky_dispatch_harness::{Backend, World};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 async fn manage_contacts_roundtrip(world: &World) -> TestResult {
     let root = tempfile::tempdir()?;
@@ -188,6 +191,197 @@ async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestRes
     Ok(())
 }
 
+/// Transport wrapper that fails requests matching a configured path suffix with a
+/// pre-submission connection error (`TransportError::Connect`).
+struct FailingTransport {
+    inner: Arc<dyn Transport>,
+    fail_rule: Mutex<Option<(&'static str, Option<&'static str>)>>,
+}
+
+impl FailingTransport {
+    fn over(inner: Arc<dyn Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_rule: Mutex::new(None),
+        })
+    }
+
+    fn fail_on(&self, suffix: Option<&'static str>) {
+        *self.fail_rule.lock().unwrap() = suffix.map(|s| (s, None));
+    }
+
+    fn fail_on_body(&self, suffix: &'static str, body_contains: &'static str) {
+        *self.fail_rule.lock().unwrap() = Some((suffix, Some(body_contains)));
+    }
+
+    fn should_fail(&self, request: &Request) -> bool {
+        let guard = self.fail_rule.lock().unwrap();
+        guard.is_some_and(|(suffix, needle)| {
+            request.method == "POST"
+                && request.path_and_query.ends_with(suffix)
+                && needle.is_none_or(|n| {
+                    std::str::from_utf8(&request.body).is_ok_and(|body| body.contains(n))
+                })
+        })
+    }
+}
+
+impl Transport for FailingTransport {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        if self.should_fail(&request) {
+            return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });
+        }
+        self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        if self.should_fail(&request) {
+            return Box::pin(async { Err(TransportError::Connect("injected offline".into())) });
+        }
+        self.inner.send_before(request, first)
+    }
+}
+
+fn host_with_fault(host: Arc<WalletHost>) -> (Arc<WalletHost>, Arc<FailingTransport>) {
+    let mut host = Arc::into_inner(host).expect("unique host handle");
+    let fault = FailingTransport::over(host.transport.clone());
+    host.transport = fault.clone();
+    (Arc::new(host), fault)
+}
+
+async fn pending_local_block_reflected_in_reads(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet_host, wallet, app_id, _signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        WalletScopes {
+            pay: true,
+            manage_contacts: true,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    let peer = world.identity("queued-block-peer")?.public();
+    wallet.keep_peer(peer.into()).await?;
+    assert!(wallet.admits(peer.into()).await?);
+    wallet.shutdown().await?;
+
+    // Reopen through a transport that fails `POST /ops` before submission so `block()`
+    // retains the deny batch locally and returns `Ok(())`.
+    let (fault_host, fault) = host_with_fault(wallet_host);
+    let wallet = fault_host.load(app_id).await?;
+    assert!(wallet.admits(peer.into()).await?);
+
+    fault.fail_on(Some("/ops"));
+    wallet.block(peer.into()).await?;
+
+    // Paykit's effective block state must immediately reflect the pending local block in
+    // both `admits()` and `allow_list().deny`.
+    assert!(!wallet.admits(peer.into()).await?);
+    let list = wallet.allow_list().await?;
+    assert!(
+        list.deny.contains(&peer.to_vec()),
+        "expected pending local block in allow_list().deny, got {:?}",
+        list.deny
+    );
+
+    // Once connectivity returns, `receive()` settles the retained batch and the peer stays
+    // blocked.
+    fault.fail_on(None);
+    wallet.receive().await?;
+    assert!(!wallet.admits(peer.into()).await?);
+    assert!(wallet.allow_list().await?.deny.contains(&peer.to_vec()));
+    wallet.shutdown().await?;
+    Ok(())
+}
+
+async fn provider_loss_lists_step_includes_owed_denies(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (wallet_host, wallet, app_id, mut signer) = Box::pin(enrolled_wallet(
+        world,
+        root.path(),
+        account,
+        WalletScopes {
+            pay: true,
+            manage_contacts: true,
+            ..Default::default()
+        },
+        None,
+    ))
+    .await?;
+    let blocked = world.identity("loss-blocked-peer")?.public();
+    wallet.keep_peer(blocked.into()).await?;
+    wallet.block(blocked.into()).await?;
+    assert!(!wallet.admits(blocked.into()).await?);
+    assert!(wallet.allow_list().await?.deny.contains(&blocked.to_vec()));
+    wallet.shutdown().await?;
+
+    // Declare provider loss to a new Dispatch service that does not hold the deny entries yet.
+    let owner = world.identity("buyer")?;
+    Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
+    let successor = "https://new-contacts-buyer.payments.test";
+    world.add_dispatch(successor, &[&owner]).await?;
+    Box::pin(signer.declare_provider_loss(
+        successor,
+        pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
+    ))
+    .await?;
+
+    // Reopen through a transport that blocks the list upload (`POST /recovery/upload`
+    // carrying `"deny"`) so the wallet finishes earlier steps, parks in `RecoveryStep::Lists`,
+    // and keeps `blocked` in `recovery_deny_entries`.
+    let (fault_host, fault) = host_with_fault(wallet_host);
+    fault.fail_on_body("/recovery/upload", "\"deny\"");
+    let wallet = fault_host.load(app_id).await?;
+    for _ in 0..8 {
+        let _ = Box::pin(wallet.receive()).await;
+    }
+
+    // Confirm we are parked in `RecoveryStep::Lists` with `blocked` still owed and absent
+    // from the raw Dispatch `GET /allow` response, while Paykit's `allow_list()` and
+    // `admits()` both reflect the block.
+    let (step, owed_has_blocked, raw_has_blocked) = wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                let step = app.app().recovery_info().await?.map(|info| info.step);
+                let owed = app.app().recovery_deny_entries().await?;
+                let raw = app.app_mut().allow_list().await?;
+                Ok((
+                    step,
+                    owed.iter().any(|entry| entry.pubky == blocked),
+                    raw.deny.contains(&blocked),
+                ))
+            })
+        })
+        .await?;
+    assert_eq!(step, Some(pubky_dispatch_client::app::RecoveryStep::Lists));
+    assert!(
+        owed_has_blocked,
+        "expected blocked peer in recovery_deny_entries"
+    );
+    assert!(
+        !raw_has_blocked,
+        "new service should not hold the owed deny entry before upload"
+    );
+
+    assert!(!wallet.admits(blocked.into()).await?);
+    let list = wallet.allow_list().await?;
+    assert!(
+        list.deny.contains(&blocked.to_vec()),
+        "expected owed deny entry in allow_list().deny during provider-loss Lists step"
+    );
+    wallet.shutdown().await?;
+    Ok(())
+}
+
 #[test]
 fn test_contacts_require_manage_scope() {
     run(Backend::Scripted, contacts_require_manage_scope);
@@ -198,5 +392,18 @@ fn test_contacts_restore_runs_first_read_before_write() {
     run(
         Backend::Scripted,
         contacts_restore_runs_first_read_before_write,
+    );
+}
+
+#[test]
+fn test_contacts_pending_local_block_reflected_in_admits_and_allow_list() {
+    run(Backend::Scripted, pending_local_block_reflected_in_reads);
+}
+
+#[test]
+fn test_contacts_provider_loss_lists_step_includes_owed_denies() {
+    run(
+        Backend::Scripted,
+        provider_loss_lists_step_includes_owed_denies,
     );
 }
