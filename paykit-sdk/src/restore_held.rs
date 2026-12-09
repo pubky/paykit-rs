@@ -1262,8 +1262,8 @@ mod tests {
     /// A payment request the client stores and tries again, told with no event ID as an
     /// entry waiting for admission is, reaches Paykit as no duty: Paykit keeps no note of it,
     /// so a restore-held stop over the payer's record of the request never waits for it
-    /// (Paykit spec 7.2). Told of as a duty, the same entry would be noted, and its note
-    /// would hold the stop.
+    /// (Paykit spec 7.2). The control: `note_stored` keeps a note for the same entry when
+    /// called for it, and that note holds the stop.
     #[tokio::test]
     async fn test_restore_held_unplaced_ignores_an_entry_the_client_retries() {
         use crate::stored::tests::{no_notes, note_committed, note_staged, parked_at_wallet};
@@ -1300,8 +1300,8 @@ mod tests {
             .unplaced_for(&[record], &bob, Records::Activity)
             .await
             .unwrap());
-        // The control: with the note it would get as a duty committed, the same record
-        // waits for it.
+        // The control: with the note it would get from `note_stored` committed, the same
+        // record waits for it.
         assert_eq!(
             Box::pin(note_committed(&mut wallet, id)).await,
             (true, true)

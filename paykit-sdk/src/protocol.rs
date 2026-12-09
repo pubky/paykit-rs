@@ -134,9 +134,9 @@ pub struct PaykitProtocol {
     own: RwLock<Option<Own>>,
     /// A copy of the client's continuity state (`identity.json`'s `recovery_from` and
     /// whether the client holds an alarm), which the receive step reads to judge whether the
-    /// history is continuous (Paykit spec 6, "Continuous history"). [`crate::Paykit`] keeps
-    /// it current (`Paykit::sync_continuity`); a protocol a host registers itself keeps the
-    /// default: no `recovery_from` and no alarm.
+    /// history is continuous (Paykit spec 6, "Continuous history"). [`crate::Paykit`] copies
+    /// it in around its own calls (`Paykit::sync_continuity`); a protocol a host registers
+    /// itself keeps the default: no `recovery_from` and no alarm.
     continuity: RwLock<crate::loss::Continuity>,
     /// Whether the app publishes its record, which decides whether it holds public
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
@@ -2554,9 +2554,10 @@ impl Protocol for PaykitProtocol {
     /// certificate while a change is untold, and that gate names examples. The client still
     /// hands this callback the member of the record it builds on, with this run's own
     /// changes, and never a change held aside: after a load or a restore it takes no renewal
-    /// before it has read the record the Dispatch holds for the app, and builds on what that
-    /// read found (Dispatch spec 4.2). A held change, a withdrawal included, has no effect on
-    /// what it signs. It reads nothing else, so nothing of a held change can reach it.
+    /// before it has read the record the Dispatch holds for the app, and builds on the base
+    /// that read settles (Dispatch spec 4.2). A held change, a withdrawal included, has no
+    /// effect on what it signs. It reads nothing else, so nothing of a held change can
+    /// reach it.
     fn member_for(
         &self,
         member: Option<&Map<String, Value>>,

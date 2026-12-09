@@ -2339,9 +2339,9 @@ pub(crate) mod tests {
             .is_none());
     }
 
-    /// A payee's cancellation of a request, stored at a pay-only payer, goes into no record
-    /// of this app's: no note is kept, so a restore-held stop over the payer's record of the
-    /// request never waits for it (Paykit spec 7.2).
+    /// A payee's cancellation of a request the payer does not hold, stored at a pay-only
+    /// payer, goes into no record of this app's: no note is kept, so a restore-held stop over
+    /// the payer's record of the request never waits for it (Paykit spec 7.2).
     #[tokio::test]
     async fn test_stored_payee_cancellation_not_taken_keeps_no_note() {
         use paykit_lib::kinds::Kind;
