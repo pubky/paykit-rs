@@ -563,10 +563,8 @@ impl Paykit {
     /// any call a host makes through [`Paykit::app_mut`]. A call that makes a receive's read
     /// or a listing on its way, such as [`Paykit::reconcile`], [`Paykit::propose_allowance`]
     /// or a block that makes a restore's first read, tries the telling first and can end on
-    /// it. After a load or a restore the client takes no renewed certificate before it has
-    /// read the record the Dispatch holds for the app, and the record it signs under the
-    /// renewal builds on what that read found, with this run's own changes and never the
-    /// change held aside (Dispatch spec 4.2).
+    /// it. What the client signs under a renewal after a load or a restore is in the doc of
+    /// the `PaykitProtocol::member_for` callback (Dispatch spec 4.2).
     ///
     /// # Errors
     ///
