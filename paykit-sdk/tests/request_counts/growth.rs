@@ -324,7 +324,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [216, 216],
+        store_calls: [215, 215],
         entries: [40, 54],
         families: &["proct/"],
         reason: PROCT_ON_RECEIVE,
@@ -333,7 +333,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [216, 216],
+        store_calls: [215, 215],
         entries: [46, 102],
         families: &["proct/", "sent/"],
         reason: PROCT_AND_SENT_ON_RECEIVE,
@@ -342,7 +342,7 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [216, 216],
+        store_calls: [215, 215],
         entries: [52, 150],
         families: &["proct/", "sent/"],
         reason: PROCT_AND_SENT_ON_RECEIVE,

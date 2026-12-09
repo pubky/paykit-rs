@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 215 at N, 215 at 8N
   entries read or scanned: 40 at N, 54 at 8N
   store bytes scanned: 7500 at N, 9348 at 8N
   reads by key family (calls; entries; bytes):
@@ -101,7 +101,7 @@ axis: records
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
@@ -114,7 +114,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 215 at N, 215 at 8N
   entries read or scanned: 46 at N, 102 at 8N
   store bytes scanned: 12774 at N, 51540 at 8N
   reads by key family (calls; entries; bytes):
@@ -203,7 +203,7 @@ axis: messages
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 11562 at N, 11562 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
@@ -216,7 +216,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 215 at N, 215 at 8N
   entries read or scanned: 52 at N, 150 at 8N
   store bytes scanned: 19758 at N, 107412 at 8N
   reads by key family (calls; entries; bytes):
@@ -305,7 +305,7 @@ axis: journal
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 12 at N, 12 at 8N; 1 at N, 1 at 8N; 11562 at N, 11570 at 8N
+    rec/: 11 at N, 11 at 8N; 1 at N, 1 at 8N; 11562 at N, 11570 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N

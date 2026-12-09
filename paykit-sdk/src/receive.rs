@@ -229,9 +229,26 @@ pub(crate) fn effect(
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if held.is_none() && one_time && came_back_from_block(cx, &sender, stored)? {
-                    place_manual_only(cx, &target, sender, stored, seq, settlement)?;
+                    place_manual_only(
+                        cx,
+                        &target,
+                        sender,
+                        stored,
+                        seq,
+                        continuity.recovery_from,
+                        settlement,
+                    )?;
                 } else {
-                    place(cx, &target, sender, Role::Request, stored, seq, settlement)?;
+                    place(
+                        cx,
+                        &target,
+                        sender,
+                        Role::Request,
+                        stored,
+                        seq,
+                        continuity.recovery_from,
+                        settlement,
+                    )?;
                     // A record this step opens without the mark is checked again once the
                     // read is done: a raise of the block floor the read took before this
                     // entry isn't committed yet, so this step doesn't see it
@@ -249,7 +266,14 @@ pub(crate) fn effect(
         | Body::PaymentProof(_)
             if payee =>
         {
-            payer_reply(cx, stored, position, &scopes, settlement)?;
+            payer_reply(
+                cx,
+                stored,
+                position,
+                &scopes,
+                continuity.recovery_from,
+                settlement,
+            )?;
         }
         Body::PaymentRequestCancellation(_) => {
             let Some(request) = stored.message().refs.first().copied() else {
@@ -269,7 +293,14 @@ pub(crate) fn effect(
                 );
             if !stop {
                 if reply {
-                    payer_reply(cx, stored, position, &scopes, settlement)?;
+                    payer_reply(
+                        cx,
+                        stored,
+                        position,
+                        &scopes,
+                        continuity.recovery_from,
+                        settlement,
+                    )?;
                 }
                 return Ok(());
             }
@@ -297,7 +328,14 @@ pub(crate) fn effect(
                 let sale = cx.record(&payee_target.record_target())?;
                 if has_original(cx, &payee_target, sale.as_ref(), settlement)? {
                     if reply {
-                        payer_reply(cx, stored, position, &scopes, settlement)?;
+                        payer_reply(
+                            cx,
+                            stored,
+                            position,
+                            &scopes,
+                            continuity.recovery_from,
+                            settlement,
+                        )?;
                     }
                     return Ok(());
                 }
@@ -338,10 +376,24 @@ pub(crate) fn effect(
             ordinary?;
         }
         Body::PaymentReceipt(receipt) if pay => {
-            receipt_effect(cx, stored, position, receipt.attempt_id, settlement)?;
+            receipt_effect(
+                cx,
+                stored,
+                position,
+                receipt.attempt_id,
+                continuity.recovery_from,
+                settlement,
+            )?;
         }
         Body::PaymentPeriodDetails(_) if pay => {
-            period_details_effect(cx, stored, position, &scopes, settlement)?;
+            period_details_effect(
+                cx,
+                stored,
+                position,
+                &scopes,
+                continuity.recovery_from,
+                settlement,
+            )?;
         }
         Body::PrivatePaymentList(_) if pay => {
             let target = list_target(&sender, &stored.message().from.app_id);
@@ -987,6 +1039,31 @@ pub(crate) fn hold_entry_for(
 /// app stored): the entry is held until the record reads ([`hold_until_it_reads`]). A payer's reply
 /// over such a payee record is kept as a reply before its record before this
 /// ([`payer_reply`]).
+fn held_bound_record(
+    cx: &ReceiveContext<'_>,
+    target: &ActivityTarget,
+    held: Option<&SharedRecord>,
+    settlement: Settlement<'_>,
+) -> Result<Option<ActivityRecord>, Fail> {
+    let Some(value) = held.and_then(|record| match &record.content {
+        RecordContent::Value(value) if !record.different_write_at_held_version => Some(value),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let key = cx.record_key(&target.record_target())?;
+    Ok(crate::records::bind_activity(
+        value,
+        &cx.identity(),
+        target.side.side(),
+        target.label().as_ref(),
+        &key,
+        |t| cx.record_key(t).ok(),
+        settlement,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn place(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
@@ -994,6 +1071,7 @@ fn place(
     role: Role,
     stored: &StoredMessage,
     seq: u64,
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     place_with(
@@ -1003,6 +1081,7 @@ fn place(
         role,
         stored,
         seq,
+        recovery_from,
         settlement,
         false,
     )
@@ -1017,6 +1096,7 @@ fn place_with(
     role: Role,
     stored: &StoredMessage,
     seq: u64,
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
     manual_only: bool,
 ) -> Result<(), Fail> {
@@ -1040,8 +1120,20 @@ fn place_with(
     {
         return Ok(());
     }
+    // A held live activity record that disappeared from the service with no delete and no
+    // covering provider loss must not be rebuilt at `{0, 0}` from the stale local copy
+    // (Paykit spec 6, "A record that disappears").
+    if let Some(ref record) = held {
+        if record.content.value().is_some() {
+            let key = cx.record_key(&record_target)?;
+            let condition = cx.record_condition(&key)?;
+            if record_disappeared_without_loss(record, &condition, recovery_from) {
+                return hold_until_it_reads(cx, stored);
+            }
+        }
+    }
     let side = target.side.side();
-    let read = held_bound(cx, target, settlement)?;
+    let read = held_bound_record(cx, target, held.as_ref(), settlement)?;
     if read.is_none() && holds_record(held.as_ref().map(|held| &held.content)) {
         return hold_until_it_reads(cx, stored);
     }
@@ -1128,6 +1220,7 @@ fn place_manual_only(
     counterparty: [u8; 32],
     stored: &StoredMessage,
     seq: u64,
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     place_with(
@@ -1137,6 +1230,7 @@ fn place_manual_only(
         Role::Request,
         stored,
         seq,
+        recovery_from,
         settlement,
         true,
     )
@@ -1499,6 +1593,7 @@ fn period_details_effect(
     stored: &StoredMessage,
     position: FeedPosition,
     scopes: &[String],
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
@@ -1596,6 +1691,7 @@ fn period_details_effect(
         Role::PeriodDetails,
         stored,
         seq,
+        recovery_from,
         settlement,
     )
 }
@@ -1635,6 +1731,7 @@ fn payer_reply(
     stored: &StoredMessage,
     position: FeedPosition,
     scopes: &[String],
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
@@ -1724,7 +1821,16 @@ fn payer_reply(
             }
             // A period record is of the request record's side, whose hold was judged above,
             // and `place` holds the entry while its value waits for its key.
-            place(cx, &target, sender, role, stored, seq, settlement)?;
+            place(
+                cx,
+                &target,
+                sender,
+                role,
+                stored,
+                seq,
+                recovery_from,
+                settlement,
+            )?;
             Ok(true)
         }
         None => {
@@ -1769,11 +1875,29 @@ fn payer_reply(
             // 8.1, 9).
             let evidence = match held {
                 Some(_) => {
-                    place(cx, &target, sender, role, stored, seq, settlement)?;
+                    place(
+                        cx,
+                        &target,
+                        sender,
+                        role,
+                        stored,
+                        seq,
+                        recovery_from,
+                        settlement,
+                    )?;
                     sender_admitted(cx, &sender, scopes)? == Some(true)
                 }
                 None if admits_new_state(cx, &sender, scopes, stored)? => {
-                    place(cx, &target, sender, role, stored, seq, settlement)?;
+                    place(
+                        cx,
+                        &target,
+                        sender,
+                        role,
+                        stored,
+                        seq,
+                        recovery_from,
+                        settlement,
+                    )?;
                     true
                 }
                 None => false,
@@ -1835,6 +1959,7 @@ fn receipt_effect(
     stored: &StoredMessage,
     position: FeedPosition,
     attempt_id: AttemptId,
+    recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
     let seq = position.seq;
@@ -1901,7 +2026,14 @@ fn receipt_effect(
     let mut conditions = Vec::new();
     if stored.message().refs.get(1).is_some() {
         let key = cx.record_key(&target.record_target())?;
-        conditions.push(cx.record_condition(&key)?);
+        let condition = cx.record_condition(&key)?;
+        if held
+            .as_ref()
+            .is_some_and(|h| record_disappeared_without_loss(h, &condition, recovery_from))
+        {
+            return receipt_over_unread_record(cx, &target, stored, position);
+        }
+        conditions.push(condition);
     }
     // The receipt's own write, queued only once its claim read is decided below: a receipt
     // given up on a claim that doesn't read is in no record (Paykit spec 8.1).
@@ -2013,7 +2145,16 @@ fn receipt_effect(
             )?;
         }
         Some(ReceiptPlacement::Record) => {
-            place(cx, &target, sender, Role::Receipt, stored, seq, settlement)?;
+            place(
+                cx,
+                &target,
+                sender,
+                Role::Receipt,
+                stored,
+                seq,
+                recovery_from,
+                settlement,
+            )?;
         }
         None => {}
     }
@@ -2653,7 +2794,7 @@ fn record_gone(condition: &pubky_dispatch_core::ops::Condition) -> bool {
 
 /// Whether `held` is a live record that disappeared from the service with no delete and no
 /// covering provider loss (Paykit spec 6, "A record that disappears").
-fn record_disappeared_without_loss(
+pub(crate) fn record_disappeared_without_loss(
     held: &pubky_dispatch_client::app::SharedRecord,
     condition: &pubky_dispatch_core::ops::Condition,
     recovery_from: Option<u64>,
@@ -2698,21 +2839,33 @@ fn list_effect(
         Some(record) => match &record.content {
             RecordContent::Value(value) => {
                 let condition = cx.record_condition(&record_key)?;
+                let bound =
+                    crate::records::bind_list(value, &own, &record_key, |t| cx.record_key(t).ok());
                 if record_disappeared_without_loss(&record, &condition, continuity.recovery_from) {
+                    // A list no newer than (or already reflected in) the kept copy changes
+                    // nothing and must not create a hold that cannot be confirmed.
+                    if let Some(old) = bound {
+                        if next_list_record(Some(old), stored).is_none() {
+                            return Ok(());
+                        }
+                    }
                     return hold_list(cx, &target, stored, true);
                 }
                 if record_gone(&condition) {
                     // Gone at a generation covered by a declared provider loss: treat as absent
                     // on the new service under Missing history, while keeping known `used`
                     // marks if history is continuous for `stored`.
+                    if let Some(old) = &bound {
+                        if next_list_record(Some(old.clone()), stored).is_none() {
+                            return Ok(());
+                        }
+                    }
                     if !crate::loss::continuous_history_for_list_in_cx(cx, continuity, stored)? {
                         return hold_list(cx, &target, stored, true);
                     }
-                    crate::records::bind_list(value, &own, &record_key, |t| cx.record_key(t).ok())
+                    bound
                 } else {
-                    match crate::records::bind_list(value, &own, &record_key, |t| {
-                        cx.record_key(t).ok()
-                    }) {
+                    match bound {
                         Some(held) => Some(held),
                         None => return hold_list(cx, &target, stored, false),
                     }
@@ -3289,7 +3442,12 @@ impl Paykit {
             }
         };
         let Some(record) = next_list_record(base, &list) else {
-            return Err(crate::error::PaykitError::corrupt());
+            // The held list is no newer than (or already reflected in) the kept copy: drop
+            // the stale hold rather than failing as store corruption.
+            let mut tx = Tx::default();
+            tx.delete(&hold_key);
+            self.local_commit(tx).await?;
+            return Ok(());
         };
         let value = record.to_json()?;
         let op = self
@@ -3562,17 +3720,28 @@ impl Paykit {
                 }
                 continue;
             }
-            let record = held.and_then(activity_value).and_then(|value| {
-                crate::records::bind_activity(
-                    &value,
-                    &own,
-                    target.side.side(),
-                    target.label().as_ref(),
-                    &record_key,
-                    |t| self.app.record_key(t).ok(),
-                    &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
-                )
-            });
+            let disappeared = match held.as_ref() {
+                Some(h) if h.content.value().is_some() => {
+                    let condition = self.app.record_condition(&record_key).await?;
+                    record_disappeared_without_loss(h, &condition, self.recovery_from())
+                }
+                _ => false,
+            };
+            let record = if disappeared {
+                None
+            } else {
+                held.and_then(activity_value).and_then(|value| {
+                    crate::records::bind_activity(
+                        &value,
+                        &own,
+                        target.side.side(),
+                        target.label().as_ref(),
+                        &record_key,
+                        |t| self.app.record_key(t).ok(),
+                        &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
+                    )
+                })
+            };
             // A message the record can't take, its sender not the record's counterparty,
             // isn't written: kept no longer than any other.
             let placed = match record {

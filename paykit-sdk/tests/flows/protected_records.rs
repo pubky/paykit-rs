@@ -1935,3 +1935,141 @@ async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_ove
         .unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
+
+#[tokio::test]
+async fn test_protected_disappeared_activity_not_rebuilt_on_incoming_reply_or_receipt() {
+    // Paykit spec 6, "A record that disappears": when a live `payee_activity` or
+    // `payer_activity` record disappears with no delete and no covering provider loss,
+    // receiving a reply or receipt for it must hold the entry rather than rebuilding the
+    // record at `{0, 0}` from this app's stale local copy.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+
+    // 1. Payee side (`payee_activity` via `place_with`): drop live `payee_activity`, read
+    // it fresh so the client marks it `gone`, then deliver Alice's rejection.
+    let req1 = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let payee_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.fixed_policy(),
+        ),
+        &natural_key::request_record(&w.bob_id(), &req1.request_hash),
+    );
+    let payee_key = shop.app().record_key(&payee_target).unwrap();
+    assert!(w.bob.dispatch().record(&payee_key).is_some());
+
+    w.bob.dispatch().drop_record(&payee_key).unwrap();
+    assert!(matches!(
+        shop.app_mut()
+            .read_record_fresh(&payee_target)
+            .await
+            .unwrap(),
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            record: Some(_),
+        }
+    ));
+
+    wallet.reject_request(&req1, None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(
+        w.bob.dispatch().record(&payee_key).is_none(),
+        "incoming reply over disappeared payee_activity must not rebuild the record at {{0, 0}}"
+    );
+
+    // 2. Payer side (`payer_activity` via `receipt_effect` / `place_with`): establish a
+    // paid request, drop live `payer_activity`, read it fresh so the client marks it `gone`,
+    // then have Bob send the receipt.
+    let req2 = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request(&req2, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    shop.receive(None).await.unwrap();
+
+    let payer_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayerActivity.name(),
+            Collection::PayerActivity.fixed_policy(),
+        ),
+        &natural_key::request_record(&w.bob_id(), &req2.request_hash),
+    );
+    let payer_key = wallet.app().record_key(&payer_target).unwrap();
+    assert!(w.alice.dispatch().record(&payer_key).is_some());
+
+    w.alice.dispatch().drop_record(&payer_key).unwrap();
+    assert!(matches!(
+        wallet
+            .app_mut()
+            .read_record_fresh(&payer_target)
+            .await
+            .unwrap(),
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            record: Some(_),
+        }
+    ));
+
+    let payee_target2 = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.fixed_policy(),
+        ),
+        &natural_key::request_record(&w.bob_id(), &req2.request_hash),
+    );
+    let payee_key2 = shop.app().record_key(&payee_target2).unwrap();
+    shop.confirm_payment(&payee_key2).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(
+        w.alice.dispatch().record(&payer_key).is_none(),
+        "incoming receipt over disappeared payer_activity must not rebuild the record at {{0, 0}}"
+    );
+}
+
+#[tokio::test]
+async fn test_protected_unchanged_list_over_disappeared_record_is_not_held() {
+    // When a `payment_lists` record has disappeared with no delete and no covering loss,
+    // receiving a list no newer than the held copy must not create an unconfirmable hold.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+
+    let v11 = paykit_lib::ListVersion::new(1, 1).unwrap();
+    w.list_to_alice(&mut shop, &[wallet.app_id()], v11).await;
+    wallet.receive(None).await.unwrap();
+
+    let list_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PaymentLists.name(),
+            Collection::PaymentLists.fixed_policy(),
+        ),
+        &natural_key::payment_list(&w.bob_id(), &shop.app_id()),
+    );
+    let list_key = wallet.app().record_key(&list_target).unwrap();
+    assert!(w.alice.dispatch().record(&list_key).is_some());
+
+    w.alice.dispatch().drop_record(&list_key).unwrap();
+    assert!(matches!(
+        wallet
+            .app_mut()
+            .read_record_fresh(&list_target)
+            .await
+            .unwrap(),
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            record: Some(_),
+        }
+    ));
+
+    // Deliver the same list version again: nothing changes, so nothing is held and nothing
+    // is written to the disappeared record.
+    w.list_to_alice(&mut shop, &[wallet.app_id()], v11).await;
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.held_lists().await.unwrap().is_empty());
+    assert!(w.alice.dispatch().record(&list_key).is_none());
+}
