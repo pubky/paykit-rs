@@ -5,6 +5,7 @@ use std::{error::Error, sync::Arc};
 
 mod allowances;
 mod bindings_script;
+mod contacts;
 mod executor;
 mod extensions;
 mod host_calls;
@@ -18,6 +19,7 @@ mod public;
 mod push;
 mod reconcile;
 mod refusal;
+mod self_enroll;
 use crate::fixture_signer as signer;
 mod storage;
 mod wallet;
