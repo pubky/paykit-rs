@@ -2104,8 +2104,10 @@ async fn test_own_record_restore_refuses_an_endpoint_notice_under_another_tellin
 
 /// Bob's shop holds a withdrawal saved unsigned, and tells it at a load whose clear of the
 /// change fails, so the change stays held. `damage` then rewrites the bytes of that notice, as
-/// a damaged store holds them. Reloaded, it receives: the notice is written over the damaged
-/// value, reads back, and tells the withdrawal once, which is no longer held.
+/// a damaged store holds them. Reloaded on a store whose reads of that notice fail, the
+/// telling at the open fails on the read: the change stays held and the damaged value stays
+/// as it is. Once the store reads again, the receive writes the notice over the damaged
+/// value; it reads back, tells the withdrawal once, and the change is no longer held.
 async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
     let w = World::new();
     let kept = store();
@@ -2131,19 +2133,37 @@ async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
     let id = told(&shop).await.unwrap().id;
     let key = format!("nt/{id}");
     let written = crate::local_state::held(&shop, &key).await.unwrap();
+    let damaged = damage(written);
     shop.app_mut()
         .protocol_commit(
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
-                key: key.into_bytes(),
-                value: damage(written),
+                key: key.clone().into_bytes(),
+                value: damaged.clone(),
             }],
         )
         .await
         .unwrap();
     drop(shop);
+    let reads = Arc::new(FailingNoticeReads {
+        inner: kept,
+        failing: std::sync::atomic::AtomicBool::new(true),
+    });
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
-    let mut shop = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
+    let mut shop = load_recorded(
+        &w,
+        Arc::clone(&reads) as Arc<dyn StateStore>,
+        app_id,
+        publishing(),
+        &recorded,
+    )
+    .await;
+    assert!(still_held(&mut shop).await);
+    reads
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Nothing was written over at the open.
+    assert_eq!(crate::local_state::held(&shop, &key).await, Some(damaged));
     shop.receive(None).await.unwrap();
     let notices: Vec<Notice> = shop
         .notices()
@@ -2163,15 +2183,15 @@ async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
 
 #[tokio::test]
 async fn test_own_record_unreadable_endpoint_change_notice_is_written_over_and_told() {
-    // A value at the telling's key that doesn't read never ends every receive: the notice
-    // the telling fully determines is written over it.
+    // A value at the telling's key that doesn't read never ends every receive: the receive
+    // writes over it the notice the telling fully determines.
     held_withdrawal_told_over(|_| b"not a notice".to_vec()).await;
 }
 
 #[tokio::test]
 async fn test_own_record_endpoint_change_notice_of_another_telling_is_written_over_and_told() {
     // The notice the SDK wrote, changed to tell another change than its key names: it still
-    // reads, and is written over by the notice of the telling its key names.
+    // decodes, and the receive writes over it the notice of the telling its key names.
     held_withdrawal_told_over(|written| {
         let mut value: Value = serde_json::from_slice(&written).unwrap();
         let target = &mut value["d"]["telling"]["target"];

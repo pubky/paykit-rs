@@ -1338,7 +1338,8 @@ impl Paykit {
     /// as after a crash before its clear, it is the same notice, left as it is, acknowledged
     /// or not, and acknowledging one telling never takes another's. A value at that key that
     /// doesn't read, or isn't the notice its key names, is written over, as the held ask's
-    /// own key treats one (`Paykit::settle_held_endpoint_change`).
+    /// own key treats one (`Paykit::settle_held_endpoint_change`): that loses only its
+    /// acknowledgement, so the host may be shown the change again.
     ///
     /// # Errors
     ///
@@ -1352,9 +1353,10 @@ impl Paykit {
         let id = crate::own_record::telling_id(&telling.base, &telling.target, classes.as_ref());
         let key = key::endpoint_change_notice(&id);
         // Audit: the key is the telling ID (a hash of base, target, classes), so only this
-        // telling's notice lives here: writing over a value that doesn't read, one the store
-        // reports corrupt included, loses nothing; kept, it fails every call gated on it. Any
-        // other store failure is returned, so a kept notice is never lost to a failed read.
+        // telling's notice can live here. A value that doesn't read (another local version
+        // included), or that the store reports corrupt, is written over, losing only its
+        // acknowledgement, so the host may see the change again; kept, it fails every gated call.
+        // Any other store failure is returned: a kept notice is never lost to a failed read.
         match self.kept_notice(&key).await {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
