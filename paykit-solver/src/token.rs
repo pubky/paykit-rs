@@ -1,11 +1,11 @@
 //! Token rail candidates: paying a Payee's endpoint for an asset other than `btc`, such as a
 //! `usdt-arbitrum-address` endpoint, as bitkit-core's `paykit_route` module pays it.
 //!
-//! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s: for each balance
-//! of the requested asset, its cheapest endpoint on the balance's rail and, where it is dearer and
-//! the spends are priced, its cheapest single-use one (direct), and one per service leg that
-//! delivers exactly the requested amount to a published endpoint of that asset, such as a
-//! withdrawal that debits sats and delivers USDT. [`route_payment`] ranks them and returns the
+//! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s for a mode: for
+//! each balance of the requested asset, its cheapest endpoint on the balance's rail and, in
+//! `MostPrivate` where it is dearer, its cheapest single-use one (direct), and one per service
+//! leg that delivers exactly the requested amount to a published endpoint of that asset, such as
+//! a withdrawal that debits sats and delivers USDT. [`route_payment`] ranks them and returns the
 //! route the review screen shows.
 //!
 //! A leg's debit in another asset than the requested one is priced only by the host's reference
@@ -27,8 +27,8 @@ use paykit_lib::{
 
 use crate::bitcoin::{destination, Endpoint, QUOTE_FRESHNESS_S};
 use crate::rank::{
-    comparable_spend, fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId,
-    Mode, Policy, SolverError,
+    fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
+    SolverError,
 };
 
 /// A balance the wallet pays a token rail from directly.
@@ -287,16 +287,15 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
         })
 }
 
-/// The candidates for paying `request`, each with the route it stands for: for each balance of
-/// the requested asset that covers the amount and its fees, a direct candidate to its cheapest
-/// published endpoint of that asset on its rail and, where it is dearer and the spends are
-/// priced, one to its cheapest single-use one, and a
-/// routed one per service leg that delivers exactly the
-/// amount, rounded up to the endpoint's smallest unit in `request.units`, to a published
-/// endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in milliseconds
-/// since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
+/// The candidates for paying `request` in `mode`, each with the route it stands for: for each
+/// balance of the requested asset that covers the amount and its fees, a direct candidate to its
+/// cheapest published endpoint of that asset on its rail, then, in `MostPrivate` where it is
+/// dearer, one to its cheapest single-use one, and a routed one per service leg that delivers
+/// exactly the amount, rounded up to the endpoint's smallest unit in `request.units`, to a
+/// published endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in
+/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
 /// `request.excluded_routes` is left out. A zero or `btc` amount has none.
-pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
+pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = &request.amount;
     let asset = amount.asset.as_str();
     let mut out = vec![];
@@ -311,10 +310,9 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
             continue;
         }
         // The endpoint on the balance's rail that it pays for least at the endpoint's smallest
-        // unit, as units differ per identifier, single-use first where costs tie, and the
-        // cheapest single-use one if that is dearer and the spends are priced, which
-        // `MostPrivate` may prefer (solver-modes Section 3). One whose route already failed is
-        // left out.
+        // unit, as units differ per identifier, single-use first where costs tie, and in
+        // `MostPrivate`, which puts single-use ahead of cost (capabilities-and-routing 3.3), the
+        // cheapest single-use one if that is dearer. One whose route already failed is left out.
         let mut on_rail: Vec<&Endpoint> = request
             .endpoints
             .iter()
@@ -347,12 +345,9 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
             .filter(|(e, ..)| !e.reusable)
             .min_by_key(|(_, _, paid, _)| paid.value.scaled());
         let mut picked: Vec<_> = cheapest.into_iter().collect();
-        // Only where the spends can be priced: unpriced, the two would tie on cost and the
-        // dearer single-use one would win every mode.
-        let priced = cheapest.is_some_and(|(_, _, _, spend)| {
-            comparable_spend(spend, amount, &request.rates).is_some()
-        });
-        if let Some(single) = single_use.filter(|_| priced) {
+        // Only in `MostPrivate`: in another mode, with unpriced fees the two would tie on cost
+        // and the dearer single-use one would win.
+        if let Some(single) = single_use.filter(|_| mode == Mode::MostPrivate) {
             if picked.iter().all(|(_, id, ..)| *id != single.1) {
                 picked.push(single);
             }
@@ -427,7 +422,8 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
     out
 }
 
-/// The route for paying `request.amount` in `mode` at `now_ms`: the first of [`candidates`] as
+/// The route for paying `request.amount` in `mode` at `now_ms`: the first of [`candidates`] for
+/// `mode` as
 /// [`rank`] orders them with the request's reference rates, or [`Route::None`].
 ///
 /// # Errors
@@ -447,7 +443,7 @@ pub fn route_payment(
     if request.amount.asset.as_str() == "btc" {
         return Err(SolverError::BitcoinAmount);
     }
-    let mut found = candidates(request, now_ms);
+    let mut found = candidates(request, mode, now_ms);
     if found.is_empty() {
         return Ok(Route::None {
             reason: "No balance can reach an endpoint this Payee accepts.".into(),
@@ -717,7 +713,7 @@ mod tests {
             vec![leg("leg", "5", amount("5.1", "usdt"), None)],
         );
         assert!(matches!(route(&paid), Route::Direct { .. }));
-        let candidates = candidates(&paid, NOW_MS);
+        let candidates = candidates(&paid, Mode::Cheapest, NOW_MS);
         assert_eq!(candidates[0].0.spend.len(), 2);
         // A zero debit, or one in the delivered asset below the delivery, is no quote.
         let legs = vec![
@@ -740,7 +736,7 @@ mod tests {
         // A zero or bitcoin amount has no candidates.
         priced.service_legs.pop();
         priced.amount = amount("0", "usdt");
-        assert!(super::candidates(&priced, NOW_MS).is_empty());
+        assert!(super::candidates(&priced, Mode::Cheapest, NOW_MS).is_empty());
     }
 
     #[test]
@@ -759,7 +755,7 @@ mod tests {
         paid.balances = vec![balance("5.0000009")];
         assert!(matches!(route(&paid), Route::None { .. }));
         paid.balances = vec![balance("5.000001")];
-        let found = candidates(&paid, NOW_MS);
+        let found = candidates(&paid, Mode::Cheapest, NOW_MS);
         assert_eq!(found[0].0.spend, vec![amount("5.000001", "usdt")]);
         let Route::Direct { amount: pays, .. } = route(&paid) else {
             panic!("expected a direct route");
@@ -767,7 +763,7 @@ mod tests {
         assert_eq!(pays, amount("5.000001", "usdt"));
         // An identifier of 18 digits pays the amount as it is, and one with no unit pays nothing.
         paid.units[0].fraction_digits = 18;
-        let found = candidates(&paid, NOW_MS);
+        let found = candidates(&paid, Mode::Cheapest, NOW_MS);
         assert_eq!(found[0].0.spend, vec![amount("5.0000001", "usdt")]);
         paid.units.remove(0);
         assert!(matches!(route(&paid), Route::None { .. }));
@@ -827,17 +823,22 @@ mod tests {
             panic!("expected a direct route");
         };
         assert_eq!((to, pays), (arbitrum(), amount("5.000001", "usdt")));
-        assert_eq!(candidates(&direct, NOW_MS).len(), 2);
-        // With an unpriced fee the single-use invoice is not offered, so the address still wins.
+        assert_eq!(candidates(&direct, Mode::Cheapest, NOW_MS).len(), 1);
+        assert_eq!(candidates(&direct, Mode::Fastest, NOW_MS).len(), 1);
+        assert_eq!(candidates(&direct, Mode::MostPrivate, NOW_MS).len(), 2);
+        // With an unpriced fee, Cheapest and Fastest still take the address and MostPrivate the
+        // single-use invoice.
         let mut unpriced = direct.clone();
         unpriced.balances[0].fees = vec![amount("0.0001", "eth")];
         unpriced.balances[0].fee_balances = vec![amount("1", "eth")];
-        let found = candidates(&unpriced, NOW_MS);
-        assert_eq!(found.len(), 1);
-        assert!(matches!(&found[0].1, Route::Direct { endpoint, .. } if *endpoint == arbitrum()));
-        unpriced.rates =
-            vec![Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.0003").unwrap()).unwrap()];
-        assert_eq!(candidates(&unpriced, NOW_MS).len(), 2);
+        for (mode, expected) in [
+            (Mode::Cheapest, arbitrum()),
+            (Mode::Fastest, arbitrum()),
+            (Mode::MostPrivate, whole.clone()),
+        ] {
+            let picked = route_payment(&unpriced, mode, &Policy::default(), NOW_MS);
+            assert!(matches!(picked, Ok(Route::Direct { endpoint, .. }) if endpoint == expected));
+        }
         // MostPrivate still takes the single-use invoice.
         let private = route_payment(&direct, Mode::MostPrivate, &Policy::default(), NOW_MS);
         let Ok(Route::Direct { endpoint: to, .. }) = private else {
@@ -908,7 +909,7 @@ mod tests {
     fn test_token_a_fee_in_the_delivered_asset_keeps_a_cross_asset_quote() {
         let mut fee = leg("fee", "5", amount("0.00006", "btc"), None);
         fee.fees.push(amount("0.1", "usdt"));
-        let found = candidates(&request(vec![], vec![fee.clone()]), NOW_MS);
+        let found = candidates(&request(vec![], vec![fee.clone()]), Mode::Cheapest, NOW_MS);
         assert_eq!(found[0].0.spend.len(), 2);
         assert_eq!(service_offer(route(&request(vec![], vec![fee]))), "fee");
         // A fee in another asset funds nothing: a debit in the delivered asset must still cover
@@ -922,7 +923,7 @@ mod tests {
         // A zero fee leaves the spend as it is, and a fee in the debit's asset joins it.
         let mut zero = leg("zero", "5", amount("5.1", "usdt"), None);
         zero.fees = vec![amount("0", "eth"), amount("0.1", "usdt")];
-        let found = candidates(&request(vec![], vec![zero]), NOW_MS);
+        let found = candidates(&request(vec![], vec![zero]), Mode::Cheapest, NOW_MS);
         assert_eq!(found[0].0.spend, vec![amount("5.2", "usdt")]);
         let mut short = leg("short", "5", amount("4.99", "usdt"), None);
         short.fees.push(amount("0.0001", "eth"));
