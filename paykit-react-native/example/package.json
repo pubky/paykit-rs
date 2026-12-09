@@ -27,7 +27,7 @@
     "@react-native/typescript-config": "0.88.1",
     "@types/jest": "30.0.0",
     "@types/react": "19.3.0",
-    "typescript": "5.8.3"
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": "^22.13.0 || ^24.3.0 || >= 26.0.0"
