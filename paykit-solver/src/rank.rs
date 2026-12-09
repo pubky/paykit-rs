@@ -271,6 +271,9 @@ pub enum SolverError {
     /// The amount to pay is zero.
     #[error("the amount must be positive")]
     ZeroAmount,
+    /// A `btc` amount was given to the token adapter; the Bitcoin adapter routes it.
+    #[error("a btc amount is routed by the bitcoin adapter")]
+    BitcoinAmount,
 }
 
 /// A candidate with what its ranking needs, computed once.
@@ -317,7 +320,7 @@ impl Keyed {
 /// rounded up, then summed; `None` when it has no parts, no rate converts a part, or the sum
 /// overflows. Only asset-wide rates convert: a rail-qualified one (`btc-lightning`) is ignored,
 /// even when a part's asset is spelled the same.
-fn comparable_spend(
+pub(crate) fn comparable_spend(
     spend: &[PaymentAmount],
     requested: &PaymentAmount,
     rates: &[Rate],
