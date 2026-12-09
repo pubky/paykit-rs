@@ -1050,7 +1050,7 @@ async fn test_restore_hold_missed_item_mark_naming_another_time_refused_as_corru
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let key = format!("mi/{:020}", 5);
-    let value = serde_json::to_vec(&serde_json::json!({ "v": 2, "d": 0 })).unwrap();
+    let value = serde_json::to_vec(&serde_json::json!({ "v": 3, "d": 0 })).unwrap();
     wallet
         .app_mut()
         .protocol_commit(
@@ -1378,7 +1378,7 @@ async fn test_restore_hold_missed_end_not_known_holds_every_open_request_until_b
     wallet.receive(None).await.unwrap();
     assert_eq!(status_of(&w, &wallet, &request).await, RequestStatus::Open);
     let kept = |value: serde_json::Value| {
-        serde_json::to_vec(&serde_json::json!({ "v": 2, "d": value })).unwrap()
+        serde_json::to_vec(&serde_json::json!({ "v": 3, "d": value })).unwrap()
     };
     wallet
         .app_mut()

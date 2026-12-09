@@ -73,6 +73,8 @@ pub struct PriorPaymentDoubt {
     pub early_pin: bool,
     /// The declared loss interval that affects these attempts, if any.
     pub before_loss: Option<ProviderLossBoundary>,
+    /// Whether history continuity or the provider-loss boundary is unverified.
+    pub unverified_history: bool,
 }
 /// The SDK refusal, including the exact quote, restored obligation or other evidence for review.
 #[derive(uniffi::Enum)]
@@ -325,6 +327,7 @@ impl PaymentRefusal {
                     before_loss: d
                         .before_loss
                         .map(|loss| ProviderLossBoundary::for_payment(d.obligation, loss)),
+                    unverified_history: d.unverified_history,
                 }),
             },
             Refusal::LossChanged { decisive } => D::LossChanged {

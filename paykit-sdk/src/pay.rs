@@ -338,6 +338,12 @@ pub struct PaymentDoubt {
     /// that it wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
     /// A Billing Period with incomplete pre-loss payment history stays held.
     pub before_loss: Option<crate::LossBoundary>,
+    /// History continuity or the provider-loss boundary is unverified (for example, an app
+    /// that joined after a provider loss without a local `LossBoundary`, or an active
+    /// unverified chain gap): another own app may have paid the obligation before the gap or
+    /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). No automatic payment runs;
+    /// a user can still confirm paying a one-time request by hand over this doubt.
+    pub unverified_history: bool,
 }
 
 impl PaymentDoubt {
@@ -353,6 +359,7 @@ impl PaymentDoubt {
             || self.after_distrust
             || self.early_pin
             || self.before_loss.is_some()
+            || self.unverified_history
     }
 }
 
@@ -3239,20 +3246,10 @@ impl Paykit {
                 doubt: None,
             }.into());
         }
-        let before_loss = match loss_doubt {
-            crate::loss::LossDoubt::None => None,
-            crate::loss::LossDoubt::Boundary(boundary) => Some(boundary),
-            crate::loss::LossDoubt::Unverified {
-                real: Some(boundary),
-            } => Some(boundary),
-            crate::loss::LossDoubt::Unverified { real: None } => {
-                return Err(Refusal::MayBePaid {
-                    reason: "Paykit spec 7.3: continuity or provider loss boundary is unverified"
-                        .into(),
-                    doubt: None,
-                }
-                .into());
-            }
+        let (before_loss, unverified_history) = match loss_doubt {
+            crate::loss::LossDoubt::None => (None, false),
+            crate::loss::LossDoubt::Boundary(boundary) => (Some(boundary), false),
+            crate::loss::LossDoubt::Unverified { real } => (real, true),
         };
         let doubt = PaymentDoubt {
             obligation: *obligation,
@@ -3268,6 +3265,7 @@ impl Paykit {
             after_distrust: kept.after_distrust,
             early_pin: kept.early_pin,
             before_loss,
+            unverified_history,
         };
         // No automatic payment of a doubtful claim, whatever the options carry: only a user
         // pays over a doubt (Paykit spec 7.1, No automatic payment of doubtful claims).
@@ -3279,6 +3277,8 @@ impl Paykit {
                 "Dispatch spec 12.4: a restored attempt is unresolved"
             } else if before_loss.is_some() {
                 crate::loss::LOSS_DOUBT
+            } else if unverified_history {
+                "Paykit spec 7.3: continuity or provider loss boundary is unverified"
             } else if !doubt.pending_at_method.is_empty() {
                 "Paykit spec 7.1: a failed attempt's payment method still reports it pending"
             } else if !doubt.other_app_failed.is_empty() {

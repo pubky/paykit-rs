@@ -2269,7 +2269,10 @@ impl Paykit {
     ) -> Result<(Fresh, Option<WriteStamp>)> {
         let record = match self.app.read_record_fresh(&target.record_target()).await? {
             RecordRead::Fresh(record) => record,
-            RecordRead::Kept { reason, .. } => return Ok((fresh_kept(reason)?, None)),
+            RecordRead::Kept { record, reason } => {
+                let recovery_from = self.app.own_identity().body().recovery_from;
+                return Ok((fresh_kept(record.as_ref(), recovery_from, reason)?, None));
+            }
             // A read a later client names: nothing shows the Dispatch's write held now.
             _ => return Ok((Fresh::Unreadable, None)),
         };
@@ -2980,8 +2983,23 @@ pub(crate) enum Fresh {
 
 /// What a read that kept the earlier copy says of the request record now
 /// ([`Paykit::fresh_request`]).
-fn fresh_kept(reason: KeptReason) -> Result<Fresh> {
+fn fresh_kept(
+    held: Option<&pubky_dispatch_client::app::SharedRecord>,
+    recovery_from: Option<u64>,
+    reason: KeptReason,
+) -> Result<Fresh> {
     match reason {
+        // A held live activity record that disappears with no delete and no covering provider
+        // loss is held under Missing history rather than treated as never written (Paykit
+        // spec 6, "A record that disappears").
+        KeptReason::NotFound
+            if held.is_some_and(|r| {
+                r.content.value().is_some()
+                    && !recovery_from.is_some_and(|from| r.version.generation <= from)
+            }) =>
+        {
+            Ok(Fresh::Unreadable)
+        }
         KeptReason::NotFound => Ok(Fresh::Missing),
         KeptReason::Unreachable(why) => Err(Refusal::DispatchUnavailable(why).into()),
         KeptReason::DispatchRefused { code } => Err(PaykitError::Client(AppError::Dispatch(

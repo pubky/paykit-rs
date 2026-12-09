@@ -140,11 +140,11 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 2. A record of another version, such as
+/// The schema version of Paykit's local records: 3. A record of another version, such as
 /// state an earlier development build wrote, is refused where it is read, as a stored value
 /// that doesn't read; no earlier format is read or converted. Such state is not used: start
 /// from an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 2;
+pub(crate) const LOCAL_VERSION: u32 = 3;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -1397,6 +1397,9 @@ impl Stored for KeptMessage {
         if (self.pending_create.is_some() || self.ended_acceptance.is_some())
             && !matches!(family, StateKey::AllowanceEnd { .. })
         {
+            return corrupt();
+        }
+        if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
             return corrupt();
         }
         let message = self.stored(&binder.own)?;
@@ -3837,7 +3840,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 2, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 3, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -3882,7 +3885,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":2,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":3,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4365,13 +4368,14 @@ mod tests {
         let bytes = encode(&7u64).unwrap();
         assert_eq!(decode::<u64>(&bytes).unwrap(), 7);
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":2,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":3,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4379,9 +4383,9 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":2}"#,
+            br#"{"v":3}"#,
             br#"{"v":null,"d":7}"#,
-            br#"{"v":1,"d":7}"#,
+            br#"{"v":2,"d":7}"#,
         ] {
             assert!(decode::<u64>(bytes).is_err());
         }

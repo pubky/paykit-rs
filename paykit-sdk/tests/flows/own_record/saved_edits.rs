@@ -986,7 +986,7 @@ fn digest(endpoints: &[(&str, &str)]) -> [u8; 32] {
 /// digests, withdrawing `withdrawn`, as one a crash left behind.
 async fn keep_ask(shop: &mut Paykit, endpoints: [u8; 32], base: [u8; 32], withdrawn: &[&str]) {
     // The SDK's local record: its version, then the value.
-    let value = serde_json::json!({ "v": 2, "d": {
+    let value = serde_json::json!({ "v": 3, "d": {
         "endpoints": pubky_dispatch_core::enc::b64(&endpoints),
         "base": pubky_dispatch_core::enc::b64(&base),
         "classes": { "withdrawn": withdrawn, "offered": [], "changed": [] },

@@ -86,6 +86,12 @@ pub(crate) struct KeptMessage {
     /// This held acceptance already reported its verified loss boundary to the host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) loss_reported: bool,
+    /// This held list (`lh/`) was held under Missing history (unverified chain gap, alarm, or
+    /// a held live record that disappeared without a delete), so ending reconciliation does not
+    /// auto-create `{0, 0}`: it stays held until confirmed (`confirm_held_list`), superseded by
+    /// a newer list on a continuous history, or merged onto a readable record (Paykit spec 6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) missing_history: bool,
 }
 
 /// The order the inbox accepted a kept message in (Paykit spec 8.1): by acceptance time,
@@ -153,6 +159,7 @@ impl KeptMessage {
             pending_create: None,
             ended_acceptance: None,
             loss_reported: false,
+            missing_history: false,
         }
     }
 
@@ -169,6 +176,7 @@ impl KeptMessage {
             pending_create: None,
             ended_acceptance: None,
             loss_reported: false,
+            missing_history: false,
         }
     }
 
@@ -214,6 +222,15 @@ impl KeptMessage {
             pending_create: None,
             ended_acceptance: None,
             loss_reported: false,
+            missing_history: false,
+        }
+    }
+
+    /// Keep a held list `stored`, recording whether it was held under Missing history.
+    pub(crate) fn of_held_list(stored: &StoredMessage, missing_history: bool) -> Self {
+        Self {
+            missing_history,
+            ..Self::of(stored)
         }
     }
 

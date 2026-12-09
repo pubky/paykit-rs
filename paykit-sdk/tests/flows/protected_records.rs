@@ -805,18 +805,32 @@ async fn test_protected_continuity_unverified_holds_list_on_intake_without_loss(
     assert!(reloaded.app().shared_record(&key).await.unwrap().is_none());
     assert_eq!(reloaded.held_lists().await.unwrap().len(), 1);
 
-    // Finishing reconciliation clears `chain.gap`: the next receive places the held list at
-    // `{0, 0}` and lifts the hold.
+    // Finishing reconciliation clears `chain.gap`, but the list held *during* the unproved gap
+    // stays held until the user explicitly confirms it (`confirm_held_list`) or a newer list
+    // arrives on a continuous history (Paykit spec 6, "Missing history").
     reloaded.reconcile().await.unwrap();
     reloaded.end_reconcile(UserConfirmed::new()).await.unwrap();
     assert!(!reloaded.app().chain_gap());
     assert!(!reloaded.app().reconcile_mode());
     reloaded.receive(None).await.unwrap();
     reloaded.receive(None).await.unwrap();
+    assert!(
+        reloaded.app().shared_record(&key).await.unwrap().is_none(),
+        "list held during an unproved chain gap must not auto-create at {{0, 0}} on end_reconcile"
+    );
+    let held = reloaded.held_lists().await.unwrap();
+    assert_eq!(held.len(), 1);
+
+    // Explicit user confirmation via `confirm_held_list` places the held list at `{0, 0}` and
+    // clears the hold.
+    reloaded
+        .confirm_held_list(&held[0], UserConfirmed::new())
+        .await
+        .unwrap();
     let placed = reloaded.app().shared_record(&key).await.unwrap();
     assert!(
         placed.as_ref().is_some_and(|r| r.content.value().is_some()),
-        "expected held list to be placed once chain gap clears, got {placed:?}"
+        "expected confirmed held list to be placed, got {placed:?}"
     );
     assert!(reloaded.held_lists().await.unwrap().is_empty());
 }
@@ -1720,4 +1734,204 @@ async fn test_protected_provider_move_chain_gap_holds_list_in_same_receive() {
         "list arriving in same receive as provider-move chain gap must not create at {{0, 0}}"
     );
     assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_protected_disappeared_live_records_held_under_missing_history() {
+    // Paykit spec 6, "A record that disappears": when a held live `payment_lists` or
+    // `payer_activity` record is reported absent by the service with no delete and no covering
+    // provider loss, the app keeps its held copy and holds the key under Missing history:
+    // - A newer incoming Private Payment List is held rather than written at `{0, 0}` over the
+    //   old copy's `used` marks; explicit `confirm_held_list` places it while retaining known
+    //   `used` marks.
+    // - `pay_request` on the disappeared `payer_activity` record refuses rather than treating
+    //   the disappeared record as never written (`Fresh::Missing`).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+
+    // 1. Establish a live `payment_lists` record and a live `payer_activity` record.
+    w.list_to_alice(
+        &mut shop,
+        &[wallet.app_id()],
+        paykit_lib::ListVersion::new(1, 1).unwrap(),
+    )
+    .await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let list_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PaymentLists.name(),
+            Collection::PaymentLists.fixed_policy(),
+        ),
+        &natural_key::payment_list(&w.bob_id(), &shop.app_id()),
+    );
+    let list_key = wallet.app().record_key(&list_target).unwrap();
+    assert!(wallet
+        .app()
+        .shared_record(&list_key)
+        .await
+        .unwrap()
+        .is_some());
+
+    let act_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayerActivity.name(),
+            Collection::PayerActivity.fixed_policy(),
+        ),
+        &natural_key::request_record(&w.bob_id(), &request.request_hash),
+    );
+    let act_key = wallet.app().record_key(&act_target).unwrap();
+    assert!(wallet
+        .app()
+        .shared_record(&act_key)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Drop BOTH live records on Alice's Dispatch with NO delete and NO provider loss.
+    w.alice.dispatch().drop_record(&list_key).unwrap();
+    w.alice.dispatch().drop_record(&act_key).unwrap();
+
+    // Reading the disappeared `payment_lists` key marks it gone in the client while keeping
+    // the held copy.
+    let read_list = wallet
+        .app_mut()
+        .read_record_fresh(&list_target)
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_list,
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            record: Some(_),
+        }
+    ));
+
+    // Deliver a newer list from Bob: `list_effect` must hold it rather than rebuilding at
+    // `{0, 0}` on top of the disappeared record.
+    w.list_to_alice(
+        &mut shop,
+        &[wallet.app_id()],
+        paykit_lib::ListVersion::new(1, 2).unwrap(),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(
+        w.alice.dispatch().record(&list_key).is_none(),
+        "newer list over a disappeared payment_lists record must not auto-write at {{0, 0}}"
+    );
+    let held = wallet.held_lists().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].version, paykit_lib::ListVersion::new(1, 2).unwrap());
+
+    // Explicit `confirm_held_list` recreates the record with the confirmed list and clears hold.
+    wallet
+        .confirm_held_list(&held[0], UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(wallet.held_lists().await.unwrap().is_empty());
+    assert!(w.alice.dispatch().record(&list_key).is_some());
+
+    // Attempting to reject the disappeared `payer_activity` record reads it fresh (`NotFound`
+    // while held live) and must refuse as unreadable/conflict rather than `NotFound` (missing).
+    let reject_err = wallet.reject_request(&request, None).await.unwrap_err();
+    assert!(
+        !matches!(reject_err.refusal(), Some(Refusal::NotFound)),
+        "disappeared live payer_activity record must not be treated as never-written NotFound: {reject_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_over_unverified_doubt()
+{
+    // An app joined AFTER a provider loss sees `recovery_from` on `identity.json` with no
+    // local `LossBoundary` (`LossDoubt::Unverified { real: None }`): automatic payment is
+    // refused, and manual payment of a one-time request first returns `Refusal::MayBePaid`
+    // carrying a confirmable `PaymentDoubt { unverified_history: true, before_loss: None }`
+    // that succeeds once confirmed via `with_may_be_paid_confirmed` (Paykit spec 7.3).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let _ = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    // Declare provider loss on Alice's Dispatch -> generation 2 (`recovery_from: Some(1)`).
+    let next_origin = "https://next-alice-laptop.dispatch.test";
+    let next = ScriptedDispatch::recovering(
+        w.alice.identity().key(),
+        [49; 32],
+        Arc::clone(&w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove("https://alice.dispatch.test");
+    w.router.add_dispatch(next_origin, &next);
+    let _ = crate::provider_loss::follow_loss(&mut wallet).await;
+
+    // Join a brand-new `laptop` AFTER the loss (no local `LossBoundary`, `recovery_from: Some(1)`).
+    let join_req = w.approve(&w.alice, "laptop", &AppScopes::new().pay().build().unwrap());
+    next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
+        .unwrap();
+    let mut laptop = Paykit::join(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        join_req,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut laptop).await;
+    laptop.receive(None).await.unwrap();
+    assert!(laptop.app().own_identity().body().recovery_from.is_some());
+    assert!(laptop.app().recovery_info().await.unwrap().is_none());
+
+    // Deliver a request to `laptop` in generation 2 so it holds the request record.
+    laptop.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut()
+        .identity_of(&w.alice_id(), true)
+        .await
+        .unwrap();
+    let request2 = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    laptop.receive(None).await.unwrap();
+
+    // First manual payment returns `Refusal::MayBePaid { doubt: Some(doubt) }` with
+    // `unverified_history == true` and `before_loss == None`.
+    let err = laptop
+        .pay_request(&request2, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = err.refusal()
+    else {
+        panic!("expected confirmable MayBePaid doubt on post-loss newly joined app, got {err:?}");
+    };
+    assert!(doubt.unverified_history);
+    assert!(doubt.before_loss.is_none());
+
+    // Confirming that exact doubt pays the one-time request by hand.
+    let outcome = laptop
+        .pay_request(
+            &request2,
+            PayOptions::default().with_may_be_paid_confirmed((**doubt).clone()),
+        )
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
