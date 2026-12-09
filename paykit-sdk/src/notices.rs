@@ -1351,12 +1351,10 @@ impl Paykit {
         let classes = classes.filter(|classes| !classes.is_empty());
         let id = crate::own_record::telling_id(&telling.base, &telling.target, classes.as_ref());
         let key = key::endpoint_change_notice(&id);
-        // Audit: writing over a value that doesn't read is safe. The key is the telling ID, a
-        // hash of base, target and classes, so the notice written there is fully determined
-        // by this telling, and no other telling's notice can live at it. Kept, such a value
-        // would fail this telling, and every call gated on it, each time, with nothing to
-        // clear it. Only a value that doesn't read is written over: a store failure is
-        // returned, so a notice kept, acknowledged or not, is never lost to a failed read.
+        // Audit: the key is the telling ID (a hash of base, target, classes), so only this
+        // telling's notice lives here: writing over a value that doesn't read, one the store
+        // reports corrupt included, loses nothing; kept, it fails every call gated on it. Any
+        // other store failure is returned, so a kept notice is never lost to a failed read.
         match self.kept_notice(&key).await {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}

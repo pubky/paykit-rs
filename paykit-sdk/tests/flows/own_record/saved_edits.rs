@@ -2102,48 +2102,45 @@ async fn test_own_record_restore_refuses_an_endpoint_notice_under_another_tellin
     assert!(restore(moved).await.is_err());
 }
 
-/// The ID of the notice that tells the withdrawal [`save_withdrawal_unsigned`] holds: its
-/// telling ID, derived as the SDK derives it from the record signed, the change asked and
-/// the endpoints withdrawn, each class list and identifier length-prefixed.
-fn held_withdrawal_notice_id() -> String {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&digest(&[(a().as_str(), "lno1tips")]));
-    bytes.extend_from_slice(&digest(&[]));
-    bytes.push(1);
-    for list in [&[a().as_str()][..], &[], &[]] {
-        bytes.extend_from_slice(&(list.len() as u64).to_be_bytes());
-        for id in list {
-            bytes.extend_from_slice(&(id.len() as u64).to_be_bytes());
-            bytes.extend_from_slice(id.as_bytes());
-        }
-    }
-    let id = pubky_dispatch_core::enc::hash(&bytes);
-    format!(
-        "endpoint_change_not_published/{}",
-        pubky_dispatch_core::enc::b64(&id)
-    )
-}
-
-/// Bob's shop holds a withdrawal saved unsigned and finds `value` at the key of the notice
-/// that tells it, as a damaged store holds it. Reloaded, it receives: the notice is written
-/// over the value, reads back, and tells the withdrawal once, which is no longer held.
-async fn held_withdrawal_told_over(value: Vec<u8>) {
+/// Bob's shop holds a withdrawal saved unsigned, and tells it at a load whose clear of the
+/// change fails, so the change stays held. `damage` then rewrites the bytes of that notice, as
+/// a damaged store holds them. Reloaded, it receives: the notice is written over the damaged
+/// value, reads back, and tells the withdrawal once, which is no longer held.
+async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
     let w = World::new();
     let kept = store();
     let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
     save_withdrawal_unsigned(&w, &mut shop).await;
-    let id = held_withdrawal_notice_id();
+    let app_id = shop.app_id();
+    drop(shop);
+    let failing = Arc::new(FailingDelete {
+        inner: Arc::clone(&kept),
+        prefix: Mutex::new(Some(b"rheld/".to_vec())),
+    });
+    let mut shop = Paykit::load(
+        w.env(&w.bob, Arc::clone(&failing) as Arc<dyn StateStore>),
+        publishing(),
+        app_id,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(failing.prefix.lock().unwrap().is_none());
+    assert!(still_held(&mut shop).await);
+    let id = told(&shop).await.unwrap().id;
+    let key = format!("nt/{id}");
+    let written = crate::local_state::held(&shop, &key).await.unwrap();
     shop.app_mut()
         .protocol_commit(
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
-                key: format!("nt/{id}").into_bytes(),
-                value,
+                key: key.into_bytes(),
+                value: damage(written),
             }],
         )
         .await
         .unwrap();
-    let app_id = shop.app_id();
     drop(shop);
     let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
     let mut shop = load_recorded(&w, kept, app_id, publishing(), &recorded).await;
@@ -2168,27 +2165,21 @@ async fn held_withdrawal_told_over(value: Vec<u8>) {
 async fn test_own_record_unreadable_endpoint_change_notice_is_written_over_and_told() {
     // A value at the telling's key that doesn't read never ends every receive: the notice
     // the telling fully determines is written over it.
-    held_withdrawal_told_over(b"not a notice".to_vec()).await;
+    held_withdrawal_told_over(|_| b"not a notice".to_vec()).await;
 }
 
 #[tokio::test]
 async fn test_own_record_endpoint_change_notice_of_another_telling_is_written_over_and_told() {
-    // A notice that reads, but tells another change than its key names, is written over by
-    // the notice of the telling its key names.
-    let other = serde_json::json!({ "v": 2, "d": {
-        "kind": NoticeKind::PublicEndpointChangeNotPublished,
-        "attempt_id": null,
-        "msg_id": null,
-        "counterparty": null,
-        "request_hash": null,
-        "raised_at_ms": 0,
-        "acknowledged": false,
-        "telling": {
-            "base": pubky_dispatch_core::enc::b64(&[1; 32]),
-            "target": pubky_dispatch_core::enc::b64(&[2; 32]),
-        },
-    }});
-    held_withdrawal_told_over(serde_json::to_vec(&other).unwrap()).await;
+    // The notice the SDK wrote, changed to tell another change than its key names: it still
+    // reads, and is written over by the notice of the telling its key names.
+    held_withdrawal_told_over(|written| {
+        let mut value: Value = serde_json::from_slice(&written).unwrap();
+        let target = &mut value["d"]["telling"]["target"];
+        assert!(target.is_string(), "{target}");
+        *target = Value::String(pubky_dispatch_core::enc::b64(&[7; 32]));
+        serde_json::to_vec(&value).unwrap()
+    })
+    .await;
 }
 
 /// A store whose reads of endpoint change notices fail while `failing`, as a store that
@@ -2290,7 +2281,10 @@ async fn test_own_record_endpoint_change_notice_read_failure_still_fails_the_rec
         .failing
         .store(false, std::sync::atomic::Ordering::SeqCst);
     shop.receive(None).await.unwrap();
-    assert_eq!(told(&shop).await.unwrap().id, held_withdrawal_notice_id());
+    assert_eq!(
+        ids(&told(&shop).await.unwrap().endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
     assert!(!still_held(&mut shop).await);
 }
 
