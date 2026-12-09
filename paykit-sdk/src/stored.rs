@@ -2251,4 +2251,123 @@ mod tests {
         assert!(!declines(Some(&note(false))));
         assert!(!declines(None));
     }
+
+    /// A message of `kind` naming `refs`, signed by bob's shop holding `shop`, parked at
+    /// alice's wallet holding `wallet` before its effect: an unreadable notice of the message
+    /// holds the verified entry in the client's store, and the notice is then removed. No
+    /// note is kept for it. The wallet, bob and the entry's stored ID.
+    async fn parked_at_wallet(
+        wallet: crate::RequestedScopes,
+        shop: crate::RequestedScopes,
+        kind: paykit_lib::kinds::Kind,
+        refs: Vec<[u8; 32]>,
+        body: serde_json::Map<String, serde_json::Value>,
+    ) -> (Paykit, [u8; 32], u64) {
+        let w = crate::testkit::Dispatches::new();
+        let mut wallet = Box::pin(w.join(&w.alice, "wallet", wallet)).await;
+        let shop = Box::pin(w.join(&w.bob, "shop", shop)).await;
+        let bob = shop.identity();
+        let signed = shop.sign(wallet.identity(), kind, refs, body).unwrap();
+        wallet.app_mut().invite(&bob).await.unwrap();
+        let notice = key::message_notice(&bob, signed.msg_id());
+        wallet.local_put(&notice, &false).await.unwrap();
+        let seq = w
+            .alice
+            .dispatch()
+            .send_plaintext(bob, shop.app.cert(), signed.plaintext(), &[wallet.app_id()])
+            .unwrap();
+        Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+        wallet.local_delete(&notice).await.unwrap();
+        let parked = wallet.app_mut().parked_entries().await.unwrap();
+        let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;
+        (wallet, bob, id)
+    }
+
+    /// Whether the wallet keeps no stored note at all.
+    async fn no_notes(wallet: &Paykit) -> bool {
+        wallet
+            .local_scan::<BoundNote>(key::STORED_NOTES)
+            .await
+            .unwrap()
+            .is_empty()
+    }
+
+    /// A payee's cancellation of a request, stored at a pay-only payer, goes into no record
+    /// of this app's: no note is kept, so a restore-held stop over the payer's record of the
+    /// request never waits for it (Paykit spec 7.2).
+    #[tokio::test]
+    async fn test_stored_payee_cancellation_not_taken_keeps_no_note() {
+        use paykit_lib::kinds::Kind;
+        let request = [1; 32];
+        let (mut wallet, bob, stored_id) = Box::pin(parked_at_wallet(
+            crate::AppScopes::new().pay().build().unwrap(),
+            crate::AppScopes::new().request().build().unwrap(),
+            Kind::PaymentRequestCancellation,
+            vec![request],
+            serde_json::Map::new(),
+        ))
+        .await;
+        let mut tx = Tx::default();
+        assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
+            .await
+            .unwrap());
+        assert!(tx.into_writes().is_empty());
+        assert!(no_notes(&wallet).await);
+        assert!(wallet
+            .local_scan::<KeptMessage>(key::KEPT_CANCELLATIONS)
+            .await
+            .unwrap()
+            .is_empty());
+        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &request));
+        let record = wallet.activity_key(&payer).unwrap();
+        assert!(!wallet
+            .unplaced_for(&[record], &bob, crate::restore_held::Records::Activity)
+            .await
+            .unwrap());
+    }
+
+    /// An Allowance's end, stored at an app that holds no record of that Allowance, is new
+    /// state the receive step's gates decide, so it is no stop kept here: no note and no
+    /// kept end, and a restore-held stop over the Allowance's record never waits for it
+    /// (Paykit spec 7.2).
+    #[tokio::test]
+    async fn test_stored_allowance_end_for_an_allowance_not_held_keeps_no_note() {
+        use paykit_lib::kinds::Kind;
+        let id = paykit_lib::AllowanceId::generate().unwrap();
+        let body = paykit_lib::bodies::AllowanceReply {
+            allowance_id: id.clone(),
+            executor_app_id: None,
+        }
+        .to_body(Kind::AllowanceEnd)
+        .unwrap();
+        let (mut wallet, bob, stored_id) = Box::pin(parked_at_wallet(
+            crate::AppScopes::new().pay().allowance().build().unwrap(),
+            crate::AppScopes::new()
+                .request()
+                .allowance()
+                .build()
+                .unwrap(),
+            Kind::AllowanceEnd,
+            vec![[1; 32], [2; 32]],
+            body,
+        ))
+        .await;
+        let mut tx = Tx::default();
+        assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
+            .await
+            .unwrap());
+        assert!(tx.into_writes().is_empty());
+        assert!(no_notes(&wallet).await);
+        assert!(wallet
+            .local_scan::<KeptMessage>(key::ALLOWANCE_ENDS)
+            .await
+            .unwrap()
+            .is_empty());
+        let target = crate::allowances::allowance_target(&bob, &id);
+        let record = wallet.app.record_key(&target).unwrap();
+        assert!(!wallet
+            .unplaced_for(&[record], &bob, crate::restore_held::Records::Allowance)
+            .await
+            .unwrap());
+    }
 }

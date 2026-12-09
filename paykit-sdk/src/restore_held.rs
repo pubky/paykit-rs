@@ -1272,6 +1272,64 @@ mod tests {
         }
     }
 
+    /// A payee's cancellation the client stores and tries again, told with no event ID as
+    /// an entry waiting for admission is, reaches Paykit as no duty: Paykit keeps no note of
+    /// it, so a restore-held stop over the payer's record of the request never waits for it
+    /// (Paykit spec 7.2). With a note kept, the same entry holds the stop
+    /// (`test_restore_held_unplaced_payee_cancellation_at_a_pay_only_payer`).
+    #[tokio::test]
+    async fn test_restore_held_unplaced_ignores_an_entry_the_client_retries() {
+        use crate::testkit::Dispatches;
+        use crate::AppScopes;
+        use pubky_dispatch_client::app::AppEvent;
+
+        let request = [1; 32];
+        let w = Dispatches::new();
+        let mut wallet =
+            Box::pin(w.join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())).await;
+        let shop =
+            Box::pin(w.join(&w.bob, "shop", AppScopes::new().request().build().unwrap())).await;
+        let bob = shop.identity();
+        let signed = shop
+            .sign(
+                wallet.identity(),
+                Kind::PaymentRequestCancellation,
+                vec![request],
+                serde_json::Map::new(),
+            )
+            .unwrap();
+        wallet.app_mut().invite(&bob).await.unwrap();
+        // An unreadable notice parks this verified entry, which the client tries again.
+        let notice = key::message_notice(&bob, signed.msg_id());
+        wallet.local_put(&notice, &false).await.unwrap();
+        let seq = w
+            .alice
+            .dispatch()
+            .send_plaintext(bob, shop.app.cert(), signed.plaintext(), &[wallet.app_id()])
+            .unwrap();
+        let report = Box::pin(wallet.app_mut().receive(None)).await.unwrap();
+        wallet.local_delete(&notice).await.unwrap();
+        let parked = wallet.app_mut().parked_entries().await.unwrap();
+        let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;
+        assert!(report.events.iter().any(|event| matches!(event,
+            AppEvent::Parked { stored_id, .. } if *stored_id == id && event.id().is_none())));
+        // Paykit is handed the receive's events and every duty the client still owes it.
+        let mut events = report.events;
+        events.extend(wallet.app_mut().unacknowledged_events().await.unwrap());
+        Box::pin(wallet.take_stored_events(&events)).await.unwrap();
+        assert!(wallet
+            .local_scan::<crate::stored::BoundNote>(key::STORED_NOTES)
+            .await
+            .unwrap()
+            .is_empty());
+        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &request));
+        let record = wallet.activity_key(&payer).unwrap();
+        assert!(!wallet
+            .unplaced_for(&[record], &bob, Records::Activity)
+            .await
+            .unwrap());
+    }
+
     // send_holds.rs leaves a restore-held stop to the restore's verified service clock.
     #[tokio::test]
     async fn test_restore_held_stop_expiry_leaves_a_held_stop_on_the_device_clock() {
