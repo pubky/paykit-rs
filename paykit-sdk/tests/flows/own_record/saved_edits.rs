@@ -2102,6 +2102,219 @@ async fn test_own_record_restore_refuses_an_endpoint_notice_under_another_tellin
     assert!(restore(moved).await.is_err());
 }
 
+/// Bob's shop holds a withdrawal saved unsigned, and tells it at a load whose clear of the
+/// change fails, so the change stays held. `damage` then rewrites the bytes of that notice, as
+/// a damaged store holds them. Reloaded on a store whose reads of that notice fail, the
+/// telling at the open fails on the read: the change stays held and the damaged value stays
+/// as it is. Once the store reads again, the receive writes the notice over the damaged
+/// value; it reads back, tells the withdrawal once, and the change is no longer held.
+async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let failing = Arc::new(FailingDelete {
+        inner: Arc::clone(&kept),
+        prefix: Mutex::new(Some(b"rheld/".to_vec())),
+    });
+    let mut shop = Paykit::load(
+        w.env(&w.bob, Arc::clone(&failing) as Arc<dyn StateStore>),
+        publishing(),
+        app_id,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(failing.prefix.lock().unwrap().is_none());
+    assert!(still_held(&mut shop).await);
+    let id = told(&shop).await.unwrap().id;
+    let key = format!("nt/{id}");
+    let written = crate::local_state::held(&shop, &key).await.unwrap();
+    let damaged = damage(written);
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: key.clone().into_bytes(),
+                value: damaged.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(shop);
+    let reads = Arc::new(FailingNoticeReads {
+        inner: kept,
+        failing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let recorded = Recorded::over(Arc::clone(&w.router) as Arc<dyn Transport>);
+    let mut shop = load_recorded(
+        &w,
+        Arc::clone(&reads) as Arc<dyn StateStore>,
+        app_id,
+        publishing(),
+        &recorded,
+    )
+    .await;
+    assert!(still_held(&mut shop).await);
+    reads
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Nothing was written over at the open.
+    assert_eq!(crate::local_state::held(&shop, &key).await, Some(damaged));
+    shop.receive(None).await.unwrap();
+    let notices: Vec<Notice> = shop
+        .notices()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|notice| notice.kind == NoticeKind::PublicEndpointChangeNotPublished)
+        .collect();
+    // `notices()` lists only the notices the host hasn't acknowledged, so the one read back
+    // is unacknowledged: writing over the damaged value dropped any acknowledgement it held,
+    // and the host is shown the change again.
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].id, id);
+    assert_eq!(
+        ids(&notices[0].endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    assert!(!still_held(&mut shop).await);
+}
+
+#[tokio::test]
+async fn test_own_record_unreadable_endpoint_change_notice_is_written_over_and_told() {
+    // A value at the telling's key that doesn't read never ends every receive: the receive
+    // writes over it the notice the telling fully determines.
+    held_withdrawal_told_over(|_| b"not a notice".to_vec()).await;
+}
+
+#[tokio::test]
+async fn test_own_record_endpoint_change_notice_of_another_telling_is_written_over_and_told() {
+    // The notice the SDK wrote, acknowledged and changed to tell another change than its key
+    // names: it still decodes, and the receive writes over it the notice of the telling its
+    // key names, unacknowledged, so the change is shown again.
+    held_withdrawal_told_over(|written| {
+        let mut value: Value = serde_json::from_slice(&written).unwrap();
+        let acknowledged = &mut value["d"]["acknowledged"];
+        assert!(acknowledged.is_boolean(), "{acknowledged}");
+        *acknowledged = Value::Bool(true);
+        let target = &mut value["d"]["telling"]["target"];
+        assert!(target.is_string(), "{target}");
+        *target = Value::String(pubky_dispatch_core::enc::b64(&[7; 32]));
+        serde_json::to_vec(&value).unwrap()
+    })
+    .await;
+}
+
+/// A store whose reads of endpoint change notices fail while `failing`, as a store that
+/// can't be read for a moment; every other call passes through.
+struct FailingNoticeReads {
+    inner: Arc<dyn StateStore>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl StateStore for FailingNoticeReads {
+    fn get(
+        &self,
+        ns: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::StoreError> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst)
+            && key.starts_with(b"p/paykit/nt/endpoint_change_not_published/")
+        {
+            return Err(pubky_dispatch_client::StoreError::Unavailable);
+        }
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::StoreError>
+    {
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(
+        &self,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<(), pubky_dispatch_client::StoreError> {
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+    ) -> Result<pubky_dispatch_client::store::AcquireOutcome, pubky_dispatch_client::StoreError>
+    {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: pubky_dispatch_client::store::StoreOwner,
+        batch: pubky_dispatch_client::store::WriteBatch,
+    ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::StoreError>
+    {
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+#[tokio::test]
+async fn test_own_record_endpoint_change_notice_read_failure_still_fails_the_receive() {
+    // A store that can't read the telling's key is a store failure, not a value that doesn't
+    // read: the receive ends on it, the change stays held, and nothing is written over.
+    let w = World::new();
+    let kept = store();
+    let mut shop = shop_on(&w, false, Arc::clone(&kept)).await;
+    save_withdrawal_unsigned(&w, &mut shop).await;
+    let app_id = shop.app_id();
+    drop(shop);
+    let reads = Arc::new(FailingNoticeReads {
+        inner: kept,
+        failing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut shop = Paykit::load(
+        w.env(&w.bob, Arc::clone(&reads) as Arc<dyn StateStore>),
+        publishing(),
+        app_id,
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let error = shop.receive(None).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Store(
+                pubky_dispatch_client::StoreError::Unavailable
+            ))
+        ),
+        "{error:?}"
+    );
+    assert!(told(&shop).await.is_none());
+    assert!(still_held(&mut shop).await);
+    // Once the store reads again, the next receive tells it.
+    reads
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        ids(&told(&shop).await.unwrap().endpoints_withdrawn),
+        vec![a().as_str().to_owned()]
+    );
+    assert!(!still_held(&mut shop).await);
+}
+
 /// Bob's shop reloaded, with what it sends, after it took a certificate renewed to read
 /// `paykit_pay`'s records too, whose scope keys no bundle brings, so its listing waits for
 /// them. Returns the shop, its app ID and the renewed certificate.

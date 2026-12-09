@@ -1336,11 +1336,15 @@ impl Paykit {
     /// the endpoints `classes` names, if known ([`NoticeKind::PublicEndpointChangeNotPublished`]).
     /// Each telling is at a key of its own, the ID of what it keeps: told again,
     /// as after a crash before its clear, it is the same notice, left as it is, acknowledged
-    /// or not, and acknowledging one telling never takes another's.
+    /// or not, and acknowledging one telling never takes another's. A value at that key that
+    /// doesn't read, isn't the notice its key names, or that the store itself reports
+    /// corrupt, is written over, as the held ask's own key treats one
+    /// (`Paykit::settle_held_endpoint_change`): that loses only its acknowledgement, so the
+    /// host may be shown the change again.
     ///
     /// # Errors
     ///
-    /// A store failure, or a kept notice that doesn't read.
+    /// A store failure, other than a corrupt value at the telling's key.
     pub(crate) async fn endpoint_change_not_published(
         &mut self,
         telling: crate::own_record::Telling,
@@ -1349,8 +1353,16 @@ impl Paykit {
         let classes = classes.filter(|classes| !classes.is_empty());
         let id = crate::own_record::telling_id(&telling.base, &telling.target, classes.as_ref());
         let key = key::endpoint_change_notice(&id);
-        if self.kept_notice(&key).await?.is_some() {
-            return Ok(());
+        // Audit: the key is the telling ID (a hash of base, target, classes), so only this
+        // telling's notice can live here. A value that doesn't read (another local version
+        // included), or that the store reports corrupt, is written over, losing only its
+        // acknowledgement, so the host may see the change again; kept, it fails every gated call.
+        // Any other store failure is returned: a kept notice is never lost to a failed read.
+        match self.kept_notice(&key).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if error.is_corrupt_state() => {}
+            Err(error) => return Err(error),
         }
         let kind = NoticeKind::PublicEndpointChangeNotPublished;
         let notice = KeptNotice {
