@@ -1511,8 +1511,9 @@ async fn test_restore_held_payer_only_cancellation_without_its_record_is_withdra
 }
 
 /// A held stop with no kept side, under a certificate that neither pays nor reads the
-/// payee's records: no record of this app's can hold it, so it is withdrawn, told as given
-/// up, with nothing for the user to stop again (Paykit spec 7.2).
+/// payee's records: no record of this app's can hold it, so it is withdrawn and told as
+/// every withdrawal of a message that may have been delivered is, as `DeliveryUnknown`, and
+/// no `StopNotRecorded` notice follows, at once or at a later receive (Paykit spec 7.2).
 #[tokio::test]
 async fn test_restore_held_cancellation_of_unknown_side_is_withdrawn_under_a_certificate_that_does_not_pay(
 ) {
@@ -1528,8 +1529,8 @@ async fn test_restore_held_cancellation_of_unknown_side_is_withdrawn_under_a_cer
 }
 
 /// `app`, signed by `who`, queues a cancellation of bob's request with no side kept and no
-/// record of it, is backed up and restored: the restore withdraws the cancellation
-/// silently.
+/// record of it, is backed up and restored: the restore withdraws the cancellation, told as
+/// `DeliveryUnknown`, and no `StopNotRecorded` notice follows.
 async fn unrecorded_cancellation_withdrawn(w: &World, mut app: Paykit, who: &TestSigner) {
     let request = RequestRef {
         payee: w.bob_id(),
@@ -1547,8 +1548,9 @@ async fn unrecorded_cancellation_withdrawn(w: &World, mut app: Paykit, who: &Tes
     Box::pin(assert_stop_withdrawn_silently(&mut app, &id)).await;
 }
 
-/// `stop` is withdrawn and told as given up, and no stop notice follows once the
-/// withdrawal is told.
+/// `stop` is withdrawn and told as every withdrawal of a message that may have been
+/// delivered is, as `DeliveryUnknown`, and no `StopNotRecorded` notice follows, at once or
+/// at a later receive.
 async fn assert_stop_withdrawn_silently(app: &mut Paykit, stop: &str) {
     assert!(held(app, stop).await);
     Box::pin(assert_stop_withdrawn(app, stop)).await;
