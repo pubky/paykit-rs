@@ -1,0 +1,636 @@
+//! The payment method's interface ([`Rail`]): Paykit's narrow view of a payment rail
+//! (Paykit spec 1, 7.2).
+//!
+//! Payment rails are outside Paykit. Paykit never interprets a Payment Endpoint Payload: the
+//! rail reads it. What Paykit needs of a rail is the least the paying order and the payee's
+//! check need:
+//!
+//! - **what it declares** ([`Rail::declaration`]): whether it is idempotent on the attempt ID
+//!   and for how long, whether its history shows a handoff's outcome and for how long, and
+//!   whether that history survives a restore of the paying device (Paykit spec 7.2, "What a
+//!   payment method declares");
+//! - **which endpoints it pays** ([`Rail::select_endpoints`]): of the Payment Endpoints a
+//!   payment may take, handed in all at once as candidates with the payment's amount, the
+//!   ones it pays, in the order to try them, and the ones it couldn't judge now, each by its
+//!   candidate ID, as the v0.1 SDK's payment adapter ordered the payable candidates; the SDK
+//!   pays the first payable one whose transfer check passes;
+//! - **which identifiers it can pay** ([`Rail::endpoint_identifiers`]), for an app's record
+//!   to list as its `capabilities` (Paykit spec 4);
+//! - **what it would transfer** to a destination for an amount, before any write
+//!   ([`Rail::transfer`], Paykit spec 7.2 step 1);
+//! - **pay** an endpoint with the attempt ID as the idempotency key ([`Rail::pay`]);
+//! - **read** the outcome of a handoff by its idempotency key, with the proof and the
+//!   verified payment time ([`Rail::payment`]), and, for a payee, check a proof it received
+//!   by its own method ([`Rail::verify`], Paykit spec 8.1 step 4).
+//!
+//! An outcome is one of three, as in the v0.1 SDK (Paykit spec 7.2, "Failed means
+//! definitively not paid"): verified success, definitive failure, or nothing yet. A call that
+//! errs after a payment may have been submitted is nothing yet, never a failure; only
+//! [`RailError::Refused`] is authoritative, and a first handoff it answers is written
+//! failed.
+//!
+//! `FakeRail` (feature `test-support`, tests only) is an in-memory rail for tests.
+
+use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
+use pubky_dispatch_client::transport::BoxFuture;
+use serde_json::{Map, Value};
+
+#[cfg(feature = "test-support")]
+mod fake;
+
+#[cfg(feature = "test-support")]
+pub use fake::{
+    fake_settlement_id, Behaviour, FakeRail, FAKE_ENDPOINT_IDENTIFIERS, FAKE_LONGEST_COMPLETION_MS,
+    FAKE_PAYMENT_TIME_TOLERANCE_MS, FAKE_SETTLEMENT_PREFIX,
+};
+
+/// A failure of the payment method's call (Paykit spec 7.2). [`RailError::Unavailable`] is
+/// ambiguous: a payment may have been submitted, so it means nothing yet and the attempt
+/// stays open. [`RailError::Refused`] is authoritative: nothing was and nothing will be
+/// submitted, so a first handoff it answers is written `failed`, its journal entry is
+/// finished, and a replacement payment may follow.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RailError {
+    /// The method can't be reached now, or its call timed out: a payment may have been
+    /// submitted, and the SDK reads it as nothing yet.
+    #[error("the payment method is unavailable: {0}")]
+    Unavailable(String),
+    /// Authoritative: nothing was and nothing will be submitted for this call. A rail returns
+    /// it only when it knows that, such as for a payload it can't pay or funds it doesn't
+    /// hold, never for a call whose fate it can't tell: "failed" means definitively not paid
+    /// (Paykit spec 7.2). The text names why, never a payload.
+    #[error("the payment method refused the call: {0}")]
+    Refused(String),
+    /// The method's answer to [`Rail::select_endpoints`] breaks that call's rules: an ID it
+    /// wasn't handed, or one ID returned twice, or both as payable and in error. The SDK
+    /// returns it, nothing written; the method's own failures come as the two above. The
+    /// text names the rule, never a payload.
+    #[error("the payment method's choice of endpoints is invalid: {0}")]
+    InvalidSelection(String),
+}
+
+/// What a payment method declares (Paykit spec 7.2, "What a payment method declares").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RailDeclaration {
+    /// A repeat under the same idempotency key returns the payment made, while the method
+    /// remembers the key.
+    pub idempotent: bool,
+    /// How long the method remembers an idempotency key; `None` for good.
+    pub idempotency_retention_ms: Option<u64>,
+    /// The method's history can show the outcome of a handoff.
+    pub history: bool,
+    /// How long the history keeps a handoff; `None` for good.
+    pub history_retention_ms: Option<u64>,
+    /// The history lives with the account, not only on the paying device, so a restored
+    /// device sees every handoff made after its backup.
+    pub history_survives_restore: bool,
+    /// The longest a handoff takes to complete or fail, in milliseconds: a day for an
+    /// ordinary Lightning payment (Dispatch spec 10.2). An attempt's `orphan_after` is at
+    /// least this plus [`crate::PRE_HANDOFF_BUDGET_MS`], so no other own app can resolve it
+    /// while its payment may still run.
+    pub longest_completion_ms: u64,
+    /// How far, in milliseconds, the method's verified payment time may lie before the
+    /// request's signed `created_at` for a payment made after the request (Paykit spec 7.1,
+    /// "Not before the request"). A payee credits no evidence dated earlier than `created_at`
+    /// less this. It widens only that lower bound, never a deadline, a destination's expiry or
+    /// a rate's window, and the SDK adds nothing to it. It must cover:
+    ///
+    /// - the method's time precision: a time in whole seconds lies up to 999 ms before the
+    ///   real time, so at least 1,000 ms for such a method;
+    /// - the clock of whatever dates the evidence against the payee's device clock, which
+    ///   dated the request: a node's settle time is that node's clock;
+    /// - the method's own timestamp rules: a Bitcoin block timestamp can lie well before the
+    ///   block was mined, so two hours is a conservative early tolerance for an on-chain
+    ///   method. A block timestamp can also lie ahead of real time, which can put a payment
+    ///   made in time past a deadline; no tolerance covers that.
+    ///
+    /// A Lightning method reading its own node's settle time needs its precision and that
+    /// node's clock skew: a few minutes. A value reaching before 1970 disables the bound.
+    pub payment_time_tolerance_ms: u64,
+}
+
+impl RailDeclaration {
+    /// A method that takes at most `longest_completion_ms` to complete or fail, whose
+    /// verified payment time lies at most `payment_time_tolerance_ms` early
+    /// ([`RailDeclaration::payment_time_tolerance_ms`]), and that declares nothing else: not
+    /// idempotent, and no history. Each `with_` setter declares one more thing it does.
+    pub fn new(longest_completion_ms: u64, payment_time_tolerance_ms: u64) -> Self {
+        Self {
+            idempotent: false,
+            idempotency_retention_ms: None,
+            history: false,
+            history_retention_ms: None,
+            history_survives_restore: false,
+            longest_completion_ms,
+            payment_time_tolerance_ms,
+        }
+    }
+
+    /// A repeat under the same idempotency key returns the payment made, while the method
+    /// remembers the key.
+    #[must_use]
+    pub fn with_idempotent(mut self, idempotent: bool) -> Self {
+        self.idempotent = idempotent;
+        self
+    }
+
+    /// How long the method remembers an idempotency key; for good when not set.
+    #[must_use]
+    pub fn with_idempotency_retention_ms(mut self, retention_ms: u64) -> Self {
+        self.idempotency_retention_ms = Some(retention_ms);
+        self
+    }
+
+    /// The method's history can show the outcome of a handoff.
+    #[must_use]
+    pub fn with_history(mut self, history: bool) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// How long the history keeps a handoff; for good when not set.
+    #[must_use]
+    pub fn with_history_retention_ms(mut self, retention_ms: u64) -> Self {
+        self.history_retention_ms = Some(retention_ms);
+        self
+    }
+
+    /// The history lives with the account, not only on the paying device, so a restored
+    /// device sees every handoff made after its backup.
+    #[must_use]
+    pub fn with_history_survives_restore(mut self, survives: bool) -> Self {
+        self.history_survives_restore = survives;
+        self
+    }
+}
+
+/// A payment submitted or possibly submitted through the payer's wallet.
+/// The wallet includes its manual and automatic paths and reuses the original attempt ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowanceHandoff {
+    /// The original idempotency key used to pay.
+    pub attempt_id: AttemptId,
+    /// The amount transferred, or durably bound to the handoff, excluding fees.
+    pub amount: PaymentAmount,
+    /// The method's outcome, including a payment whose result is still unknown.
+    pub outcome: RailOutcome,
+}
+
+/// What the method would transfer to a destination, reported before any write (Paykit spec
+/// 7.2 step 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Transfer {
+    /// The amount and asset it would transfer; `None` when it can't tell before paying. The
+    /// fee is the payment method's, which bounds it: Paykit configures, reports and checks
+    /// none (Paykit spec 7.2 step 1).
+    pub amount: Option<PaymentAmount>,
+}
+
+impl Transfer {
+    /// What the method would transfer: `amount`, `None` when it can't tell before paying.
+    pub fn new(amount: Option<PaymentAmount>) -> Self {
+        Self { amount }
+    }
+}
+
+/// A candidate's ID in one call of [`Rail::select_endpoints`]: opaque, it only names one of
+/// the candidates handed in, and a rail returns it as it was given. The SDK numbers the
+/// candidates of a call in the order it hands them, so the same candidates get the same
+/// IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CandidateId(u32);
+
+impl CandidateId {
+    /// The ID with the value `value`, for a binding that carries IDs as numbers.
+    pub fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    /// The ID's value.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// A Payment Endpoint a payment may take, handed to [`Rail::select_endpoints`]: its
+/// candidate ID, its Payment Endpoint Identifier and its payload.
+///
+/// The payload is sensitive: it is the payee's destination, such as an invoice or an
+/// address, that only the rail interprets. It stays out of `Debug`, and a rail never logs it.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PaymentEndpointCandidate {
+    /// The candidate's ID in this call.
+    pub id: CandidateId,
+    /// The Payment Endpoint Identifier.
+    pub endpoint_id: PaymentEndpointIdentifier,
+    /// The payload, sensitive, which only the rail interprets.
+    pub payload: PaymentEndpointPayload,
+}
+
+impl PaymentEndpointCandidate {
+    /// The candidate `id`, of the endpoint `endpoint_id` with `payload`.
+    pub fn new(
+        id: CandidateId,
+        endpoint_id: PaymentEndpointIdentifier,
+        payload: PaymentEndpointPayload,
+    ) -> Self {
+        Self {
+            id,
+            endpoint_id,
+            payload,
+        }
+    }
+}
+
+/// A candidate the method couldn't judge now, in an [`EndpointSelection`]: its ID, as handed
+/// in, and why ([`RailError`], whose text names why, never a payload). It isn't "not
+/// payable": a candidate the method doesn't pay is left out of the answer instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CandidateError {
+    /// The candidate's ID.
+    pub id: CandidateId,
+    /// Why the method couldn't judge it.
+    pub error: RailError,
+}
+
+impl CandidateError {
+    /// The candidate `id` failed with `error`.
+    pub fn new(id: CandidateId, error: RailError) -> Self {
+        Self { id, error }
+    }
+}
+
+/// The method's answer to [`Rail::select_endpoints`]: the candidates it pays, in the order to
+/// try them, and the ones it couldn't judge now, each by the [`CandidateId`] it was handed. A
+/// candidate in neither is one it doesn't pay.
+///
+/// The order is sensitive, as the payable endpoints it ranks are: `Debug` shows only how many
+/// of each there are.
+#[derive(Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndpointSelection {
+    /// The candidates the method pays, best first, each once.
+    pub payable: Vec<CandidateId>,
+    /// The candidates it couldn't judge now, each once, none of them in `payable`.
+    pub errors: Vec<CandidateError>,
+}
+
+impl EndpointSelection {
+    /// The method pays `payable`, best first, and judged every other candidate.
+    pub fn new(payable: Vec<CandidateId>) -> Self {
+        Self {
+            payable,
+            errors: Vec::new(),
+        }
+    }
+
+    /// The method couldn't judge the candidate `id` now, for `error`.
+    #[must_use]
+    pub fn with_error(mut self, id: CandidateId, error: RailError) -> Self {
+        self.errors.push(CandidateError::new(id, error));
+        self
+    }
+}
+
+impl std::fmt::Debug for EndpointSelection {
+    // The order of the payable endpoints stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "EndpointSelection({} payable, {} in error)",
+            self.payable.len(),
+            self.errors.len()
+        )
+    }
+}
+
+impl std::fmt::Debug for PaymentEndpointCandidate {
+    // The payload stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PaymentEndpointCandidate({}, {})",
+            self.id.get(),
+            self.endpoint_id
+        )
+    }
+}
+
+/// One payment to make: the endpoint, the amount, and the attempt ID as the idempotency key
+/// (Paykit spec 7.2).
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RailPayment {
+    /// The Payment Endpoint Identifier paid.
+    pub endpoint_id: PaymentEndpointIdentifier,
+    /// The payload, which only the rail interprets.
+    pub payload: PaymentEndpointPayload,
+    /// The amount to pay.
+    pub amount: PaymentAmount,
+    /// The idempotency key: the attempt ID.
+    pub idempotency_key: AttemptId,
+    /// The request's payment reference, copied into the payment where the method allows it.
+    pub payment_reference: Option<String>,
+}
+
+impl std::fmt::Debug for RailPayment {
+    // The payload and reference stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RailPayment({})", self.endpoint_id)
+    }
+}
+
+/// The outcome of a handoff, as the method reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RailOutcome {
+    /// Verified success.
+    Paid(RailPaid),
+    /// Definitive failure: no money moved, and none will.
+    Failed,
+    /// Nothing yet: in flight, or the method can't tell.
+    Pending,
+}
+
+/// A verified success, as the method reports it ([`RailOutcome::Paid`]). The proof is
+/// opaque payment data: `Debug` shows only how many members it has.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RailPaid {
+    /// The opaque, method-specific proof (Paykit wire 4.10 `proof`).
+    pub proof: Map<String, Value>,
+    /// The independently verified payment time, in Unix milliseconds, when the method has
+    /// one (Paykit spec 8.2).
+    pub paid_at_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for RailPaid {
+    // The proof stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RailPaid")
+            .field("proof", &format_args!("<{} members>", self.proof.len()))
+            .field("paid_at_ms", &self.paid_at_ms)
+            .finish()
+    }
+}
+
+impl RailPaid {
+    /// A success with `proof`, and no verified payment time.
+    pub fn new(proof: Map<String, Value>) -> Self {
+        Self {
+            proof,
+            paid_at_ms: None,
+        }
+    }
+
+    /// The independently verified payment time, in Unix milliseconds (Paykit spec 8.2).
+    #[must_use]
+    pub fn with_paid_at_ms(mut self, paid_at_ms: u64) -> Self {
+        self.paid_at_ms = Some(paid_at_ms);
+        self
+    }
+}
+
+/// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProofCheck {
+    /// The Payment Endpoint Identifier the proof names.
+    pub endpoint_id: PaymentEndpointIdentifier,
+    /// The payload of that endpoint, when the payee knows it.
+    pub payload: Option<PaymentEndpointPayload>,
+    /// The amount the payee expects: the request's, or the proof's own for a payment
+    /// without a request.
+    pub amount: PaymentAmount,
+    /// The attempt the proof reports.
+    pub attempt_id: AttemptId,
+    /// The opaque proof.
+    pub proof: Map<String, Value>,
+}
+
+impl std::fmt::Debug for ProofCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ProofCheck({})", self.endpoint_id)
+    }
+}
+
+/// A payment method, as Paykit uses it. Object-safe; the SDK holds an `Arc<dyn Rail>`.
+///
+/// Implementations live with the wallet: Paykit never interprets payloads or proofs.
+pub trait Rail: Send + Sync {
+    /// What the method declares (Paykit spec 7.2).
+    fn declaration(&self) -> RailDeclaration;
+
+    /// Of `candidates`, the ones the method pays, in the order to try them, and the ones it
+    /// couldn't judge now, by their IDs ([`EndpointSelection`]; Paykit spec 7.2). `amount` is
+    /// the payment's amount, when there is one: a request's, or a payment without a
+    /// request's. A candidate it doesn't pay is left out of both.
+    ///
+    /// The candidates are every Payment Endpoint the payment may take, across every payee
+    /// app it may use, handed in at once, in this order:
+    ///
+    /// - a request's own endpoints: by Payment Endpoint Identifier;
+    /// - the payee's public endpoints: by App ID, then by identifier;
+    /// - the payee's Private Payment Lists in use: by list version, the greater pair
+    ///   (generation, then counter) first, then by App ID, then by identifier, a single-use
+    ///   endpoint already used at its list's version left out. Versions of different
+    ///   publishing apps are ordered by number only; the order says nothing of which list
+    ///   was published later.
+    ///
+    /// Only endpoints the payment may use are handed in: those of the request's accepted
+    /// identifiers, and the one the caller named, if any. A payload is sensitive: see
+    /// [`PaymentEndpointCandidate`].
+    ///
+    /// What the SDK does with the answer, before anything is written:
+    ///
+    /// - It takes the first payable candidate whose transfer check passes ([`Rail::transfer`];
+    ///   Paykit spec 7.2 step 1), so a malformed or amount-incompatible payload falls to the
+    ///   next. Under a request's conversion terms, the amount checked is the one computed
+    ///   for the candidate ([`Rail::fraction_digits`]); a candidate the terms leave unusable
+    ///   falls to the next, and one a rate prices is taken only once its user confirmed
+    ///   that amount, else it refuses as [`crate::Refusal::PricedByRate`] as a transfer
+    ///   refusal does below. The order returned is the whole choice: of two apps offering the same
+    ///   identifier, the one returned first is paid. A candidate in error doesn't stop a
+    ///   later payable one from being paid.
+    /// - With none taken, a candidate in error decides: the payment fails with its error, the
+    ///   first by the order handed in, as [`crate::PaykitError::Rail`], so the caller may try
+    ///   again; it is never refused as unsupported, nor is the payee asked for a newer list.
+    /// - Otherwise, a payable candidate that failed the transfer check refuses the payment
+    ///   as [`crate::Refusal::Transfer`], the first one's refusal.
+    /// - Otherwise, when the conversion terms left a payable candidate unusable, the payment
+    ///   is refused as [`crate::Refusal::UnsupportedEndpoint`], naming why.
+    /// - Otherwise the method pays none: the payment is refused as
+    ///   [`crate::Refusal::UnsupportedEndpoint`].
+    ///
+    /// In the last two cases, for Private Payment Lists, when another list of the payee has
+    /// expired or its version is used up, a single-use endpoint of it reserved, a newer list
+    /// may serve: the payee is asked for it and the payment is refused as
+    /// [`crate::Refusal::WaitingForList`] instead, unless a list of the payee is paused as
+    /// divergent, which refuses it as [`crate::Refusal::Divergent`] (Paykit spec 6, 8.4).
+    /// The endpoints of a used-up version are never handed in.
+    ///
+    /// An error for the whole call (`Err`) fails the payment with it, as
+    /// [`crate::PaykitError::Rail`]. An ID that isn't one of the candidates', or one returned
+    /// twice, or both as payable and in error, fails it as [`RailError::InvalidSelection`].
+    ///
+    /// The call must have no effect the method relies on: the SDK may make it again for the
+    /// same payment, and makes it with nothing written. The method must not call into the
+    /// [`crate::Paykit`] waiting for it. The choice is journaled with the attempt before the
+    /// method pays: a payment resumed later pays the endpoint chosen, whatever the method
+    /// would choose then.
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`] when the method can't choose now for any candidate; its text names
+    /// why, never a payload.
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        amount: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError>;
+
+    /// The Payment Endpoint Identifiers the method can pay to: what an app's record lists as
+    /// its `capabilities.endpoint_identifiers`, so payees can offer matching destinations
+    /// (Paykit spec 4, Paykit wire 3.2), at an app holding `paykit_pay`. The SDK never
+    /// chooses a destination by them: [`Rail::select_endpoints`] does.
+    fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier>;
+
+    /// What paying `amount` to `payload` would transfer (Paykit spec 7.2 step 1): a payload
+    /// that fixes an amount transfers that one, an amount-less one exactly `amount`.
+    fn transfer(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> Transfer;
+
+    /// The number of fraction digits of the smallest unit the method pays to `endpoint_id`
+    /// in, from 0 to 18 (Paykit spec 7.2 step 1, Paykit wire 1.2): 8 for satoshis, 11 for
+    /// millisatoshis, 6 for a token with six decimals. The SDK rounds the amount of a payment
+    /// priced by a rate up once to that unit ([`paykit_lib::amount_for_endpoint`]), as payer
+    /// and as payee, so both sides compute the same amount, and the amount of a request to
+    /// an endpoint of the requested asset likewise. The unit belongs to the identifier, not
+    /// to the method: the payer's and the payee's methods must name the same one for the same
+    /// identifier, or an honest payment isn't credited. A method names the unit of every
+    /// endpoint it pays: `None` makes a payment of a request to that endpoint unusable,
+    /// priced by a rate or of the requested asset, and a payee credits none to it.
+    fn fraction_digits(&self, endpoint_id: &PaymentEndpointIdentifier) -> Option<u32>;
+
+    /// Pay, with the attempt ID as the idempotency key (Paykit spec 7.2 step 2).
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`]: [`RailError::Refused`] only when nothing was and nothing will be
+    /// submitted, which the SDK writes `failed`; any other error the SDK reads as nothing
+    /// yet, since a payment may have been submitted.
+    fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>>;
+
+    /// The method's history of the handoff under `idempotency_key`, with its proof and
+    /// verified payment time; `None` when the history shows none (Paykit spec 7.2, 7.3).
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`] when the history can't be read now.
+    fn payment(
+        &self,
+        idempotency_key: AttemptId,
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>>;
+
+    /// Read the complete history of this payer's wallet accounts, across installations,
+    /// methods and manual or automatic paths (Paykit spec 8.3). Start at the accounts'
+    /// creation and include closed accounts, unresolved handoffs and later corrections
+    /// through one consistent current wallet snapshot. The wallet establishes coverage
+    /// using its own history. A Dispatch timestamp cannot date a wallet handoff.
+    ///
+    /// Return `None` when any account, path, original attempt ID, transfer amount or part
+    /// of that history cannot be accounted for. Only a complete scan may return `Some`,
+    /// including `Some(vec![])` for an account that has never submitted a payment.
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`] when the wallet cannot read its payment history.
+    fn allowance_history(
+        &self,
+        _payer: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The payee's own check of a proof (Paykit spec 8.1 step 4): the verified payment time,
+    /// in Unix milliseconds, when the method confirms the payment reached the endpoint for the
+    /// amount; `None` when it doesn't. That time decides credit: the payee credits the
+    /// occurrence only when it lies within the occurrence's times (Paykit spec 7.1), so it is
+    /// the time the payment's evidence dates it, never a placeholder.
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`] when the method can't check now.
+    fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>>;
+
+    /// The settlement ID of a proof's `proof` object made by this method, paid to
+    /// `endpoint_id` (Paykit wire 1.5): the bytes the method defines to name one settlement,
+    /// the same for every proof of it, read from the endpoint and the proof alone and
+    /// deterministic, so a payee credits a payment without a
+    /// request once whoever sends its proof (Paykit spec 8.4). `None` for a proof that names
+    /// none, which isn't credited. Paykit defines no settlement ID and reads no proof
+    /// itself: whether a method names one settlement per transaction, per output or
+    /// otherwise is the method's own rule, and this answer is the answer.
+    fn settlement_id(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rail_payment_debug_hides_the_payload() {
+        let payment = RailPayment {
+            endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            payload: PaymentEndpointPayload::new("lnbc-secret-invoice").unwrap(),
+            amount: PaymentAmount {
+                value: paykit_lib::Decimal::new("1").unwrap(),
+                asset: paykit_lib::Asset::new("btc").unwrap(),
+            },
+            idempotency_key: AttemptId::from_bytes([1; 16]),
+            payment_reference: Some("order-secret".into()),
+        };
+        let text = format!("{payment:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("btc-lightning-bolt11"));
+    }
+
+    #[test]
+    fn test_rail_selection_debug_hides_the_order() {
+        let selection = EndpointSelection::new(vec![CandidateId::new(7), CandidateId::new(3)])
+            .with_error(
+                CandidateId::new(5),
+                RailError::Unavailable("node offline".into()),
+            );
+        let text = format!("{selection:?}");
+        assert_eq!(text, "EndpointSelection(2 payable, 1 in error)");
+    }
+
+    #[test]
+    fn test_rail_candidate_debug_hides_the_payload() {
+        let candidate = PaymentEndpointCandidate::new(
+            CandidateId::new(3),
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            PaymentEndpointPayload::new("lnbc-secret-invoice").unwrap(),
+        );
+        let text = format!("{candidate:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(
+            text.contains("btc-lightning-bolt11") && text.contains('3'),
+            "{text}"
+        );
+    }
+}

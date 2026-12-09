@@ -1,0 +1,53 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: accept_allowance
+what: the shop, having received the wallet's proposal, accepts it (Paykit::accept_allowance)
+latency: 80 ms per request
+
+totals
+  requests: 6
+  requests by callee: own-dispatch 5, peer-dispatch 1, own-homeserver 0, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 480 ms
+  rounds: 6
+  wire bytes: up 10383, down 24891
+  store calls: get 223, scan 67, commit 16, commit_if 0, acquire 0
+  store bytes: read 217760, scanned 140751, written 97167
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 480 ms, rounds 6, requests 6
+  background_done: 480 ms, rounds 6, requests 6
+
+store bytes scanned by key family
+  chain/: 0
+  claim/: 0
+  clent/: 0
+  ocert/: 4460
+  opq/: 27424
+  out/: 7700
+  p/paykit/ae/: 0
+  p/paykit/ao/: 0
+  p/paykit/ap/: 7599
+  p/paykit/bw/: 0
+  p/paykit/dw/: 0
+  p/paykit/pr/: 0
+  p/paykit/se/: 0
+  rec/: 74780
+  sent/: 18788
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 8757
+  round 2, 80 ms | shop -> own-dispatch GET /v1/{seller}/records/{id2} [get_record] -> 404, up 0, down 42
+  round 3, 160 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 9359, down 2212
+  round 4, 240 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 3296
+  round 5, 320 ms | shop -> own-dispatch GET /v1/{seller}/records/{id2} [get_record] -> 200, up 0, down 10466
+  round 6, 400 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
+  480 ms | mark user_sees_result
+  480 ms | mark background_done

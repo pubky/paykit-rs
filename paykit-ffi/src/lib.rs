@@ -1,90 +1,91 @@
-#![doc = "UniFFI bindings for Paykit SDK."]
-
-macro_rules! impl_redacted_debug {
-    ($($type:ident),+ $(,)?) => {
-        $(
-            impl std::fmt::Debug for $type {
-                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str(concat!(stringify!($type), "(<redacted>)"))
-                }
-            }
-        )+
-    };
-}
-
-mod allowance_accounting;
+//! Protected Paykit enrollment and wallet recovery for Kotlin and Swift.
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+#![recursion_limit = "512"]
 mod allowances;
-mod app_registry;
+#[cfg(feature = "test-wallet")]
+#[path = "../tests/hosts/checkout.rs"]
+mod checkout;
 mod config;
-mod conversions_common;
-mod errors;
-mod grant_logout;
-mod grant_observation;
-mod json;
-mod observation;
-mod payment_adapter;
-mod payment_requests;
-mod payment_resolution;
-mod private_links;
-mod private_lists;
-mod profiles;
-mod receipts;
-mod sdk;
-mod secrets;
-mod session;
-mod storage;
-
+mod contacts;
+mod dispatch_refusal;
+mod enrollment;
+mod environment;
+mod error;
+mod events;
+mod executor;
+mod extensions;
+#[cfg(feature = "test-wallet")]
+#[path = "../tests/hosts/service.rs"]
+mod fixture_service;
+#[cfg(any(test, feature = "test-wallet"))]
+#[path = "../tests/hosts/signer.rs"]
+mod fixture_signer;
+mod flights;
+mod lists;
+mod method;
+mod notices;
+mod opaque;
+mod payee;
+mod payer;
+mod payments;
+mod periods;
+mod public;
+mod push;
+mod receive;
+mod reconcile;
+mod requests;
+mod restore;
+mod review;
+mod runtime;
+mod self_enroll;
+mod store;
+mod wallet;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use allowances::*;
+#[cfg(feature = "test-wallet")]
+pub use checkout::{enrolled_test_checkout, CheckoutFixture};
+pub use config::*;
+pub use contacts::*;
+pub use enrollment::*;
+pub use environment::*;
+pub use error::*;
+pub use events::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use executor::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use extensions::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use lists::*;
+pub use method::*;
+pub use notices::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use payee::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use payer::*;
+pub use payments::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+#[allow(unused_imports)]
+pub use periods::*;
+// A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
+pub use dispatch_refusal::*;
+#[allow(unused_imports)]
+pub use public::*;
+pub use push::*;
+pub use receive::*;
+pub use reconcile::*;
+pub use requests::*;
+pub use restore::*;
+pub use review::*;
+pub use self_enroll::*;
+pub use store::*;
+pub use wallet::*;
+uniffi::setup_scaffolding!();
 #[cfg(test)]
 mod tests;
-
-pub use allowance_accounting::*;
-pub use allowances::*;
-pub use app_registry::*;
-pub use config::*;
-pub use errors::PaykitFfiError;
-pub use grant_logout::*;
-pub use grant_observation::*;
-pub use json::*;
-pub use observation::*;
-pub use payment_adapter::*;
-pub use payment_requests::*;
-pub use payment_resolution::*;
-pub use private_links::*;
-pub use private_lists::*;
-pub use profiles::*;
-pub use receipts::*;
-pub use sdk::*;
-pub use secrets::*;
-pub use session::*;
-pub use storage::*;
-
-uniffi::setup_scaffolding!();
-
-pub(crate) const SDK_BACKUP_BLOB_VERSION: u32 = 2;
-pub(crate) const DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS: u64 = 30;
-
-#[cfg(target_os = "android")]
-fn init_android_logger() {
-    let _ = android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("paykit"),
-    );
-}
-
-#[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "system" fn Java_com_synonym_paykit_PaykitAndroid_nativeInitialize(
-    mut env: jni::JNIEnv<'_>,
-    _class: jni::objects::JClass<'_>,
-    context: jni::objects::JObject<'_>,
-) -> jni::sys::jboolean {
-    init_android_logger();
-    match rustls_platform_verifier::android::init_with_env(&mut env, context) {
-        Ok(()) => jni::sys::JNI_TRUE,
-        Err(err) => {
-            log::error!("failed to initialize Android rustls platform verifier: {err:?}");
-            jni::sys::JNI_FALSE
-        }
-    }
-}

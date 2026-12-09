@@ -1,105 +1,72 @@
-use thiserror::Error;
+//! Paykit's error type.
 
-/// Domain-specific error type.
+/// A failure of one of Paykit's rules, or of a Dispatch rule Paykit relies on.
 ///
-/// Variants that wrap an underlying cause carry a `source` field backed by
-/// [`anyhow::Error`] so that the standard [`std::error::Error::source`] chain
-/// is preserved while keeping the public API decoupled from upstream error
-/// types. Callers can downcast the source via [`anyhow::Error::downcast_ref`]
-/// when they need the original typed error.
-#[derive(Debug, Error)]
-pub enum PaykitError {
-    /// Wrapper for transport layer failures.
-    ///
-    /// Most user-facing failures bubble up through this variant, encapsulating
-    /// lower-level SDK/network errors (timeouts, connection refused, permission
-    /// denied, etc.).
-    #[error("transport error: {context}")]
-    Transport {
-        /// Human-readable description of what went wrong.
-        context: String,
-        /// The underlying error that caused this failure.
-        #[source]
-        source: anyhow::Error,
-    },
-
-    /// The requested resource does not exist.
-    ///
-    /// Returned when a payment endpoint or other resource is not found (404/GONE).
-    #[error("not found: {0}")]
-    NotFound(String),
-
-    /// Retrieved data is corrupt or structurally invalid.
-    ///
-    /// Returned when a resource was successfully fetched from the network but its
-    /// content cannot be interpreted — for example invalid UTF-8 bytes or an
-    /// unparseable resource path. This is distinct from
-    /// [`PaykitError::Transport`] (the network call itself failed).
-    #[error("invalid data: {context}")]
-    InvalidData {
-        /// Human-readable description of the data problem.
-        context: String,
-        /// The underlying error, when available.
-        #[source]
-        source: Option<anyhow::Error>,
-    },
-
-    /// Input failed validation.
-    ///
-    /// Returned when a caller-supplied value (such as a [`crate::PaymentEndpointIdentifier`]) violates
-    /// structural invariants — for example containing path-traversal sequences,
-    /// null bytes, or characters outside the allowed set.
-    #[error("validation error: {0}")]
+/// Messages name the Paykit section of the rule that failed, such as `Paykit wire 1.2`.
+/// They never quote decrypted plaintext, secret keys or the text of a value that failed to
+/// parse: they name the member and the rule instead.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// Caller-supplied input that fails a structural check, such as an identifier built
+    /// with an invalid value. A bug in the caller's own input, not in a counterparty's.
+    #[error("validation: {0}")]
     Validation(String),
+    /// Data from the network, from decrypted plaintext or from shared state that breaks one
+    /// of Paykit's rules: a misbehaving counterparty, own app or service.
+    #[error("invalid: {0}")]
+    Invalid(String),
+    /// A failure from `pubky-dispatch-core`, carried as the Dispatch reports it: a Dispatch format
+    /// that doesn't parse, a signature that doesn't verify, or a crypto failure.
+    #[error("dispatch: {0}")]
+    Dispatch(#[from] pubky_dispatch_core::Error),
 }
 
-#[derive(Debug, Error)]
-#[error("pubky-noise send_message failed with non-retryable error: {0:?}")]
-pub(crate) struct NonRetryablePrivateSendError(pub(crate) pubky_noise::PubkyNoiseError);
-
-#[derive(Debug, Error)]
-#[error("pubky-noise receive_message failed with non-retryable error: {0:?}")]
-pub(crate) struct NonRetryablePrivateReceiveError(pub(crate) pubky_noise::PubkyNoiseError);
-
-impl PaykitError {
-    /// Returns true when this error came from a deterministic Encrypted Link
-    /// private-message send failure that should trigger link recovery instead
-    /// of ordinary transport retry.
-    pub fn is_non_retryable_private_send_error(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport { source, .. }
-                if source
-                    .downcast_ref::<NonRetryablePrivateSendError>()
-                    .is_some()
-        )
-    }
-
-    /// Returns true when this error came from a deterministic Encrypted Link
-    /// private-message receive failure that should trigger link recovery
-    /// instead of ordinary transport retry.
-    pub fn is_non_retryable_private_receive_error(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport { source, .. }
-                if source
-                    .downcast_ref::<NonRetryablePrivateReceiveError>()
-                    .is_some()
-        )
+impl Error {
+    /// The same failure, as a caller's own input that fails a structural check.
+    ///
+    /// A Dispatch failure stays a Dispatch failure: it is carried as the Dispatch reports it.
+    pub fn into_validation(self) -> Self {
+        match self {
+            Self::Invalid(why) => Self::Validation(why),
+            other => other,
+        }
     }
 }
 
-pub(crate) fn map_error(label: &'static str, err: PaykitError) -> PaykitError {
-    match err {
-        PaykitError::Transport { context, source } => PaykitError::Transport {
-            context: format!("{label}: {context}"),
-            source,
-        },
-        PaykitError::NotFound(msg) => PaykitError::NotFound(format!("{label}: {msg}")),
-        PaykitError::InvalidData { context, source } => PaykitError::InvalidData {
-            context: format!("{label}: {context}"),
-            source,
-        },
-        PaykitError::Validation(msg) => PaykitError::Validation(format!("{label}: {msg}")),
+/// Paykit's result type.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Shorthand for an [`Error::Invalid`].
+pub(crate) fn invalid<T>(why: impl Into<String>) -> Result<T> {
+    Err(Error::Invalid(why.into()))
+}
+
+/// Fail with an [`Error::Invalid`] unless `condition` holds.
+pub(crate) fn ensure(condition: bool, why: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        invalid(why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_error_into_validation_moves_invalid_only() {
+        assert_eq!(
+            Error::Invalid("rule".into()).into_validation(),
+            Error::Validation("rule".into())
+        );
+        let dispatch = Error::Dispatch(pubky_dispatch_core::Error::Invalid("rule".into()));
+        assert_eq!(dispatch.clone().into_validation(), dispatch);
+    }
+
+    #[test]
+    fn test_error_ensure_refuses_a_false_condition() {
+        assert!(ensure(true, "rule").is_ok());
+        assert_eq!(ensure(false, "rule"), Err(Error::Invalid("rule".into())));
     }
 }

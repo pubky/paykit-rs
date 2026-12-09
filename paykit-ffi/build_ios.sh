@@ -1,124 +1,78 @@
 #!/bin/bash
+set -eu
+set -o pipefail
+[[ $# == 0 ]] || { echo "Usage: $0" >&2; exit 2; }
+source "$(dirname "$0")/build.sh"
+[[ $(uname -s) == Darwin ]] || fail "The iOS build requires macOS and Xcode"
+[[ -x $ffi/package-apple.sh ]] || fail "Missing executable: $ffi/package-apple.sh"
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
 
-set -e
+dist="$ffi/dist/ios"
+mkdir -p "$dist"
+work=$(mktemp -d "$dist/.build.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+generate_bindings "$work/generated"
+for arch in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+    cargo build --locked --release --target "$arch" -p paykit-ffi --lib
+    require_file "$CARGO_TARGET_DIR/$arch/release/libpaykit.a"
+done
 
-echo "Starting iOS build process..."
+mkdir "$work/simulator"
+simulator="$work/simulator/libpaykit.a"
+xcrun lipo -create "$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libpaykit.a" \
+    "$CARGO_TARGET_DIR/x86_64-apple-ios/release/libpaykit.a" -output "$simulator"
+"$ffi/package-apple.sh" "$work/generated" "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libpaykit.a" \
+    "$simulator" "$work/package"
+framework=PaykitFFI.xcframework
+archive=Paykit.xcframework.zip
 
-# Workspace target directory (paykit-ffi is a workspace member, so target/ is at the root)
-TARGET_DIR="../target"
-IOS_BINDINGS_DIR="./bindings/ios"
-IOS_DIST_DIR="./dist/ios"
-
-rm -rf "$IOS_BINDINGS_DIR"/*
-mkdir -p "$IOS_BINDINGS_DIR"
-mkdir -p "$IOS_DIST_DIR"
-
-export IPHONEOS_DEPLOYMENT_TARGET=13.4
-
-echo "Building default target..."
-cargo build --release
-
-echo "Adding iOS targets..."
-rustup target add aarch64-apple-ios-sim aarch64-apple-ios
-
-echo "Building for iOS targets..."
-cargo build --release --target=aarch64-apple-ios-sim
-cargo build --release --target=aarch64-apple-ios
-
-echo "Generating Swift bindings..."
-rm -rf "$IOS_BINDINGS_DIR/paykit.swift"
-rm -rf "$IOS_BINDINGS_DIR/paykitFFI.h"
-rm -rf "$IOS_BINDINGS_DIR/paykitFFI.modulemap"
-rm -rf "$IOS_BINDINGS_DIR/Headers"
-rm -rf "$IOS_BINDINGS_DIR/ios-arm64"
-rm -rf "$IOS_BINDINGS_DIR/ios-arm64-sim"
-
-cargo run --bin uniffi-bindgen generate \
-    --library "${TARGET_DIR}/release/libpaykit.dylib" \
-    --language swift \
-    --out-dir "$IOS_BINDINGS_DIR" \
-    || { echo "Failed to generate Swift bindings"; exit 1; }
-
-cp ./src/swift/PaykitPublicKeys.swift "$IOS_BINDINGS_DIR/PaykitPublicKeys.swift"
-cp ./src/swift/PaykitRedaction.swift "$IOS_BINDINGS_DIR/PaykitRedaction.swift"
-./postprocess_bindings.sh "$IOS_BINDINGS_DIR/paykit.swift" "$IOS_BINDINGS_DIR/paykitFFI.h"
-while IFS= read -r type; do
-    [ -n "$type" ] || continue
-    grep -Fq "extension $type: CustomStringConvertible, CustomDebugStringConvertible" \
-        "$IOS_BINDINGS_DIR/PaykitRedaction.swift"
-done < ./redacted_binding_types.txt
-
-echo "Handling modulemap file..."
-if [ -f "$IOS_BINDINGS_DIR/paykitFFI.modulemap" ]; then
-    mv "$IOS_BINDINGS_DIR/paykitFFI.modulemap" "$IOS_BINDINGS_DIR/module.modulemap"
-else
-    echo "Warning: modulemap file not found"
-fi
-
-echo "Normalizing generated Swift and header whitespace..."
-find "$IOS_BINDINGS_DIR" -type f \( -name "*.swift" -o -name "*.h" -o -name "*.modulemap" \) -exec perl -0pi -e 's/[ \t]+(?=\n)//g; s/[ \t]+\z//; s/\n+\z/\n/; $_ .= "\n" unless /\n\z/' {} \;
-
-echo "Type-checking generated Swift bindings..."
-IOS_SIMULATOR_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
-SWIFT_MODULE_CACHE="${TARGET_DIR}/swift-binding-module-cache"
-rm -rf "$SWIFT_MODULE_CACHE"
-mkdir -p "$SWIFT_MODULE_CACHE"
-xcrun --sdk iphonesimulator swiftc \
-    -typecheck \
-    -target arm64-apple-ios15.0-simulator \
-    -sdk "$IOS_SIMULATOR_SDK" \
-    -module-cache-path "$SWIFT_MODULE_CACHE" \
-    -I "$IOS_BINDINGS_DIR" \
-    "$IOS_BINDINGS_DIR/paykit.swift" \
-    "$IOS_BINDINGS_DIR/PaykitPublicKeys.swift" \
-    "$IOS_BINDINGS_DIR/PaykitRedaction.swift" \
-    ./src/swift/AllowanceBindingsCompile.swift \
-    ./src/swift/PaymentConversionBindingsCompile.swift \
-    ./src/swift/PaymentRequestPreparationBindingsCompile.swift \
-    ./src/swift/PrivateMessageSchedulingBindingsCompile.swift \
-    ./src/swift/GrantObservationBindingsCompile.swift \
-    || { echo "Failed to type-check generated Swift bindings"; exit 1; }
-
-echo "Cleaning up existing XCFramework..."
-rm -rf "$IOS_DIST_DIR/Paykit.xcframework"
-rm -rf "$IOS_DIST_DIR/Headers"
-rm -rf "$IOS_DIST_DIR/ios-arm64"
-rm -rf "$IOS_DIST_DIR/ios-arm64-sim"
-
-echo "Creating architecture-specific directories..."
-mkdir -p "$IOS_DIST_DIR/ios-arm64/Headers/paykitFFI"
-mkdir -p "$IOS_DIST_DIR/ios-arm64-sim/Headers/paykitFFI"
-
-echo "Copying headers to architecture directories..."
-cp "$IOS_BINDINGS_DIR/paykitFFI.h" "$IOS_DIST_DIR/ios-arm64/Headers/paykitFFI/"
-cp "$IOS_BINDINGS_DIR/module.modulemap" "$IOS_DIST_DIR/ios-arm64/Headers/paykitFFI/"
-cp "$IOS_BINDINGS_DIR/paykitFFI.h" "$IOS_DIST_DIR/ios-arm64-sim/Headers/paykitFFI/"
-cp "$IOS_BINDINGS_DIR/module.modulemap" "$IOS_DIST_DIR/ios-arm64-sim/Headers/paykitFFI/"
-
-echo "Creating XCFramework..."
-xcodebuild -create-xcframework \
-    -library "${TARGET_DIR}/aarch64-apple-ios-sim/release/libpaykit.a" -headers "$IOS_DIST_DIR/ios-arm64-sim/Headers" \
-    -library "${TARGET_DIR}/aarch64-apple-ios/release/libpaykit.a" -headers "$IOS_DIST_DIR/ios-arm64/Headers" \
-    -output "$IOS_DIST_DIR/Paykit.xcframework" \
-    || { echo "Failed to create XCFramework"; exit 1; }
-
-echo "Cleaning up temporary directories..."
-rm -rf "$IOS_DIST_DIR/ios-arm64"
-rm -rf "$IOS_DIST_DIR/ios-arm64-sim"
-
-echo "Creating XCFramework zip file..."
-rm -f "$IOS_DIST_DIR/Paykit.xcframework.zip"
-find "$IOS_DIST_DIR/Paykit.xcframework" -exec touch -t 198001010000 {} \;
+# Each slice the XCFramework declares: its library, its headers, the architectures it claims
+# and the platform every object in it was built for (2 is iOS, 7 the iOS simulator).
+check_slice() {
+    local slice="$work/package/$framework/$1" archs=$2 platform=$3 found arch
+    for file in libpaykit.a Headers/PaykitFFI.h Headers/module.modulemap; do
+        require_file "$slice/$file"
+    done
+    found=$(xcrun lipo -archs "$slice/libpaykit.a" | tr ' ' '\n' | LC_ALL=C sort | xargs)
+    [[ $found == "$archs" ]] || fail "Slice $1 has architectures: $found"
+    for arch in $archs; do
+        found=$(xcrun otool -arch "$arch" -l "$slice/libpaykit.a" |
+            awk '$1 == "cmd" { build = $2 == "LC_BUILD_VERSION" } build && $1 == "platform" { print $2 }' |
+            LC_ALL=C sort -u | xargs)
+        [[ $found == "$platform" ]] || fail "Slice $1 ($arch) is built for platforms: ${found:-none}"
+    done
+}
+require_file "$work/package/$framework/Info.plist"
+declared=$(python3 -I - "$work/package/$framework/Info.plist" <<'PLIST'
+import plistlib, sys
+with open(sys.argv[1], "rb") as file:
+    libraries = plistlib.load(file)["AvailableLibraries"]
+for library in sorted(libraries, key=lambda library: library["LibraryIdentifier"]):
+    print(library["LibraryIdentifier"], library["LibraryPath"], library["HeadersPath"],
+          library.get("SupportedPlatformVariant", "device"), *sorted(library["SupportedArchitectures"]))
+PLIST
+)
+[[ $declared == $'ios-arm64 libpaykit.a Headers device arm64\nios-arm64_x86_64-simulator libpaykit.a Headers simulator arm64 x86_64' ]] ||
+    fail "Unexpected XCFramework libraries: $declared"
+check_slice ios-arm64 arm64 2
+check_slice ios-arm64_x86_64-simulator "arm64 x86_64" 7
 (
-    cd "$IOS_DIST_DIR"
-    find Paykit.xcframework -type f -print | LC_ALL=C sort | zip -X -q Paykit.xcframework.zip -@
-) || { echo "Failed to create zip file"; exit 1; }
+    cd "$work/package"
+    export TZ=UTC
+    find "$framework" -exec touch -t 198001010000 {} +
+    find "$framework" -type f -print | LC_ALL=C sort | zip -Xq "$work/$archive" -@
+)
+unzip -tq "$work/$archive"
 
-echo "Computing checksum..."
-CHECKSUM=$(swift package compute-checksum "$IOS_DIST_DIR/Paykit.xcframework.zip") || { echo "Failed to compute checksum"; exit 1; }
-echo "New checksum: $CHECKSUM"
-
-echo "Updating Package.swift with new checksum..."
-python3 ./update_package.py --checksum "$CHECKSUM" || { echo "Failed to update Package.swift"; exit 1; }
-
-echo "iOS build process completed successfully!"
+# The prepared Swift sources stay with the build output; a release build copies them to
+# paykit-ffi/bindings/ios/, where the Swift package reads them.
+rm -rf "$dist/Sources"
+mkdir -p "$dist/Sources"
+for name in Paykit.swift WalletRedaction.swift; do
+    require_file "$work/package/Sources/Paykit/$name"
+done
+mv "$work/package/Sources/Paykit" "$dist/Sources/Paykit"
+rm -rf "$dist/$framework"
+mv "$work/package/$framework" "$dist/$framework"
+mv "$work/$archive" "$dist/$archive"
+echo "Built $dist/$archive"

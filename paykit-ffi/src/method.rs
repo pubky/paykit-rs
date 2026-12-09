@@ -1,0 +1,578 @@
+//! The payment method belongs to the host. The SDK journals and reuses its attempt ID.
+use crate::flights::Waited;
+use crate::runtime::{in_callback, HOST_CALL_LIMIT};
+use paykit_lib::{
+    Asset, AttemptId, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+};
+use paykit_sdk::rail::{AllowanceHandoff, CandidateId, ProofCheck};
+use paykit_sdk::{
+    EndpointSelection, PaymentEndpointCandidate, Rail, RailDeclaration, RailError, RailOutcome,
+    RailPaid, RailPayment, Transfer,
+};
+use pubky_dispatch_client::transport::BoxFuture;
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+/// An exact payment amount and its asset (Paykit wire 1.2).
+#[derive(Clone, uniffi::Record)]
+pub struct Amount {
+    /// The asset identifier, in the protocol's canonical spelling.
+    pub asset: String,
+    /// The exact decimal amount, encoded as a string.
+    pub value: String,
+}
+
+impl From<&PaymentAmount> for Amount {
+    fn from(v: &PaymentAmount) -> Self {
+        Self {
+            asset: v.asset.as_str().into(),
+            value: v.value.as_str().into(),
+        }
+    }
+}
+
+impl TryFrom<Amount> for PaymentAmount {
+    type Error = paykit_lib::Error;
+    fn try_from(v: Amount) -> Result<Self, Self::Error> {
+        Ok(Self {
+            asset: Asset::new(&v.asset)?,
+            value: Decimal::new(&v.value)?,
+        })
+    }
+}
+
+/// What a payment method declares (Paykit spec 7.2, "What a payment method declares"), given
+/// once to `WalletHost`. A method whose guarantees change is given to a new `WalletHost`.
+#[derive(Clone, uniffi::Record)]
+pub struct MethodDeclaration {
+    /// A repeat under the same idempotency key returns the payment made, while the method
+    /// remembers the key.
+    pub idempotent: bool,
+    /// How long the method remembers an idempotency key; `None` for good.
+    pub idempotency_retention_ms: Option<u64>,
+    /// The method's history can show the outcome of a handoff.
+    pub history: bool,
+    /// How long the history keeps a handoff; `None` for good.
+    pub history_retention_ms: Option<u64>,
+    /// The history lives with the account, not only on the paying device, so a restored device
+    /// sees every handoff made after its backup.
+    pub history_survives_restore: bool,
+    /// The longest a handoff takes to complete or fail, in milliseconds: a day for an ordinary
+    /// Lightning payment (Dispatch spec 10.2).
+    pub longest_completion_ms: u64,
+    /// How far, in milliseconds, the method's verified payment time may lie before the
+    /// request's signed `created_at` for a payment made after it (Paykit spec 7.1, "Not
+    /// before the request"). The payee credits no evidence dated earlier than `created_at`
+    /// less this. Cover the method's time precision (at least 1,000 ms for whole seconds),
+    /// the skew of the clock that dates the evidence, and the method's timestamp rules: two
+    /// hours is a conservative early tolerance for a Bitcoin block timestamp. A block
+    /// timestamp ahead of real time can also put a payment made in time past a deadline, and
+    /// no tolerance covers that.
+    pub payment_time_tolerance_ms: u64,
+}
+
+/// A Payment Endpoint Identifier the method pays, and the fractional digits it supports for
+/// that endpoint's transfer amount.
+#[derive(Clone, uniffi::Record)]
+pub struct EndpointSupport {
+    /// The Payment Endpoint Identifier the method pays.
+    pub identifier: String,
+    /// The fractional digits the method supports for this endpoint, at most 18. Name them for
+    /// every endpoint the method pays: `None` makes a payment of a request to this endpoint
+    /// unusable, and a payee credits nothing paid to it.
+    pub fraction_digits: Option<u32>,
+}
+
+/// A Payment Endpoint a payment may take, handed to `Rail::select_endpoints`: its candidate
+/// ID, its Payment Endpoint Identifier and its payload.
+#[derive(uniffi::Record)]
+pub struct EndpointCandidate {
+    /// The candidate's ID in this call.
+    pub id: u32,
+    /// The Payment Endpoint Identifier offered by this candidate.
+    pub identifier: String,
+    /// The payload, sensitive, which only the rail interprets.
+    pub payload: String,
+}
+
+/// A failure of the payment method's call (Paykit spec 7.2). `Unknown` is ambiguous: a payment
+/// may have been submitted, so it means nothing yet and the attempt stays open; a thrown host
+/// error is read as `Unknown`. `NotSubmitted` is authoritative: nothing was and nothing will be
+/// submitted, so a first handoff it answers is written `failed`, its journal entry is
+/// finished, and a replacement payment may follow.
+#[derive(Debug, Clone, uniffi::Error, thiserror::Error)]
+pub enum MethodError {
+    /// The method can't tell now, can't be reached, or its call timed out: a payment may have
+    /// been submitted, and the SDK reads it as nothing yet.
+    #[error("payment method outcome unknown: {reason}")]
+    Unknown {
+        /// The content-free explanation supplied by the payment method.
+        reason: String,
+    },
+    /// Authoritative: nothing was and nothing will be submitted for this call.
+    #[error("payment method submitted nothing: {reason}")]
+    NotSubmitted {
+        /// The content-free explanation supplied by the payment method.
+        reason: String,
+    },
+    /// The method's answer to `Rail::select_endpoints` breaks that call's rules: an ID it wasn't
+    /// handed, or one ID returned twice, or both as payable and in error.
+    #[error("invalid endpoint selection: {reason}")]
+    InvalidSelection {
+        /// The content-free explanation supplied by the payment method.
+        reason: String,
+    },
+}
+
+impl From<MethodError> for RailError {
+    fn from(v: MethodError) -> Self {
+        match v {
+            MethodError::Unknown { reason } => Self::Unavailable(reason),
+            MethodError::NotSubmitted { reason } => Self::Refused(reason),
+            MethodError::InvalidSelection { reason } => Self::InvalidSelection(reason),
+        }
+    }
+}
+
+/// The reason a particular offered endpoint could not be evaluated.
+#[derive(uniffi::Record)]
+pub struct EndpointFailure {
+    /// The candidate ID supplied to the callback for this selection.
+    pub id: u32,
+    /// The failure reported for this candidate.
+    pub error: MethodError,
+}
+/// The method's answer to `Rail::select_endpoints`: the candidates it pays, in the order to
+/// try them, and the ones it couldn't judge now, each by the `CandidateId` it was handed.
+#[derive(uniffi::Record)]
+pub struct SelectedEndpoints {
+    /// The candidates the method pays, best first, each once.
+    pub payable: Vec<u32>,
+    /// Failures for individual candidates, including when another candidate is payable.
+    pub failures: Vec<EndpointFailure>,
+}
+
+/// Validated before the method returns a quote to the SDK.
+#[derive(uniffi::Object)]
+pub struct MethodTransfer(Transfer);
+
+#[uniffi::export]
+impl MethodTransfer {
+    /// Validate the exact amount the payment method would submit. The fee is the payment
+    /// method's, which must bound it: the SDK configures, reports and checks none (Paykit
+    /// spec 7.2 step 1).
+    #[uniffi::constructor]
+    pub fn new(amount: Option<Amount>) -> Result<Arc<Self>, MethodError> {
+        let amount = amount
+            .map(PaymentAmount::try_from)
+            .transpose()
+            .map_err(invalid_answer)?;
+        Ok(Arc::new(Self(Transfer::new(amount))))
+    }
+}
+
+fn invalid_answer(_: paykit_lib::Error) -> MethodError {
+    MethodError::Unknown {
+        reason: "invalid amount or identifier from payment method".into(),
+    }
+}
+
+/// One payment to make: the endpoint, the amount, and the attempt ID as the idempotency key
+/// (Paykit spec 7.2).
+#[derive(uniffi::Record)]
+pub struct MethodPayment {
+    /// The selected Payment Endpoint Identifier.
+    pub endpoint: String,
+    /// The payload, which only the rail interprets.
+    pub payload: String,
+    /// The amount to pay.
+    pub amount: Amount,
+    /// The SDK's original idempotency key. Preserve it through submission and lookup.
+    pub attempt_id: String,
+    /// The request's payment reference, copied into the payment where the method allows it.
+    pub payment_reference: Option<String>,
+}
+/// The outcome of a handoff, as the method reports it.
+#[derive(Clone, uniffi::Enum)]
+pub enum MethodOutcome {
+    /// Verified success.
+    Paid {
+        /// The method-defined payment proof, encoded as a JSON object.
+        proof_json: Vec<u8>,
+        /// The time in Unix milliseconds the payment method verified, when available.
+        paid_at_ms: Option<u64>,
+    },
+    /// Definitive failure: no money moved, and none will.
+    Failed,
+    /// Nothing yet: in flight, or the method can't tell.
+    Pending,
+}
+impl MethodOutcome {
+    pub(crate) fn into_rail(self) -> Result<RailOutcome, RailError> {
+        Ok(match self {
+            Self::Pending => RailOutcome::Pending,
+            Self::Failed => RailOutcome::Failed,
+            Self::Paid {
+                proof_json,
+                paid_at_ms,
+            } => {
+                // Decoded only: the payment is made, so a proof that reads is carried.
+                let proof = crate::opaque::object(&proof_json, crate::opaque::Place::Proof)
+                    .ok_or_else(|| RailError::Unavailable("invalid payment proof".into()))?;
+                let mut paid = RailPaid::new(proof);
+                if let Some(at) = paid_at_ms {
+                    paid = paid.with_paid_at_ms(at);
+                }
+                RailOutcome::Paid(paid)
+            }
+        })
+    }
+}
+
+/// A payment submitted or possibly submitted through the payer's wallet.
+#[derive(uniffi::Record)]
+pub struct MethodHandoff {
+    /// The original idempotency key used to pay.
+    pub attempt_id: String,
+    /// The amount transferred, or durably bound to the handoff, excluding fees.
+    pub amount: Amount,
+    /// The method's outcome, including a payment whose result is still unknown.
+    pub outcome: MethodOutcome,
+}
+/// A proof a payee checks by its own method (Paykit spec 8.1 step 4).
+#[derive(uniffi::Record)]
+pub struct MethodProof {
+    /// The selected Payment Endpoint Identifier.
+    pub endpoint: String,
+    /// The payload of that endpoint, when the payee knows it.
+    pub payload: Option<String>,
+    /// The amount the payee expects: the request's, or the proof's own for a payment without a
+    /// request.
+    pub amount: Amount,
+    /// The attempt the proof reports.
+    pub attempt_id: String,
+    /// The method-defined payment proof, encoded as a JSON object.
+    pub proof_json: Vec<u8>,
+}
+
+/// The host's payment method. Paykit calls it from its own threads, never the main thread,
+/// and a callback never calls the wallet it serves. `pay` runs as a task of its own: Paykit
+/// waits for it at most 30 seconds, then records the payment as possibly sent, and records
+/// `pay`'s answer by itself when it comes. A lookup is waited for at most 10 seconds. A
+/// timeout or unknown submission returns `Unknown`. `NotSubmitted` means no submission took
+/// place or can follow. The synchronous calls answer at local speed, with no network. The
+/// method's declaration and the endpoints it pays are given to `WalletHost`, not asked here.
+#[uniffi::export(with_foreign)]
+#[async_trait::async_trait]
+pub trait PaymentMethod: Send + Sync {
+    /// Return payable candidate IDs and any per-candidate failures. A failure pays none of
+    /// the candidates.
+    fn select_endpoints(
+        &self,
+        candidates: Vec<EndpointCandidate>,
+        amount: Option<Amount>,
+    ) -> Result<SelectedEndpoints, MethodError>;
+    /// Describe the amount the method would transfer before authorizing payment. Its fee is
+    /// the method's own to bound. A failure reads as a transfer the method can't quantify,
+    /// which the user is asked to confirm.
+    fn transfer(
+        &self,
+        endpoint: String,
+        payload: String,
+        amount: Amount,
+    ) -> Result<Arc<MethodTransfer>, MethodError>;
+    /// Submit the selected endpoint payment under its original idempotency key.
+    async fn pay(&self, payment: MethodPayment) -> Result<MethodOutcome, MethodError>;
+    /// Look up the original attempt by its idempotency key without starting a transfer.
+    /// Answer `Pending`, never null, for any attempt ID `pay` was called with that hasn't
+    /// settled, from the moment `pay` starts and across restarts. Null means `pay` was never
+    /// called with this ID, which lets the payment be made again: a null answered while `pay`
+    /// is still submitting, once Paykit asks again after four times the pay limit, lets the
+    /// payment be made twice.
+    async fn payment(&self, attempt_id: String) -> Result<Option<MethodOutcome>, MethodError>;
+    /// Complete account-wide handoff inventory, including manual, failed and pending attempts.
+    /// Return null for incomplete coverage and an empty list only for proven empty history.
+    async fn allowance_history(
+        &self,
+        payer: Vec<u8>,
+    ) -> Result<Option<Vec<MethodHandoff>>, MethodError>;
+    /// Verify the proof against the original payment and return its verified payment time,
+    /// in Unix milliseconds, or null when it can't be verified. That time decides credit:
+    /// the payee credits the request only when it lies within the request's times, so
+    /// return the time the payment's evidence dates it, never a placeholder.
+    async fn verify(&self, proof: MethodProof) -> Result<Option<u64>, MethodError>;
+    /// The settlement ID of a proof this method made, paid to `endpoint`: the bytes the
+    /// method defines to name one settlement, the same for every proof of it, read from the
+    /// endpoint and the proof alone and deterministic. Paykit defines none and reads no
+    /// proof; whether one transaction carries several payments, named apart, is the
+    /// method's rule. The endpoint lets a method name apart settlements that are distinct,
+    /// such as those of several endpoints whose proofs can carry the same inner value. A
+    /// method for which one transaction is one settlement returns the same ID for every proof
+    /// of it, whatever the endpoint (Paykit wire 1.5): naming it apart would give one
+    /// settlement two marks. Null for a proof that names none: a payment without a request
+    /// isn't credited by it. A failure reads as none, and that is not retried: a proof of a
+    /// payment that names no request is then dropped for good (the payee's feed moves past
+    /// it, and a resend of it is dropped as already processed), and a requested proof skips
+    /// the duplicate checks and asks the user whether it is credited already. So never fail
+    /// for a fault that may pass.
+    fn settlement_id(
+        &self,
+        endpoint: String,
+        proof_json: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, MethodError>;
+}
+
+pub(crate) struct HostRail {
+    method: Arc<dyn PaymentMethod>,
+    declaration: MethodDeclaration,
+    identifiers: Vec<PaymentEndpointIdentifier>,
+    fraction_digits: Vec<Option<u32>>,
+    flights: crate::flights::Flights,
+    pay_limit: std::time::Duration,
+    lookup_limit: std::time::Duration,
+}
+
+impl HostRail {
+    /// Use the host's method, as it declares itself, for the endpoints it supports, with the
+    /// record of payments in flight this process shares.
+    pub(crate) fn new(
+        method: Arc<dyn PaymentMethod>,
+        declaration: MethodDeclaration,
+        endpoints: Vec<(PaymentEndpointIdentifier, Option<u32>)>,
+    ) -> Self {
+        let (identifiers, fraction_digits) = endpoints.into_iter().unzip();
+        Self {
+            method,
+            declaration,
+            identifiers,
+            fraction_digits,
+            flights: crate::flights::Flights::process(),
+            pay_limit: crate::runtime::PAY_LIMIT,
+            lookup_limit: HOST_CALL_LIMIT,
+        }
+    }
+
+    /// Wait for the host's `pay` at most `limit` instead.
+    #[cfg(any(test, feature = "test-wallet"))]
+    pub(crate) fn with_pay_limit(mut self, limit: std::time::Duration) -> Self {
+        self.pay_limit = limit;
+        self
+    }
+
+    /// Keep a record of payments in flight of its own, as another device would.
+    #[cfg(any(test, feature = "test-wallet"))]
+    pub(crate) fn with_own_flights(mut self) -> Self {
+        self.flights = Default::default();
+        self
+    }
+
+    pub(crate) fn flights(&self) -> &crate::flights::Flights {
+        &self.flights
+    }
+
+    /// Whether the method can find a handoff again by its attempt ID. Without that a payment
+    /// the wallet stopped waiting for could never be settled, so paying is refused; every
+    /// other wallet call works with any declaration (Paykit spec 7.2).
+    pub(crate) fn has_lookup(&self) -> bool {
+        self.declaration.history
+    }
+}
+
+/// Wait for a host lookup at most `limit` ([`HOST_CALL_LIMIT`]); past it the answer is
+/// "not now".
+async fn bounded<T>(
+    limit: std::time::Duration,
+    call: impl std::future::Future<Output = Result<T, MethodError>>,
+) -> Result<T, RailError> {
+    tokio::time::timeout(limit, call)
+        .await
+        .map_err(|_| RailError::Unavailable("payment method did not answer in time".into()))?
+        .map_err(Into::into)
+}
+
+impl Rail for HostRail {
+    fn declaration(&self) -> RailDeclaration {
+        let d = &self.declaration;
+        let mut v = RailDeclaration::new(d.longest_completion_ms, d.payment_time_tolerance_ms)
+            .with_idempotent(d.idempotent)
+            .with_history(d.history)
+            .with_history_survives_restore(d.history_survives_restore);
+        if let Some(ms) = d.idempotency_retention_ms {
+            v = v.with_idempotency_retention_ms(ms);
+        }
+        if let Some(ms) = d.history_retention_ms {
+            v = v.with_history_retention_ms(ms);
+        }
+        v
+    }
+
+    fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+        self.identifiers.clone()
+    }
+
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        amount: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError> {
+        let offered = candidates
+            .iter()
+            .map(|c| EndpointCandidate {
+                id: c.id.get(),
+                identifier: c.endpoint_id.as_str().into(),
+                payload: c.payload.as_str().into(),
+            })
+            .collect();
+        let choices = in_callback(|| {
+            self.method
+                .select_endpoints(offered, amount.map(Amount::from))
+        })?;
+        let mut selected =
+            EndpointSelection::new(choices.payable.into_iter().map(CandidateId::new).collect());
+        for f in choices.failures {
+            selected = selected.with_error(CandidateId::new(f.id), f.error.into());
+        }
+        Ok(selected)
+    }
+
+    fn transfer(
+        &self,
+        id: &PaymentEndpointIdentifier,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> Transfer {
+        let answer = in_callback(|| {
+            self.method
+                .transfer(id.as_str().into(), payload.as_str().into(), amount.into())
+        });
+        match answer {
+            Ok(transfer) => transfer.0.clone(),
+            Err(_) => Transfer::new(None),
+        }
+    }
+
+    fn fraction_digits(&self, id: &PaymentEndpointIdentifier) -> Option<u32> {
+        let index = self.identifiers.iter().position(|known| known == id)?;
+        self.fraction_digits.get(index).copied().flatten()
+    }
+
+    fn pay(&self, p: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+        Box::pin(async move {
+            let attempt = p.idempotency_key.to_text();
+            let payment = MethodPayment {
+                endpoint: p.endpoint_id.as_str().into(),
+                payload: p.payload.as_str().into(),
+                amount: (&p.amount).into(),
+                attempt_id: attempt.clone(),
+                payment_reference: p.payment_reference,
+            };
+            // Authoritative: nothing is submitted, so the SDK may record the attempt failed.
+            if !self.has_lookup() {
+                return Err(RailError::Refused(
+                    "payment method can't look up a payment by its attempt ID".into(),
+                ));
+            }
+            let method = self.method.clone();
+            let pay = async move { method.pay(payment).await };
+            let app = crate::wallet::current_app();
+            match self
+                .flights
+                .handoff(attempt, app, pay, self.pay_limit)
+                .await
+            {
+                Waited::Answered(answer) => answer?.into_rail(),
+                // The SDK keeps the attempt open: nothing yet, possibly sent (Paykit spec 7.2).
+                Waited::StillRunning => Err(RailError::Unavailable(
+                    "payment method still paying; its answer is recorded when it comes".into(),
+                )),
+                // The same attempt's call is in flight at the host: pending, not a second payment.
+                Waited::AlreadyRunning => Ok(RailOutcome::Pending),
+            }
+        })
+    }
+
+    fn payment(&self, id: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        Box::pin(async move {
+            let attempt = id.to_text();
+            // In flight at the host: pending, and the host is not asked while its `pay` runs.
+            if self.flights.in_flight(&attempt) {
+                return Ok(Some(RailOutcome::Pending));
+            }
+            // The method's own late answer, kept until the journal records it.
+            if let Some(outcome) = self.flights.late(&attempt) {
+                return outcome.into_rail().map(Some);
+            }
+            bounded(self.lookup_limit, self.method.payment(attempt))
+                .await?
+                .map(MethodOutcome::into_rail)
+                .transpose()
+        })
+    }
+
+    fn allowance_history(
+        &self,
+        payer: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
+        Box::pin(async move {
+            let Some(history) = bounded(
+                self.lookup_limit,
+                self.method.allowance_history(payer.to_vec()),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let all = history
+                .into_iter()
+                .map(|entry| {
+                    Ok(AllowanceHandoff {
+                        attempt_id: AttemptId::parse(&entry.attempt_id).map_err(invalid_answer)?,
+                        amount: PaymentAmount::try_from(entry.amount).map_err(invalid_answer)?,
+                        outcome: entry.outcome.into_rail()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, RailError>>()?;
+            Ok(Some(all))
+        })
+    }
+
+    fn verify(&self, p: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+        Box::pin(async move {
+            let proof_json = serde_json::to_vec(&p.proof)
+                .map_err(|_| RailError::Unavailable("invalid proof".into()))?;
+            bounded(
+                self.lookup_limit,
+                self.method.verify(MethodProof {
+                    endpoint: p.endpoint_id.as_str().into(),
+                    payload: p.payload.map(|p| p.as_str().to_owned()),
+                    amount: (&p.amount).into(),
+                    attempt_id: p.attempt_id.to_text(),
+                    proof_json,
+                }),
+            )
+            .await
+        })
+    }
+
+    fn settlement_id(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        let proof = serde_json::to_vec(proof).ok()?;
+        in_callback(|| {
+            self.method
+                .settlement_id(endpoint_id.as_str().to_owned(), proof)
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MethodError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Unknown {
+            reason: "payment method callback interrupted".into(),
+        }
+    }
+}

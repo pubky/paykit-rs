@@ -1,0 +1,43 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: send_request_first_contact
+what: the shop sends its first request to a payer that admitted it: its first message to a new counterparty
+latency: 80 ms per request
+
+totals
+  requests: 5
+  requests by callee: own-dispatch 1, peer-dispatch 3, own-homeserver 0, peer-homeserver 1
+  requests still open at the end: 0
+  virtual time: 400 ms
+  rounds: 5
+  wire bytes: up 6446, down 5483
+  store calls: get 111, scan 39, commit 12, commit_if 0, acquire 0
+  store bytes: read 11174, scanned 34586, written 49626
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 400 ms, rounds 5, requests 5
+  background_done: 400 ms, rounds 5, requests 5
+
+store bytes scanned by key family
+  chain/: 103
+  ocert/: 848
+  opq/: 24900
+  out/: 6735
+  p/paykit/bw/: 0
+  sent/: 2000
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4616, down 1209
+  round 2, 80 ms | shop -> peer-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 3, 160 ms | shop -> peer-dispatch PUT /v1/{payer}/peers [put_peers] -> 200, up 806, down 31
+  round 4, 240 ms | shop -> peer-dispatch GET /v1/{payer}/directory [directory] -> 200, up 0, down 3320
+  round 5, 320 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
+  400 ms | mark user_sees_result
+  400 ms | mark background_done

@@ -1,0 +1,412 @@
+use crate::{NativeWallet, WalletError, WalletHost, WalletScopes, WalletStore, WalletStoreSession};
+use paykit_sdk::RequestedScopes;
+use pubky_dispatch_client::app::Protocol;
+use pubky_dispatch_client::store::StoreError;
+use pubky_dispatch_core::{
+    enc,
+    keys::AppKeys,
+    records::{
+        app_record_path, check_caps, AppRequest, AppRequestBody, Approval, ApprovalClaim,
+        AuthRequest,
+    },
+    sig::SignedDoc,
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Installation information needed to open the user's authentication request.
+#[derive(uniffi::Record)]
+pub struct EnrollmentInfo {
+    /// The 16-byte Dispatch App ID.
+    pub app_id: Vec<u8>,
+    /// The public path to include in the requested Homeserver capabilities.
+    pub app_record_path: String,
+}
+/// The original signed app request to deliver with the authentication exchange.
+#[derive(uniffi::Record)]
+pub struct EnrollmentRequest {
+    /// The 16-byte Dispatch App ID.
+    pub app_id: Vec<u8>,
+    /// The hash of the original signed request.
+    pub request_hash: Vec<u8>,
+    /// The signed app request encoded as JSON for the original approval exchange.
+    pub signed_request: Vec<u8>,
+}
+#[derive(Serialize, Deserialize)]
+struct PendingRequest {
+    signed: SignedDoc,
+    secret: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+enum EnrollmentState {
+    Pending {
+        keys: AppKeys,
+        request: Option<PendingRequest>,
+    },
+    Approved {
+        keys: AppKeys,
+        request: PendingRequest,
+        identity: [u8; 32],
+        claim: Vec<u8>,
+    },
+    Joined {
+        app_id: [u8; 16],
+        identity: [u8; 32],
+        claim_hash: [u8; 32],
+    },
+}
+impl EnrollmentState {
+    fn id(&self) -> [u8; 16] {
+        match self {
+            Self::Pending { keys, .. } | Self::Approved { keys, .. } => keys.app_id_bytes(),
+            Self::Joined { app_id, .. } => *app_id,
+        }
+    }
+    async fn read(store: &Arc<WalletStoreSession>) -> Result<Option<Self>, WalletError> {
+        store
+            .get(b"enrollment")
+            .await?
+            .map(|v| serde_json::from_slice(&v).map_err(|_| StoreError::Corrupt.into()))
+            .transpose()
+    }
+    async fn save(&self, store: &Arc<WalletStoreSession>) -> Result<(), WalletError> {
+        Ok(store
+            .put(
+                b"enrollment",
+                serde_json::to_vec(self).map_err(|_| StoreError::Corrupt)?,
+            )
+            .await?)
+    }
+}
+pub(crate) fn fixed<const N: usize>(v: Vec<u8>, name: &str) -> Result<[u8; N], WalletError> {
+    v.try_into().map_err(|_| WalletError::invalid(name))
+}
+/// A protected enrollment on this device. The store must exclude other owners across
+/// all processes that can reach the same physical namespace.
+#[derive(Clone, uniffi::Object)]
+pub struct WalletEnrollment {
+    store: Arc<dyn WalletStore>,
+}
+#[uniffi::export]
+impl WalletEnrollment {
+    /// Use the host's durable, fenced device store for enrollment and its original approval.
+    #[uniffi::constructor]
+    pub fn new(store: Arc<dyn WalletStore>) -> Arc<Self> {
+        Arc::new(Self { store })
+    }
+}
+impl WalletEnrollment {
+    async fn with_store<T>(
+        &self,
+        reference: Vec<u8>,
+        operation: impl AsyncFnOnce(&Arc<WalletStoreSession>) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
+        let id = fixed::<16>(reference, "enrollment reference")?;
+        let store = WalletStoreSession::open(
+            self.store.clone(),
+            format!("paykit-enrollment/{}", enc::b64(&id)),
+        )
+        .await?;
+        let owner = store.ownership.clone();
+        let result = operation(&store).await;
+        drop(store);
+        if result.is_err() {
+            owner.finish().await?;
+        } else {
+            // A completed enrollment step remains committed if releasing its
+            // reference fails. A subsequent opener retries that exact token.
+            let _ = owner.first_release().await;
+        }
+        result
+    }
+}
+#[uniffi::export]
+impl WalletEnrollment {
+    /// Store a host-generated random 16-byte reference before starting. Repeating it
+    /// returns the same installation and public path after a device or caller restart.
+    pub async fn begin_enrollment(
+        &self,
+        reference: Vec<u8>,
+    ) -> Result<EnrollmentInfo, WalletError> {
+        let this = self.clone();
+        crate::runtime::run(async move {
+            this.with_store(reference, async |store| {
+                let state = match EnrollmentState::read(store).await? {
+                    Some(state) => state,
+                    None => {
+                        let state = EnrollmentState::Pending {
+                            keys: AppKeys::generate()
+                                .map_err(|_| WalletError::RandomUnavailable)?,
+                            request: None,
+                        };
+                        state.save(store).await?;
+                        state
+                    }
+                };
+                let id = state.id();
+                Ok(EnrollmentInfo {
+                    app_id: id.to_vec(),
+                    app_record_path: app_record_path(&id),
+                })
+            })
+            .await
+        })
+        .await
+    }
+    /// Sign the chosen scopes and bind them to the original Pubky authentication request
+    /// (Paykit spec 3.1, 3.2, Dispatch wire 3.9). Retry with the same effective scope set.
+    pub async fn prepare_enrollment(
+        &self,
+        reference: Vec<u8>,
+        client_id: String,
+        client_key: Vec<u8>,
+        capabilities: String,
+        auth_secret: Vec<u8>,
+        scopes: WalletScopes,
+    ) -> Result<EnrollmentRequest, WalletError> {
+        let this = self.clone();
+        crate::runtime::run(async move {
+            this.with_store(reference, async |store| {
+                let (keys, request) = match EnrollmentState::read(store).await? {
+                    Some(EnrollmentState::Pending { keys, request }) => (keys, request),
+                    Some(EnrollmentState::Approved { keys, request, .. }) => (keys, Some(request)),
+                    Some(EnrollmentState::Joined { .. }) | None => {
+                        return Err(WalletError::EnrollmentUnavailable)
+                    }
+                };
+                let auth = AuthRequest {
+                    client_id,
+                    client_key: fixed(client_key, "auth client key")?,
+                    caps: capabilities,
+                    secret: fixed(auth_secret, "auth secret")?,
+                };
+                let id = keys.app_id_bytes();
+                let scopes = RequestedScopes::try_from(scopes)?.scopes;
+                let signed = match request {
+                    Some(prior) => {
+                        let req =
+                            AppRequest::verify(&prior.signed).map_err(|_| StoreError::Corrupt)?;
+                        if req.body().app_id != id {
+                            return Err(StoreError::Corrupt.into());
+                        }
+                        let original = &req.body().scopes;
+                        if !req.binds(&auth)
+                            || prior.secret != auth.secret
+                            || original.len() != scopes.len()
+                            || !scopes.iter().all(|scope| original.contains(scope))
+                        {
+                            return Err(WalletError::EnrollmentConflict);
+                        }
+                        req
+                    }
+                    None => {
+                        check_caps(&auth.caps, &id, &[])
+                            .map_err(|_| WalletError::invalid("capabilities"))?;
+                        let body = AppRequestBody::new(&keys, scopes, &auth);
+                        let req = AppRequest::sign(&keys, body)
+                            .map_err(|_| WalletError::invalid("app request"))?;
+                        EnrollmentState::Pending {
+                            keys,
+                            request: Some(PendingRequest {
+                                signed: req.signed().clone(),
+                                secret: auth.secret,
+                            }),
+                        }
+                        .save(store)
+                        .await?;
+                        req
+                    }
+                };
+                Ok(EnrollmentRequest {
+                    app_id: id.to_vec(),
+                    request_hash: signed.hash().to_vec(),
+                    signed_request: serde_json::to_vec(signed.signed())
+                        .map_err(|_| StoreError::Corrupt)?,
+                })
+            })
+            .await
+        })
+        .await
+    }
+    /// Keep the selected identity's genuine companion and inner approval in protected
+    /// storage before installation. Retrying an already verified approval is idempotent.
+    /// A different identity or companion cannot replace the original (Dispatch wire 3.10).
+    pub async fn accept_approval(
+        &self,
+        reference: Vec<u8>,
+        identity: Vec<u8>,
+        claim: Vec<u8>,
+    ) -> Result<(), WalletError> {
+        let this = self.clone();
+        crate::runtime::run(async move {
+            let identity = fixed(identity, "identity")?;
+            this.with_store(reference, async |store| {
+                match EnrollmentState::read(store).await? {
+                    Some(EnrollmentState::Joined {
+                        identity: original,
+                        claim_hash,
+                        ..
+                    }) => {
+                        if identity != original || enc::hash(&claim) != claim_hash {
+                            return Err(WalletError::EnrollmentConflict);
+                        }
+                    }
+                    Some(EnrollmentState::Approved {
+                        identity: original,
+                        claim: previous,
+                        ..
+                    }) => {
+                        if identity != original || claim != previous {
+                            return Err(WalletError::EnrollmentConflict);
+                        }
+                    }
+                    Some(EnrollmentState::Pending {
+                        keys,
+                        request: Some(request),
+                    }) => {
+                        request.verify_approval(&keys, &identity, &claim)?;
+                        EnrollmentState::Approved {
+                            keys,
+                            request,
+                            identity,
+                            claim,
+                        }
+                        .save(store)
+                        .await?;
+                    }
+                    _ => return Err(WalletError::EnrollmentUnavailable),
+                }
+                Ok(())
+            })
+            .await
+        })
+        .await
+    }
+}
+
+impl PendingRequest {
+    fn verify_approval(
+        &self,
+        keys: &AppKeys,
+        identity: &[u8; 32],
+        claim: &[u8],
+    ) -> Result<(AppRequest, Vec<u8>, [u8; 32]), WalletError> {
+        let request = AppRequest::verify(&self.signed).map_err(|_| StoreError::Corrupt)?;
+        if request.body().app_id != keys.app_id_bytes() {
+            return Err(StoreError::Corrupt.into());
+        }
+        let auth = AuthRequest {
+            client_id: request.body().client_id.clone(),
+            client_key: request.body().client_key,
+            caps: request.body().caps.clone(),
+            secret: self.secret,
+        };
+        let companion =
+            ApprovalClaim::from_plaintext(claim).map_err(|_| WalletError::ApprovalRefused)?;
+        let approval = companion
+            .verify(identity, &auth)
+            .map_err(|_| WalletError::ApprovalRefused)?;
+        let protocol = paykit_sdk::PaykitProtocol::new();
+        let approved = Approval::read(
+            approval,
+            &request,
+            identity,
+            &keys.bundle_secret(),
+            &|scope| protocol.has_keys(scope),
+        )
+        .map_err(|_| WalletError::ApprovalRefused)?;
+        paykit_lib::scopes::check_certificate(&approved.cert)
+            .map_err(|_| WalletError::ApprovalRefused)?;
+        Ok((request, approval.to_vec(), approved.cert.hash()))
+    }
+}
+
+#[uniffi::export]
+impl WalletHost {
+    /// Install the wallet from its protected original approval (Paykit spec 3.2). Repeating
+    /// this operation after either commit opens the same application.
+    pub async fn complete_enrollment(
+        &self,
+        reference: Vec<u8>,
+    ) -> Result<Arc<NativeWallet>, WalletError> {
+        let this = self.clone();
+        crate::runtime::run(async move {
+            use paykit_sdk::{JoinRequest, Paykit, PaykitError};
+            use pubky_dispatch_client::app::{AppError, Refusal};
+
+            let enrollment = WalletEnrollment {
+                store: this.store.clone(),
+            };
+            enrollment
+                .with_store(reference, async |store| {
+                    let state = EnrollmentState::read(store)
+                        .await?
+                        .ok_or(WalletError::EnrollmentUnavailable)?;
+                    let id = state.id();
+                    match state {
+                        EnrollmentState::Pending { .. } => Err(WalletError::EnrollmentUnavailable),
+                        EnrollmentState::Joined { identity, .. } => {
+                            this.open_wallet(id, async |env| {
+                                let app = this.load_app(env, id).await?;
+                                if app.identity() != identity {
+                                    return Err(WalletError::EnrollmentConflict);
+                                }
+                                Ok(app)
+                            })
+                            .await
+                        }
+                        EnrollmentState::Approved {
+                            keys,
+                            request,
+                            identity,
+                            claim,
+                        } => {
+                            let (request, approval, certificate) =
+                                request.verify_approval(&keys, &identity, &claim)?;
+                            let host: &WalletHost = &this;
+                            host.open_wallet(id, async move |env| {
+                                let app = match host.load_app(env.clone(), id).await {
+                                    Ok(app)
+                                        if app.identity() == identity
+                                            && app.app().cert().hash() == certificate =>
+                                    {
+                                        app
+                                    }
+                                    Ok(_) => return Err(WalletError::EnrollmentConflict),
+                                    Err(PaykitError::Client(AppError::Refused(
+                                        Refusal::NotJoined,
+                                    ))) => {
+                                        Paykit::join(
+                                            env,
+                                            host.config.clone(),
+                                            JoinRequest {
+                                                identity,
+                                                keys,
+                                                request,
+                                                approval,
+                                            },
+                                            host.rail.clone(),
+                                            host.timer.clone(),
+                                        )
+                                        .await?
+                                    }
+                                    Err(error) => return Err(error.into()),
+                                };
+                                EnrollmentState::Joined {
+                                    app_id: id,
+                                    identity,
+                                    claim_hash: enc::hash(&claim),
+                                }
+                                .save(store)
+                                .await?;
+                                Ok(app)
+                            })
+                            .await
+                        }
+                    }
+                })
+                .await
+        })
+        .await
+    }
+}

@@ -1,0 +1,138 @@
+# Growth with history of one action (request_counts/growth.rs): written by
+# `cargo test -p paykit-sdk --test request_counts`. Update it only for an intended
+# change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the change in the pull
+# request.
+
+action: send_request_warm
+what: the shop sends a request to a payer it has sent to before
+counted up to: user_sees_result
+history: N = 2, 8N = 16 items
+
+axis: records
+  history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 147 at N, 147 at 8N
+  entries read or scanned: 65 at N, 65 at 8N
+  store bytes scanned: 36374 at N, 36380 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 999 at 8N
+    dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5896 at N, 5902 at 8N
+    hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3748 at N, 3764 at 8N
+    keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 13 at 8N
+    lc/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 4 at N, 4 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 15 at N, 15 at 8N; 2 at N, 2 at 8N; 16590 at N, 16590 at 8N
+    out/: 13 at N, 13 at 8N; 4 at N, 4 at 8N; 7984 at N, 7990 at 8N
+    outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dl: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 70 at N, 70 at 8N
+    p/paykit/lr: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 175 at N, 175 at 8N
+    p/paykit/lt: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 91 at N, 91 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 13 at N, 13 at 8N; 13 at N, 13 at 8N; 13026 at N, 13026 at 8N
+  verdict: flat
+
+axis: messages
+  history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 147 at N, 147 at 8N
+  entries read or scanned: 85 at N, 225 at 8N
+  store bytes scanned: 53960 at N, 177028 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 999 at 8N
+    dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5902 at N, 5908 at 8N
+    hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3764 at N, 3780 at 8N
+    keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
+    lc/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 4 at N, 4 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 15 at N, 15 at 8N; 2 at N, 2 at 8N; 16590 at N, 16592 at 8N
+    out/: 13 at N, 13 at 8N; 4 at N, 4 at 8N; 7990 at N, 7996 at 8N
+    outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dl: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 70 at N, 70 at 8N
+    p/paykit/lr: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 175 at N, 175 at 8N
+    p/paykit/lt: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 91 at N, 91 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 13 at N, 13 at 8N; 33 at N, 173 at 8N; 30606 at N, 153666 at 8N
+  verdict: known gap: the store work grows with unrelated history, in sent/
+
+axis: journal
+  history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
+  requests: 2 at N, 2 at 8N
+  rounds: 2 at N, 2 at 8N
+  store calls: 147 at N, 147 at 8N
+  entries read or scanned: 105 at N, 385 at 8N
+  store bytes scanned: 77234 at N, 363262 at 8N
+  reads by key family (calls; entries; bytes):
+    chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    clwrite/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    cursor: 9 at N, 9 at 8N; 9 at N, 9 at 8N; 999 at N, 1017 at 8N
+    dir/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 5896 at N, 5902 at 8N
+    hw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 8 at N, 8 at 8N; 4 at N, 4 at 8N; 3748 at N, 3764 at 8N
+    keptn: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 13 at N, 14 at 8N
+    lc/: 2 at N, 2 at 8N; 2 at N, 2 at 8N; 4 at N, 4 at 8N
+    list_due: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
+    opq/: 15 at N, 15 at 8N; 2 at N, 2 at 8N; 16590 at N, 16592 at 8N
+    out/: 13 at N, 13 at 8N; 4 at N, 4 at 8N; 7984 at N, 7990 at 8N
+    outgone/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outhold/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    outrheld/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bk/: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/dl: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 70 at N, 70 at 8N
+    p/paykit/lr: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 175 at N, 175 at 8N
+    p/paykit/lt: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lu: 7 at N, 7 at 8N; 7 at N, 7 at 8N; 91 at N, 91 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/side/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/sv: 5 at N, 5 at 8N; 5 at N, 5 at 8N; 125 at N, 125 at 8N
+    peer/: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 180 at N, 180 at 8N
+    rcdiv/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcread/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rkn/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 13 at N, 13 at 8N; 53 at N, 333 at 8N; 53886 at N, 339906 at 8N
+  verdict: known gap: the store work grows with unrelated history, in sent/

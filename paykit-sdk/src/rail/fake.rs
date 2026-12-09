@@ -1,0 +1,892 @@
+//! A fake payment rail, for tests only (feature `test-support`).
+//!
+//! It pays a payload in memory, keyed by the idempotency key, and can be told to fail, hang
+//! or err for the next payment. It is idempotent on the key unless told otherwise, and keeps
+//! a history every device sees. Its proofs are `{ "rail": "fake", "tx": ... }`, of no real
+//! payment method, and it names their settlements itself ([`fake_settlement_id`]), as every
+//! rail does for its own proofs (Paykit wire 1.5), so a payee credits a payment without a
+//! request by it. A payload `...?amount=<value>` fixes the amount it transfers, as an invoice does.
+//!
+//! It pays the identifiers of [`FAKE_ENDPOINT_IDENTIFIERS`], in that order, unless told
+//! another order or another choice, and keeps every set of candidates it was handed.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use paykit_lib::{AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload};
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::transport::BoxFuture;
+use serde_json::{Map, Value};
+
+use super::{
+    AllowanceHandoff, CandidateId, EndpointSelection, PaymentEndpointCandidate, ProofCheck, Rail,
+    RailDeclaration, RailError, RailOutcome, RailPaid, RailPayment, Transfer,
+};
+
+/// A choice of candidates in place of the fake rail's own.
+type Choice = Arc<
+    dyn Fn(
+            &[PaymentEndpointCandidate],
+            Option<&PaymentAmount>,
+        ) -> Result<EndpointSelection, RailError>
+        + Send
+        + Sync,
+>;
+
+/// The longest a fake handoff takes to complete or fail, as its declaration says: an hour.
+pub const FAKE_LONGEST_COMPLETION_MS: u64 = 3_600_000;
+/// How early the fake method's verified payment time may lie: it reports the time it pays.
+pub const FAKE_PAYMENT_TIME_TOLERANCE_MS: u64 = 0;
+
+/// What the next new payment does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Behaviour {
+    /// Paid at once.
+    Succeed,
+    /// Paid in the settlement this names: several payments may share it, as the fake rail's
+    /// own rule, and are then one settlement (Paykit wire 1.5).
+    InSettlement([u8; 32]),
+    /// Fails at once: no money moved.
+    Fail,
+    /// Stays in flight until [`FakeRail::settle`].
+    Hang,
+    /// The call errs while the payment goes through: the payer gets no answer.
+    LoseAnswer,
+    /// The method refuses the call: nothing is submitted ([`RailError::Refused`]).
+    Refuse,
+}
+
+#[derive(Clone, Debug)]
+struct Paid {
+    endpoint: String,
+    amount: PaymentAmount,
+    outcome: RailOutcome,
+}
+
+#[derive(Default)]
+struct Inner {
+    payments: BTreeMap<AttemptId, Paid>,
+    history_payer: Option<[u8; 32]>,
+    held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    lost_handoff: bool,
+    executions: BTreeMap<AttemptId, u64>,
+    next: VecDeque<Behaviour>,
+    counter: u64,
+    idempotent: bool,
+    forgotten: Vec<AttemptId>,
+    lookups_failing: u64,
+    unavailable_lookups: Vec<AttemptId>,
+    refused_lookups: Vec<AttemptId>,
+    next_proof: Option<Map<String, Value>>,
+    calls: BTreeMap<AttemptId, u64>,
+    call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
+    declaration: Option<RailDeclaration>,
+    endpoints: Option<Vec<PaymentEndpointIdentifier>>,
+    choice: Option<Choice>,
+    selections: Vec<(Vec<PaymentEndpointCandidate>, Option<PaymentAmount>)>,
+    fraction_digits: BTreeMap<PaymentEndpointIdentifier, Option<u32>>,
+    proof_checks: Vec<ProofCheck>,
+    transfer_amount: Option<Option<PaymentAmount>>,
+    next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
+}
+
+/// An in-memory payment rail shared by payers and payees. Tests only.
+pub struct FakeRail {
+    inner: Mutex<Inner>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl std::fmt::Debug for FakeRail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FakeRail({} payments)", self.lock().payments.len())
+    }
+}
+
+impl Default for FakeRail {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl FakeRail {
+    /// A rail where every payment succeeds unless told otherwise.
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                idempotent: true,
+                ..Inner::default()
+            }),
+            clock: None,
+        }
+    }
+
+    /// The same, stamping each payment's verified payment time from `clock`.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::new()
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        lock(&self.inner)
+    }
+
+    fn now(&self) -> Option<u64> {
+        self.clock.as_ref().map(|c| c.now_ms())
+    }
+
+    /// Bind this rail instance to one payer for account-wide enumeration after restore.
+    /// The test wallet routes all of that payer's manual and automatic handoffs here.
+    pub fn set_history_payer(&self, payer: [u8; 32]) {
+        self.lock().history_payer = Some(payer);
+    }
+
+    /// Keep answering a lookup of `key` ([`crate::rail::Rail::payment`]) with its current
+    /// outcome while the payment, and the account inventory with it, can complete. Returns
+    /// whether it was known.
+    pub fn hold_lookup_outcome(&self, key: &AttemptId) -> bool {
+        let mut inner = self.lock();
+        let Some(payment) = inner.payments.get(key) else {
+            return false;
+        };
+        let outcome = payment.outcome.clone();
+        inner.held_lookup_outcomes.insert(*key, outcome);
+        true
+    }
+
+    /// Keep reporting the current outcome in the account inventory while the
+    /// payment and its individual proof can complete. Returns whether it was known.
+    pub fn hold_history_outcome(&self, key: &AttemptId) -> bool {
+        let mut inner = self.lock();
+        let Some(payment) = inner.payments.get(key) else {
+            return false;
+        };
+        let outcome = payment.outcome.clone();
+        inner.held_history_outcomes.insert(*key, outcome);
+        true
+    }
+
+    /// Resume reporting this payment's actual outcome in the account inventory.
+    pub fn refresh_history_outcome(&self, key: &AttemptId) {
+        self.lock().held_history_outcomes.remove(key);
+    }
+
+    /// Queue what the next new payment does.
+    pub fn next(&self, behaviour: Behaviour) {
+        self.lock().next.push_back(behaviour);
+    }
+
+    /// Make the rail idempotent on the key, or not: then a repeat pays again.
+    pub fn set_idempotent(&self, idempotent: bool) {
+        self.lock().idempotent = idempotent;
+    }
+
+    /// Pay `endpoints`, in that order, from now on, instead of the default
+    /// ([`FAKE_ENDPOINT_IDENTIFIERS`]): of the candidates handed in, those with one of these
+    /// identifiers, by identifier in this order, then in the order handed in.
+    pub fn set_endpoint_identifiers(&self, endpoints: Vec<PaymentEndpointIdentifier>) {
+        self.lock().endpoints = Some(endpoints);
+    }
+
+    /// Answer [`Rail::select_endpoints`] with `choose` from now on, instead of by its
+    /// identifiers, whatever it returns.
+    pub fn set_selection(
+        &self,
+        choose: impl Fn(
+                &[PaymentEndpointCandidate],
+                Option<&PaymentAmount>,
+            ) -> Result<EndpointSelection, RailError>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        self.lock().choice = Some(Arc::new(choose));
+    }
+
+    /// Every set of candidates [`Rail::select_endpoints`] was handed, with its amount, in
+    /// the order of the calls.
+    pub fn selections(&self) -> Vec<(Vec<PaymentEndpointCandidate>, Option<PaymentAmount>)> {
+        self.lock().selections.clone()
+    }
+
+    /// Name `digits` as the fraction digits of `endpoint_id`'s smallest unit from now on
+    /// ([`Rail::fraction_digits`]), `None` for a method that can't name it, instead of the
+    /// default: 8, satoshis, for an identifier of the `btc` asset, 2 for any other.
+    pub fn set_fraction_digits(&self, endpoint_id: PaymentEndpointIdentifier, digits: Option<u32>) {
+        self.lock().fraction_digits.insert(endpoint_id, digits);
+    }
+
+    /// The amount money moved for under `key`, as the method was asked to transfer it, or
+    /// the amount its payload fixes; `None` when nothing was paid under it.
+    pub fn paid_amount(&self, key: &AttemptId) -> Option<PaymentAmount> {
+        self.lock()
+            .payments
+            .get(key)
+            .map(|paid| paid.amount.clone())
+    }
+
+    /// Report `amount` for every transfer estimate from now on, including `None` when
+    /// the method cannot determine the amount. Actual execution keeps its payload's amount.
+    pub fn set_transfer_amount(&self, amount: Option<PaymentAmount>) {
+        self.lock().transfer_amount = Some(amount);
+    }
+
+    /// Report `amounts` for the next transfer estimates, one each, in order, then the one
+    /// [`FakeRail::set_transfer_amount`] set: an estimate whose spelling or value changes
+    /// between calls.
+    pub fn next_transfer_amounts(&self, amounts: Vec<Option<PaymentAmount>>) {
+        self.lock().next_transfer_amounts.extend(amounts);
+    }
+
+    /// Every proof handed to [`Rail::verify`], in the order of the calls.
+    pub fn proof_checks(&self) -> Vec<ProofCheck> {
+        self.lock().proof_checks.clone()
+    }
+
+    /// The identifiers it pays, in its order.
+    fn identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+        if let Some(endpoints) = &self.lock().endpoints {
+            return endpoints.clone();
+        }
+        FAKE_ENDPOINT_IDENTIFIERS
+            .iter()
+            .filter_map(|id| PaymentEndpointIdentifier::new(id).ok())
+            .collect()
+    }
+
+    /// Declare `declaration` from now on instead of the default (idempotent while
+    /// [`FakeRail::set_idempotent`] says so, a history kept for good that survives a
+    /// restore). A declaration without a history makes [`Rail::payment`] show none.
+    pub fn set_declaration(&self, declaration: RailDeclaration) {
+        let mut inner = self.lock();
+        inner.idempotent = declaration.idempotent;
+        inner.declaration = Some(declaration);
+    }
+
+    /// Pay `amount` to `payload` under `key` outside any attempt of this SDK, as an app of
+    /// another version would, with the next behaviour: the proof a payer would send with it.
+    pub async fn pay_outside(
+        &self,
+        endpoint_id: PaymentEndpointIdentifier,
+        payload: PaymentEndpointPayload,
+        amount: PaymentAmount,
+        key: AttemptId,
+    ) -> Result<RailOutcome, RailError> {
+        self.pay(RailPayment {
+            endpoint_id,
+            payload,
+            amount,
+            idempotency_key: key,
+            payment_reference: None,
+        })
+        .await
+    }
+
+    /// How many times [`Rail::pay`] was called under `key`, repeats included.
+    pub fn pay_calls(&self, key: &AttemptId) -> u64 {
+        self.lock().calls.get(key).copied().unwrap_or(0)
+    }
+
+    /// Every attempt passed to [`Rail::pay`] and its call count, including repeats.
+    pub fn all_pay_calls(&self) -> BTreeMap<AttemptId, u64> {
+        self.lock().calls.clone()
+    }
+
+    /// The amount each call of [`Rail::pay`] under `key` was asked to transfer, repeats
+    /// included, in the order of the calls.
+    pub fn pay_call_amounts(&self, key: &AttemptId) -> Vec<PaymentAmount> {
+        self.lock()
+            .call_amounts
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times money moved under `key`: more than one is a second execution.
+    pub fn executions(&self, key: &AttemptId) -> u64 {
+        self.lock().executions.get(key).copied().unwrap_or(0)
+    }
+
+    /// Every key money moved under, with its count.
+    pub fn all_executions(&self) -> BTreeMap<AttemptId, u64> {
+        self.lock().executions.clone()
+    }
+
+    /// The payer's history loses the record of `key`, as a restored device's local wallet
+    /// history would. The payment itself stands.
+    pub fn forget_history(&self, key: &AttemptId) {
+        self.lock().forgotten.push(*key);
+    }
+
+    /// The next `n` lookups of a payment's outcome fail as the method's history being
+    /// unreachable for now ([`RailError::Unavailable`]).
+    pub fn fail_next_lookups(&self, n: u64) {
+        self.lock().lookups_failing = n;
+    }
+
+    /// Make every lookup of `key`'s payment fail as the method's history being unreachable
+    /// for now ([`RailError::Unavailable`]), until `unavailable` is false again.
+    pub fn set_lookup_unavailable(&self, key: &AttemptId, unavailable: bool) {
+        let mut inner = self.lock();
+        inner.unavailable_lookups.retain(|k| k != key);
+        if unavailable {
+            inner.unavailable_lookups.push(*key);
+        }
+    }
+
+    /// Make every lookup of `key`'s payment fail with a non-wait refusal
+    /// ([`RailError::Refused`]), until `refused` is false again.
+    pub fn set_lookup_refused(&self, key: &AttemptId, refused: bool) {
+        let mut inner = self.lock();
+        inner.refused_lookups.retain(|k| k != key);
+        if refused {
+            inner.refused_lookups.push(*key);
+        }
+    }
+
+    /// Return `proof` from the next successful payment instead of the default fake proof.
+    pub fn set_next_proof(&self, proof: Map<String, Value>) {
+        self.lock().next_proof = Some(proof);
+    }
+
+    /// Finish a payment left in flight: paid or failed.
+    pub fn settle(&self, key: &AttemptId, paid: bool) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let counter = inner.counter;
+        if let Some(payment) = inner.payments.get_mut(key) {
+            if payment.outcome == RailOutcome::Pending {
+                payment.outcome = if paid {
+                    paid_outcome(key, counter, now)
+                } else {
+                    RailOutcome::Failed
+                };
+            }
+        }
+    }
+
+    /// Finish a payment left in flight as paid, its evidence dated `paid_at_ms`, as a method
+    /// whose verified payment time may lie before or after the real time of the payment.
+    pub fn settle_at(&self, key: &AttemptId, paid_at_ms: u64) {
+        let mut inner = self.lock();
+        let counter = inner.counter;
+        if let Some(payment) = inner.payments.get_mut(key) {
+            if payment.outcome == RailOutcome::Pending {
+                payment.outcome = paid_outcome(key, counter, Some(paid_at_ms));
+            }
+        }
+    }
+
+    /// A payment the method reported failed completes after all: its history shows it paid,
+    /// and money moved once.
+    pub fn complete_after_failure(&self, key: &AttemptId) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let counter = inner.counter;
+        let completed = inner.payments.get_mut(key).is_some_and(|payment| {
+            if payment.outcome != RailOutcome::Failed {
+                return false;
+            }
+            payment.outcome = paid_outcome(key, counter, now);
+            true
+        });
+        if completed {
+            let count = inner.executions.entry(*key).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// What a payload fixes: `...?amount=<value>`.
+    fn fixed_amount(payload: &str, amount: &PaymentAmount) -> Option<Option<PaymentAmount>> {
+        let (_, query) = payload.split_once('?')?;
+        let value = query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(k, _)| *k == "amount")
+            .map(|(_, v)| v)?;
+        if value == "unknown" {
+            return Some(None);
+        }
+        Some(
+            paykit_lib::Decimal::new(value)
+                .ok()
+                .map(|value| PaymentAmount {
+                    value,
+                    asset: amount.asset.clone(),
+                }),
+        )
+    }
+}
+
+fn paid_outcome(key: &AttemptId, counter: u64, now: Option<u64>) -> RailOutcome {
+    let digest = pubky_dispatch_core::enc::hash(
+        &[key.to_bytes().as_slice(), &counter.to_be_bytes()].concat(),
+    );
+    paid_in_settlement(&digest, now)
+}
+
+fn paid_in_settlement(settlement: &[u8; 32], now: Option<u64>) -> RailOutcome {
+    let tx: String = settlement.iter().map(|b| format!("{b:02x}")).collect();
+    let mut proof = Map::new();
+    proof.insert("rail".into(), Value::String("fake".into()));
+    proof.insert("tx".into(), Value::String(tx));
+    let paid = RailPaid::new(proof);
+    RailOutcome::Paid(match now {
+        Some(ms) => paid.with_paid_at_ms(ms),
+        None => paid,
+    })
+}
+
+/// Prefix of the fake rail's settlement IDs.
+pub const FAKE_SETTLEMENT_PREFIX: &str = "fake:";
+
+/// The settlement ID of a fake rail proof, `{ "rail": "fake", "tx": ... }` without a `type`:
+/// [`FAKE_SETTLEMENT_PREFIX`] followed by its `tx` text, `tx` not empty. `None` for any
+/// other proof. This is the fake rail's own rule, as a real method's is its own; Paykit reads
+/// no proof (Paykit wire 1.5).
+pub fn fake_settlement_id(proof: &Map<String, Value>) -> Option<Vec<u8>> {
+    // A `null` type reads as a missing one (Paykit wire, Conventions).
+    if proof.get("type").is_some_and(|t| !t.is_null())
+        || proof.get("rail").and_then(Value::as_str) != Some("fake")
+    {
+        return None;
+    }
+    let tx = proof.get("tx")?.as_str()?;
+    (!tx.is_empty()).then(|| [FAKE_SETTLEMENT_PREFIX.as_bytes(), tx.as_bytes()].concat())
+}
+
+/// The Payment Endpoint Identifiers the fake rail pays by default, in the order it tries
+/// them.
+pub const FAKE_ENDPOINT_IDENTIFIERS: [&str; 4] = [
+    "btc-bitcoin-p2tr",
+    "btc-bitcoin-p2wpkh",
+    "btc-lightning-bolt11",
+    "btc-lightning-bolt12",
+];
+
+impl Rail for FakeRail {
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        amount: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError> {
+        let choice = {
+            let mut inner = self.lock();
+            inner
+                .selections
+                .push((candidates.to_vec(), amount.cloned()));
+            inner.choice.clone()
+        };
+        if let Some(choose) = choice {
+            return choose(candidates, amount);
+        }
+        let payable: Vec<CandidateId> = self
+            .identifiers()
+            .iter()
+            .flat_map(|id| {
+                candidates
+                    .iter()
+                    .filter(move |candidate| &candidate.endpoint_id == id)
+                    .map(|candidate| candidate.id)
+            })
+            .collect();
+        Ok(EndpointSelection::new(payable))
+    }
+
+    fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+        self.identifiers()
+    }
+
+    fn declaration(&self) -> RailDeclaration {
+        let inner = self.lock();
+        if let Some(declared) = inner.declaration {
+            return declared;
+        }
+        RailDeclaration::new(FAKE_LONGEST_COMPLETION_MS, FAKE_PAYMENT_TIME_TOLERANCE_MS)
+            .with_idempotent(inner.idempotent)
+            .with_history(true)
+            .with_history_survives_restore(true)
+    }
+
+    fn transfer(
+        &self,
+        _endpoint_id: &PaymentEndpointIdentifier,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> Transfer {
+        let next = self.lock().next_transfer_amounts.pop_front();
+        Transfer::new(
+            next.or_else(|| self.lock().transfer_amount.clone())
+                .unwrap_or_else(|| {
+                    Self::fixed_amount(payload.as_str(), amount).unwrap_or(Some(amount.clone()))
+                }),
+        )
+    }
+
+    fn fraction_digits(&self, endpoint_id: &PaymentEndpointIdentifier) -> Option<u32> {
+        if let Some(digits) = self.lock().fraction_digits.get(endpoint_id) {
+            return *digits;
+        }
+        // Satoshis for btc, cents for any other asset, unless set otherwise.
+        Some(if endpoint_id.asset_segment() == Some("btc") {
+            8
+        } else {
+            2
+        })
+    }
+
+    fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+        let now = self.now();
+        let answer = {
+            let mut inner = self.lock();
+            let key = payment.idempotency_key;
+            let calls = inner.calls.entry(key).or_insert(0);
+            *calls = calls.saturating_add(1);
+            inner
+                .call_amounts
+                .entry(key)
+                .or_default()
+                .push(payment.amount.clone());
+            let repeat = inner.payments.get(&key).cloned();
+            match repeat {
+                Some(held) if inner.idempotent => Ok(held.outcome),
+                _ => {
+                    let behaviour = inner.next.pop_front().unwrap_or(Behaviour::Succeed);
+                    if behaviour == Behaviour::Refuse {
+                        return Box::pin(async move {
+                            Err(RailError::Refused("the method refused the payment".into()))
+                        });
+                    }
+                    inner.counter = inner.counter.saturating_add(1);
+                    let counter = inner.counter;
+                    let outcome = match behaviour {
+                        Behaviour::Succeed | Behaviour::LoseAnswer => {
+                            if let Some(proof) = inner.next_proof.take() {
+                                let paid = RailPaid::new(proof);
+                                RailOutcome::Paid(match now {
+                                    Some(ms) => paid.with_paid_at_ms(ms),
+                                    None => paid,
+                                })
+                            } else {
+                                paid_outcome(&key, counter, now)
+                            }
+                        }
+                        Behaviour::InSettlement(settlement) => paid_in_settlement(&settlement, now),
+                        // A refusal was answered above.
+                        Behaviour::Fail | Behaviour::Refuse => RailOutcome::Failed,
+                        Behaviour::Hang => RailOutcome::Pending,
+                    };
+                    if outcome != RailOutcome::Failed {
+                        let count = inner.executions.entry(key).or_insert(0);
+                        *count = count.saturating_add(1);
+                    }
+                    let amount = Self::fixed_amount(payment.payload.as_str(), &payment.amount)
+                        .flatten()
+                        .unwrap_or(payment.amount.clone());
+                    inner.lost_handoff |= inner.payments.contains_key(&key);
+                    inner.payments.insert(
+                        key,
+                        Paid {
+                            endpoint: payment.payload.as_str().to_owned(),
+                            amount,
+                            outcome: outcome.clone(),
+                        },
+                    );
+                    if behaviour == Behaviour::LoseAnswer {
+                        Err(RailError::Unavailable("the answer was lost".into()))
+                    } else {
+                        Ok(outcome)
+                    }
+                }
+            }
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn payment(
+        &self,
+        idempotency_key: AttemptId,
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        let mut inner = self.lock();
+        if inner.refused_lookups.contains(&idempotency_key) {
+            drop(inner);
+            return Box::pin(async {
+                Err(RailError::Refused(
+                    "the method refused the history lookup".into(),
+                ))
+            });
+        }
+        let unavailable = inner.unavailable_lookups.contains(&idempotency_key);
+        if unavailable || inner.lookups_failing > 0 {
+            if !unavailable {
+                inner.lookups_failing -= 1;
+            }
+            drop(inner);
+            return Box::pin(async {
+                Err(RailError::Unavailable(
+                    "the method's history can't be read now".into(),
+                ))
+            });
+        }
+        let keeps_history = inner.declaration.is_none_or(|d| d.history);
+        let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
+            None
+        } else if let Some(held) = inner.held_lookup_outcomes.get(&idempotency_key) {
+            Some(held.clone())
+        } else {
+            inner
+                .payments
+                .get(&idempotency_key)
+                .map(|p| p.outcome.clone())
+        };
+        drop(inner);
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn allowance_history(
+        &self,
+        payer: [u8; 32],
+    ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
+        let declaration = self.declaration();
+        let inner = self.lock();
+        let complete = inner.history_payer == Some(payer)
+            && declaration.history
+            && declaration.history_survives_restore
+            && declaration.history_retention_ms.is_none()
+            && inner.forgotten.is_empty()
+            && !inner.lost_handoff;
+        let history = complete.then(|| {
+            inner
+                .payments
+                .iter()
+                .map(|(id, p)| AllowanceHandoff {
+                    attempt_id: *id,
+                    amount: p.amount.clone(),
+                    outcome: inner
+                        .held_history_outcomes
+                        .get(id)
+                        .unwrap_or(&p.outcome)
+                        .clone(),
+                })
+                .collect()
+        });
+        Box::pin(async move { Ok(history) })
+    }
+
+    fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+        let mut inner = self.lock();
+        inner.proof_checks.push(check.clone());
+        let answer = inner.payments.get(&check.attempt_id).and_then(|paid| {
+            let RailOutcome::Paid(RailPaid {
+                proof, paid_at_ms, ..
+            }) = &paid.outcome
+            else {
+                return None;
+            };
+            let payload_ok = check
+                .payload
+                .as_ref()
+                .is_none_or(|p| p.as_str() == paid.endpoint);
+            (payload_ok && *proof == check.proof && paid.amount == check.amount)
+                .then(|| paid_at_ms.unwrap_or(0))
+        });
+        drop(inner);
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn settlement_id(
+        &self,
+        _: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        fake_settlement_id(proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn amount(value: &str) -> PaymentAmount {
+        PaymentAmount {
+            value: paykit_lib::Decimal::new(value).unwrap(),
+            asset: paykit_lib::Asset::new("btc").unwrap(),
+        }
+    }
+
+    fn payment(key: u8, payload: &str) -> RailPayment {
+        RailPayment {
+            endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            payload: PaymentEndpointPayload::new(payload).unwrap(),
+            amount: amount("1"),
+            idempotency_key: AttemptId::from_bytes([key; 16]),
+            payment_reference: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_is_idempotent_on_the_key() {
+        let rail = FakeRail::new();
+        let first = rail.pay(payment(1, "lnbc1")).await.unwrap();
+        let again = rail.pay(payment(1, "lnbc1")).await.unwrap();
+        assert_eq!(first, again);
+        assert_eq!(rail.executions(&AttemptId::from_bytes([1; 16])), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_not_idempotent_pays_again() {
+        let rail = FakeRail::new();
+        rail.set_idempotent(false);
+        rail.pay(payment(2, "lnbc1")).await.unwrap();
+        rail.pay(payment(2, "lnbc1")).await.unwrap();
+        assert_eq!(rail.executions(&AttemptId::from_bytes([2; 16])), 2);
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_failure_moves_nothing_and_hang_settles() {
+        let rail = FakeRail::new();
+        rail.next(Behaviour::Fail);
+        rail.next(Behaviour::Hang);
+        assert_eq!(
+            rail.pay(payment(3, "a")).await.unwrap(),
+            RailOutcome::Failed
+        );
+        assert_eq!(rail.executions(&AttemptId::from_bytes([3; 16])), 0);
+        assert_eq!(
+            rail.pay(payment(4, "a")).await.unwrap(),
+            RailOutcome::Pending
+        );
+        rail.settle(&AttemptId::from_bytes([4; 16]), true);
+        let history = rail.payment(AttemptId::from_bytes([4; 16])).await.unwrap();
+        assert!(matches!(history, Some(RailOutcome::Paid(_))));
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_lost_answer_pays_and_history_shows_it() {
+        let rail = FakeRail::new();
+        rail.next(Behaviour::LoseAnswer);
+        assert!(rail.pay(payment(5, "a")).await.is_err());
+        let key = AttemptId::from_bytes([5; 16]);
+        assert!(matches!(
+            rail.payment(key).await.unwrap(),
+            Some(RailOutcome::Paid(_))
+        ));
+        rail.forget_history(&key);
+        assert_eq!(rail.payment(key).await.unwrap(), None);
+    }
+
+    #[test]
+    fn test_fake_rail_names_the_settlements_of_its_own_proofs_only() {
+        let proof = |value: Value| value.as_object().cloned().unwrap();
+        assert_eq!(
+            fake_settlement_id(&proof(serde_json::json!({ "rail": "fake", "tx": "t1" }))),
+            Some(b"fake:t1".to_vec())
+        );
+        // A null type reads as none.
+        assert_eq!(
+            fake_settlement_id(&proof(
+                serde_json::json!({ "type": null, "rail": "fake", "tx": "t1" })
+            )),
+            Some(b"fake:t1".to_vec())
+        );
+        for other in [
+            serde_json::json!({ "rail": "fake" }),
+            serde_json::json!({ "rail": "fake", "tx": "" }),
+            serde_json::json!({ "rail": "fake", "tx": 1 }),
+            serde_json::json!({ "rail": "other", "tx": "t1" }),
+            serde_json::json!({ "rail": "fake", "tx": "t1", "type": "another" }),
+            serde_json::json!({ "type": "example", "data": "t1" }),
+        ] {
+            assert_eq!(fake_settlement_id(&proof(other.clone())), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_verifies_only_the_proof_it_made() {
+        let rail = FakeRail::new();
+        let RailOutcome::Paid(RailPaid { proof, .. }) = rail.pay(payment(6, "a")).await.unwrap()
+        else {
+            panic!("paid");
+        };
+        let endpoint = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
+        assert!(rail.settlement_id(&endpoint, &proof).is_some());
+        let check = |proof: Map<String, Value>, value: &str| ProofCheck {
+            endpoint_id: PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            payload: None,
+            amount: amount(value),
+            attempt_id: AttemptId::from_bytes([6; 16]),
+            proof,
+        };
+        assert!(rail
+            .verify(check(proof.clone(), "1"))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(rail.verify(check(proof, "2")).await.unwrap().is_none());
+        assert!(rail.verify(check(Map::new(), "1")).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn test_fake_rail_selection_follows_its_identifiers_then_the_order_handed() {
+        let rail = FakeRail::new();
+        let candidate = |id: u32, endpoint: &str| {
+            PaymentEndpointCandidate::new(
+                CandidateId::new(id),
+                PaymentEndpointIdentifier::new(endpoint).unwrap(),
+                PaymentEndpointPayload::new("payload").unwrap(),
+            )
+        };
+        let candidates = [
+            candidate(0, "btc-lightning-bolt11"),
+            candidate(1, "btc-bitcoin-p2wpkh"),
+            candidate(2, "x-unpaid"),
+            candidate(3, "btc-lightning-bolt11"),
+        ];
+        let ids = |answer: Result<EndpointSelection, RailError>| {
+            let answer = answer.unwrap();
+            assert!(answer.errors.is_empty());
+            answer
+                .payable
+                .into_iter()
+                .map(CandidateId::get)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(rail.select_endpoints(&candidates, None)), [1, 0, 3]);
+        rail.set_endpoint_identifiers(vec![PaymentEndpointIdentifier::new("x-unpaid").unwrap()]);
+        assert_eq!(ids(rail.select_endpoints(&candidates, None)), [2]);
+        rail.set_selection(|candidates, _| Ok(EndpointSelection::new(vec![candidates[3].id])));
+        assert_eq!(
+            ids(rail.select_endpoints(&candidates, Some(&amount("1")))),
+            [3]
+        );
+
+        let handed = rail.selections();
+        assert_eq!(handed.len(), 3);
+        assert_eq!(handed[2], (candidates.to_vec(), Some(amount("1"))));
+    }
+
+    #[test]
+    fn test_fake_rail_transfer_reads_a_fixed_amount() {
+        let rail = FakeRail::new();
+        let id = PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap();
+        let fixed = PaymentEndpointPayload::new("lnbc?amount=2").unwrap();
+        let open = PaymentEndpointPayload::new("bc1q").unwrap();
+        let unknown = PaymentEndpointPayload::new("lnbc?amount=unknown").unwrap();
+        assert_eq!(
+            rail.transfer(&id, &fixed, &amount("1")).amount,
+            Some(amount("2"))
+        );
+        assert_eq!(
+            rail.transfer(&id, &open, &amount("1")).amount,
+            Some(amount("1"))
+        );
+        assert_eq!(rail.transfer(&id, &unknown, &amount("1")).amount, None);
+    }
+}

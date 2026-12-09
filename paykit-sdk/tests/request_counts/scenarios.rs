@@ -1,0 +1,343 @@
+//! The scenarios: each sets up a world, measures its actions with [`Lab::measure`], and
+//! checks that each action did what it is counted for. One test per scenario, each on a
+//! fresh world, so that an action's state comes only from the steps before it.
+
+use std::time::Duration;
+
+use paykit_lib::bodies::RequestDestination;
+use paykit_lib::identifiers::{
+    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference,
+};
+use paykit_lib::{Asset, Decimal, PaymentAmount};
+use paykit_sdk::{
+    MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, RequestRef, SentRequest,
+};
+use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
+
+use crate::lab::{on_both_backends, Lab};
+use crate::report::Action;
+use crate::TestResult;
+
+const SEND_REQUEST_FIRST_CONTACT: Action = Action {
+    name: "send_request_first_contact",
+    what: "the shop sends its first request to a payer that admitted it: its first message to a new counterparty",
+    window: false,
+    store_bytes_vary: false,
+};
+const SEND_REQUEST_FIRST_CONTACT_UNADMITTED: Action = Action {
+    name: "send_request_first_contact_unadmitted",
+    what: "the shop sends its first request to a payer that has not admitted it: the request waits for admission",
+    window: false,
+    store_bytes_vary: false,
+};
+const SEND_REQUEST_WARM: Action = Action {
+    name: "send_request_warm",
+    what: "the shop sends a request to a payer it has sent to before",
+    window: false,
+    store_bytes_vary: false,
+};
+const RECEIVE_FIRST_FROM_NEW_SENDER: Action = Action {
+    name: "receive_first_from_new_sender",
+    what: "the wallet receives the first request of a seller it never heard from",
+    window: false,
+    store_bytes_vary: false,
+};
+const RECEIVE_WARM: Action = Action {
+    name: "receive_warm",
+    what: "the wallet receives a request from a seller it heard from before",
+    window: false,
+    store_bytes_vary: false,
+};
+const RECEIVE_NOTHING_WAITING: Action = Action {
+    name: "receive_nothing_waiting",
+    what: "the wallet reads its feed with nothing waiting",
+    window: false,
+    store_bytes_vary: false,
+};
+const PAY_REQUEST_FIRST_PAYEE: Action = Action {
+    name: "pay_request_first_payee",
+    what: "the wallet pays a request of a seller it never paid: its first message to that seller's Dispatch",
+    window: false,
+    store_bytes_vary: false,
+};
+const PAY_REQUEST_WARM: Action = Action {
+    name: "pay_request_warm",
+    what: "the wallet pays a request of a seller it paid before",
+    window: false,
+    store_bytes_vary: false,
+};
+const PAY_REQUEST_STALE_PAYEE: Action = Action {
+    name: "pay_request_stale_payee",
+    what: "the wallet pays a seller it paid before, 11 minutes later: its copies of the seller's identity.json and of its own deny list are older than 10 minutes (Paykit spec 7.2, 14)",
+    window: false,
+    store_bytes_vary: false,
+};
+const LOAD_FRESH_HANDLE: Action = Action {
+    name: "load_fresh_handle",
+    what: "Paykit::load opens the wallet again from its store, as after a cold start",
+    window: false,
+    store_bytes_vary: false,
+};
+const IDLE_FOREGROUND_10_MINUTES: Action = Action {
+    name: "idle_foreground_10_minutes",
+    what: "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer",
+    window: true,
+    store_bytes_vary: false,
+};
+
+/// The length of the idle window.
+const IDLE_WINDOW_MS: u64 = 10 * 60_000;
+
+#[tokio::test]
+async fn test_request_counts_sending_and_receiving_match_observed() -> TestResult {
+    on_both_backends(sending_and_receiving).await
+}
+
+#[tokio::test]
+async fn test_request_counts_first_contact_unadmitted_matches_observed() -> TestResult {
+    on_both_backends(first_contact_unadmitted).await
+}
+
+#[tokio::test]
+async fn test_request_counts_paying_requests_matches_observed() -> TestResult {
+    on_both_backends(paying_requests).await
+}
+
+#[tokio::test]
+async fn test_request_counts_loading_and_idling_match_observed() -> TestResult {
+    on_both_backends(loading_and_idling).await
+}
+
+/// The shop's first request to the payer, received; a second, received; and a read with
+/// nothing waiting.
+async fn sending_and_receiving(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let payer_id = wallet.identity();
+
+    let draft = invoice("0.00025", "order-1", "lnbc-1")?;
+    let first = Box::pin(send_measured(
+        lab,
+        &SEND_REQUEST_FIRST_CONTACT,
+        shop,
+        payer_id,
+        draft,
+    ))
+    .await?;
+    Box::pin(receive_measured(
+        lab,
+        &RECEIVE_FIRST_FROM_NEW_SENDER,
+        wallet,
+        &first,
+    ))
+    .await?;
+
+    let draft = invoice("0.0003", "order-2", "lnbc-2")?;
+    let second = Box::pin(send_measured(
+        lab,
+        &SEND_REQUEST_WARM,
+        shop,
+        payer_id,
+        draft,
+    ))
+    .await?;
+    Box::pin(receive_measured(lab, &RECEIVE_WARM, wallet, &second)).await?;
+
+    let read = Box::pin(lab.measure(&RECEIVE_NOTHING_WAITING, async {
+        Ok(Box::pin(wallet.receive(None)).await?)
+    }))
+    .await?;
+    assert!(read.applied.is_empty(), "{read:?}");
+    Ok(())
+}
+
+/// The shop's first request to a payer that hasn't admitted it.
+async fn first_contact_unadmitted(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(false)).await?;
+    let payer_id = checkout.wallet.identity();
+    let draft = invoice("0.001", "first", "lnbc-first")?;
+    let sent = Box::pin(lab.measure(&SEND_REQUEST_FIRST_CONTACT_UNADMITTED, async {
+        Ok(Box::pin(checkout.shop.send_request(payer_id, draft)).await?)
+    }))
+    .await?;
+    assert!(
+        matches!(sent.delivery, MessageDelivery::WaitingForAdmission { .. }),
+        "{sent:?}"
+    );
+    Ok(())
+}
+
+/// The wallet pays the shop's first request, its first payment to the shop; then a second
+/// request; then a third, received and then paid 11 minutes later.
+async fn paying_requests(lab: &Lab) -> TestResult {
+    let mut checkout = Box::pin(lab.checkout(true)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    let first = Box::pin(request_received(wallet, shop, "order-1")).await?;
+    let second = Box::pin(request_received(wallet, shop, "order-2")).await?;
+
+    Box::pin(pay_measured(lab, &PAY_REQUEST_FIRST_PAYEE, wallet, &first)).await?;
+    // The seller takes the acceptance and the proof, and the wallet what comes back.
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+
+    Box::pin(pay_measured(lab, &PAY_REQUEST_WARM, wallet, &second)).await?;
+    Box::pin(shop.receive(None)).await?;
+    Box::pin(wallet.receive(None)).await?;
+
+    let third = Box::pin(request_received(wallet, shop, "order-3")).await?;
+    lab.world.advance_ms(11 * 60_000);
+    Box::pin(pay_measured(lab, &PAY_REQUEST_STALE_PAYEE, wallet, &third)).await
+}
+
+/// The wallet, holding a received request, is opened again from its store, and then idles
+/// in the foreground.
+async fn loading_and_idling(lab: &Lab) -> TestResult {
+    let checkout = Box::pin(lab.checkout(true)).await?;
+    let (mut wallet, mut shop) = (checkout.wallet, checkout.shop);
+    Box::pin(request_received(&mut wallet, &mut shop, "order-1")).await?;
+    let app_id = wallet.app_id();
+    drop(wallet);
+
+    let store = checkout.wallet_store;
+    let mut wallet = Box::pin(lab.measure(&LOAD_FRESH_HANDLE, async {
+        Box::pin(lab.load(&checkout.payer, "wallet", app_id, store)).await
+    }))
+    .await?;
+
+    // The foreground loop waits on feed reads the Dispatch holds, which the service holds on
+    // a real timer the virtual clock can't move, up to 25 s each (Dispatch wire 7.4.4): the
+    // idle window would take 10 minutes of wall time there, so it is counted on the scripted
+    // backend only (see virtual_time.rs, "Requests in flight").
+    if !lab.counts(&IDLE_FOREGROUND_10_MINUTES) {
+        return Ok(());
+    }
+    // The loop settles first: a loaded app reads at once and catches up.
+    Box::pin(read_all(&mut wallet)).await?;
+    Box::pin(foreground(lab, &mut wallet, None)).await?;
+    let until = lab.clock.now_ms() + IDLE_WINDOW_MS;
+    Box::pin(lab.measure(&IDLE_FOREGROUND_10_MINUTES, async {
+        Box::pin(foreground(lab, &mut wallet, Some(until))).await
+    }))
+    .await?;
+    Ok(())
+}
+
+/// Measure `action`: the shop sends `draft` to `payer`, whose inbox accepts it.
+pub async fn send_measured(
+    lab: &Lab,
+    action: &Action,
+    shop: &mut Paykit,
+    payer: [u8; 32],
+    draft: RequestDraft,
+) -> TestResult<SentRequest> {
+    let sent = Box::pin(lab.measure(action, async {
+        Ok(Box::pin(shop.send_request(payer, draft)).await?)
+    }))
+    .await?;
+    assert!(
+        matches!(sent.delivery, MessageDelivery::Accepted { .. }),
+        "{}: {sent:?}",
+        action.name
+    );
+    Ok(sent)
+}
+
+/// Measure `action`: the wallet receives, and applies the request `sent`.
+pub async fn receive_measured(
+    lab: &Lab,
+    action: &Action,
+    wallet: &mut Paykit,
+    sent: &SentRequest,
+) -> TestResult {
+    let read =
+        Box::pin(lab.measure(action, async { Ok(Box::pin(wallet.receive(None)).await?) })).await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    Ok(())
+}
+
+/// Measure `action`: the wallet pays `request`, as its user taps Pay.
+pub async fn pay_measured(
+    lab: &Lab,
+    action: &Action,
+    wallet: &mut Paykit,
+    request: &RequestRef,
+) -> TestResult {
+    Box::pin(lab.measure(action, paid(wallet, request))).await
+}
+
+/// The wallet pays `request`, as its user taps Pay, and the payment is made.
+pub async fn paid(wallet: &mut Paykit, request: &RequestRef) -> TestResult {
+    let outcome = Box::pin(wallet.pay_request(request, PayOptions::default()))
+        .await
+        .outcome?;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Ok(())
+}
+
+/// The shop sends `wallet` a request under `reference`, and the wallet receives it.
+pub async fn request_received(
+    wallet: &mut Paykit,
+    shop: &mut Paykit,
+    reference: &str,
+) -> TestResult<RequestRef> {
+    let draft = invoice("0.0003", reference, &format!("lnbc-{reference}"))?;
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    let read = Box::pin(wallet.receive(None)).await?;
+    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    Ok(sent.request.ok_or("the request was not recorded")?)
+}
+
+/// Read until a read says there is no more to read.
+pub async fn read_all(wallet: &mut Paykit) -> TestResult {
+    while Box::pin(wallet.receive(None)).await?.report.more {}
+    Ok(())
+}
+
+/// The host's foreground loop after a read, as `pubky_dispatch_client::app::FeedWait`
+/// describes it: wait on the feed, paced by [`WaitPace`], and read when a wait wakes with
+/// something to read. With `until`, it stops before starting a wait at that clock time or
+/// later; without it, at the first quiet wait.
+async fn foreground(lab: &Lab, wallet: &mut Paykit, until: Option<u64>) -> TestResult {
+    let mut pace = WaitPace::new();
+    loop {
+        if until.is_some_and(|until| lab.clock.now_ms() >= until) {
+            return Ok(());
+        }
+        let wait = wallet.app().feed_wait(MAX_WAIT_SECONDS);
+        let asked = wait.seconds();
+        let started = lab.clock.now_ms();
+        let woken = wait.wait().await;
+        let took = Duration::from_millis(lab.clock.now_ms().saturating_sub(started));
+        if let Some(pause) = pace.after_wait(woken, asked, took) {
+            let pause = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX);
+            lab.clock.sleep(pause).await;
+        }
+        match (woken, until) {
+            (Woken::Quiet, None) => return Ok(()),
+            (Woken::Quiet, Some(_)) => {}
+            _ => Box::pin(read_all(wallet)).await?,
+        }
+    }
+}
+
+/// A draft request for `value` bitcoin under `reference`, paid to the Lightning `invoice`.
+pub fn invoice(value: &str, reference: &str, invoice: &str) -> TestResult<RequestDraft> {
+    let endpoints = [(
+        PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+        PaymentEndpointPayload::new(invoice)?,
+    )]
+    .into_iter()
+    .collect();
+    Ok(RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new(value)?,
+        },
+        PaymentReference::new(reference)?,
+        RequestDestination::Endpoints(endpoints),
+    ))
+}

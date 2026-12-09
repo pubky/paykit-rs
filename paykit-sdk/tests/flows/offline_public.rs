@@ -1,0 +1,806 @@
+use paykit_lib::PaymentEndpointPayload;
+use paykit_sdk::{
+    AppScopes, PayOptions, PayOutcome, PayeeStatus, PaykitConfig, PaymentMode, Stage,
+};
+use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
+use pubky_dispatch_core::claims::Outcome;
+
+use crate::common::{btc, endpoint, store, World};
+
+mod recording;
+
+#[tokio::test]
+async fn test_offline_public_payment_is_recorded_once_on_reconnect() {
+    pay_public(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_same_selection_pays_once_while_connected() {
+    pay_public(false).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_refused_call_is_no_payment_started() {
+    // The method refuses an offline payment's call: nothing was submitted. Like a refused
+    // online call it is kept as no payment started, never as the method's failure, whose
+    // history the recheck would ask about for nothing.
+    let world = World::new();
+    let mut wallet = world
+        .wallet_with("wallet", store(), PaykitConfig::default())
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(paykit_sdk::rail::Behaviour::Refuse);
+    let outcome = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Failed {
+        attempt_id, reason, ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        reason.starts_with("the payment method refused the call"),
+        "{reason}"
+    );
+    let key = format!("j/{}", attempt_id.to_text());
+    let entry: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        entry["d"]["failed_before_call"],
+        serde_json::json!(true),
+        "{entry}"
+    );
+    assert_eq!(
+        entry["d"]["failed_by_method"],
+        serde_json::json!(false),
+        "{entry}"
+    );
+    let facts = format!("jf/{}", attempt_id.to_text());
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", facts.as_bytes())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(world.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_rechecks_the_selected_transfer_before_handoff() {
+    let world = World::new();
+    let mut wallet = world
+        .wallet_with("wallet", store(), PaykitConfig::default())
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    // Planned at the amount paid, the method would transfer another just before handoff.
+    world
+        .rail
+        .next_transfer_amounts(vec![Some(btc("0.001")), Some(btc("0.002"))]);
+
+    let error = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::Transfer { quote, .. }) = error.refusal() else {
+        panic!("{error:?}");
+    };
+    assert_eq!(quote.transfer.amount, Some(btc("0.002")));
+    assert!(world.rail.all_executions().is_empty());
+}
+
+pub(crate) async fn shop_with_endpoint(world: &World) -> paykit_sdk::Paykit {
+    let mut shop = world
+        .join_with(
+            &world.bob,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+            PaykitConfig::default().with_app(AppConfig {
+                publishes_record: true,
+                ..AppConfig::default()
+            }),
+            store(),
+        )
+        .await;
+    let chosen = endpoint("btc-lightning-bolt12");
+    shop.set_public_endpoint(
+        chosen.clone(),
+        PaymentEndpointPayload::new("lno1tips").unwrap(),
+    )
+    .await
+    .unwrap();
+    shop.app_mut().invite(&world.alice_id()).await.unwrap();
+    shop
+}
+
+pub(crate) fn payment(world: &World) -> paykit_sdk::UnrequestedPayment {
+    paykit_sdk::UnrequestedPayment::new(world.bob_id(), btc("0.001")).with_options(
+        PayOptions::default()
+            .with_endpoint(endpoint("btc-lightning-bolt12"))
+            .with_mode(PaymentMode::Public(UserConfirmed::new())),
+    )
+}
+
+async fn pay_public(disconnect: bool) {
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let chosen = endpoint("btc-lightning-bolt12");
+    let mut shop = shop_with_endpoint(&world).await;
+    let offer =
+        pubky_dispatch_core::records::AppRecord::verify(shop.app().record(), &world.bob_id())
+            .unwrap();
+    assert_eq!(offer.expires_at(), None);
+    wallet.receive(None).await.unwrap();
+    if disconnect {
+        world.router.remove(world.alice.origin());
+    }
+    let outcome = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap();
+    let attempt_id = match (disconnect, outcome) {
+        (true, PayOutcome::PaidOutcomeUnwritten { attempt_id, .. })
+        | (false, PayOutcome::Paid { attempt_id, .. }) => attempt_id,
+        (_, other) => panic!("{other:?}"),
+    };
+    assert_eq!(world.rail.executions(&attempt_id), 1);
+    let entries = wallet.payments().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].endpoint_id, chosen);
+    assert_eq!(entries[0].attempt_id, attempt_id);
+    assert_eq!(world.rail.paid_amount(&attempt_id), Some(btc("0.001")));
+    if disconnect {
+        assert_eq!(entries[0].stage, Stage::RailPaid);
+        shop.receive(None).await.unwrap();
+        assert!(shop.payee_activity().await.unwrap().is_empty());
+        world.clock.advance_ms(30 * 60_000);
+        world
+            .router
+            .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    }
+    wallet.resume_payments().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&entries[0].obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&attempt_id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    let recorded = wallet.payments().await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].attempt_id, attempt_id);
+    assert_eq!(recorded[0].stage, Stage::Finished);
+    assert_eq!(world.rail.executions(&attempt_id), 1);
+    assert_eq!(world.rail.pay_calls(&attempt_id), 1);
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
+async fn test_offline_public_paid_journal_after_restore_waits_on_silent_claim() {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.resume_payments().await.unwrap();
+    assert!(restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(restored.payments().await.unwrap()[0].stage, Stage::RailPaid);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_late_success_records_original_attempt() {
+    use paykit_sdk::rail::Behaviour;
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(Behaviour::Fail);
+    let outcome = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Failed { .. }));
+    let id = outcome.attempt_id();
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    // The claim the payment would have written through the dispatch: its attempt ID blinded
+    // with the payer's naming key (Paykit wire 1.5).
+    assert_eq!(
+        obligation,
+        paykit_lib::derive::payment_obligation(wallet.app().naming_key(), &id)
+    );
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    world.rail.complete_after_failure(&id);
+    wallet.resume_payments().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_existing_claim_keeps_its_original_deadline() {
+    use pubky_dispatch_client::app::{ClaimOp, OpBatch};
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    let op = ClaimOp::attempt(key, 0, id.to_bytes(), 300, None);
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(op.kind()))
+        .await
+        .unwrap();
+    wallet.resume_payments().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.deadline, None);
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_lost_provider_does_not_release_an_unanswered_recording() {
+    use pubky_dispatch_client::app::ClaimAttempt;
+    use pubky_dispatch_client::testing::Fault;
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    world.alice.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    // A second unanswered send also covers the ordinary outbox pass at the end of resume.
+    world.alice.dispatch().fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    wallet.resume_payments().await.unwrap();
+    let kept = wallet
+        .app()
+        .kept_attempt(ClaimAttempt {
+            claim_key: key,
+            attempt_id: id.to_bytes(),
+        })
+        .await
+        .unwrap();
+    assert!(kept.is_some());
+    crate::provider_loss::declare_loss(&world);
+    crate::provider_loss::follow_loss(&mut wallet).await;
+    wallet.resume_payments().await.unwrap();
+    assert!(wallet.app_mut().read_claim(&key).await.unwrap().is_none());
+    assert_eq!(wallet.payments().await.unwrap()[0].stage, Stage::RailPaid);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_applied_recording_with_lost_answer_finishes_after_expiry() {
+    use pubky_dispatch_client::testing::Fault;
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    // The final ordinary flush also misses the answer. The service has already applied
+    // the original attempt and payer record in one transaction.
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.resume_payments().await.unwrap();
+    let written = wallet
+        .app_mut()
+        .read_claim(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(
+        written.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Open
+    );
+    world.clock.advance_ms(600_001);
+    wallet.resume_payments().await.unwrap();
+    let view = wallet
+        .app_mut()
+        .read_claim(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(view.attempts.len(), 1);
+    assert_eq!(view.deadline, written.deadline);
+    assert_eq!(view.attempt(&id.to_bytes()).unwrap().outcome, Outcome::Done);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    // Recorded on a claim that showed the attempt open: nothing is named paid.
+    let record = format!("ps/{}", pubky_dispatch_core::enc::b64(&key));
+    assert!(!crate::paid_after_failure::holds(&wallet, &record).await);
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_after_backup_survives_in_place_restore_and_records_on_claim() {
+    offline_payment_survives_an_in_place_restore(false).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_in_the_backup_keeps_its_uninterrupted_history_in_place() {
+    // The backup holds the offline payment too, as awaiting its recording. A backup never
+    // proves that no recording batch went after it was taken; the installation's own entry
+    // does, as no marker of a recording batch is beside it. Restored in place, the payment
+    // keeps that history and records its first attempt on the claim (Paykit spec 8.4,
+    // "Without the dispatch").
+    offline_payment_survives_an_in_place_restore(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_recorded_since_the_backup_takes_no_uninterrupted_history() {
+    in_place_restore_after_a_submitted_recording(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_payment_with_a_recording_marker_takes_no_uninterrupted_history() {
+    in_place_restore_after_a_submitted_recording(false).await;
+}
+
+/// An offline public payment is in a backup as awaiting its recording; then the
+/// installation submits that recording, its answer arriving where `answered` (the
+/// installation's entry `Applied`), or never, leaving the installation's recording marker
+/// beside its entry. Restored in place, the backup's entry takes no uninterrupted history
+/// from the installation, whose copy has a recording submitted, so the restore never records
+/// it a second time, and the payment is made once (Paykit spec 8.4, "Without the dispatch").
+async fn in_place_restore_after_a_submitted_recording(answered: bool) {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let seen = Arc::new(SeenOps {
+        inner: Arc::clone(&world.router),
+        bodies: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut wallet = world
+        .load_with_transport(
+            &world.alice,
+            Arc::clone(&storage),
+            app_id,
+            Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let backup = wallet.backup().await.unwrap();
+    let entry_key = format!("j/{}", id.to_text()).into_bytes();
+    let offline = async |app: &Paykit| -> serde_json::Value {
+        let held = app
+            .app()
+            .protocol_get("paykit", &entry_key)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&held).unwrap()["d"]["offline"].clone()
+    };
+    assert_eq!(offline(&wallet).await, "AwaitingRecording");
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    if answered {
+        wallet.receive(None).await.unwrap();
+        wallet.resume_payments().await.unwrap();
+        assert_eq!(offline(&wallet).await, "Applied");
+    } else {
+        // The recording goes, and its answer never comes; nor does the outbox pass's.
+        for _ in 0..2 {
+            world
+                .alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+                    path: "/ops".into(),
+                    after: 0,
+                });
+        }
+        wallet.resume_payments().await.unwrap();
+        let marker = format!("off/{}", id.to_text()).into_bytes();
+        assert!(wallet
+            .app()
+            .protocol_get("paykit", &marker)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(offline(&wallet).await, "AwaitingRecording");
+    }
+    assert_eq!(seen.recordings(&id), 1);
+    drop(wallet);
+    let mut env = world.env(&world.alice, storage);
+    env.transport = Arc::clone(&seen) as Arc<dyn pubky_dispatch_client::transport::Transport>;
+    let mut restored = Paykit::restore(
+        env,
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(offline(&restored).await, "AwaitingRecording");
+    // Nothing records the attempt again: the recording submitted before is the only one.
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.resume_payments().await.unwrap();
+    restored.resume_payments().await.unwrap();
+    assert_eq!(seen.recordings(&id), 1);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+/// An offline public payment made with its proof while the Dispatch is unreachable, then a
+/// backup taken before it (or after it, when `backup_after_payment`) restored in place over
+/// the same installation store: once the Dispatch is back, the payment is recorded on its
+/// claim and its proof reaches the payee, without paying twice (Paykit spec 7.2, 8.4).
+async fn offline_payment_survives_an_in_place_restore(backup_after_payment: bool) {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+    let world = World::new();
+    let storage = store();
+    let mut wallet = world
+        .wallet_with("wallet", Arc::clone(&storage), PaykitConfig::default())
+        .await;
+    let mut shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    let before = wallet.backup().await.unwrap();
+
+    // Dispatch goes offline; wallet makes an offline public payment and gets its proof.
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let backup = if backup_after_payment {
+        wallet.backup().await.unwrap()
+    } else {
+        before
+    };
+    drop(wallet);
+
+    // Restore the backup in place over the same installation store.
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    let kept = restored.payments().await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].attempt_id, id);
+    assert!(kept[0].paid_by_method);
+    assert_eq!(kept[0].stage, Stage::RailPaid);
+
+    // Dispatch comes back online: the offline payment is recorded on its claim and its proof
+    // reaches the payee without paying twice (Paykit spec 7.2, 8.4).
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let claim = restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_eq!(claim.attempts.len(), 1);
+    assert_eq!(
+        claim.attempt(&id.to_bytes()).unwrap().outcome,
+        Outcome::Done
+    );
+    assert_eq!(restored.payments().await.unwrap()[0].stage, Stage::Finished);
+    assert_eq!(world.rail.executions(&id), 1);
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    shop.receive(None).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+/// The bodies of every batch sent to a Dispatch, as they go.
+struct SeenOps {
+    inner: std::sync::Arc<pubky_dispatch_client::testing::Router>,
+    bodies: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl SeenOps {
+    /// How many batches carried a claim `attempt` op of `attempt`: a kept batch sent again
+    /// counts once.
+    fn recordings(&self, attempt: &paykit_lib::AttemptId) -> usize {
+        let mut batches = std::collections::BTreeSet::new();
+        for body in self.bodies.lock().unwrap().iter() {
+            let sent: serde_json::Value = serde_json::from_slice(body).unwrap();
+            for op in sent["ops"].as_array().unwrap() {
+                let Some(signed) = op["body"].as_str() else {
+                    continue;
+                };
+                let op: serde_json::Value =
+                    serde_json::from_slice(&pubky_dispatch_core::enc::unb64(signed).unwrap())
+                        .unwrap();
+                if op["op"] == "claim"
+                    && op["type"] == "attempt"
+                    && op["attempt_id"] == attempt.to_text()
+                {
+                    batches.insert(op["batch"]["id"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        batches.len()
+    }
+}
+
+impl pubky_dispatch_client::transport::Transport for SeenOps {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: pubky_dispatch_client::transport::Request,
+        first: &'a pubky_dispatch_client::transport::FirstSend,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        'a,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        if request.method == "POST" && request.path_and_query.ends_with("/ops") {
+            self.bodies.lock().unwrap().push(request.body.clone());
+        }
+        self.inner.send_before(request, first)
+    }
+}
+
+#[tokio::test]
+async fn test_offline_public_late_recording_on_a_failed_claim_names_its_obligation_paid() {
+    // The recording applied but its answer was lost; the claim then shows the attempt
+    // `failed` when the late recording reads it. The recording's own commit puts the claim's
+    // failure in the facts beside the proof and names the obligation paid, so no stop before
+    // the outcome is written leaves the entry saying more than its facts (Paykit spec 7.1,
+    // No new attempt once paid).
+    use pubky_dispatch_client::app::{ClaimOp, OpBatch};
+    use pubky_dispatch_client::testing::Fault;
+    use pubky_dispatch_core::enc::b64;
+    let world = World::new();
+    let storage = std::sync::Arc::new(crate::paid_after_failure::RecordingStore::default());
+    let mut wallet = world
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&storage)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let id = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let key = wallet.payments().await.unwrap()[0].obligation;
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    world.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    wallet.resume_payments().await.unwrap();
+    let view = wallet
+        .app_mut()
+        .read_claim(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    let op = ClaimOp::failed(key, view.step, id.to_bytes());
+    wallet
+        .app_mut()
+        .submit_batch(OpBatch::new().op(op.kind()))
+        .await
+        .unwrap();
+    let record = format!("ps/{}", b64(&key));
+    let facts_key = format!("jf/{}", id.to_text());
+    assert!(!crate::paid_after_failure::holds(&wallet, &record).await);
+    world.clock.advance_ms(600_001);
+    wallet.resume_payments().await.unwrap();
+    // The commit that first journals the claim's failure is the one that puts it in the
+    // facts, names the obligation and drops the recording marker.
+    let (first, deleted) = storage
+        .first_writing(&crate::local_state::journal(&id), |entry| {
+            entry["d"]["failed_on_claim"] == serde_json::json!(true)
+        })
+        .expect("a commit journals the claim's failure");
+    for key in [
+        format!("p/paykit/{facts_key}"),
+        format!("p/paykit/{record}"),
+    ] {
+        assert!(first.contains(&key.into_bytes()), "{first:?}");
+    }
+    let marker = format!("p/paykit/off/{}", id.to_text()).into_bytes();
+    assert!(deleted.contains(&marker), "{deleted:?}");
+    assert!(crate::paid_after_failure::holds(&wallet, &record).await);
+    let facts: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", facts_key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(facts["d"]["failed_on_claim"], serde_json::json!(true));
+    assert!(!facts["d"]["proof"].is_null());
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}

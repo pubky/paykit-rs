@@ -5,13 +5,29 @@ All notable changes to this project will be documented in this file.
 The format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0-rc1] - 2026-12-07
+
+First published build of Paykit v0.2, for integration work. It is not a
+launch candidate.
+
+- Paykit v0.2 on the Pubky Dispatch, as `specs/v0.2/` describes: payment
+  requests, attempts on claims, Allowances, recurring requests, Private
+  Payment Lists, receipts, backup and restore, through the new Swift and
+  Kotlin surface (`WalletEnrollment`, `WalletHost`, `NativeWallet`, and the
+  host's `WalletStore`, `WalletHomeserver` and `PaymentMethod`).
+- No migration from v0.1: v0.1 state, Allowances and recurring requests do
+  not carry over (Paykit spec 16), and v0.1 and v0.2 apps cannot pay each
+  other.
+- Needs a Pubky Dispatch service to run against.
+- The Swift module, Kotlin package and native library keep the `paykit`
+  names, so an app links v0.1 or v0.2, not both.
+- Update the locked `serde_json` dependency to 1.0.157.
+- The entries under Unreleased below belong to the v0.1 line on `master`.
+
 ## [Unreleased]
 
 ### Added
 
-- Pubky app profile, follows and avatar reads and writes follow Pubky social v1 (`/pub/social/v1/`) once pubky.app migrated the identity, and `pubky_app_profile_session_capabilities` adds the social v1 scopes.
-- `issued_receipt` in Rust returns the decrypted Receipt of a local issuance record, Receipt Metadata included, so an App can read a Receipt another App on the identity issued, such as a wallet's Receipt for a request a merchant App proposed.
-- Issued receipts report Receipt Access delivery (`AccessSent`, `AccessFailed`) in Rust, Swift and Kotlin.
 - Pubky app profile writes: `fetch_pubky_profile_with_revision`, `publish_pubky_profile`, `upload_pubky_app_avatar`, `delete_pubky_profile` and `pubky_app_profile_session_capabilities` let an app edit the shared `/pub/pubky.app/profile.json` and its avatar.
 - React Native package `@synonymdev/react-native-paykit` in
   `paykit-react-native/`, generated from the `paykit-ffi` UniFFI metadata with
@@ -20,8 +36,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `FfiSdkStateBlobStore`, and so on). It requires the React Native New
   Architecture, supports React Native 0.78 and later (including 0.80 and
   later, Expo SDK 54 and later) and 64-bit Android only (`arm64-v8a` and
-  `x86_64`), is built and tested against React Native 0.88.1, and is
-  published to npm by the `npm Package` workflow.
+  `x86_64`), and is published to npm by the `npm Package` workflow.
 - `SignupCodeRejected`, `PaykitSdkError::is_signup_code_rejected` in Rust and
   the `identity/signup_code_rejected` error code in Swift and Kotlin report a
   signup code that the homeserver refused as missing, malformed, unknown or
@@ -101,28 +116,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `state_transaction_in_progress`. Previously they blocked until that call
   finished, which could deadlock React Native. Retry after the other call
   finishes.
-- In the Rust-only SSE-assisted private intake API,
-  `PrivateIntakeConfig::max_event_bytes` must now be in 2048..=65536 bytes.
-  `start_private_intake` rejects a smaller limit, because the homeserver event
-  stream can send events of about 1.1 KB and a smaller limit would end the
-  stream on such an event.
 
 ### Fixed
 
-- `delete_pubky_profile` checks a stale revision before deleting anything, so it no longer leaves a social v1 identity's pubky.app copy deleted.
-- FFI-created Pubky clients use their configured HTTP PKARR relays without
-  direct DHT waits, reducing mobile profile signup latency. Initial identity
-  refresh runs in the existing app-publication storage operation. Signup,
-  publication, capability checks and their failures remain awaited.
-- `sync_private_payment_lists_with_reservations_and_process_outbound` in Rust
-  and `syncPrivatePaymentListsWithReservationsAndProcessOutbound` in Swift and
-  Kotlin no longer republish every unchanged Private Payment List after an SDK
-  restart. A restarted runtime reuses a sent list when the peer is linked, the
-  stored link state still matches the peer record, and the list was sent more
-  than five minutes after the peer's last link change or private receive.
-  Otherwise it republishes the list once, as before. A list
-  reused this way is not reported in `acknowledged`, because the restarted
-  runtime did not witness its delivery. The storage format is unchanged.
 - `sign_up` in Rust and `signUp` in Swift and Kotlin no longer move an identity
   to another homeserver. They fail with a policy error, before anything is sent
   to the homeserver or published, when the identity's homeserver record names a
@@ -146,61 +142,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   supervisor's peer set while marking every stream `Stale`. That peer reserves
   no stream, is reported `Stale` in health, and is retried on each topology
   refresh.
-- In the Rust-only SSE-assisted private intake API (`start_private_intake` and
-  `PrivateIntakeSupervisor`), new Private Application Messages from a Linked
-  Peer now arrive through the homeserver event stream, and Encrypted Link
-  Handshake progress from a pending peer is picked up from the stream as well.
-  Intake subscribed with a path filter that the homeserver treats as one exact
-  file, so the stream matched no private message, and new messages waited for
-  the healthy audit (60 seconds by default).
-- In the Rust-only SSE-assisted private intake API (`start_private_intake` and
-  `PrivateIntakeSupervisor`), after a packet arrives through the homeserver
-  event stream, intake now checks the Linked Peer's next expected slot at once.
-  Health reports `Replaying` while that check runs, then `CaughtUp` when the
-  next slot is absent or `Backpressured` when the check fills capacity. If the
-  check fails, health stays `Replaying` until the next event or audit. If the
-  stream stops before or during the check, intake drops the check's result
-  without updating health, still wakes consumers for packets the check buffered
-  or a pending handshake, and the next stream's startup audit settles the Linked
-  Peer. A stop during the check ends it before its next slot fetch, so
-  `stop()` waits only for the fetch in flight. A packet that itself fills the
-  Linked Peer's capacity reports `Backpressured` at once, and no check runs.
-  Packets written back to back are buffered together.
-  Previously health reported the Linked Peer as `Replaying` until the next
-  healthy audit. A drain woken by the packet can still report the `Replaying`
-  freshness it started with, and no further wakeup follows when the check
-  settles the Linked Peer, so read `PrivateIntakeSupervisor::health()` for the
-  current state.
-- In the Rust-only SSE-assisted private intake API, when the stored Encrypted
-  Link generation changes while intake fetches a Linked Peer's next expected
-  slot (for a live event, a healthy audit or the check after a live packet) and
-  buffers its packet or finds it absent, for example because the app drains a
-  packet, sends a private message, or advances a handshake, intake now retries
-  with the new generation, up to 8 attempts, before failing as before. An absent
-  slot no longer advances the cursor or reports `CaughtUp` after such a change.
-  Other failures, such as network errors or a packet that fails the buffer's
-  integrity checks, are not retried.
-- In the Rust-only SSE-assisted private intake API (`start_private_intake` and
-  `PrivateIntakeSupervisor`), a supervised peer (a Linked Peer or a peer with
-  a pending Encrypted Link Handshake) with no stored intake cursor no longer
-  replays its whole private-directory event history, one expected-slot
-  fetch per event, before live events arrive, when a newest-event request
-  succeeds; otherwise it replays from the beginning as before. Intake starts
-  from the newest event found by a recent request (reused across reconnects
-  within one topology epoch), and the startup audit reconciles earlier slots.
-  While that request is pending, the group keeps running expected-slot audits
-  (first after one second, then at the healthy audit cadence), which never
-  store a cursor. The storage format is unchanged.
-- In the Rust-only SSE-assisted private intake API (`start_private_intake` and
-  `PrivateIntakeSupervisor`), files a Linked Peer writes under its private
-  directory for other Encrypted Links (except Encrypted Link Handshake slots),
-  its Receipts, and deletes no longer each trigger an expected-slot fetch
-  inline in the stream loop. Before, a burst of such events could delay other
-  peers' packets and `stop()`, and an unrelated fetch error could mark the peer
-  `Stale`. Each acquisition refreshes the peer's read folder, so a recovered
-  link's new folder is followed from its next acquisition. Ignored events
-  advance the replay cursor after an audit that finds the peer's next expected
-  slot absent.
 
 ### Integration
 
@@ -1314,6 +1255,7 @@ These notes describe the initial public development snapshot, not the final
 - Crate metadata, README documentation, and MIT licensing to prepare the crate for
   publication on crates.io and docs.rs.
 
+[0.2.0-rc1]: https://github.com/pubky/paykit-rs/releases/tag/v0.2.0-rc1
 [Unreleased]: https://github.com/pubky/paykit-rs/compare/v0.1.0...HEAD
 [0.1.0-rc56]: https://github.com/pubky/paykit-rs/releases/tag/v0.1.0-rc56
 [0.1.0-rc55]: https://github.com/pubky/paykit-rs/releases/tag/v0.1.0-rc55

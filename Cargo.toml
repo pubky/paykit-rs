@@ -1,6 +1,30 @@
 [workspace]
 resolver = "2"
-members = ["paykit-lib", "paykit-ffi", "paykit-sdk"]
+members = ["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"]
+
+[workspace.package]
+version = "0.2.0-rc1"
+edition = "2021"
+rust-version = "1.91.1"
+license = "MIT"
+repository = "https://github.com/pubky/paykit-rs"
+homepage = "https://github.com/pubky/paykit-rs#readme"
+
+[workspace.dependencies]
+paykit-lib = { path = "paykit-lib", version = "=0.2.0-rc1" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+
+# The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
+# Moving the pin is its own change, which says what changed in the crates Paykit uses.
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "a0d32a9f1975e96832692cf89de16fc2a0175ec0" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "a0d32a9f1975e96832692cf89de16fc2a0175ec0" }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "a0d32a9f1975e96832692cf89de16fc2a0175ec0" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "a0d32a9f1975e96832692cf89de16fc2a0175ec0" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }
+
+[profile.dev.package."*"]
+opt-level = 2

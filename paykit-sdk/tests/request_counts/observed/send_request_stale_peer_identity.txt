@@ -1,0 +1,41 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: send_request_stale_peer_identity
+what: the shop sends a request to a payer it sent to before, its copy of the payer's identity.json older than 10 minutes and its lists fresh; clock: 11 minutes after the warm-up, both apps receive with nothing waiting, which reads their lists, then the shop sends
+latency: 80 ms per request
+
+totals
+  requests: 3
+  requests by callee: own-dispatch 1, peer-dispatch 1, own-homeserver 0, peer-homeserver 1
+  requests still open at the end: 0
+  virtual time: 240 ms
+  rounds: 3
+  wire bytes: up 5678, down 2138
+  store calls: get 100, scan 38, commit 10, commit_if 0, acquire 0
+  store bytes: read 13799, scanned 36340, written 46327
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 240 ms, rounds 3, requests 3
+  background_done: 240 ms, rounds 3, requests 3
+
+store bytes scanned by key family
+  chain/: 0
+  ocert/: 848
+  opq/: 16692
+  out/: 6732
+  p/paykit/bw/: 0
+  sent/: 12068
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4654, down 1215
+  round 2, 80 ms | shop -> peer-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
+  round 3, 160 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
+  240 ms | mark user_sees_result
+  240 ms | mark background_done

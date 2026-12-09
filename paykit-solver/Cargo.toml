@@ -1,0 +1,23 @@
+[package]
+name = "paykit-solver"
+description = "Paykit v0.2 route solver: ranks the routes a wallet can pay a Payee by in its cheapest, fastest and most private modes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["paykit", "payments", "routing", "pubky"]
+categories = ["finance"]
+# Unpublished until the v0.2 spec is frozen (specs/v0.2/README.md).
+publish = false
+
+[dependencies]
+bitcoin = "0.32.4"
+lightning-invoice = { version = "0.32.0", features = ["std"] }
+paykit-lib.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+num-bigint = "0.4"
+proptest = "1"

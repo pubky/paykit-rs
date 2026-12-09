@@ -1,4 +1,0 @@
-<resources>
-    <!-- Matches DARK.background in src/App.tsx. -->
-    <color name="status_bar">#111614</color>
-</resources>

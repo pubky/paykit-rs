@@ -1,0 +1,267 @@
+# Growth with history of one action (request_counts/growth.rs): written by
+# `cargo test -p paykit-sdk --test request_counts`. Update it only for an intended
+# change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the change in the pull
+# request.
+
+action: load_fresh_handle
+what: Paykit::load opens the wallet again from its store
+counted up to: user_sees_result
+history: N = 2, 8N = 16 items
+
+axis: records
+  history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 85 at N, 225 at 8N
+  store bytes scanned: 541373 at N, 1844587 at 8N
+  reads by key family (calls; entries; bytes):
+    alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
+    cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1204 at 8N
+    chain/: 2 at N, 2 at 8N; 22 at N, 50 at 8N; 1649 at N, 3679 at 8N
+    cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
+    delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
+    dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hcur: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    held/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hold/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 928 at N, 932 at 8N
+    join: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 18 at N, 18 at 8N
+    keys: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 124 at N, 124 at 8N
+    kid/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    leave: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 256 at N, 259 at 8N
+    naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
+    opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 534168 at N, 1835352 at 8N
+    record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
+    seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 1 at N, 1 at 8N; 4 at N, 4 at 8N; 4086 at N, 4086 at 8N
+    service_health: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
+    sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
+  verdict: slope of 1.0 store calls, 10.0 entries and 93086.7 bytes scanned per item added
+
+axis: messages
+  history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 91 at N, 273 at 8N
+  store bytes scanned: 609197 at N, 2386795 at 8N
+  reads by key family (calls; entries; bytes):
+    alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
+    cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1204 at 8N
+    chain/: 2 at N, 2 at 8N; 26 at N, 82 at 8N; 1939 at N, 5999 at 8N
+    cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 111 at 8N
+    delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
+    dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hcur: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    held/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hold/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 932 at N, 936 at 8N
+    join: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 18 at N, 18 at 8N
+    keys: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 124 at N, 124 at 8N
+    kid/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    leave: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 259 at N, 262 at 8N
+    naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
+    opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 599944 at N, 2361176 at 8N
+    record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
+    seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 1 at N, 1 at 8N; 6 at N, 20 at 8N; 5844 at N, 18150 at 8N
+    service_health: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
+    sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 48 at 8N
+  verdict: slope of 1.0 store calls, 13.0 entries and 126971.2 bytes scanned per item added
+
+axis: journal
+  history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
+  requests: 0 at N, 0 at 8N
+  rounds: 0 at N, 0 at 8N
+  store calls: 95 at N, 109 at 8N
+  entries read or scanned: 101 at N, 288 at 8N
+  store bytes scanned: 708991 at N, 3179758 at 8N
+  reads by key family (calls; entries; bytes):
+    alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    bundle: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 55 at N, 55 at 8N
+    cert: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    cert/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    chain: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1204 at N, 1216 at 8N
+    chain/: 2 at N, 2 at 8N; 34 at N, 81 at 8N; 2573 at N, 5481 at 8N
+    cursor: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 111 at N, 113 at 8N
+    delack/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    delobs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    departed/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    device: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    display_read: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    duty/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    dutye: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 46 at N, 46 at 8N
+    dutyn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    erasing: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    gone: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hcur: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    held/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    hold/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    ident/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 928 at N, 932 at 8N
+    join: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 18 at N, 18 at 8N
+    keys: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 124 at N, 124 at 8N
+    kid/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 34 at N, 34 at 8N
+    leave: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    meta: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 256 at N, 259 at 8N
+    naming: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 57 at N, 57 at 8N
+    naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
+    opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bf: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/bw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ct: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 25 at N, 25 at 8N
+    p/paykit/ec: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kc/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/kw/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/lc: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 828 at N, 828 at 8N
+    p/paykit/ml: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/nt/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pr/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rh: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/ud/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkid: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    parkn: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    pending/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    protos: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 22 at N, 22 at 8N
+    rbase: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rcdiv/: 4 at N, 18 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rec/: 9 at N, 9 at 8N; 32 at N, 144 at 8N; 696776 at N, 3136032 at 8N
+    record: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    record/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 2217 at N, 2217 at 8N
+    reg/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    restore: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    retry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rheld/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rk/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 640 at N, 640 at 8N
+    rmem: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    rotation: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 73 at N, 73 at 8N
+    scope/: 1 at N, 1 at 8N; 5 at N, 5 at 8N; 748 at N, 748 at 8N
+    seen/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    sent/: 1 at N, 1 at 8N; 8 at N, 36 at 8N; 8172 at N, 36774 at 8N
+    service_health: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    service_time: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 108 at N, 108 at 8N
+    sretry/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    told/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 48 at N, 49 at 8N
+  verdict: slope of 1.0 store calls, 13.3 entries and 176483.3 bytes scanned per item added

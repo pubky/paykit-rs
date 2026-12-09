@@ -1,0 +1,42 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: approve_app
+what: enrolment, the signer's part: the payer's signer reviews and approves its new wallet app, and notes the approval delivered
+latency: 80 ms per request
+
+totals
+  requests: 9
+  requests by callee: own-dispatch 3, peer-dispatch 0, own-homeserver 6, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 720 ms
+  rounds: 9
+  wire bytes: up 7251, down 15367
+  store calls: get 6, scan 0, commit 0, commit_if 6, acquire 0
+  store bytes: not compared: they vary from run to run
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 720 ms, rounds 9, requests 9
+  background_done: 720 ms, rounds 9, requests 9
+
+store bytes scanned by key family
+  none
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | payer-signer -> own-dispatch GET /v1/{payer}/apps [get_apps] -> 200, up 0, down 721
+  round 2, 80 ms | payer-signer -> own-homeserver GET /{payer}/priv/pubky-dispatch/v1/signer-backup.json -> found, up 0, down 5575
+  round 3, 160 ms | payer-signer -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 682
+  round 4, 240 ms | payer-signer -> own-homeserver GET /{payer}/priv/pubky-dispatch/v1/signer-backup.json -> found, up 0, down 5575
+  round 5, 320 ms | payer-signer -> own-homeserver PUT /{payer}/priv/pubky-dispatch/v1/signer-backup.json -> written, up 5575, down 0
+  round 6, 400 ms | payer-signer -> own-dispatch PUT /v1/{payer}/identity [put_identity] -> 200, up 871, down 953
+  round 7, 480 ms | payer-signer -> own-dispatch GET /v1/{payer}/apps [get_apps] -> 200, up 0, down 1179
+  round 8, 560 ms | payer-signer -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 682
+  round 9, 640 ms | payer-signer -> own-homeserver PUT /{payer}/pub/pubky-dispatch/v1/identity.json -> written, up 805, down 0
+  720 ms | mark user_sees_result
+  720 ms | mark background_done
