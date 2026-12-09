@@ -36,9 +36,6 @@ pub struct DirectBalance {
     pub rail: String,
     /// The format segments of the identifiers it pays on that rail, such as `address`.
     pub formats: Vec<String>,
-    /// The number of fraction digits of the rail's smallest unit of the asset, such as 6 for
-    /// USDT on Arbitrum; at most 18.
-    pub fraction_digits: u32,
     /// What the wallet can pay, net of the fees a payment of the amount costs.
     pub spendable: PaymentAmount,
     /// The fees a payment of the amount costs from this balance, one amount per asset, such as
@@ -53,6 +50,17 @@ pub struct DirectBalance {
     pub eta_s: Option<u64>,
 }
 
+/// The smallest unit of the requested asset on one rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RailUnit {
+    /// The rail segment of the Payment Endpoint Identifiers, such as `arbitrum`. A request holds
+    /// one unit per rail: a later one is ignored.
+    pub rail: String,
+    /// The number of fraction digits of the smallest unit, such as 6 for USDT on Arbitrum; at
+    /// most 18.
+    pub fraction_digits: u32,
+}
+
 /// A one-leg route through a service the wallet holds a balance on, delivering the requested
 /// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only once no
 /// direct candidate passes (solver-modes Section 3 item 2).
@@ -65,14 +73,16 @@ pub struct ServiceLeg {
     pub offer: String,
     /// The Payee endpoint the service delivers to. It must be one the Payee published.
     pub endpoint: Endpoint,
-    /// What the Payee receives: the request's amount rounded up once to `fraction_digits`.
+    /// What the Payee receives: the request's amount rounded up once to the endpoint's
+    /// smallest unit in [`Request::units`].
     pub delivered: PaymentAmount,
-    /// The number of fraction digits of the endpoint's smallest unit, as the service delivers
-    /// it; at most 18.
-    pub fraction_digits: u32,
-    /// What the wallet's balance on the service is debited, one amount per asset, which may be
-    /// other assets than the delivered one (sats for USDT, say).
+    /// What funds the delivery from the wallet's balance on the service, one amount per asset,
+    /// which may be other assets than the delivered one (sats for USDT, say). Its parts in the
+    /// delivered asset, if any, hold at least the delivered amount.
     pub debit: Vec<PaymentAmount>,
+    /// The fees the service charges on top of `debit`, one amount per asset, such as a USDT fee
+    /// on a sats-funded withdrawal; empty when it charges none.
+    pub fees: Vec<PaymentAmount>,
     /// Who the wallet trusts to complete the leg.
     pub atomicity: Atomicity,
     /// Whether the service holds the funds mid-route with no exit the wallet can take alone.
@@ -91,8 +101,13 @@ pub struct Request {
     /// What the Payee must receive, in an asset other than `btc`, before rounding to each
     /// endpoint's smallest unit.
     pub amount: PaymentAmount,
-    /// All of the Payee's current Payment Endpoints.
+    /// All of the Payee's current Payment Endpoints, less any whose payload the host's rail
+    /// can't parse. Keep an endpoint the wallet has no direct rail for: a service leg may pay it.
     pub endpoints: Vec<Endpoint>,
+    /// The smallest unit of the requested asset on each rail the Payee publishes, taken from the
+    /// Payment Endpoint Identifier (capabilities-and-routing Gate 7). An endpoint on a rail with
+    /// no unit here is paid by no candidate.
+    pub units: Vec<RailUnit>,
     /// The wallet's balances that pay token rails directly.
     pub balances: Vec<DirectBalance>,
     /// Service legs, each already quoted.
@@ -149,6 +164,7 @@ impl fmt::Debug for Request {
             .field("balances", &self.balances)
             .field("service_legs", &self.service_legs)
             .field("rates", &self.rates)
+            .field("units", &self.units)
             .field("deadline_ms", &self.deadline_ms)
             .field("excluded_routes", &excluded)
             .finish()
@@ -198,38 +214,54 @@ fn pays<'a>(endpoint: &'a Endpoint, asset: &str) -> Option<(&'a str, &'a str)> {
         .map(|(_, rail, format)| (rail, format))
 }
 
-/// `amount` rounded up once to `fraction_digits` (Paykit spec 7.2 step 1), or `None` past 18
-/// digits or on overflow.
-fn rounded(
-    amount: &PaymentAmount,
-    endpoint: &Endpoint,
-    fraction_digits: u32,
-) -> Option<PaymentAmount> {
-    match amount_for_endpoint(amount, None, &endpoint.identifier, fraction_digits) {
+/// The request's amount rounded up once to `endpoint`'s smallest unit in `request.units`
+/// (Paykit spec 7.2 step 1), or `None` with no unit for its rail, past 18 digits or on overflow.
+fn rounded(request: &Request, endpoint: &Endpoint) -> Option<PaymentAmount> {
+    let (rail, _) = pays(endpoint, request.amount.asset.as_str())?;
+    let unit = request.units.iter().find(|unit| unit.rail == rail)?;
+    match amount_for_endpoint(
+        &request.amount,
+        None,
+        &endpoint.identifier,
+        unit.fraction_digits,
+    ) {
         Ok(EndpointAmount::RequestedAsset(paid)) => Some(paid),
         _ => None,
     }
 }
 
-/// Whether a leg's debit is a gross spend: every part above zero, and, when every part is in the
-/// delivered asset, their total at least the delivered amount, as such a debit holds the
-/// delivered amount plus fees. With a part in another asset, that part funds the delivery and a
-/// part in the delivered asset is a fee.
+/// Whether a leg's debit funds its delivery: every part above zero, and the parts in the
+/// delivered asset, if any, at least the delivered amount.
 fn debit_covers(leg: &ServiceLeg) -> bool {
     if leg.debit.is_empty() || leg.debit.iter().any(|part| part.value.is_zero()) {
         return false;
     }
-    if leg
+    let same: Option<u128> = leg
         .debit
         .iter()
-        .any(|part| part.asset != leg.delivered.asset)
-    {
-        return true;
+        .filter(|part| part.asset == leg.delivered.asset)
+        .try_fold(0u128, |total, part| total.checked_add(part.value.scaled()));
+    match same {
+        Some(0) => true,
+        Some(total) => total >= leg.delivered.value.scaled(),
+        None => false,
     }
-    leg.debit
-        .iter()
-        .try_fold(0u128, |total, part| total.checked_add(part.value.scaled()))
-        .is_some_and(|total| total >= leg.delivered.value.scaled())
+}
+
+/// `parts` as a spend of one amount per asset, in first-seen order, with zero parts left out
+/// (a zero fee in an unpriced asset must not leave a route unpriced), or `None` on overflow.
+fn merged<'a>(parts: impl Iterator<Item = &'a PaymentAmount>) -> Option<Vec<PaymentAmount>> {
+    let mut spend: Vec<PaymentAmount> = vec![];
+    for part in parts.filter(|part| !part.value.is_zero()) {
+        match spend.iter_mut().find(|held| held.asset == part.asset) {
+            Some(held) => {
+                let total = held.value.scaled().checked_add(part.value.scaled())?;
+                held.value = paykit_lib::Decimal::from_scaled(total);
+            }
+            None => spend.push(part.clone()),
+        }
+    }
+    Some(spend)
 }
 
 /// Whether each fee of `balance` in an asset other than `asset` fits the wallet's balance of that
@@ -255,7 +287,7 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
 /// The candidates for paying `request`, each with the route it stands for: a direct candidate
 /// per balance of the requested asset that covers the amount and its fees, on a rail a published
 /// endpoint of that asset names, and a routed one per service leg that delivers exactly the
-/// amount, each rounded up to the source's smallest unit, to a published endpoint of that asset,
+/// amount, rounded up to its rail's smallest unit in `request.units`, to a published endpoint of that asset,
 /// with a quote that holds at least 5 s past `now_ms`, in milliseconds since the Unix
 /// epoch. A candidate that misses `request.deadline_ms` or is in `request.excluded_routes` is
 /// left out. A zero or `btc` amount has none.
@@ -295,20 +327,15 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
         let Some((endpoint, id)) = found else {
             continue;
         };
-        let Some(paid) = rounded(amount, endpoint, balance.fraction_digits) else {
+        let Some(paid) = rounded(request, endpoint) else {
             continue;
         };
         if balance.spendable.value < paid.value {
             continue;
         }
-        let mut spend = vec![paid.clone()];
-        spend.extend(
-            balance
-                .fees
-                .iter()
-                .filter(|fee| !fee.value.is_zero())
-                .cloned(),
-        );
+        let Some(spend) = merged(std::iter::once(&paid).chain(&balance.fees)) else {
+            continue;
+        };
         let candidate = Candidate {
             route_id: id.clone(),
             group: Group::Direct,
@@ -337,12 +364,15 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
         });
         if !request.endpoints.contains(&leg.endpoint)
             || pays(&leg.endpoint, asset).is_none()
-            || rounded(amount, &leg.endpoint, leg.fraction_digits).as_ref() != Some(&leg.delivered)
+            || rounded(request, &leg.endpoint).as_ref() != Some(&leg.delivered)
             || !debit_covers(leg)
             || !live
         {
             continue;
         }
+        let Some(spend) = merged(leg.debit.iter().chain(&leg.fees)) else {
+            continue;
+        };
         let candidate = Candidate {
             route_id: route_id(
                 "service",
@@ -353,7 +383,7 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
                 &destination(&leg.endpoint),
             ),
             group: Group::Routed,
-            spend: leg.debit.clone(),
+            spend,
             eta_s: leg.eta_s,
             atomicity: leg.atomicity,
             custodial: leg.custodial,
@@ -450,7 +480,6 @@ mod tests {
         DirectBalance {
             rail: "arbitrum".into(),
             formats: vec!["address".into()],
-            fraction_digits: 6,
             spendable: amount(spendable, "usdt"),
             fees: vec![],
             fee_balances: vec![],
@@ -464,8 +493,8 @@ mod tests {
             offer: offer.into(),
             endpoint: arbitrum(),
             delivered: amount(delivered, "usdt"),
-            fraction_digits: 6,
             debit: vec![debit],
+            fees: vec![],
             atomicity: Atomicity::Operator,
             custodial: true,
             valid_until_unix: until,
@@ -477,6 +506,12 @@ mod tests {
         Request {
             amount: amount("5", "usdt"),
             endpoints: vec![arbitrum()],
+            units: ["arbitrum", "ethereum"]
+                .map(|rail| RailUnit {
+                    rail: rail.into(),
+                    fraction_digits: 6,
+                })
+                .to_vec(),
             balances,
             service_legs: legs,
             rates: vec![],
@@ -686,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn test_token_rounds_the_amount_to_each_source_unit() {
+    fn test_token_rounds_the_amount_to_each_rail_unit() {
         let mut paid = request(
             vec![],
             vec![leg("six", "5.000001", amount("0.00006", "btc"), None)],
@@ -707,10 +742,12 @@ mod tests {
             panic!("expected a direct route");
         };
         assert_eq!(pays, amount("5.000001", "usdt"));
-        // A rail of 18 digits pays the amount as it is.
-        paid.balances[0].fraction_digits = 18;
+        // A rail of 18 digits pays the amount as it is, and a rail with no unit pays nothing.
+        paid.units[0].fraction_digits = 18;
         let found = candidates(&paid, NOW_MS);
         assert_eq!(found[0].0.spend, vec![amount("5.0000001", "usdt")]);
+        paid.units.remove(0);
+        assert!(matches!(route(&paid), Route::None { .. }));
     }
 
     #[test]
@@ -765,11 +802,25 @@ mod tests {
     #[test]
     fn test_token_a_fee_in_the_delivered_asset_keeps_a_cross_asset_quote() {
         let mut fee = leg("fee", "5", amount("0.00006", "btc"), None);
-        fee.debit.push(amount("0.1", "usdt"));
+        fee.fees.push(amount("0.1", "usdt"));
+        let found = candidates(&request(vec![], vec![fee.clone()]), NOW_MS);
+        assert_eq!(found[0].0.spend.len(), 2);
         assert_eq!(service_offer(route(&request(vec![], vec![fee]))), "fee");
-        // With every part in the delivered asset, the parts must still cover the delivery.
-        let mut short = leg("short", "5", amount("4", "usdt"), None);
-        short.debit.push(amount("0.5", "usdt"));
+        // A fee in another asset funds nothing: a debit in the delivered asset must still cover
+        // the delivery.
+        let mut mixed = leg("mixed", "5", amount("4.99", "usdt"), None);
+        mixed.debit.push(amount("0.00001", "btc"));
+        assert!(matches!(
+            route(&request(vec![], vec![mixed])),
+            Route::None { .. }
+        ));
+        // A zero fee leaves the spend as it is, and a fee in the debit's asset joins it.
+        let mut zero = leg("zero", "5", amount("5.1", "usdt"), None);
+        zero.fees = vec![amount("0", "eth"), amount("0.1", "usdt")];
+        let found = candidates(&request(vec![], vec![zero]), NOW_MS);
+        assert_eq!(found[0].0.spend, vec![amount("5.2", "usdt")]);
+        let mut short = leg("short", "5", amount("4.99", "usdt"), None);
+        short.fees.push(amount("0.0001", "eth"));
         assert!(matches!(
             route(&request(vec![], vec![short])),
             Route::None { .. }
@@ -798,6 +849,14 @@ mod tests {
         };
         paid.excluded_routes = vec![route_id];
         assert!(matches!(route(&paid), Route::None { .. }));
+        // Another format, or a hex string that is no EVM address, keeps its case.
+        let reference = |payload: &str| destination(&endpoint("usdt-custom-reference", payload));
+        assert_ne!(
+            reference("0xABCDEF1111111111111111111111111111111111"),
+            reference("0xabcdef1111111111111111111111111111111111")
+        );
+        let short = |payload: &str| destination(&endpoint("usdt-arbitrum-address", payload));
+        assert_ne!(short("0xABCD"), short("0xabcd"));
         // Base58, such as a Tron address, keeps its case.
         let tron = |payload: &str| destination(&endpoint("usdt-tron-address", payload));
         assert_ne!(tron("TAbc"), tron("Tabc"));

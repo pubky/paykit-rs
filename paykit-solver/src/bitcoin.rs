@@ -372,20 +372,22 @@ fn btc() -> Asset {
 
 /// The `<destination>` part of a `route_id`: the endpoint's identifier and the SHA-256 of its
 /// payload in lowercase hex, so a replacement invoice or address gets its own ID. Bech32 payloads
-/// (BOLT11, LNURL, segwit addresses) and EVM hex addresses are lowercased first, so a change of
-/// case keeps the ID.
+/// (BOLT11, LNURL, segwit addresses) and EVM addresses (an `address` payload of `0x` and 40 hex
+/// digits) are lowercased first, so a change of case keeps the ID.
 pub(crate) fn destination(endpoint: &Endpoint) -> String {
     use ::bitcoin::hashes::{sha256, Hash as _};
     let bech32 = ["lightning-bolt11", "lightning-lnurl", "-p2wpkh", "-p2tr"]
         .iter()
         .any(|kind| endpoint.identifier.as_str().ends_with(kind));
     let payload = endpoint.payload.as_str().trim();
-    // An EVM address is `0x` and hex digits, whose case is only a checksum (EIP-55). No base58
-    // string, such as a Tron or Solana address, starts with `0`.
-    let evm_hex = payload
-        .strip_prefix("0x")
-        .or_else(|| payload.strip_prefix("0X"))
-        .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    // An EVM address is an `address` payload of `0x` and 40 hex digits, whose case is only a
+    // checksum (EIP-55). No base58 address, such as a Tron or Solana one, starts with `0`, and
+    // other formats keep their case.
+    let evm_hex = endpoint.identifier.as_str().ends_with("-address")
+        && payload
+            .strip_prefix("0x")
+            .or_else(|| payload.strip_prefix("0X"))
+            .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     let payload = if bech32 || evm_hex {
         payload.to_lowercase()
     } else {
