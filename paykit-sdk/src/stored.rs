@@ -2293,6 +2293,36 @@ pub(crate) mod tests {
             .is_empty()
     }
 
+    /// What `note_stored` does with the entry at `stored_id`, told of it as a duty: whether
+    /// it returns that the entry is kept, and whether it stages the entry's note. What it
+    /// stages is dropped, never committed, so the store is left as it was.
+    pub(crate) async fn note_staged(wallet: &mut Paykit, stored_id: u64) -> (bool, bool) {
+        let entry = wallet.app.parked_entry(stored_id).await.unwrap().unwrap();
+        let stored = parked_message(&entry, &wallet.identity()).unwrap();
+        let note = key::stored_note(&entry.sender, &stored.message().msg_id);
+        let mut tx = Tx::default();
+        let kept = Box::pin(wallet.note_stored(stored_id, &mut tx))
+            .await
+            .unwrap();
+        let staged = tx.into_writes().iter().any(|write| {
+            matches!(write,
+                pubky_dispatch_client::app::LocalWrite::Put { key, .. } if key == note.as_bytes())
+        });
+        (kept, staged)
+    }
+
+    /// The entry at `stored_id` reads as a message that verifies for this app, and goes into
+    /// no record of this app's: the reason `note_stored` keeps no note for it.
+    async fn verifies_with_no_place(wallet: &mut Paykit, stored_id: u64) {
+        let entry = wallet.app.parked_entry(stored_id).await.unwrap().unwrap();
+        let stored = parked_message(&entry, &wallet.identity())
+            .expect("the parked entry reads and verifies");
+        assert!(Box::pin(wallet.place_of(&stored, entry.seq))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// A payee's cancellation of a request, stored at a pay-only payer, goes into no record
     /// of this app's: no note is kept, so a restore-held stop over the payer's record of the
     /// request never waits for it (Paykit spec 7.2).
@@ -2308,6 +2338,7 @@ pub(crate) mod tests {
             serde_json::Map::new(),
         ))
         .await;
+        Box::pin(verifies_with_no_place(&mut wallet, stored_id)).await;
         let mut tx = Tx::default();
         assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
             .await
@@ -2354,6 +2385,19 @@ pub(crate) mod tests {
             body,
         ))
         .await;
+        // No record of the Allowance is held, which is why `place_of` gives it no place.
+        let target = crate::allowances::allowance_target(&bob, &id);
+        let record = wallet.app.record_key(&target).unwrap();
+        assert!(!crate::receive::holds_record(
+            wallet
+                .app
+                .shared_record(&record)
+                .await
+                .unwrap()
+                .map(|held| held.content)
+                .as_ref()
+        ));
+        Box::pin(verifies_with_no_place(&mut wallet, stored_id)).await;
         let mut tx = Tx::default();
         assert!(!Box::pin(wallet.note_stored(stored_id, &mut tx))
             .await
@@ -2366,8 +2410,6 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_empty());
-        let target = crate::allowances::allowance_target(&bob, &id);
-        let record = wallet.app.record_key(&target).unwrap();
         assert!(!wallet
             .unplaced_for(&[record], &bob, crate::restore_held::Records::Allowance)
             .await

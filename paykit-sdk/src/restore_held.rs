@@ -1259,33 +1259,42 @@ mod tests {
         }
     }
 
-    /// A payee's cancellation the client stores and tries again, told with no event ID as
-    /// an entry waiting for admission is, reaches Paykit as no duty: Paykit keeps no note of
-    /// it, so a restore-held stop over the payer's record of the request never waits for it
-    /// (Paykit spec 7.2). With a note kept, the same entry holds the stop
-    /// (`test_restore_held_unplaced_payee_cancellation_at_a_pay_only_payer`).
+    /// A payment request the client stores and tries again, told with no event ID as an
+    /// entry waiting for admission is, reaches Paykit as no duty: Paykit keeps no note of it,
+    /// so a restore-held stop over the payer's record of the request never waits for it
+    /// (Paykit spec 7.2). Told of as a duty, the same entry would be noted, and its note
+    /// would hold the stop.
     #[tokio::test]
     async fn test_restore_held_unplaced_ignores_an_entry_the_client_retries() {
-        use crate::stored::tests::{no_notes, parked_at_wallet};
+        use crate::stored::tests::{no_notes, note_staged, parked_at_wallet};
+        use crate::testkit::object;
         use crate::AppScopes;
         use pubky_dispatch_client::app::AppEvent;
 
-        let request = [1; 32];
         let (mut wallet, bob, id, mut events) = Box::pin(parked_at_wallet(
             AppScopes::new().pay().build().unwrap(),
             AppScopes::new().request().build().unwrap(),
-            Kind::PaymentRequestCancellation,
-            vec![request],
-            serde_json::Map::new(),
+            Kind::PaymentRequest,
+            vec![],
+            object(serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "order-1", "proposal_expires_at": null
+            })),
         ))
         .await;
         assert!(events.iter().any(|event| matches!(event,
             AppEvent::Parked { stored_id, .. } if *stored_id == id && event.id().is_none())));
+        // The entry is one Paykit keeps a note for when told of it as a duty; what that
+        // staged is dropped, so the store still holds no note.
+        assert_eq!(Box::pin(note_staged(&mut wallet, id)).await, (true, true));
+        assert!(no_notes(&wallet).await);
         // Paykit is handed the receive's events and every duty the client still owes it.
         events.extend(wallet.app_mut().unacknowledged_events().await.unwrap());
         Box::pin(wallet.take_stored_events(&events)).await.unwrap();
         assert!(no_notes(&wallet).await);
-        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &request));
+        let entry = wallet.app_mut().parked_entry(id).await.unwrap().unwrap();
+        let stored = crate::stored::parked_message(&entry, &wallet.identity()).unwrap();
+        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &stored.hash()));
         let record = wallet.activity_key(&payer).unwrap();
         assert!(!wallet
             .unplaced_for(&[record], &bob, Records::Activity)
