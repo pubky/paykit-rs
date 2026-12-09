@@ -13,9 +13,9 @@ totals
   requests still open at the end: 0
   virtual time: 240 ms
   rounds: 3
-  wire bytes: up 5638, down 2138
+  wire bytes: up 5678, down 2138
   store calls: get 100, scan 38, commit 10, commit_if 0, acquire 0
-  store bytes: read 13799, scanned 36232, written 46149
+  store bytes: read 13799, scanned 36340, written 46327
   timers armed: none
   rail calls: none
 
@@ -27,14 +27,14 @@ marks
 store bytes scanned by key family
   chain/: 0
   ocert/: 848
-  opq/: 16584
+  opq/: 16692
   out/: 6732
   p/paykit/bw/: 0
   sent/: 12068
 
 calls in order
   0 ms | mark start
-  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4614, down 1215
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 4654, down 1215
   round 2, 80 ms | shop -> peer-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
   round 3, 160 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
   240 ms | mark user_sees_result

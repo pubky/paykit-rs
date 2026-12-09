@@ -164,8 +164,6 @@ enum Crossing {
     Claim(pubky_dispatch_core::claims::ClaimStatus),
     /// No claim; then the request record can't be read again.
     RecordUnreadable,
-    /// No claim; another own app deleted the request record before.
-    RecordDeleted,
     /// No claim; then the Dispatch holds no request record (`404`), though the wallet keeps
     /// its copy.
     RecordNotFound,
@@ -203,14 +201,15 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
         )
         .await;
     wallet.receive(None).await.unwrap();
-    if let Crossing::RecordDeleted | Crossing::RecordRefused = crossing {
+    if let Crossing::RecordRefused = crossing {
         let mut phone = w.wallet("phone").await;
         phone.receive(None).await.unwrap();
-        let value = match crossing {
-            Crossing::RecordRefused => Some(crate::outcome_record::INVALID),
-            _ => None,
-        };
-        crate::outcome_record::phone_writes(&mut phone, &request, value).await;
+        crate::outcome_record::phone_writes(
+            &mut phone,
+            &request,
+            Some(crate::outcome_record::INVALID),
+        )
+        .await;
     }
     w.clock.advance_ms(11 * 60_000);
     reads.then(w.alice_id(), 0, false);
@@ -251,10 +250,9 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
             };
             serde_json::json!({ "claim": view.to_value() })
         }
-        Crossing::RecordUnreadable
-        | Crossing::RecordDeleted
-        | Crossing::RecordNotFound
-        | Crossing::RecordRefused => serde_json::Value::Null,
+        Crossing::RecordUnreadable | Crossing::RecordNotFound | Crossing::RecordRefused => {
+            serde_json::Value::Null
+        }
     };
     w.alice.dispatch().fail_next(Fault::Error {
         path: "/ops".into(),
@@ -336,18 +334,6 @@ async fn test_wallets_attempt_conflict_past_the_deadline_with_a_newer_write_refu
 }
 
 #[tokio::test]
-async fn test_wallets_attempt_conflict_past_the_deadline_with_the_record_gone_is_the_conflict() {
-    // Another own app deleted the request record; the `409` carries no claim and is
-    // answered past the deadline. The record read again isn't there, so nothing shows the
-    // request open: the conflict is the answer, not that the deadline passed.
-    let error = attempt_answered_past_the_deadline(Crossing::RecordDeleted).await;
-    assert!(
-        matches!(error, paykit_sdk::PaykitError::Conflict(_)),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
 async fn test_wallets_payment_past_the_deadline_shows_the_payees_cancellation_placed_elsewhere() {
     // Bob cancelled the request before its deadline, and the phone placed it in the record;
     // the wallet still holds the record as it was. Past the deadline, the record read again
@@ -385,14 +371,12 @@ async fn test_wallets_payment_past_the_deadline_shows_the_payees_cancellation_pl
 
 #[tokio::test]
 async fn test_wallets_payment_past_the_deadline_over_a_record_gone_or_unreadable() {
-    // The phone deletes the request record, writes a value that doesn't read, or writes the
-    // record of another request there; the wallet keeps no mark of what it saw and holds the
-    // record as it was. Past the deadline, the record read again shows no open request: one
-    // gone is not found, and one that doesn't read as this request a conflict, never that
-    // the deadline passed.
+    // The phone writes a value that doesn't read or the record of another request there; the
+    // wallet keeps no mark of what it saw and holds the record as it was. Past the deadline,
+    // the record read again shows no open request: a conflict, never that the deadline passed.
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
-    for write in ["delete", "invalid", "another"] {
+    for write in ["invalid", "another"] {
         let w = World::new();
         let store = Arc::new(crate::outcome_record::NoSeenMarks::default());
         let mut wallet = w
@@ -410,7 +394,6 @@ async fn test_wallets_payment_past_the_deadline_over_a_record_gone_or_unreadable
         phone.receive(None).await.unwrap();
         store.armed.store(true, Ordering::SeqCst);
         let value = match write {
-            "delete" => None,
             "invalid" => Some(crate::outcome_record::INVALID.to_vec()),
             _ => {
                 let target = crate::outcome_record::payer_record(&other);
@@ -425,18 +408,10 @@ async fn test_wallets_payment_past_the_deadline_over_a_record_gone_or_unreadable
             .await
             .outcome
             .unwrap_err();
-        if write == "delete" {
-            assert_eq!(
-                error.refusal(),
-                Some(&Refusal::NotFound),
-                "{write}: {error:?}"
-            );
-        } else {
-            assert!(
-                matches!(error, paykit_sdk::PaykitError::Conflict(_)),
-                "{write}: {error:?}"
-            );
-        }
+        assert!(
+            matches!(error, paykit_sdk::PaykitError::Conflict(_)),
+            "{write}: {error:?}"
+        );
         assert!(w.rail.all_executions().is_empty());
     }
 }

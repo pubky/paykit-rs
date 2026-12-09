@@ -1868,82 +1868,6 @@ async fn test_restore_held_divergent_allowance_end_released_after_confirmation()
     Box::pin(confirm_held_divergent(&mut shop, record, &end)).await;
 }
 
-async fn mark_payer_loss(wallet: &mut Paykit, request: &RequestRef) -> ActivityRecord {
-    let target = outcome_record::payer_record(request);
-    let key = wallet.app().record_key(&target).unwrap();
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let own = wallet.identity();
-    let mut record =
-        ActivityRecord::read(held.content.value().unwrap(), &own, ActivitySide::Payer).unwrap();
-    record.lost_to_delete = Some([73; 32]);
-    let written = wallet
-        .app_mut()
-        .put_record(&target, &record.to_json().unwrap(), Vec::new())
-        .await
-        .unwrap();
-    let current =
-        ActivityRecord::read(written.content.value().unwrap(), &own, ActivitySide::Payer).unwrap();
-    assert_eq!(current.lost_to_delete, record.lost_to_delete);
-    current
-}
-
-// restore_held.rs:615 returns the marked record so line 542 can release its exact proof.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_releases_the_recorded_proof() {
-    let w = World::new();
-    let (mut wallet, mut shop, request, (attempt, proof), backup) =
-        Box::pin(carried_proof(&w)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.proof.unwrap().message().msg_id, proof);
-    assert!(record.receipt.is_none());
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    Box::pin(released(&mut wallet, &proof)).await;
-    receive_message(&mut shop, &proof).await;
-    assert_eq!(w.rail.pay_calls(&attempt), 1);
-}
-
-// restore_held.rs:482 releases the recorded rejection even when the record names a delete.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_releases_the_recorded_rejection() {
-    let w = World::new();
-    let (mut wallet, request, stop, mut shop, backup) =
-        Box::pin(carried_rejection(&w, store())).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.response.unwrap().message().msg_id, stop);
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    Box::pin(released(&mut wallet, &stop)).await;
-    receive_message(&mut shop, &stop).await;
-}
-
-// restore_held.rs:535 withdraws a proof when the marked record holds its attempt's receipt.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_withdraws_the_receipted_proof() {
-    let w = World::new();
-    let (mut wallet, mut shop, request, (attempt, proof), backup) =
-        Box::pin(carried_proof(&w)).await;
-    let receipt = Box::pin(deliver_proof_and_receipt(&mut wallet, &mut shop, &proof)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.proof.unwrap().message().msg_id, proof);
-    assert_eq!(record.receipt.unwrap().message().msg_id, receipt);
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    assert!(held(&wallet, &proof).await);
-    let counts = decisions_through_listing(&mut wallet).await;
-    // The acceptance and the receipted proof are both in the backup.
-    assert_eq!(
-        (
-            counts.released,
-            counts.withdrawn,
-            counts.still_held.unwrap()
-        ),
-        (0, 2, 0)
-    );
-    assert!(!held(&wallet, &proof).await);
-    assert_eq!(w.rail.pay_calls(&attempt), 1);
-}
-
 /// The subject of the one stop notice of the held stop `id`.
 async fn stop_subject(app: &Paykit, id: &str) -> paykit_sdk::Notice {
     let mut notices: Vec<_> = app
@@ -2090,22 +2014,6 @@ async fn stop_notice_ids(app: &Paykit, id: &str) -> Vec<String> {
         .filter(|n| n.kind == NoticeKind::StopNotRecorded && n.msg_id.as_deref() == Some(id))
         .map(|n| n.id)
         .collect()
-}
-
-// restore_held.rs:499 checks whether the marked request is open when its rejection is absent.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_withdraws_the_unrecorded_rejection() {
-    let w = World::new();
-    let (mut wallet, request, stop, backup) = Box::pin(unrecorded_rejection(&w)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert!(record.response.is_none() && record.cancellation.is_none());
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    assert!(held(&wallet, &stop).await);
-    withdrawn(&mut wallet).await;
-    assert!(!held(&wallet, &stop).await);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(stop_notice_ids(&wallet, &stop).await.len(), 1);
 }
 
 async fn queue_list_request(wallet: &mut Paykit, to: [u8; 32]) -> String {

@@ -75,8 +75,7 @@ use crate::rail::{
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{
-    cancelled, payment_ended, payment_history_lost, rejected, request_of, unreadable_request,
-    Fresh, RequestRef,
+    cancelled, payment_ended, rejected, request_of, unreadable_request, Fresh, RequestRef,
 };
 use crate::state::{self, key};
 
@@ -339,6 +338,12 @@ pub struct PaymentDoubt {
     /// that it wasn't paid before that loss ([`Paykit::confirm_not_paid_before_loss`]).
     /// A Billing Period with incomplete pre-loss payment history stays held.
     pub before_loss: Option<crate::LossBoundary>,
+    /// History continuity or the provider-loss boundary is unverified (for example, an app
+    /// that joined after a provider loss without a local `LossBoundary`, or an active
+    /// unverified chain gap): another own app may have paid the obligation before the gap or
+    /// loss (Paykit spec 6, "Missing history"; Paykit spec 7.3). No automatic payment runs;
+    /// a user can still confirm paying a one-time request by hand over this doubt.
+    pub unverified_history: bool,
 }
 
 impl PaymentDoubt {
@@ -354,6 +359,7 @@ impl PaymentDoubt {
             || self.after_distrust
             || self.early_pin
             || self.before_loss.is_some()
+            || self.unverified_history
     }
 }
 
@@ -2018,9 +2024,6 @@ impl Paykit {
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
-        if record.lost_to_delete.is_some() {
-            return Err(payment_history_lost().into());
-        }
         if rejected(&record) {
             return Err(Refusal::Rejected.into());
         }
@@ -3236,13 +3239,18 @@ impl Paykit {
         let (pending_at_method, other_app_failed) =
             self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
-        let before_loss = self.loss_doubt(obligation, Some(request), period).await?;
-        if period.is_some() && before_loss.is_some() {
+        let loss_doubt = self.loss_doubt(obligation, Some(request), period).await?;
+        if period.is_some() && loss_doubt.is_doubtful() {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.3, 8.2: the Billing Period may have been paid early before the provider loss".into(),
                 doubt: None,
             }.into());
         }
+        let (before_loss, unverified_history) = match loss_doubt {
+            crate::loss::LossDoubt::None => (None, false),
+            crate::loss::LossDoubt::Boundary(boundary) => (Some(boundary), false),
+            crate::loss::LossDoubt::Unverified { real } => (real, true),
+        };
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.as_ref().map(|v| v.step),
@@ -3257,6 +3265,7 @@ impl Paykit {
             after_distrust: kept.after_distrust,
             early_pin: kept.early_pin,
             before_loss,
+            unverified_history,
         };
         // No automatic payment of a doubtful claim, whatever the options carry: only a user
         // pays over a doubt (Paykit spec 7.1, No automatic payment of doubtful claims).
@@ -3268,6 +3277,8 @@ impl Paykit {
                 "Dispatch spec 12.4: a restored attempt is unresolved"
             } else if before_loss.is_some() {
                 crate::loss::LOSS_DOUBT
+            } else if unverified_history {
+                "Paykit spec 7.3: continuity or provider loss boundary is unverified"
             } else if !doubt.pending_at_method.is_empty() {
                 "Paykit spec 7.1: a failed attempt's payment method still reports it pending"
             } else if !doubt.other_app_failed.is_empty() {
@@ -3577,8 +3588,6 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, Some(&identity))?
                 .ok_or_else(|| unsupported("the payee's public endpoints"));
         }
-        // Over a `payment_lists` record seen deleted, no list is paid from: it waits (Paykit
-        // spec 6; wire 5, "Incomplete protected-record contract"; `records::list_key_open`).
         let read = self.lists_read_of(payee).await?;
         // The version of each record's write selected from: every attempt on a list endpoint
         // is conditioned on it, never on a write the app refused (Dispatch spec 8.2).
@@ -6996,14 +7005,6 @@ impl Paykit {
         if on_heap(|| self.divergent_withholds(entry)).await? {
             return Ok(true);
         }
-        // Nor ever to a list destination over a record seen deleted (Paykit spec 6; wire 5):
-        // the attempt stays "may be paid" until the method's history or a receipt tells.
-        if self
-            .list_destination_held(&entry.payee, &entry.destination)
-            .await?
-        {
-            return Ok(true);
-        }
         // A Billing Period's request record is the one its payee cancels, beside the period
         // record the outcome writes (Paykit spec 8.2).
         let Some(natural) = entry.request_record()? else {
@@ -7047,8 +7048,7 @@ impl Paykit {
         target: &ActivityTarget,
         fresh: &ActivityRecord,
     ) -> Result<bool> {
-        Ok(fresh.lost_to_delete.is_some()
-            || fresh.shows_paid()
+        Ok(fresh.shows_paid()
             || cancelled(fresh)
             || rejected(fresh)
             || (fresh.manual_only && !entry.user_started)
@@ -7204,15 +7204,6 @@ impl Paykit {
         if self.payment_base_changed(entry).await? {
             return Ok(true);
         }
-        // A saved list destination over a record seen deleted is never handed off, a resumed
-        // attempt's included; the method's history and a receipt still settle it (Paykit
-        // spec 6; wire 5, "Incomplete protected-record contract").
-        if self
-            .list_destination_held(&entry.payee, &entry.destination)
-            .await?
-        {
-            return Ok(true);
-        }
         let crossing_payee = (entry.billing_period.is_some()
             && matches!(kind, Handoff::First { .. }))
         .then_some(entry.payee);
@@ -7234,11 +7225,13 @@ impl Paykit {
                 .await;
         }
         // An already accepted first attempt may finish across the seller's cancellation.
-        // A deletion that could have hidden a paid proof still holds it (Paykit spec 6, 8.1).
+        // An unreadable or missing request record still holds it (Paykit spec 6, 8.1).
         if entry.billing_period.is_none() && entry.request_hash.is_some() {
             let target = ActivityTarget::payer(entry.natural_key.clone());
-            if !matches!(on_heap(|| self.fresh_request(&target)).await?, Fresh::Held(record) if record.lost_to_delete.is_none())
-            {
+            if !matches!(
+                on_heap(|| self.fresh_request(&target)).await?,
+                Fresh::Held(_)
+            ) {
                 return Ok(true);
             }
         }

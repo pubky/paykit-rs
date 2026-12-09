@@ -2817,7 +2817,7 @@ pub(super) fn loss_notice(
     let sender = pubky_dispatch_core::enc::b64(sender);
     (
         format!("nt/{sender}/dropped-pd-{from:020}").into_bytes(),
-        json!({"v":2,"d":{
+        json!({"v":3,"d":{
             "kind":"dropped_messages_lost","counterparty":sender,"lost":[from,until],
             "raised_at_ms":until,"acknowledged":false
         }}),
@@ -2833,7 +2833,7 @@ fn retired_windows(
         .collect();
     (
         format!("ra/{}", pubky_dispatch_core::enc::b64(sender)).into_bytes(),
-        json!({"v":2,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
+        json!({"v":3,"d":{"unidentified_from":null,"originals":[],"retired":retired}}),
     )
 }
 
@@ -3083,64 +3083,6 @@ async fn test_reply_loss_expiry_keeps_an_unreported_mark_and_widens_an_existing_
     assert!(shown
         .iter()
         .any(|n| n.counterparty == Some(senders[1]) && n.lost_from_ms == Some(from + 1)));
-}
-
-/// Another of bob's apps, `till`, deletes the shop's record of `request`.
-async fn delete_request_record(till: &mut Paykit, w: &World, request: &SignedMessage) {
-    let target = RecordTarget::new(
-        DispatchCollection::new(
-            Collection::PayeeActivity.name(),
-            Collection::PayeeActivity.policy(None),
-        ),
-        &natural_key::request_record(&w.bob_id(), &request.hash()),
-    );
-    let entry = till
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    till.app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(entry))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn test_replies_kept_while_a_batch_of_its_write_is_kept_over_a_deleted_record() {
-    // The shop's record of the request comes, then another of bob's apps deletes it. Past
-    // the replies' 30 days the client keeps a batch of the first reply's later write: the
-    // record is gone, but the batch may still land, so that reply stays kept, while the
-    // other, with no batch kept, goes. Once the client drops the batch, the deleted record
-    // decides: the reply goes, nothing told (Paykit spec 8.1, Stored entries, Kept batch).
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = paid_before_recorded(&w, &mut wallet, &mut shop).await;
-    record_request(&w, &mut shop, &request).await;
-    let mut till = w
-        .join(
-            &w.bob,
-            "till",
-            paykit_sdk::AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    delete_request_record(&mut till, &w, &request).await;
-    w.clock
-        .advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 60 * 60_000);
-    shop.app_mut().rotate().await.unwrap();
-    shop.app_mut().flush_cursor().await.unwrap();
-    let replies = crate::common::kept_keys(&shop, "pr/").await;
-    assert_eq!(replies.len(), 2);
-    crate::common::hold_kept_write(&w.bob, &mut shop, &replies[0]).await;
-    shop.receive(None).await.unwrap();
-    assert_eq!(crate::common::kept_keys(&shop, "pr/").await, replies[..1]);
-    assert_eq!(crate::common::kept_keys(&shop, "hw/").await.len(), 1);
-    crate::common::resend_kept_batch(&w, &w.bob, ErrorCode::PermissionMissing);
-    shop.receive(None).await.unwrap();
-    shop.receive(None).await.unwrap();
-    assert!(crate::common::kept_keys(&shop, "pr/").await.is_empty());
-    assert!(crate::common::kept_keys(&shop, "hw/").await.is_empty());
-    assert!(shop.notices().await.unwrap().is_empty());
 }
 
 /// Alice's proof for `request`, a request with no Billing Periods, naming one: sent to the

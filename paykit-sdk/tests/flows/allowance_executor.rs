@@ -2123,80 +2123,6 @@ async fn test_allowance_resolution_refuses_a_failure_once_paid_history_was_seen(
 }
 
 #[tokio::test]
-async fn test_allowance_release_keeps_a_proof_seen_once_counted_after_its_record_is_gone() {
-    use paykit_lib::allowances::EntryOutcome;
-    use pubky_dispatch_client::app::{Collection, RecordTarget};
-    use pubky_dispatch_client::testing::Fault;
-
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
-    world.rail.set_history_payer(payer.identity());
-    let request = Box::pin(request_from(
-        &mut shop,
-        payer.identity(),
-        draft("7", world.clock.now_ms()),
-    ))
-    .await;
-    Box::pin(payer.receive(None)).await.unwrap();
-    world.rail.next(paykit_sdk::rail::Behaviour::Fail);
-    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
-        .await
-        .outcome
-        .unwrap();
-    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
-        panic!("{failed:?}");
-    };
-    let obligation = only_ledger(&payer).await.0.entries[0].obligation;
-    // The account's history keeps showing the failure; the payment completes after all, and
-    // its outcome can't be written yet.
-    assert!(world.rail.hold_history_outcome(&attempt_id));
-    world.rail.complete_after_failure(&attempt_id);
-    world.alice.dispatch().fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    Box::pin(payer.resume_payments()).await.unwrap();
-    assert_eq!(
-        only_ledger(&payer).await.0.entries[0].outcome,
-        Some(EntryOutcome::Failed)
-    );
-    // This installation sees the payment made.
-    let seen = Box::pin(payer.reconcile_allowance(&key))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((seen.lifetime().as_str(), seen.released()), ("7", 0));
-    // The payer record goes and the claim expires before `done` is copied.
-    let collection = paykit_lib::Collection::PayerActivity;
-    let target = RecordTarget::new(
-        Collection::new(collection.name(), collection.fixed_policy()),
-        &paykit_lib::derive::natural_key::request_record(&shop.identity(), &request.request_hash),
-    );
-    payer
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    world
-        .clock
-        .advance_ms(32 * pubky_dispatch_core::records::DAY_MS);
-    Box::pin(payer.receive(None)).await.unwrap();
-    assert!(payer
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .is_none());
-    // What it saw stays: the payment is still counted, not released by the failure the
-    // ledger holds.
-    let after = Box::pin(payer.reconcile_allowance(&key))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!((after.lifetime().as_str(), after.released()), ("7", 0));
-    assert_eq!(world.rail.executions(&attempt_id), 1);
-}
-
-#[tokio::test]
 async fn test_receive_copies_a_later_owner_failure_once() {
     use paykit_lib::allowances::EntryOutcome;
     use pubky_dispatch_client::app::{ClaimOp, OpBatch};
@@ -2808,7 +2734,6 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
     use paykit_lib::allowances::EntryOutcome;
     use paykit_sdk::rail::{Behaviour, RailOutcome};
     use paykit_sdk::Rail;
-    use pubky_dispatch_client::app::{Collection, RecordContent, RecordTarget};
 
     let store = crate::common::store();
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
@@ -2890,19 +2815,6 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
     );
     assert_eq!(only_ledger(&payer).await.1, compacted_version);
 
-    // The payer removes its completed activity. The claim now supplies the payment
-    // evidence when the method resumes listing this attempt as Failed.
-    let collection = paykit_lib::Collection::PayerActivity;
-    let target = RecordTarget::new(
-        Collection::new(collection.name(), collection.fixed_policy()),
-        &paykit_lib::derive::natural_key::request_record(&shop.identity(), &request.request_hash),
-    );
-    let activity = payer.app().record_key(&target).unwrap();
-    payer
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
     let before_copy = Box::pin(payer.backup()).await.unwrap();
     // Only the copy into paid totals needs to be written in this generation.
     let copy_service = if retire_copy_key {
@@ -2931,16 +2843,6 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
         RailOutcome::Failed
     );
     Box::pin(crate::common::finish_listing(&mut payer)).await;
-    assert_eq!(
-        payer
-            .app()
-            .shared_record(&activity)
-            .await
-            .unwrap()
-            .unwrap()
-            .content,
-        RecordContent::Deleted
-    );
     let (done, version) = only_ledger(&payer).await;
     assert_ne!(version, compacted_version);
     assert!(done.failed.is_empty());
@@ -3002,7 +2904,8 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
     drop(reopened);
 
     // This earlier backup predates the copied write. The service kept the terminal
-    // view but retired its signed entries, and the payer removed its activity.
+    // view and retired its signed entries, while the protected payer activity record
+    // remains intact so reconcile still sees the payment made (Paykit spec 6).
     let mut earlier = Box::pin(paykit_sdk::Paykit::restore(
         world.env(&world.alice, crate::common::store()),
         Default::default(),
@@ -3020,10 +2923,13 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
         .unwrap()
         .unwrap();
     assert!(read.view.tombstone && read.entries.is_empty());
-    assert!(Box::pin(earlier.reconcile_allowance(&key))
-        .await
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        Box::pin(earlier.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap(),
+        usage
+    );
     assert_eq!(only_ledger(&earlier).await.1, version);
     drop(earlier);
 
@@ -3068,15 +2974,6 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
         usage
     );
     assert_eq!(only_ledger(&restored).await, (done, version));
-    use pubky_dispatch_client::app::{KeptReason, RecordRead};
-    match restored.app_mut().read_record_fresh(&target).await.unwrap() {
-        RecordRead::Fresh(record) => assert_eq!(record.content, RecordContent::Deleted),
-        RecordRead::Kept {
-            reason: KeptReason::NotFound,
-            ..
-        } => {}
-        other => panic!("unexpected payer activity after deletion: {other:?}"),
-    }
     assert_eq!(world.rail.pay_calls(&attempt_id), 1);
     assert_eq!(world.rail.executions(&attempt_id), 1);
 }
@@ -7543,4 +7440,93 @@ async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn test_allowance_release_keeps_a_proof_seen_once_counted_after_its_record_is_gone() {
+    use paykit_lib::allowances::EntryOutcome;
+    use pubky_dispatch_client::testing::Fault;
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    let obligation = only_ledger(&payer).await.0.entries[0].obligation;
+    // The account's history keeps showing the failure; the payment completes after all, and
+    // its outcome can't be written yet.
+    assert!(world.rail.hold_history_outcome(&attempt_id));
+    world.rail.complete_after_failure(&attempt_id);
+    world.alice.dispatch().fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert_eq!(
+        only_ledger(&payer).await.0.entries[0].outcome,
+        Some(EntryOutcome::Failed)
+    );
+    // This installation sees the payment made.
+    let seen = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((seen.lifetime().as_str(), seen.released()), ("7", 0));
+
+    // Another own app overwrites the `payer_activity` record with an unreadable value and
+    // the claim ages out after 32 days before `done` is copied; then `payer` restores onto
+    // a fresh store from a backup taken after `seen` so it holds no readable activity copy.
+    let backup = payer.backup().await.unwrap();
+    let collection = paykit_lib::Collection::PayerActivity;
+    let activity_target = pubky_dispatch_client::app::RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(collection.name(), collection.fixed_policy()),
+        &paykit_lib::derive::natural_key::request_record(&shop.identity(), &request.request_hash),
+    );
+    let activity_key = payer.app().record_key(&activity_target).unwrap();
+    world.alice.dispatch().drop_record(&activity_key).unwrap();
+    world
+        .clock
+        .advance_ms(32 * pubky_dispatch_core::records::DAY_MS);
+    drop(payer);
+    let mut restored = paykit_sdk::Paykit::restore(
+        world.env(&world.alice, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&world.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    Box::pin(restored.receive(None)).await.unwrap();
+    Box::pin(restored.reconcile()).await.unwrap();
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+    assert!(restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+    // What it saw stays: the payment is still counted, not released by the failure the
+    // ledger holds.
+    let after = Box::pin(restored.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((after.lifetime().as_str(), after.released()), ("7", 0));
+    assert_eq!(world.rail.executions(&attempt_id), 1);
 }

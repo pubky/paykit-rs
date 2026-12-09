@@ -418,11 +418,6 @@ async fn test_provider_loss_disputed_receipt_expires_with_its_notice() {
     disputed_receipt(true, false).await;
 }
 
-#[tokio::test]
-async fn test_provider_loss_receipt_waits_over_a_disputed_signed_delete() {
-    disputed_receipt(false, true).await;
-}
-
 async fn disputed_receipt(expires: bool, delete: bool) {
     let w = World::new();
     let disk = store();
@@ -706,104 +701,6 @@ async fn test_provider_loss_restore_first_reads_the_current_activity() {
 }
 
 #[tokio::test]
-async fn test_provider_loss_disputed_delete_protects_its_cancellation_from_expiry_and_eviction() {
-    let w = World::new();
-    let lists = Arc::new(crate::common::ListsStore::default());
-    let mut wallet = w
-        .join_with(
-            &w.alice,
-            "wallet",
-            paykit_sdk::AppScopes::new()
-                .pay()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            PaykitConfig::default(),
-            lists.clone(),
-        )
-        .await;
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    let target = request_target(&request);
-    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, true).await;
-    let record = wallet.app().record_key(&target).unwrap();
-    let held = wallet.app().shared_record(&record).await.unwrap().unwrap();
-    assert_eq!(
-        held.content,
-        pubky_dispatch_client::app::RecordContent::Deleted
-    );
-    follow_loss(&mut wallet).await;
-    let wallet_id = wallet.app_id();
-    let cancel = |hash| {
-        let body = paykit_lib::bodies::RequestReply {
-            reason: None,
-            label: None,
-        }
-        .to_body()
-        .unwrap();
-        let signed = w.sign_as(
-            &w.bob,
-            "shop",
-            &w.alice,
-            "paykit.payment_request_cancellation",
-            vec![hash],
-            body,
-        );
-        next.send_plaintext(w.bob_id(), shop.app().cert(), &signed, &[wallet_id])
-            .unwrap();
-    };
-    lists.flag(&w.bob_id());
-    cancel(request.request_hash);
-    wallet.receive(None).await.unwrap();
-    let stop = format!(
-        "kc/{}/{}/{:020}",
-        pubky_dispatch_core::enc::b64(&record),
-        pubky_dispatch_core::enc::b64(&shop.app().cert().hash()),
-        wallet.app().own_identity().generation(),
-    )
-    .into_bytes();
-    assert!(
-        wallet
-            .app()
-            .protocol_get("paykit", &stop)
-            .await
-            .unwrap()
-            .is_some(),
-        "keep the known request's cancellation on admission"
-    );
-    assert_eq!(wallet.spam_count(&w.bob_id()).await.unwrap(), 0);
-    lists.unflag(&w.bob_id());
-    for i in 0..=paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
-        w.clock.advance_ms(1);
-        cancel([u8::try_from(i + 1).unwrap(); 32]);
-    }
-    wallet.receive(None).await.unwrap();
-    let kept = wallet.app().protocol_scan("paykit", b"kc/").await.unwrap();
-    assert!(
-        kept.iter().any(|(key, _)| key == &stop),
-        "the stop stays outside the capacity limit"
-    );
-    assert_eq!(kept.len(), paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER + 1);
-    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    wallet.receive(None).await.unwrap();
-    let kept = wallet.app().protocol_scan("paykit", b"kc/").await.unwrap();
-    assert_eq!(
-        kept.iter().map(|(key, _)| key).collect::<Vec<_>>(),
-        [&stop],
-        "the stop survives ordinary expiry"
-    );
-    accept_activity_successor(&w, &mut wallet, &mut phone, &target).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(
-        wallet.request(&request).await.unwrap().status,
-        RequestStatus::Cancelled
-    );
-}
-
-#[tokio::test]
 async fn test_provider_loss_disputed_request_keeps_its_known_payers_proof() {
     let w = World::new();
     let lists = Arc::new(crate::common::ListsStore::default());
@@ -1054,7 +951,7 @@ async fn test_provider_loss_disputed_subscription_classifies_replies_by_its_sign
     use paykit_sdk::AppScopes;
     use pubky_dispatch_client::app::AppEvent;
 
-    for delete_parent in [false, true] {
+    for delete_parent in [false] {
         let w = World::new();
         let lists = Arc::new(crate::common::ListsStore::default());
         let scopes = AppScopes::new()
@@ -1160,12 +1057,7 @@ async fn test_provider_loss_credit_uses_the_signed_payer_of_a_disputed_period() 
     use paykit_lib::collections::Collection;
     use paykit_sdk::AppScopes;
 
-    for (same_payer, delete_parent, dispute_period) in [
-        (false, false, true),
-        (true, false, true),
-        (false, true, true),
-        (false, true, false),
-    ] {
+    for (same_payer, delete_parent, dispute_period) in [(false, false, true), (true, false, true)] {
         let w = World::new();
         let scopes = AppScopes::new().request().build().unwrap();
         let mut shop = w.join(&w.alice, "shop", scopes.clone()).await;
@@ -1322,77 +1214,6 @@ async fn test_provider_loss_credit_uses_the_signed_payer_of_a_disputed_period() 
         }
         assert_eq!(executions(&w), 1);
     }
-}
-
-#[tokio::test]
-async fn test_provider_loss_restore_keeps_its_held_answer_over_a_disputed_delete() {
-    use crate::periods::queued;
-    let w = World::new();
-    let mut wallet = w
-        .join(
-            &w.alice,
-            "wallet",
-            paykit_sdk::AppScopes::new()
-                .pay()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-        )
-        .await;
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    wallet.block(&w.bob_id()).await.unwrap();
-    let answer = wallet.reject_request(&request, None).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let mut wallet = restored(&w, &backup).await;
-    let target = request_target(&request);
-    recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, true).await;
-    follow_loss(&mut wallet).await;
-    // The delete is divergent and the user hasn't confirmed it: its upload may still hold the
-    // request, so nothing is decided on it, and the answer stays held (Paykit spec 6).
-    wallet.unblock(&w.bob_id()).await.unwrap();
-    wallet.receive(None).await.unwrap();
-    let answers = wallet.app().protocol_scan("paykit", b"ha/").await.unwrap();
-    assert!(
-        answers
-            .iter()
-            .any(|(key, _)| key.ends_with(answer.as_bytes())),
-        "{answers:?}"
-    );
-    assert!(wallet
-        .app()
-        .protocol_get("paykit", b"ro")
-        .await
-        .unwrap()
-        .is_some());
-    assert!(!queued(&wallet, &answer).await);
-    assert!(!wallet
-        .notices()
-        .await
-        .unwrap()
-        .iter()
-        .any(|n| n.msg_id.as_deref() == Some(&answer)));
-    // A successor brings the request back; with the user's confirmation, the answer goes.
-    accept_activity_successor(&w, &mut wallet, &mut phone, &target).await;
-    confirm_reported_pauses(&mut wallet).await;
-    wallet.receive(None).await.unwrap();
-    assert!(wallet
-        .app()
-        .protocol_scan("paykit", b"ha/")
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(wallet
-        .app()
-        .protocol_get("paykit", b"ro")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(crate::common::possibly_delivered(&wallet, &answer).await);
 }
 
 #[tokio::test]
@@ -1659,81 +1480,6 @@ async fn test_provider_loss_kept_and_stored_details_wait_for_each_disputed_recor
             );
         }
     }
-}
-
-#[tokio::test]
-async fn test_provider_loss_another_apps_request_stays_in_custody_during_a_dispute() {
-    use paykit_lib::collections::Collection;
-    use paykit_lib::records::{ActivityRecord, ActivitySide};
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    phone.receive(None).await.unwrap();
-    let target = request_target(&request);
-    let sale = shop
-        .app_mut()
-        .read_record(&activity_target(&request, Collection::PayeeActivity))
-        .await
-        .unwrap()
-        .unwrap();
-    let sent = ActivityRecord::read(
-        sale.content.value().unwrap(),
-        &w.bob_id(),
-        ActivitySide::Payee,
-    )
-    .unwrap()
-    .request
-    .unwrap();
-    let next = recover_activity_with_phone_write(&w, &mut wallet, &mut phone, &target, true).await;
-    follow_loss(&mut wallet).await;
-    next.send_plaintext(
-        w.bob_id(),
-        shop.app().cert(),
-        sent.plaintext(),
-        &[wallet.app_id()],
-    )
-    .unwrap();
-    let read = wallet.app_mut().receive(None).await.unwrap();
-    let kept = wallet.app().protocol_scan("paykit", b"dw/").await.unwrap();
-    assert_eq!(kept.len(), 1, "{read:?}");
-    confirm_reported_pauses(&mut wallet).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(
-        wallet.app().protocol_scan("paykit", b"dw/").await.unwrap(),
-        kept
-    );
-    w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
-    let now = w.clock.now_ms();
-    next.push_missed(1, now - 1_000, now);
-    next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-        path: "records?collection".into(),
-        after: 3,
-    });
-    let read = wallet.receive(None).await.unwrap();
-    assert!(read.records_unlisted.is_some(), "{read:?}");
-    // A delete the copy holds while it may lack records decides nothing (Paykit spec 8.1,
-    // "Records not listed yet"): the request stays kept, neither written nor given up.
-    assert_eq!(
-        wallet.app().protocol_scan("paykit", b"dw/").await.unwrap(),
-        kept
-    );
-    // Listed again, it is given up with the host's notice, 30 days old.
-    wallet.receive(None).await.unwrap();
-    assert!(wallet
-        .app()
-        .protocol_scan("paykit", b"dw/")
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(wallet
-        .notices()
-        .await
-        .unwrap()
-        .iter()
-        .any(|n| n.msg_id.as_ref() == Some(&sent.message().msg_id)
-            && n.kind == paykit_sdk::NoticeKind::MessageGivenUp));
 }
 
 #[tokio::test]

@@ -190,14 +190,16 @@ fn derived(keys: &Keys) -> Vec<(Place<'static>, Value)> {
 }
 
 const POLICIES_DESCRIPTION: &str = "Wire 1.5, Dispatch wire 1.5: the policies of Paykit's \
-collections, each with its read scope, its write scopes and its policy hash, \
-hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., write_scope_n)), \
-hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its name, \
+collections, each with its read scope, its write scopes, any delete scope or permanent \
+generation, and its policy hash, \
+hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., write_scope_n, ...)), \
+hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its canonical \
+name, a delete-scoped policy appending two more parts, \"delete-scope\" and delete_scope, \
 a permanent policy appending two more parts, \"permanent\" and u64(generation), \
 zero for a null generation, and, last, \
-payee_activity's policy for a request labelled shop1.";
+paykit.payee_activity's policy for a request labelled shop1.";
 
-/// `policies`: each collection's fixed policy, and `payee_activity`'s under the label
+/// `policies`: each collection's fixed policy, and `paykit.payee_activity`'s under the label
 /// `shop1`.
 fn policies() -> Value {
     let shop1 = Label::parse(SHOP1).unwrap();
@@ -206,7 +208,10 @@ fn policies() -> Value {
         .map(|c| (c.name().to_owned(), c.fixed_policy()))
         .collect();
     named.push((
-        format!("payee_activity of a request labelled {SHOP1}"),
+        format!(
+            "{} of a request labelled {SHOP1}",
+            Collection::PayeeActivity.name()
+        ),
         Collection::PayeeActivity.policy(Some(&shop1)),
     ));
     let cases: Vec<Value> = named

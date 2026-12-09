@@ -54,9 +54,7 @@
 //! | `ml` | set by a `missed` item: the shared records aren't listed by Paykit since, so a record's absence means nothing yet; cleared by Paykit's next listing (`hold.rs`); never restored | |
 //! | `lp/<recipient>/<generation>/<message hash>` | outstanding original publication batch IDs, kept atomically before submission and retained across restore | yes |
 //! | `lres/<recipient>` | the applied list, its publisher and original signed message, its first delivery outcome (open, undelivered or unknown) and any kept confirmation of another version, prior offers' latest possible expiry, and the interval of an outstanding withdrawal | yes |
-//! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind, or was seen deleted (`lgone/`): never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
-//! | `lgone/<record key>` | set in the commit in which this app sees the `payment_lists` record deleted, or reads a value there carrying `lost_to_delete` (`LostListRecord`): no later value or absence of it places a list held there; never cleared, and a restore keeps the union of the installation's and the backup's | yes |
-//! | `lur/<record key>` | set once a list was held over the `payment_lists` record because it didn't read or bind: a later absence keeps the list held, as what that value held stays unknown; cleared only by a delete seen (`lgone/`), which holds the list anyway, and a restore keeps the union of the installation's and the backup's | yes |
+//! | `lh/<record key>` | a Private Payment List held because its `payment_lists` record doesn't read or bind: never written over it, which could drop its single-use marks, until the record reads and binds, never created over an absent key; deleted once the record holds the list | |
 //! | `kc/<record key>/<certificate hash>/<feed generation>` | a payee's cancellation of a request, kept until it is placed in the payer's request record | |
 //! | `peer/<pubky>` | a counterparty with Paykit activity, and when | |
 //! | `sv` | the highest service time the app verified, as the receive step and a flush last saw it, for the delivery hook's window of a held message, which judges by it, by the device clock only while none is kept; written also before every delivery Paykit starts. The client's own window for a message it queues again from signed plaintext, which ends a held answer released from its record, takes the later of the device clock and the service time instead, so under a fast device clock such an answer can be given up while a queued stop still goes (`send_holds.rs`, Paykit spec 8.1); never restored, a restore's first read writing it again | |
@@ -142,11 +140,11 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 2. A record of another version, such as
+/// The schema version of Paykit's local records: 3. A record of another version, such as
 /// state an earlier development build wrote, is refused where it is read, as a stored value
 /// that doesn't read; no earlier format is read or converted. Such state is not used: start
 /// from an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 2;
+pub(crate) const LOCAL_VERSION: u32 = 3;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -532,12 +530,12 @@ impl<'a> Binder<'a> {
         self.keys.ok_or_else(PaykitError::corrupt)
     }
 
-    /// The opaque collection identifier of `name`, as the client derives it (Dispatch spec 13.3).
+    /// The opaque collection ID of `name`, as the Dispatch client derives it (Dispatch wire 1.5).
     pub(crate) fn collection_id(&self, name: &str) -> Result<[u8; 32]> {
         Ok(self.keys()?.collection_id(name))
     }
 
-    /// The record key of `target`, as the client derives it (Dispatch spec 13.3).
+    /// The record key of `target`, as the Dispatch client derives it (Dispatch spec 13.3).
     pub(crate) fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32]> {
         self.keys()?.record_key(target)
     }
@@ -780,10 +778,9 @@ impl Stored for crate::receipt_delivery::ReceiptBatch {
         };
         if let Self::Applied(applied) = self {
             let cert = binder.cert.ok_or_else(PaykitError::corrupt)?;
-            let payee_activity =
-                binder.collection_id(paykit_lib::collections::Collection::PayeeActivity.name())?;
+            let collection = binder.collection_id(paykit_lib::Collection::PayeeActivity.name())?;
             if applied
-                .original(binder.identity(), &cert.app_id(), record, &payee_activity)
+                .original(binder.identity(), &cert.app_id(), record, &collection)
                 .is_none()
             {
                 return corrupt();
@@ -906,95 +903,6 @@ impl Stored for OwnBlockMark {
     }
 }
 
-/// That this app saw a `payment_lists` record deleted, or read a value at its key carrying
-/// `lost_to_delete` (`lgone/<record key>`; Paykit spec 6, "Visible deletion without a
-/// copy"; Paykit wire 5, "A visible delete without a copy" and "Incomplete
-/// protected-record contract"): the newest such version, and the delete's item hash. While
-/// it is kept, no value at that key is taken, and no list of that payee app is used, for
-/// any list version and whatever marks a value holds: a later authorization over a delete
-/// needs the Dispatch's lineage proof and its Paykit mapping, which this revision lacks, so
-/// wire 5 withholds it. An absence of the record keeps its list held too.
-///
-/// It is never removed: removing it would let a later absence of the record, or a value
-/// without the marks the delete took, read as a record never deleted, since no backup
-/// carries the client's own mark of what it saw, nor does a fresh store hold it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LostListRecord {
-    /// The record version of the newest delete seen, or of a write naming one: a report of
-    /// it again, or of an older one, as a covering read or a restore's listing gives,
-    /// changes nothing.
-    deleted: [u64; 2],
-    /// That delete's item hash, as the client reports a delete it verified (Dispatch wire
-    /// 6.6), which tells two deletes at one version apart, as a recovery can upload them
-    /// (Paykit spec 6); `None` when no report gave it, or two deletes at the version were
-    /// seen. Only an exact match is the same delete: any other at its version is merged.
-    #[serde(deserialize_with = "Option::deserialize")]
-    item: Option<[u8; 32]>,
-}
-
-impl LostListRecord {
-    /// The delete at record version `deleted`, of item hash `item` if the report gave it,
-    /// or a value carrying `lost_to_delete` written at that version: it names a delete that
-    /// lost content, which this app may never have seen (Paykit spec 6; wire 5).
-    pub(crate) fn over(
-        deleted: pubky_dispatch_core::ops::RecordVersion,
-        item: Option<[u8; 32]>,
-    ) -> Self {
-        Self {
-            deleted: [deleted.generation, deleted.version],
-            item,
-        }
-    }
-
-    /// Whether the newest delete kept is the one at `version`, known by its item hash: one
-    /// kept without it can't be told from another delete at that version.
-    pub(crate) fn deleted_at(&self, version: pubky_dispatch_core::ops::RecordVersion) -> bool {
-        self.deleted == [version.generation, version.version] && self.item.is_some()
-    }
-
-    /// The entry after `seen`, a delete seen now, is kept with it: the same delete, by its
-    /// item hash, or an older one, reported again changes nothing; a newer one, or another
-    /// at the same version, is merged in.
-    pub(crate) fn then(self, seen: Self) -> Self {
-        match seen.deleted.cmp(&self.deleted) {
-            std::cmp::Ordering::Less => self,
-            std::cmp::Ordering::Equal if self.item.is_some() && self.item == seen.item => self,
-            _ => self.merge(seen),
-        }
-    }
-
-    /// Both kept, as after a restore: the newer version, with its item hash, and none for
-    /// two different deletes at one version.
-    pub(crate) fn merge(self, other: Self) -> Self {
-        let item = match self.deleted.cmp(&other.deleted) {
-            std::cmp::Ordering::Greater => self.item,
-            std::cmp::Ordering::Less => other.item,
-            std::cmp::Ordering::Equal => self.item.filter(|_| self.item == other.item),
-        };
-        Self {
-            deleted: std::cmp::max(self.deleted, other.deleted),
-            item,
-        }
-    }
-}
-
-impl sealed::Sealed for LostListRecord {}
-
-/// Its delete's version is one a delete has: a write's, of a generation of at least 1
-/// (Dispatch wire 1.7, 3.3, 6.3).
-impl Stored for LostListRecord {
-    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
-        const MAX_INT: u64 = (1 << 53) - 1;
-        let [generation, seq] = self.deleted;
-        let valid = (1..=MAX_INT).contains(&seq) && (1..=MAX_INT).contains(&generation);
-        match family {
-            StateKey::ListRecordLost(_) if valid => Ok(()),
-            _ => corrupt(),
-        }
-    }
-}
-
 impl sealed::Sealed for crate::restore_held::HeldPass {}
 
 impl Stored for crate::restore_held::HeldPass {
@@ -1005,7 +913,6 @@ impl Stored for crate::restore_held::HeldPass {
         }
     }
 }
-
 impl sealed::Sealed for bool {}
 
 /// A mark, which every writer sets `true`.
@@ -1025,7 +932,6 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
-            | StateKey::ListRecordUnread(_)
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -1491,6 +1397,9 @@ impl Stored for KeptMessage {
         if (self.pending_create.is_some() || self.ended_acceptance.is_some())
             && !matches!(family, StateKey::AllowanceEnd { .. })
         {
+            return corrupt();
+        }
+        if self.missing_history && !matches!(family, StateKey::HeldList(_)) {
             return corrupt();
         }
         let message = self.stored(&binder.own)?;
@@ -2094,20 +2003,6 @@ impl Stored for crate::settlement_marks::ObservedMark {
     }
 }
 
-impl sealed::Sealed for crate::deletions::PayeeDeletion {}
-
-impl Stored for crate::deletions::PayeeDeletion {
-    fn bind(&self, key: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
-        if matches!(family, StateKey::PayeeDeletion{record,..} if self.matches(record))
-            && key == self.key()
-        {
-            Ok(())
-        } else {
-            corrupt()
-        }
-    }
-}
-
 impl sealed::Sealed for crate::deletions::ReceiptEvidence {}
 impl Stored for crate::deletions::ReceiptEvidence {
     fn bind(&self, key: &str, _: &StateKey, binder: &Binder<'_>) -> Result<()> {
@@ -2473,11 +2368,6 @@ pub(crate) mod key {
     pub(crate) fn credit_hold(record: &[u8; 32]) -> String {
         format!("{CREDIT_HOLDS}{}", b64(record))
     }
-    pub(crate) const PAYEE_DELETIONS: &str = "del/";
-
-    pub(crate) fn payee_deletions_at(record: &[u8; 32]) -> String {
-        format!("{PAYEE_DELETIONS}{}/", b64(record))
-    }
 
     pub(crate) const ASKS: &str = "ask/";
     pub(crate) const ANSWERS: &str = "ans/";
@@ -2527,8 +2417,6 @@ pub(crate) mod key {
     /// `lt`: a deny change or gap the client told, not followed by a read of the lists.
     pub(crate) const LISTS_TOLD: &str = "lt";
     pub(crate) const HELD_LISTS: &str = "lh/";
-    pub(crate) const LISTS_LOST: &str = "lgone/";
-    pub(crate) const LISTS_UNREAD: &str = "lur/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";
     pub(crate) const MISSED_UNLISTED: &str = "ml";
     pub(crate) const MISSED_CONSENTS: &str = "mc";
@@ -2958,20 +2846,6 @@ pub(crate) mod key {
         format!("{HELD_LISTS}{}", b64(record_key))
     }
 
-    /// Set once this app has seen the `payment_lists` record at `record_key` deleted
-    /// ([`LostListRecord`]), and never cleared.
-    pub(crate) fn list_record_lost(record_key: &[u8; 32]) -> String {
-        format!("{LISTS_LOST}{}", b64(record_key))
-    }
-
-    /// Set once a list is held over the `payment_lists` record at `record_key` because the
-    /// record didn't read or bind, so a later absence keeps the list held. A later value
-    /// that reads and binds is still taken, and the mark stays: what the unreadable value
-    /// held is still unknown. Only a delete seen replaces it ([`list_record_lost`]).
-    pub(crate) fn list_record_unread(record_key: &[u8; 32]) -> String {
-        format!("{LISTS_UNREAD}{}", b64(record_key))
-    }
-
     /// This app's block or unblock of `pubky` not yet shown by a read of the lists
     /// ([`OwnBlockMark`](super::OwnBlockMark)). A block is marked before the Dispatch is asked, so a crash before
     /// the call leaves it counted; its mark goes once the Dispatch took it, or once a read of
@@ -3082,13 +2956,6 @@ pub(crate) enum StateKey {
     RetainedReceipt([u8; 32]),
     /// A credit restriction on a record from the previous installation.
     CreditHold([u8; 32]),
-    /// One observed deletion and the state of its warning.
-    PayeeDeletion {
-        record: [u8; 32],
-        generation: u64,
-        version: u64,
-        delete: [u8; 32],
-    },
     /// `j/<attempt ID>`: a journal entry.
     Journal(AttemptId),
     /// `jf/<attempt ID>`: what the payment method said of an attempt.
@@ -3205,10 +3072,6 @@ pub(crate) enum StateKey {
     ListsTold,
     /// `lh/<record key>`: a list held over a record that didn't read.
     HeldList([u8; 32]),
-    /// `lgone/<record key>`: a `payment_lists` record seen deleted ([`LostListRecord`]).
-    ListRecordLost([u8; 32]),
-    /// `lur/<record key>`: a `payment_lists` record a list is held over that didn't read.
-    ListRecordUnread([u8; 32]),
     /// `side/<msg_id>`: the side of a message the app sent.
     Side(String),
     /// `ex/<msg_id>`: why an acceptance the app sent may go while sends are held.
@@ -3504,17 +3367,6 @@ impl StateKey {
                         }
                     }
                     "ch" => Self::CreditHold(b64_32(rest)?),
-                    "del" => {
-                        let (record, rest) = rest.split_once('/')?;
-                        let (generation, rest) = rest.split_once('/')?;
-                        let (version, hash) = rest.split_once('/')?;
-                        Self::PayeeDeletion {
-                            record: b64_32(record)?,
-                            generation: number(generation)?,
-                            version: number(version)?,
-                            delete: b64_32(hash)?,
-                        }
-                    }
                     "j" | "jf" | "off" | "po" => {
                         let attempt = AttemptId::parse(rest).ok()?;
                         if attempt.to_text() != rest {
@@ -3585,8 +3437,6 @@ impl StateKey {
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
-                    "lgone" => Self::ListRecordLost(b64_32(rest)?),
-                    "lur" => Self::ListRecordUnread(b64_32(rest)?),
                     "side" => Self::Side(msg_id(rest)?),
                     "ex" => Self::SendExemption(msg_id(rest)?),
                     "qs" => Self::QueuedStop(msg_id(rest)?),
@@ -3990,7 +3840,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 2, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 3, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4035,7 +3885,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":2,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":3,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4257,91 +4107,6 @@ mod tests {
         partial.as_object_mut().unwrap().remove("raised_ms");
         assert!(!reads::<crate::marks::LostOwed>(&at, partial));
         assert!(StateKey::parse(key::lost_owed(&[1; 32], "not-a-uuid").as_bytes()).is_none());
-    }
-
-    #[test]
-    fn test_state_lost_list_record_bound_to_a_delete_version() {
-        let at = key::list_record_lost(&[1; 32]);
-        let lost = serde_json::json!({ "deleted": [1, 4], "item": null });
-        assert!(reads::<LostListRecord>(&at, lost.clone()));
-        assert!(reads::<LostListRecord>(
-            &at,
-            serde_json::json!({ "deleted": [1, 4], "item": vec![6u8; 32] })
-        ));
-        // A delete's version is a write's: never `{0, 0}`, a version or a generation 0, or
-        // past the integers.
-        for deleted in [
-            serde_json::json!([0, 0]),
-            serde_json::json!([1, 0]),
-            serde_json::json!([0, 5]),
-            serde_json::json!([1, 9_007_199_254_740_992u64]),
-        ] {
-            let at_version = serde_json::json!({ "deleted": deleted, "item": null });
-            assert!(!reads::<LostListRecord>(&at, at_version));
-        }
-        // Every member is written, no other is, and a bare mark is no value of this family.
-        assert!(!reads::<LostListRecord>(
-            &at,
-            serde_json::json!({ "deleted": [1, 4] })
-        ));
-        assert!(!reads::<LostListRecord>(
-            &at,
-            serde_json::json!({ "deleted": [1, 4], "item": null, "copy": null })
-        ));
-        assert!(!reads::<bool>(&at, serde_json::json!(true)));
-        assert!(!reads::<LostListRecord>(&key::held_list(&[1; 32]), lost));
-    }
-
-    /// The entry for a delete at version `deleted` of generation 1, with item hash `item`.
-    fn lost_at(deleted: u64, item: Option<u8>) -> LostListRecord {
-        LostListRecord {
-            deleted: [1, deleted],
-            item: item.map(|byte| [byte; 32]),
-        }
-    }
-
-    #[test]
-    fn test_state_lost_list_record_keeps_the_newest_delete() {
-        // A restore keeps the newer delete, whichever side holds it.
-        assert_eq!(
-            lost_at(4, Some(1)).merge(lost_at(6, Some(2))),
-            lost_at(6, Some(2))
-        );
-        assert_eq!(
-            lost_at(6, Some(2)).merge(lost_at(4, Some(1))),
-            lost_at(6, Some(2))
-        );
-        // A delete reported again by its item, or an older one, changes nothing; a newer
-        // one is kept.
-        assert_eq!(
-            lost_at(6, Some(2)).then(lost_at(6, Some(2))),
-            lost_at(6, Some(2))
-        );
-        assert_eq!(
-            lost_at(6, Some(2)).then(lost_at(5, None)),
-            lost_at(6, Some(2))
-        );
-        assert_eq!(lost_at(6, Some(2)).then(lost_at(7, None)), lost_at(7, None));
-        let at = key::list_record_lost(&[1; 32]);
-        let value = serde_json::to_value(lost_at(7, None)).expect("a lost record serializes");
-        assert!(reads::<LostListRecord>(&at, value));
-    }
-
-    #[test]
-    fn test_state_lost_list_record_tells_deletes_at_one_version_apart_by_item() {
-        let one = lost_at(4, Some(1));
-        // Another delete at the same version, as a recovery can upload, or one whose item
-        // isn't known, is merged: the entry no longer names one delete (Paykit spec 6).
-        for other in [lost_at(4, Some(2)), lost_at(4, None)] {
-            assert_eq!(one.clone().then(other), lost_at(4, None));
-        }
-        // Only a delete known by its item is the one a later report may name again.
-        let version = pubky_dispatch_core::ops::RecordVersion {
-            generation: 1,
-            version: 4,
-        };
-        assert!(one.deleted_at(version));
-        assert!(!lost_at(4, None).deleted_at(version));
     }
 
     #[test]
@@ -4603,13 +4368,14 @@ mod tests {
         let bytes = encode(&7u64).unwrap();
         assert_eq!(decode::<u64>(&bytes).unwrap(), 7);
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
     #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":2,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":3,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4617,9 +4383,9 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":2}"#,
+            br#"{"v":3}"#,
             br#"{"v":null,"d":7}"#,
-            br#"{"v":1,"d":7}"#,
+            br#"{"v":2,"d":7}"#,
         ] {
             assert!(decode::<u64>(bytes).is_err());
         }
@@ -4839,14 +4605,6 @@ mod tests {
                 StateKey::Taken(format!("{}-7", "05".repeat(16))),
             ),
             (key::held_list(&pubky), StateKey::HeldList(pubky)),
-            (
-                key::list_record_lost(&pubky),
-                StateKey::ListRecordLost(pubky),
-            ),
-            (
-                key::list_record_unread(&pubky),
-                StateKey::ListRecordUnread(pubky),
-            ),
             (key::side(id), StateKey::Side(id.into())),
             (key::send_exemption(id), StateKey::SendExemption(id.into())),
             (key::queued_stop(id), StateKey::QueuedStop(id.into())),

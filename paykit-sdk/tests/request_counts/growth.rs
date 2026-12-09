@@ -290,19 +290,16 @@ const SENT_ON_SEND: &str = "each send has the Dispatch client authenticate every
                             several times over, as it queues the request and flushes the \
                             outbox";
 
-/// Why a receive reads every record and processed message.
-const RECORDS_ON_RECEIVE: &str = "the receive lists a collection through the Dispatch \
-                                  client's `records_of`, which scans every record the app \
-                                  holds (`rec/`), and the feed read prunes the processed \
-                                  message pairs by scanning them (`proct/`)";
+/// Why a receive reads every processed message.
+const PROCT_ON_RECEIVE: &str = "the feed read prunes the processed message pairs by scanning \
+                                them (`proct/`)";
 
-/// Why a receive reads every record, processed message and message it sent.
-const RECORDS_AND_SENT_ON_RECEIVE: &str = "the receive scans every record (`rec/`) and \
-                                           processed message pair (`proct/`), as on the \
-                                           records axis, and its flush of the outbox has the \
-                                           Dispatch client authenticate every message copy it \
-                                           keeps from the last 30 days (`sent/`, its \
-                                           `retained_copies`)";
+/// Why a receive reads every processed message and message it sent.
+const PROCT_AND_SENT_ON_RECEIVE: &str = "the feed read scans every processed message pair \
+                                         (`proct/`), as on the records axis, and its flush of \
+                                         the outbox has the Dispatch client authenticate every \
+                                         message copy it keeps from the last 30 days (`sent/`, \
+                                         its `retained_copies`)";
 
 /// Every known growth, on the scripted backend.
 pub const GROWTH_GAPS: &[GrowthGap] = &[
@@ -327,28 +324,28 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [217, 217],
-        entries: [44, 72],
-        families: &["proct/", "rec/"],
-        reason: RECORDS_ON_RECEIVE,
+        store_calls: [215, 215],
+        entries: [40, 54],
+        families: &["proct/"],
+        reason: PROCT_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [217, 217],
-        entries: [50, 120],
-        families: &["proct/", "rec/", "sent/"],
-        reason: RECORDS_AND_SENT_ON_RECEIVE,
+        store_calls: [215, 215],
+        entries: [46, 102],
+        families: &["proct/", "sent/"],
+        reason: PROCT_AND_SENT_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [217, 217],
-        entries: [56, 168],
-        families: &["proct/", "rec/", "sent/"],
-        reason: RECORDS_AND_SENT_ON_RECEIVE,
+        store_calls: [215, 215],
+        entries: [52, 150],
+        families: &["proct/", "sent/"],
+        reason: PROCT_AND_SENT_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {

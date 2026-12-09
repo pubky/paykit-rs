@@ -1039,9 +1039,6 @@ impl Paykit {
         let mut conditions = vec![self.app.record_condition(record).await?];
         let held = self.credit_input(record).await?.ok_or(Refusal::NotFound)?;
         let (target, bound) = self.bound_payee_record(&held)?;
-        if bound.lost_to_delete.is_some() {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
@@ -1058,12 +1055,6 @@ impl Paykit {
         // request decides whether its own destination or the named period details'
         // destination serves this occurrence (Paykit spec 8.2).
         let request_record = self.payee_request_record(&target, &bound).await?;
-        if request_record
-            .as_ref()
-            .is_some_and(|parent| parent.lost_to_delete.is_some())
-        {
-            return Err(Refusal::CreditHistoryLost.into());
-        }
         let id = &proof.payment_endpoint_identifier;
         let binding = bound.binding()?;
         let payment = match request_record.as_ref() {
@@ -1207,6 +1198,7 @@ impl Paykit {
                     rate_window,
                     deadline,
                     Some(not_before),
+                    Some(stored_request.message().created_at_ms),
                 )
             }
             // A period record whose request record the app holds but can't open or bind yet,
@@ -1223,26 +1215,42 @@ impl Paykit {
                 None,
                 None,
                 None,
+                None,
             ),
             None => return Err(Refusal::NotFound.into()),
         };
-        let (amount, payload, destination_expires, rate_window, deadline, not_before) = payment;
+        let (
+            amount,
+            payload,
+            destination_expires,
+            rate_window,
+            deadline,
+            not_before,
+            request_created_at_ms,
+        ) = payment;
         let settlement_id = self
             .rail
             .settlement_id(&proof.payment_endpoint_identifier, &proof.proof);
         let mut other_uncertain = false;
-        if let Some(settlement) = settlement_id.as_ref().filter(|_| bound.receipt.is_none()) {
+        if bound.receipt.is_none() {
             if on_heap(|| {
-                self.retained_credit(bound.receipt.as_ref().map(|r| r.hash()), settlement)
+                self.retained_credit(
+                    record,
+                    bound.receipt.as_ref().map(|r| r.hash()),
+                    settlement_id.as_deref(),
+                )
             })
             .await?
             {
                 return Ok(None);
             }
-            match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await? {
-                OtherCredit::Credited => return Ok(None),
-                OtherCredit::CantTell => other_uncertain = true,
-                _ => {}
+            if let Some(settlement) = settlement_id.as_ref() {
+                match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await?
+                {
+                    OtherCredit::Credited => return Ok(None),
+                    OtherCredit::CantTell => other_uncertain = true,
+                    _ => {}
+                }
             }
         }
         let check = ProofCheck {
@@ -1283,8 +1291,23 @@ impl Paykit {
             if settlement_id.is_none() && binding == RecordBinding::Unrequested {
                 return Ok(None);
             }
-            let loss = self.settlement_loss().await?;
-            let uncertain = loss.is_some_and(|loss| loss.settlement_uncertain(paid_at));
+            let loss_state = self.loss_state().await?;
+            let loss = loss_state.real_boundary();
+            let unverified = matches!(loss_state, crate::loss::LossState::Unverified { .. });
+            // After a provider loss or unproved chain gap, an occurrence whose parent request
+            // predates the loss (within the clock tolerance) may already have been credited at
+            // the lost service with another settlement, even if this proof settled after
+            // `uncertain_until_ms` (Paykit spec 6, "Continuous history" and "Missing history";
+            // Paykit spec 7.3).
+            let occurrence_uncertain = loss.is_some_and(|loss| match binding {
+                RecordBinding::Period { .. } | RecordBinding::Request { .. } => {
+                    loss.occurrence_uncertain(request_created_at_ms)
+                }
+                RecordBinding::Unrequested => false,
+            });
+            let uncertain = loss.is_some_and(|loss| loss.settlement_uncertain(paid_at))
+                || occurrence_uncertain
+                || unverified;
             let decision = if let Some(id) = &settlement_id {
                 match on_heap(|| {
                     self.settlement_credit(
@@ -2124,9 +2147,7 @@ impl Paykit {
         // and the block floor holds an open one whatever its status shows.
         let open = live(&status);
         let shared = held;
-        let held = if record.lost_to_delete.is_none()
-            && self.held_with(&mut reads.hold, &record_key, record).await?
-        {
+        let held = if self.held_with(&mut reads.hold, &record_key, record).await? {
             if live(&status) {
                 status = RequestStatus::Held;
             }
@@ -2329,9 +2350,6 @@ impl Paykit {
         }
         if cancelled(record) {
             return Ok(RequestStatus::Cancelled);
-        }
-        if record.lost_to_delete.is_some() {
-            return Ok(RequestStatus::MayBePaid);
         }
         if let Some(view) = view {
             match view.status {

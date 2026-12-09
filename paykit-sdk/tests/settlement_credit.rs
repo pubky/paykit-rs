@@ -1285,7 +1285,7 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     let paid_at = match when {
         SettlementTime::Before => boundary - 1,
         SettlementTime::At => boundary,
-        SettlementTime::After => boundary + 1,
+        SettlementTime::After => boundary + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1,
     };
     world.advance_ms(
         paid_at

@@ -858,10 +858,10 @@ async fn test_stored_refused_list_held_notes_its_sender() {
 }
 
 #[tokio::test]
-async fn test_stored_refused_first_list_stays_held_over_the_absent_key() {
-    // The first list's record write is refused, so no record exists: the list stays held,
-    // as no held list is created over an absent key, which can be a delete the service
-    // forgot (Paykit spec 6; wire 5, "Incomplete protected-record contract").
+async fn test_stored_refused_first_list_creates_at_zero_on_continuous_history() {
+    // The first list's record write is refused, so it is held. On a continuous history with
+    // no provider loss, the next receive creates the record at version `{0, 0}` and drops
+    // the hold, making the list payable (Paykit spec 6, "First creation").
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -873,14 +873,17 @@ async fn test_stored_refused_first_list_stays_held_over_the_absent_key() {
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
     }
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
+    assert!(wallet.held_lists().await.unwrap().is_empty());
     let payment = || {
         paykit_sdk::UnrequestedPayment::new(w.bob_id(), btc("0.0015"))
             .with_options(PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12")))
     };
-    let held = wallet.pay_without_request(payment()).await.outcome;
-    assert!(held.is_err(), "{held:?}");
-    assert!(w.rail.all_executions().is_empty());
+    let paid = wallet.pay_without_request(payment()).await.outcome;
+    assert!(
+        matches!(paid, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]
@@ -1878,7 +1881,7 @@ async fn test_stored_note_past_its_window_kept_when_its_write_errs() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: format!("j/{}", attempt_id.to_text()).into_bytes(),
-                value: br#"{"v":2,"d":{}}"#.to_vec(),
+                value: br#"{"v":3,"d":{}}"#.to_vec(),
             }],
         )
         .await
@@ -2184,55 +2187,6 @@ async fn test_stored_refused_request_never_written_over_a_value_awaiting_its_key
         wallet.request(&request).await.unwrap().status,
         RequestStatus::Open
     );
-}
-
-#[tokio::test]
-async fn test_stored_refused_receipt_never_opens_a_deleted_record() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    let record = shop.payee_activity().await.unwrap()[0].record;
-    assert!(shop.confirm_payment(&record).await.unwrap().is_some());
-    refuse_writes(&w.alice, 2);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(kept(&wallet, "se/").await.len(), 1);
-    // Meanwhile the payer's record of the request is deleted: a receipt never opens it.
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            paykit_lib::collections::Collection::PayerActivity.name(),
-            paykit_lib::collections::Collection::PayerActivity.policy(None),
-        ),
-        &paykit_lib::derive::natural_key::request_record(&w.bob_id(), &request.request_hash),
-    );
-    let entry = wallet
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    wallet
-        .app_mut()
-        .submit_batch(pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(entry))
-        .await
-        .unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    let written = w.record_writes(&w.alice, &key);
-    wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
-    assert_eq!(w.record_writes(&w.alice, &key), written);
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(
-        held.content,
-        pubky_dispatch_client::app::RecordContent::Deleted
-    );
-    assert_eq!(kept(&wallet, "se/").await.len(), 1);
 }
 
 #[tokio::test]
@@ -3497,7 +3451,7 @@ async fn test_stored_receipt_dropped_payee_blocked_asked_only_once_unblocked() {
 async fn seed_reply_mark(w: &World, app: &mut Paykit, sender: &[u8; 32]) -> u64 {
     let at = w.clock.now_ms();
     let value = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "earliest_ms": at,
