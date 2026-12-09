@@ -1504,20 +1504,10 @@ async fn test_restore_held_rejection_of_a_subscription_accepted_elsewhere_is_tol
 #[tokio::test]
 async fn test_restore_held_payer_only_cancellation_without_its_record_is_withdrawn() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let wallet = w.wallet("wallet").await;
     // A cancellation with no side kept and no payer record: a payer-only app can't hold it
     // as a payee's, so it is withdrawn rather than left to wait (Paykit spec 7.2).
-    let mut cancellation = OutgoingMessage::new(
-        w.bob_id(),
-        "paykit.payment_request_cancellation",
-        Default::default(),
-    );
-    cancellation.refs.push([7; 32]);
-    let id = wallet.app_mut().queue(cancellation).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    Box::pin(assert_stop_withdrawn_silently(&mut wallet, &id)).await;
+    Box::pin(unrecorded_cancellation_withdrawn(&w, wallet, &w.alice)).await;
 }
 
 /// A held stop with no kept side, under a certificate that neither pays nor reads the
@@ -1527,13 +1517,20 @@ async fn test_restore_held_payer_only_cancellation_without_its_record_is_withdra
 async fn test_restore_held_cancellation_of_unknown_side_is_withdrawn_under_a_certificate_that_does_not_pay(
 ) {
     let w = World::new();
-    let mut app = w
+    let app = w
         .join(
             &w.alice,
             "budget",
             AppScopes::new().allowance().build().unwrap(),
         )
         .await;
+    Box::pin(unrecorded_cancellation_withdrawn(&w, app, &w.alice)).await;
+}
+
+/// `app`, signed by `who`, queues a cancellation of bob's request with no side kept and no
+/// record of it, is backed up and restored: the restore withdraws the cancellation
+/// silently.
+async fn unrecorded_cancellation_withdrawn(w: &World, mut app: Paykit, who: &TestSigner) {
     let request = RequestRef {
         payee: w.bob_id(),
         request_hash: [7; 32],
@@ -1546,7 +1543,7 @@ async fn test_restore_held_cancellation_of_unknown_side_is_withdrawn_under_a_cer
     .await;
     let backup = app.backup().await.unwrap();
     drop(app);
-    let mut app = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
+    let mut app = Box::pin(restore(w, who, store(), &backup)).await;
     Box::pin(assert_stop_withdrawn_silently(&mut app, &id)).await;
 }
 
@@ -1698,6 +1695,17 @@ async fn queued_shop_end(w: &World) -> (Paykit, Paykit, [u8; 32], String) {
 async fn allowance_record(app: &Paykit, key: &[u8; 32]) -> AllowanceRecord {
     let held = app.app().shared_record(key).await.unwrap().unwrap();
     AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap()
+}
+
+/// The activity record `app` holds at `key`, read as `who`'s on `side`.
+async fn activity_record(
+    app: &Paykit,
+    key: &[u8; 32],
+    who: &[u8; 32],
+    side: ActivitySide,
+) -> ActivityRecord {
+    let held = app.app().shared_record(key).await.unwrap().unwrap();
+    ActivityRecord::read(held.content.value().unwrap(), who, side).unwrap()
 }
 
 // A carried Allowance end waits for the key to its record. Once the record opens,
@@ -2861,13 +2869,7 @@ async fn test_restore_held_kept_payee_cancellation_holds_the_payer_rejection() {
     let cancellation = shop.cancel_sent_request(&sale, None).await.unwrap();
     let kept = crate::one_time::stop_key(&w, &wallet, request.request_hash);
     assert_held_for_placement(&mut wallet, &stop, &kept).await;
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let before = ActivityRecord::read(
-        held.content.value().unwrap(),
-        &w.alice_id(),
-        ActivitySide::Payer,
-    )
-    .unwrap();
+    let before = activity_record(&wallet, &key, &w.alice_id(), ActivitySide::Payer).await;
     assert_eq!(before.response.unwrap().message().msg_id, stop);
     assert!(before.cancellation.is_none());
 
@@ -2879,13 +2881,7 @@ async fn test_restore_held_kept_payee_cancellation_holds_the_payer_rejection() {
         .await
         .unwrap()
         .is_none());
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let after = ActivityRecord::read(
-        held.content.value().unwrap(),
-        &w.alice_id(),
-        ActivitySide::Payer,
-    )
-    .unwrap();
+    let after = activity_record(&wallet, &key, &w.alice_id(), ActivitySide::Payer).await;
     assert_eq!(after.cancellation.unwrap().message().msg_id, cancellation);
 }
 
@@ -2917,13 +2913,7 @@ async fn test_restore_held_stored_payer_rejection_holds_the_payee_cancellation()
         .await
         .unwrap()
         .is_none());
-    let held = shop.app().shared_record(&sale).await.unwrap().unwrap();
-    let record = ActivityRecord::read(
-        held.content.value().unwrap(),
-        &w.bob_id(),
-        ActivitySide::Payee,
-    )
-    .unwrap();
+    let record = activity_record(&shop, &sale, &w.bob_id(), ActivitySide::Payee).await;
     assert_eq!(record.response.unwrap().message().msg_id, rejection);
 }
 
