@@ -2172,6 +2172,9 @@ async fn held_withdrawal_told_over(damage: impl FnOnce(Vec<u8>) -> Vec<u8>) {
         .into_iter()
         .filter(|notice| notice.kind == NoticeKind::PublicEndpointChangeNotPublished)
         .collect();
+    // `notices()` lists only the notices the host hasn't acknowledged, so the one read back
+    // is unacknowledged: writing over the damaged value dropped any acknowledgement it held,
+    // and the host is shown the change again.
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(notices[0].id, id);
     assert_eq!(
@@ -2190,10 +2193,14 @@ async fn test_own_record_unreadable_endpoint_change_notice_is_written_over_and_t
 
 #[tokio::test]
 async fn test_own_record_endpoint_change_notice_of_another_telling_is_written_over_and_told() {
-    // The notice the SDK wrote, changed to tell another change than its key names: it still
-    // decodes, and the receive writes over it the notice of the telling its key names.
+    // The notice the SDK wrote, acknowledged and changed to tell another change than its key
+    // names: it still decodes, and the receive writes over it the notice of the telling its
+    // key names, unacknowledged, so the change is shown again.
     held_withdrawal_told_over(|written| {
         let mut value: Value = serde_json::from_slice(&written).unwrap();
+        let acknowledged = &mut value["d"]["acknowledged"];
+        assert!(acknowledged.is_boolean(), "{acknowledged}");
+        *acknowledged = Value::Bool(true);
         let target = &mut value["d"]["telling"]["target"];
         assert!(target.is_string(), "{target}");
         *target = Value::String(pubky_dispatch_core::enc::b64(&[7; 32]));

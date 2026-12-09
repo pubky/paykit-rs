@@ -1337,13 +1337,14 @@ impl Paykit {
     /// Each telling is at a key of its own, the ID of what it keeps: told again,
     /// as after a crash before its clear, it is the same notice, left as it is, acknowledged
     /// or not, and acknowledging one telling never takes another's. A value at that key that
-    /// doesn't read, or isn't the notice its key names, is written over, as the held ask's
-    /// own key treats one (`Paykit::settle_held_endpoint_change`): that loses only its
-    /// acknowledgement, so the host may be shown the change again.
+    /// doesn't read, isn't the notice its key names, or that the store itself reports
+    /// corrupt, is written over, as the held ask's own key treats one
+    /// (`Paykit::settle_held_endpoint_change`): that loses only its acknowledgement, so the
+    /// host may be shown the change again.
     ///
     /// # Errors
     ///
-    /// A store failure.
+    /// A store failure, other than a corrupt value at the telling's key.
     pub(crate) async fn endpoint_change_not_published(
         &mut self,
         telling: crate::own_record::Telling,
