@@ -3,9 +3,9 @@
 //!
 //! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s: for each balance
 //! of the requested asset, its cheapest endpoint on the balance's rail and, where it is dearer and
-//! the spends are priced, its cheapest single-use one (direct), and one per service leg that delivers
-//! exactly the requested amount to a published endpoint of that asset, such as a withdrawal that
-//! debits sats and delivers USDT. [`route_payment`] ranks them and returns the route the review
+//! the spends are priced, its cheapest single-use one (direct), and one per service leg that
+//! delivers exactly the requested amount to a published endpoint of that asset, such as a
+//! withdrawal that debits sats and delivers USDT. [`route_payment`] ranks them and returns the route the review
 //! screen shows.
 //!
 //! A leg's debit in another asset than the requested one is priced only by the host's reference
