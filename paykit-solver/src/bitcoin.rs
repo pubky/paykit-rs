@@ -370,20 +370,36 @@ fn btc() -> Asset {
     Asset::new("btc").expect("btc is a valid asset")
 }
 
+/// The rails whose `address` payloads are EVM addresses, so their case is only a checksum.
+const EVM_RAILS: [&str; 7] = [
+    "arbitrum",
+    "avalanche",
+    "base",
+    "bsc",
+    "ethereum",
+    "optimism",
+    "polygon",
+];
+
 /// The `<destination>` part of a `route_id`: the endpoint's identifier and the SHA-256 of its
 /// payload in lowercase hex, so a replacement invoice or address gets its own ID. Bech32 payloads
 /// (BOLT11, LNURL, segwit addresses) and EVM addresses (an `address` payload of `0x` and 40 hex
-/// digits) are lowercased first, so a change of case keeps the ID.
+/// digits on an EVM rail) are lowercased first, so a change of case keeps the ID.
 pub(crate) fn destination(endpoint: &Endpoint) -> String {
     use ::bitcoin::hashes::{sha256, Hash as _};
     let bech32 = ["lightning-bolt11", "lightning-lnurl", "-p2wpkh", "-p2tr"]
         .iter()
         .any(|kind| endpoint.identifier.as_str().ends_with(kind));
     let payload = endpoint.payload.as_str().trim();
-    // An EVM address is an `address` payload of `0x` and 40 hex digits, whose case is only a
-    // checksum (EIP-55). No base58 address, such as a Tron or Solana one, starts with `0`, and
-    // other formats keep their case.
-    let evm_hex = endpoint.identifier.as_str().ends_with("-address")
+    // An EVM address is an `address` payload of `0x` and 40 hex digits on an EVM rail, whose
+    // case is only a checksum (EIP-55). Other rails and formats keep their case.
+    let mut segments = endpoint.identifier.as_str().split('-');
+    let evm_rail = segments
+        .nth(1)
+        .is_some_and(|rail| EVM_RAILS.contains(&rail))
+        && segments.next() == Some("address")
+        && segments.next().is_none();
+    let evm_hex = evm_rail
         && payload
             .strip_prefix("0x")
             .or_else(|| payload.strip_prefix("0X"))
