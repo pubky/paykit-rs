@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/c2b19c95f5f60937df3995efda13e477e9b1ff47/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/009bd939bc1e9a7e20a1db794373975252b520ea/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -260,13 +260,27 @@ bindings, `buildOnHeldRecord` on the wallet); the wallet never does so
 unasked (Dispatch spec 4.2). The next change of the record then replaces
 that entry, which may hold a record another build of the app signed later.
 The bindings report `RecordBaseUnread` as an `AccountEvent` with its cause
-(`RecordBaseCause`). The go-ahead is kept in memory only. It ends when a
-read finds the entry verifying or gone, when the app's provider changes,
-when the client loads its state again after a failed store write, and when
-the wallet is opened again. The event is then reported again while the base
-is still unread: ask the user again. For another cause `buildOnHeldRecord`
-is refused as `client_usage`, and before a restore's first read as
-`client_not_now`.
+(`RecordBaseCause`). Keep the `id` of the newest `RecordBaseUnread` with
+`EntryUnverified` shown to the user (in Rust,
+`AppEvent::RecordBaseUnread { id, .. }`; in the bindings, the `id` of its
+`WalletEvent`), and pass it to `build_on_held_record` once the user agrees.
+Acknowledging the event doesn't end its ID. The go-ahead is for the entry
+that event reported only, and is kept in memory only. It ends when a read
+finds the entry verifying or gone, when a read shows another entry that
+doesn't verify, when the app's provider changes, and when the client loads
+its state again after a failed store write. While the base is still unread,
+the event is then reported again with a new ID: show it and ask the user
+again. Opening the wallet again never restores a go-ahead. If the event is
+still unacknowledged, the wallet hands the same event back and its ID still
+answers it; if it was acknowledged, a new event is reported and the old ID is
+refused. A host that wants the user asked after every restart asks before it
+calls (Dispatch spec 4.2, 12.4). In the bindings, bytes that are not an
+event ID fail as `InvalidInput` (`event id`). An ID that is not of the newest
+event reported for the entry, and a call before a restore's first read, are
+refused as `client_not_now`: receive, show the newest event and ask again.
+For another cause, or with an ID of another store, the call is refused as
+`client_usage`. A store written by an earlier build refuses the go-ahead with
+`client_not_now` until a receive reports the entry again.
 
 When publication
 returns `Publication::AwaitingRecord`, the wallet still has a newer record
@@ -1072,7 +1086,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `own_recovery_required` | `ClientError::OwnRecoveryRequired` | `Recovery` | A recovery notice holds writes to this service. `receive` clears one that isn't permanent; one that stays needs the recovery. |
 | `approval_refused` | `AppRefusal::Approval` | `Permanent` | The approval doesn't pass its checks: ask for a new one. |
 | `backup_naming_key` | `AppRefusal::BackupNamingKey` | `Recovery` | The backup's naming key couldn't be authenticated (Dispatch spec 12.4): restore from a backup carrying a signed part, ask the signer for a fresh key bundle, or recover with the identity key and approve the app again. |
-| `client_not_now` | `AppRefusal::NotNow`: reconcile mode, the clocks apart, a read still owed, a push registration that kept changing, a push rotation with no registration | `NeedsUser` | Provisional. The Dispatch client gives a text reason only, which the bindings don't pass on: finish the reconciliation, check the device clock, `receive`, or, for a push rotation with no registration, `registerPush` first; then call again. |
+| `client_not_now` | `AppRefusal::NotNow`: reconcile mode, the clocks apart, a read still owed, a go-ahead naming an event that is not the newest, a push registration that kept changing, a push rotation with no registration | `NeedsUser` | Provisional. The Dispatch client gives a text reason only, which the bindings don't pass on: finish the reconciliation, check the device clock, `receive`, or, for a push rotation with no registration, `registerPush` first; then call again. |
 | `kept_batches_ahead` | `AppRefusal::KeptBatchesAhead` | `OutcomeUnknown` | The call's own batch was kept unsent behind earlier kept batches, which the wallet sends in order over its next reads: follow `more` on `receive`, then reconcile. Don't make the call again. A restore doesn't carry kept batches, so after one, reconcile decides. |
 | `client_usage` | `AppRefusal::Usage`, `ClientError::Usage` | `NotSent` | A value given breaks a Dispatch rule: fix the call. |
 | `carried_too_large` | `AppRefusal::CarriedTooLarge` | `NotSent` | Acknowledge the duty events acted on, then restore again. |
