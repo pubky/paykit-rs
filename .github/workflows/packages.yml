@@ -5,7 +5,7 @@ name: Wallet packages
 # a full package build takes long.
 on:
   push:
-    branches: [v0.2]
+    branches: [master, v0.2]
     paths:
       - "paykit-ffi/**"
       - "paykit-lib/**"
@@ -16,7 +16,7 @@ on:
       - "Cargo.lock"
       - ".github/workflows/packages.yml"
   pull_request:
-    branches: [v0.2, "feat/**"]
+    branches: [master, v0.2, "feat/**"]
     paths:
       - "paykit-ffi/**"
       - "paykit-lib/**"

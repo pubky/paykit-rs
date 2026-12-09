@@ -206,7 +206,10 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
     candidate_endpoints   : Vec<VerifiedPaymentEndpoint>   // Paykit spec 4, 7.2, 8.1, 8.4
     requested_amount      : PaymentAmount                  // Paykit wire 1.2
     conversion_rates      : Option<ConversionRates>        // Request fixed rates or Period details
+    reference_rates       : Option<ConversionRates>        // Host's current rates; only compare spends (solver-modes.md 2.1)
+    excluded_routes       : Vec<RouteId>                   // Routes whose attempts failed for this payment (solver-modes.md 3)
     payment_deadline_ms   : Option<u64>
+    rates_expire_at_ms    : Option<u64>                    // `expires_at` of Period details' rates (Paykit spec 8.2)
     active_allowance      : Option<AllowanceContext>       // Terms, ceilings, allowed identifiers
   preference_mode:
     Cheapest | Fastest | MostPrivate
@@ -222,6 +225,8 @@ plan(payment_target, preference_mode, wallet_state, identifier_table, policy) ->
 execute(confirmed_plan, ...):
   // Runs ONLY the single route confirmed by the user (or authorized by a standing same-asset
   // Section 8.3 Allowance whose counterparty and asset match the Payee's Request):
+  // 0. Check the route still fits its deadline with its whole `eta_s`
+  //    (solver-modes.md Section 3); if not, run nothing and plan again
   // 1. Write Paykit `attempt` with the route's `orphan_after` (Paykit spec 7.2 step 1)
   // 2. Commit with any provider (for example `swap.commit`) — does NOT release acceptance
   // 3. Run fresh pre-handoff checks (`final_payment_check`, `payment_fence`), then fund the
@@ -270,7 +275,9 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    `provider_trusted` > `fiat_attested`. Unknown classes are rejected.
 4. **Liveness fit:** routes requiring background wake-ups (such as reverse HTLC claims) require
    push wake support; background Allowance auto-pay (`BackgroundWake`) excludes routes that require
-   interactive foreground multi-step user confirmation.
+   interactive foreground multi-step user confirmation. A route whose indicative
+   `eta_s` misses its deadline (the payment deadline, the expiry of the Period details' rates
+   that price it, or both; `solver-modes.md` Section 3) is ineligible.
 5. **Leg cap and indicative fee cap:** at most one leg initially (`allow_two_leg = false` until
    single-leg real-device recovery metrics are established); if a provider advertises an indicative
    fee, it must fit the profile cap (for example 5% on `swap`) and the host payment method /
@@ -283,7 +290,8 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    period, per-payment, and lifetime limits (Paykit spec 8.3). Cross-asset routed fills to another
    Payee are not covered by a V1 same-asset Allowance and require explicit user confirmation unless
    a future widened Allowance term version explicitly authorizes that Payee and target asset
-   (Paykit spec 16).
+   (Paykit spec 16). In this version, a route with a `provider_trusted` or `fiat_attested` leg is
+   ineligible for `AllowanceAutoPay` and stays payable by hand.
 
 #### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
 
@@ -295,21 +303,24 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    Payee's output (`#302`, `pubky-swap#142` Section 7.1).
 8. **Quoted fee cap, freshness, and balance sufficiency:** the binding quote's total fee fits the
    profile cap and the host payment method / `paykit-solver` fee policy, `valid_until` is at least
-   5 s ahead, and `debit + max_fee <= spendable_balance`. This fee cap gates **route selection
+   5 s ahead, and `debit + max_fee <= spendable_balance` for each source balance the route draws
+   on, per asset: a route paying principal from one balance and fees (such as gas) from another
+   needs both to cover their part. When the route has a deadline, its quoted `eta_s` is known
+   and fits it (`solver-modes.md` Section 3). This fee cap gates **route selection
    during `plan`**; it does NOT cap post-settlement reverse-swap claim recovery once the owner's
    Lightning hold invoice has settled (Section 4.2 step 1).
 
 ### 3.3 Preference Modes (`#430`, `#449`)
 
-Once Stage A gates filter the candidate set, `plan` pre-ranks edges, fans out RFQs up to
-`policy.fanout_budget` (default 3; reduced in `MostPrivate`), applies Stage B gates to the returned
-binding quotes, and selects one winner:
-
-| Mode | Primary Objective | Tie-Breakers (in order) | Fan-out / Discovery Policy |
-|---|---|---|---|
-| `Cheapest` | Minimize total effective cost in source units (`service_fee + onchain_fee + claim_fee_budget`, or maximize `credit_min / (debit + max_fee)` across priced endpoints) | 1. Stronger atomicity class<br>2. Direct > Contact provider > Public provider<br>3. Faster expected finality | Queries direct rails, local service adapters, Contact providers, and top `fanout_budget` public providers |
-| `Fastest` | Minimize expected time to Payee settlement evidence (`0` round-trip instant off-chain rails such as Lightning / Spark / Arkade VTXO transfer < fast single-step service legs < multi-confirmation HTLC swaps) within `policy.fast_mode_max_fee_bps` | 1. Lower total effective cost<br>2. Stronger atomicity class<br>3. Fewer external round trips | Skips multi-block lockup routes when an instant direct or fast service route is within the fee cap |
-| `MostPrivate` | Maximize privacy class (minimize chain linkability, third-party custody/KYC exposure, and RFQ metadata leakage):<br>1. Single-use Private Payment List endpoint / Payjoin / blinded or `point`-locked direct leg<br>2. Reusable direct off-chain endpoint<br>3. Admitted Contact swap provider<br>4. Public `hash`-locked swap provider<br>5. External `provider_trusted` gateway/bridge | 1. Stronger atomicity class<br>2. Lower total effective cost<br>3. Faster expected finality | Restricts RFQ fan-out (`fanout_budget = 1` sequential or Contact-only when possible) so non-winning providers do not learn payment amounts and timing |
+Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct candidates
+first and sends no RFQ when one passes (a route that cannot settle by its deadline
+does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
+`policy.fanout_budget`, applies Stage B gates to the returned binding quotes, and ranks the
+survivors in the user's preference mode. [`solver-modes.md`](../solver/solver-modes.md) (`#449`)
+specifies the three modes,
+`Cheapest`, `Fastest` and `MostPrivate`: the facts each candidate carries, direct-first ranking,
+each mode's keys and tie-breakers, how each mode sends RFQs, and the thresholds and their
+defaults.
 
 **Frozen selection and refused-commit invariant.** `plan` never writes an `attempt` or commits with
 a provider. `execute` always writes Paykit's `attempt` first (Section 4.2 step 1; Paykit spec 7.2)
@@ -552,7 +563,8 @@ Integrates Flashnet Orchestra cross-chain / cross-layer conversion routes (build
      provider fees (such as fixed-output order modes). Standing-address deposit routes whose output
      is only an indicative estimate (or batched) MUST NOT auto-pay a Payee Request directly unless
      wrapped in an exact-out provider quote or confirmed as a wallet self-transfer first (Paykit
-     spec 7.2 step 1).
+     spec 7.2 step 1). Even with an exact-out quote, Gate 6 keeps every
+     `provider_trusted` route out of `AllowanceAutoPay` in this version: the user confirms it.
   2. **Strict chain and token pinning:** source and destination addresses and unit scaling (such as
      6-decimal Arbitrum USDT0 vs. 18-decimal BSC USDT, normalized to Paykit's exact decimal
      `PaymentAmount` via the `#733` identifier table) are validated before `attempt`; an EVM
