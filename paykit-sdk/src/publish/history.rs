@@ -381,8 +381,11 @@ mod tests {
             "publisher",
             &["paykit_request", "paykit_settlements", "paykit_contacts"],
         );
-        let blind = |natural: &[u8]| pubky_dispatch_core::enc::hash(natural);
-        let binder = state::Binder::new(publisher.id(), &publisher.cert, &blind);
+        let keys = state::TestKeyDerivation {
+            identity: publisher.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(publisher.id(), &publisher.cert, &keys);
         let mut held = issue(8, false);
         held.publisher = publisher.cert.app_id();
         let target = target(&held.publisher, &held.recipient, held.generation);
@@ -418,8 +421,11 @@ mod tests {
             "publisher",
             &["paykit_request", "paykit_settlements", "paykit_contacts"],
         );
-        let blind = |input: &[u8]| pubky_dispatch_core::enc::hash(input);
-        let binder = state::Binder::new(publisher.id(), &publisher.cert, &blind);
+        let keys = state::TestKeyDerivation {
+            identity: publisher.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(publisher.id(), &publisher.cert, &keys);
         let mut actual = issue(9, false);
         actual.publisher = publisher.cert.app_id();
         let reservation = ListReservation {

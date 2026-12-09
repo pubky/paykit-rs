@@ -1976,7 +1976,9 @@ fn receipt_effect(
     };
     let read = match fetched {
         Some(ClaimFetch::Read(read)) => Some(DispatchClaim::Read(Some(read.view.clone()))),
-        Some(ClaimFetch::Absent) => Some(DispatchClaim::Read(None)),
+        Some(ClaimFetch::Absent | ClaimFetch::DeletedAfterFinish(_)) => {
+            Some(DispatchClaim::Read(None))
+        }
         // Refused for good: no later read by this app passes, such as without `claims.read`.
         Some(ClaimFetch::Refused(code))
             if pubky_dispatch_core::http::ErrorCode::parse(code)

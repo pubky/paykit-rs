@@ -13,7 +13,7 @@ use pubky_dispatch_core::ident::Policy;
 pub(super) fn target(shop: &Paykit, recipient: &[u8; 32], generation: u64) -> RecordTarget {
     let policy = Policy::new("paykit_request", &["paykit_request"]).permanent(Some(generation));
     RecordTarget::new(
-        Collection::new("private_list_publications", policy),
+        Collection::new("paykit.private_list_publications", policy),
         &natural_key::list_publication(&shop.app_id(), recipient, generation),
     )
 }
@@ -245,7 +245,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     assert!(!page.more);
     let known = restored
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap();
     assert!(
@@ -261,7 +261,7 @@ async fn test_publication_restore_lists_former_and_current_recipients() {
     restored.receive(None).await.unwrap();
     let known = restored
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap();
     assert!(
@@ -1424,12 +1424,13 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     let renew = |app: &Paykit, requested| {
         let old = app.app().cert().clone();
         let cert = crate::certificate::renew(&w, app.app_id(), requested, 1_000);
-        crate::certificate::store_bundle(&w, app.app_id(), &cert);
         crate::certificate::list(&w, app.app_id(), &old, &cert);
+        crate::certificate::store_bundle(&w, app.app_id(), &cert);
         w.clock.advance_ms(1_000);
         cert
     };
     let authorized = renew(&app, &plain);
+    app.receive(None).await.unwrap();
     app.receive(None).await.unwrap();
     assert_eq!(app.app().cert().hash(), authorized.hash());
     let counter = target(&app, &w.bob_id(), 1);
@@ -1476,6 +1477,16 @@ async fn test_publication_restored_while_labelled_discovers_a_former_recipient_w
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), limited.hash());
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(w.record_writes(&w.alice, &key), 1);
     let authorized = renew(&restored, &plain);
     let grant = restored.receive(None).await.unwrap();
@@ -1721,7 +1732,7 @@ async fn test_publication_answers_only_its_chosen_contact_and_resends_the_same_l
     assert!(published(&shop, &wallet).await.is_empty());
     assert!(shop
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap()
         .is_empty());
@@ -2250,7 +2261,7 @@ async fn test_publication_waits_for_an_unknown_counter_key_before_repeating_an_o
     rotate(&latest, 3);
     store_bundle_at(&w, &latest, publisher, shop.app().cert(), 3);
     let family = Collection::with_permanent_generations(
-        "private_list_publications",
+        "paykit.private_list_publications",
         "paykit_request",
         &["paykit_request"],
     );

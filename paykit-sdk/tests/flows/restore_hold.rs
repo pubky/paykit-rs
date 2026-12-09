@@ -1570,7 +1570,7 @@ async fn backed_up_with_requests(
 
 /// The `manual_only` mark of each payer record `app` holds a value of (Paykit wire 5.3).
 async fn manual_only_marks(app: &Paykit) -> Vec<bool> {
-    let records = app.app().records_of("payer_activity").await.unwrap();
+    let records = app.app().records_of("paykit.payer_activity").await.unwrap();
     records
         .iter()
         .filter_map(|record| record.content.value())
@@ -1593,7 +1593,7 @@ async fn test_restore_clean_resumes_without_a_hold() {
     reconciled(&mut app).await;
     assert!(app
         .app()
-        .records_of("block_floor")
+        .records_of("paykit.block_floor")
         .await
         .unwrap()
         .is_empty());

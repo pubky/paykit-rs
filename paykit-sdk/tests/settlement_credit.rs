@@ -351,7 +351,7 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         let naming = reader.app().naming_key();
         let tag = settlement_tag(naming, &id);
         let number = settlement_bucket(&tag);
-        let key = SettlementBucket::record_key(number, naming)?;
+        let key = SettlementBucket::record_key(number, &reader.identity(), naming)?;
         let records = reader
             .app()
             .records_of(Collection::Settlements.name())
@@ -364,6 +364,7 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         let view = SettlementBucket::bind(
             bucket.content.value().ok_or("bucket unreadable")?,
             number,
+            &reader.identity(),
             naming,
             &key,
         )?;
@@ -589,7 +590,7 @@ async fn two_transactions(world: &World) -> TestResult {
     let naming = wallets.seller_wallet.app().naming_key();
     let [first, second] = transactions_in_one_bucket(naming)?;
     let number = settlement_bucket(&first.1);
-    let key = SettlementBucket::record_key(number, naming)?;
+    let key = SettlementBucket::record_key(number, &wallets.seller_wallet.identity(), naming)?;
     assert!(wallets
         .seller_wallet
         .app()
@@ -658,6 +659,7 @@ async fn two_transactions(world: &World) -> TestResult {
             let bucket = SettlementBucket::bind(
                 record.content.value().ok_or("unreadable bucket")?,
                 number,
+                &seller_wallet.identity(),
                 seller_wallet.app().naming_key(),
                 &key,
             )?;
@@ -964,6 +966,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
     let snapshot = SettlementBucket::bind(
         older.content.value().ok_or("first bucket unreadable")?,
         number,
+        &seller_wallets.labelled.identity(),
         seller_wallets.labelled.app().naming_key(),
         &key,
     )?;
@@ -995,6 +998,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
             .value()
             .ok_or("cannot open complete bucket")?,
         number,
+        &seller_wallets.seller_wallet.identity(),
         seller_wallets.seller_wallet.app().naming_key(),
         &key,
     )?;
@@ -1099,6 +1103,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
             .value()
             .ok_or("repaired bucket unreadable")?,
         number,
+        &seller_wallets.labelled.identity(),
         seller_wallets.labelled.app().naming_key(),
         &key,
     )?;
@@ -1320,6 +1325,7 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     let bucket = SettlementBucket::bind(
         current.content.value().ok_or("unreadable rebuilt bucket")?,
         number,
+        &seller.identity(),
         seller.app().naming_key(),
         &key,
     )?;

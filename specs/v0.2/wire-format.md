@@ -80,17 +80,19 @@ Paykit's identifiers, beside the Dispatch's (Dispatch wire 1.7):
 
 | Collection | Record | Natural key |
 |---|---|---|
-| `payer_activity`, `payee_activity` | request record | `lp(payee identity, request hash)` |
-| `payer_activity`, `payee_activity` | period record | `lp(payee identity, request hash, u64(period start in Unix seconds))` |
-| `payer_activity` | payment without a request | `lp(own identity, attempt ID)` |
-| `payee_activity` | payment without a request | `lp(Payment Endpoint Identifier text, settlement ID)`, below |
-| `payment_lists` | one per payee app | `lp(payee identity, publishing app ID (16 bytes))` |
-| `private_list_publications` | one per publishing app, recipient and generation | `lp(publishing app ID (16 bytes), recipient identity (32 bytes), u64(publishing identity generation))` |
-| `recovery_uploads` | one per original app and recovery opening | `lp(original App ID (16 bytes), opening identity document hash (32 bytes))` |
-| `allowance_proposals` | one per pending Allowance proposal | `lp(counterparty identity, allowance_id text)` |
-| `allowances`, `allowance_ledgers` | one per Allowance | `lp(counterparty identity, allowance_id text)` |
-| `block_floor` | the one record | `lp(own identity)` |
-| `settlements` | one per bucket of settlements | `lp(u64(bucket))`, the bucket a number from 0 to 1023, below |
+| `paykit.payer_activity`, `paykit.payee_activity` | request record | `lp(payee identity, request hash)` |
+| `paykit.payer_activity`, `paykit.payee_activity` | period record | `lp(payee identity, request hash, u64(period start in Unix seconds))` |
+| `paykit.payer_activity` | payment without a request | `lp(own identity, attempt ID)` |
+| `paykit.payee_activity` | payment without a request | `lp(Payment Endpoint Identifier text, settlement ID)`, below |
+| `paykit.payment_lists` | one per payee app | `lp(payee identity, publishing app ID (16 bytes))` |
+| `paykit.private_list_publications` | one per publishing app, recipient and generation | `lp(publishing app ID (16 bytes), recipient identity (32 bytes), u64(publishing identity generation))` |
+| `paykit.recovery_uploads` | one per original app and recovery opening | `lp(original App ID (16 bytes), opening identity document hash (32 bytes))` |
+| `paykit.allowance_proposals` | one per pending Allowance proposal | `lp(counterparty identity, allowance_id text)` |
+| `paykit.allowances`, `paykit.allowance_ledgers` | one per Allowance | `lp(counterparty identity, allowance_id text)` |
+| `paykit.block_floor` | the one record | `lp(own identity)` |
+| `paykit.settlements` | one per bucket of settlements | `lp(u64(bucket))`, the bucket a number from 0 to 1023, below |
+
+Each collection's canonical name is prefixed with `paykit.` (Dispatch spec 1), and its wire collection ID `C = collection_id(own identity, naming key, canonical name)` and record keys derive with `own identity` and `naming key` as in Dispatch wire 1.5.
 
 - **Whose naming key** is the Dispatch's rule (Dispatch wire 1.5), for obligations too: the payer's, whose Dispatch holds the claim, whatever the destination. The claim's attempt, the payment method's idempotency key, the proof and the receipt carry the attempt ID itself. Only a holder of the payer's naming key can compute the claim key from it. The service sees both the obligation and the attempt ID in the claim, so blinding keeps the claim key from those who hold only the attempt ID, not from the service. The obligation names no payee, so a holder of the naming key can't test guesses of the payee against it (Dispatch spec 14, 15).
 - **Period start** in a derivation is the Billing Period's `starts_at` in Unix seconds, rounded down; periods start on whole seconds whenever the recurrence's `anchor` does, and an anchor with milliseconds is rounded down the same way.
@@ -753,7 +755,7 @@ Between apps of one identity only, through the own inbox, wrapped only to the ex
 
 ```json
 {
-  "allowance_record": "NVzuzRtwQjwMC1lVxORmQIb8Gk7nz_7hic-lhJD2aPs",
+  "allowance_record": "jaLefpvWWgxfwl5Np_u7VPU7OGBtOh2BNxOKC4U7D2U",
   "reason": "ended"
 }
 ```
@@ -796,17 +798,17 @@ Until an adopted Dispatch revision and its Paykit mapping and implementation pro
 
 | Collection | `read_scope` | `write_scopes` | Permanence | Policy hash in `identifiers.json` |
 |---|---|---|---|---|
-| `payer_activity` | `paykit_pay` | `["paykit_pay"]` | Ordinary | `policies` |
-| `payee_activity` | `paykit_request` | `["paykit_request"]` | Ordinary | `policies` |
-| `payee_activity`, a request sent under a label | `paykit_request:<label>` | `["paykit_request:<label>"]` | Ordinary | `policies` (label `shop1`) |
-| `payment_lists` | `paykit_pay` | `["paykit_pay"]` | Ordinary | `policies` |
-| `private_list_publications` | `paykit_request` | `["paykit_request"]` | Permanent for the named generation (5.8) | `record_keys` (shop publication for Alice) |
-| `recovery_uploads` | `paykit_recovery` | `["paykit_recovery"]` | Ordinary | `policies` |
-| `allowance_proposals` | `paykit_allowance` | `["paykit_allowance"]` | Ordinary | `policies` |
-| `allowances` | `paykit_allowance` | `["paykit_allowance"]` | Permanent, `generation: null` | `policies` |
-| `allowance_ledgers` | `paykit_allowance` | `["paykit_allowance_execute"]` | Permanent, `generation: null` | `policies` |
-| `block_floor` | `paykit_pay` | `["paykit_pay"]` | Permanent, `generation: null` | `policies` |
-| `settlements` | `paykit_settlements` | `["paykit_settlements"]` | Permanent, `generation: null` | `policies` |
+| `paykit.payer_activity` | `paykit_pay` | `["paykit_pay"]` | Ordinary | `policies` |
+| `paykit.payee_activity` | `paykit_request` | `["paykit_request"]` | Ordinary | `policies` |
+| `paykit.payee_activity`, a request sent under a label | `paykit_request:<label>` | `["paykit_request:<label>"]` | Ordinary | `policies` (label `shop1`) |
+| `paykit.payment_lists` | `paykit_pay` | `["paykit_pay"]` | Ordinary | `policies` |
+| `paykit.private_list_publications` | `paykit_request` | `["paykit_request"]` | Permanent for the named generation (5.8) | `record_keys` (shop publication for Alice) |
+| `paykit.recovery_uploads` | `paykit_recovery` | `["paykit_recovery"]` | Ordinary | `policies` |
+| `paykit.allowance_proposals` | `paykit_allowance` | `["paykit_allowance"]` | Ordinary | `policies` |
+| `paykit.allowances` | `paykit_allowance` | `["paykit_allowance"]` | Permanent, `generation: null` | `policies` |
+| `paykit.allowance_ledgers` | `paykit_allowance` | `["paykit_allowance_execute"]` | Permanent, `generation: null` | `policies` |
+| `paykit.block_floor` | `paykit_pay` | `["paykit_pay"]` | Permanent, `generation: null` | `policies` |
+| `paykit.settlements` | `paykit_settlements` | `["paykit_settlements"]` | Permanent, `generation: null` | `policies` |
 
 Apps ignore a record in these collections whose policy differs. The permanent Allowance key guards pending proposals (spec 8.3.1). The ledger's fixed policy has read scope `paykit_allowance`, sole write scope `paykit_allowance_execute` and permanent generation `null`. The same write scope applies to the original creation and every successor. Derive the account's single ledger key with that policy and the named collection (Dispatch wire 1.5, 6.2). Creation requires absence at application. The service refuses deletion of the permanent record. Paykit separately verifies the sealed value, original Q and current executor authority. A labelled request's records, its request record and its period records, have its label's policy, are sealed with the label key (Dispatch wire 1.5) under the AAD of Dispatch wire 6.2 with `scope` `paykit_request:<label>`, and bind that label (5.3).
 
@@ -858,7 +860,7 @@ A payer's period record may hold no message: besides `v` and `counterparty`, onl
 
 A payment without a request to a public endpoint made while the payer's own Dispatch didn't answer has the same record and claim, under spec 8.4, Late recording. Recording never makes another payment call or changes the original attempt ID or obligation. Once success is authoritatively known, including from later method history, and reconciliation permits recording, the payer accounts for every possibly submitted batch and reads the claim before creating one. Only when no earlier recording batch applied and none can still apply does it prepare the batch of that original `attempt` and this record, with a `deadline` 10 minutes after a fresh verified service time. An expired unsubmitted batch or an established non-applied batch may be replaced under those same conditions; the Dispatch's first returning answer fixes no deadline. For a submitted batch with no answer, ordinary retries use the same signed batch. The payer prepares a replacement only after it establishes that the earlier batch did not apply and cannot still apply. A restored journal, an absent claim after loss or forgetting, or expired batch evidence is no proof of non-application. If the attempt exists, the payer uses its actual step and pinned deadline, reads this record, and, once success is known, completes only a still open or unknown attempt with `done` and the record with its proof, even after that deadline. A done attempt is not completed twice; a failed or subsequently forgotten claim follows spec 7.2's payment-proof and receipt correction rules without creating a fresh attempt. The record and unresolved batches remain accounted for under the restore and provider-loss rules. The positive and negative runtime cases are required by spec 18.
 
-A request record sits at the key derived from `blind(lp(payee, request hash))`, a period record at `blind(lp(payee, request hash, u64(period start)))` (Dispatch wire 1.5). Readers check that the stored request's hash matches the record key, recomputing it with their own naming key.
+A request record sits at the key derived from `record_blind(C, lp(payee, request hash))`, a period record at `record_blind(C, lp(payee, request hash, u64(period start)))`, where `C` is the collection's opaque `collection_id` (Dispatch wire 1.5). Readers check that the stored request's hash matches the record key, recomputing it with their own identity and naming key.
 
 **Binding** (Dispatch spec 8.2): every stored message names the record's obligation by its own signed fields, never by the record's unsigned members:
 

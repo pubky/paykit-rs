@@ -82,7 +82,11 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
         .cancel_sent_request(&unused_key, None)
         .await?;
     let number = settlement_bucket(&tag);
-    let key = SettlementBucket::record_key(number, wallets.seller_wallet.app().naming_key())?;
+    let key = SettlementBucket::record_key(
+        number,
+        &wallets.seller_wallet.identity(),
+        wallets.seller_wallet.app().naming_key(),
+    )?;
     let caller = pubky_dispatch_core::enc::zbase32_encode(&wallets.labelled.app_id());
     let ops_path = format!("/v1/{}/ops", identity.key().id());
     let quota_answers = Arc::new(Mutex::new(Vec::new()));
@@ -290,6 +294,7 @@ async fn confirm_after_quota(world: &World, fail_notice: bool) -> TestResult {
     let bucket = SettlementBucket::bind(
         current.content.value().ok_or("unreadable settlement")?,
         number,
+        &wallets.seller_wallet.identity(),
         naming,
         &key,
     )?;

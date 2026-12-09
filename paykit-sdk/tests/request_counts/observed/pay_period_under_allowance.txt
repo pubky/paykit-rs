@@ -13,7 +13,7 @@ totals
   requests still open at the end: 0
   virtual time: 3120 ms
   rounds: 39
-  wire bytes: up 24511, down 252781
+  wire bytes: up 24867, down 254421
   store calls: get 845, scan 211, commit 66, commit_if 0, acquire 0
   store bytes: not compared: they vary from run to run
   timers armed: none
@@ -50,48 +50,48 @@ calls in order
   round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 404, up 0, down 42
   round 2, 80 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
   round 3, 160 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id2} [get_claim] -> 404, up 0, down 41
-  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
-  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 4548
+  round 4, 240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
+  round 5, 320 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 4647
   400 ms | rail allowance_history
   round 6, 400 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id5} [get_claim] -> 200, up 0, down 485
-  round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id6} [get_record] -> 200, up 0, down 13954
+  round 7, 480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id6} [get_record] -> 200, up 0, down 14052
   560 ms | rail select_endpoints
   560 ms | rail transfer
   round 8, 560 ms | wallet -> own-homeserver GET /{payer}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 805
-  round 9, 640 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 13893, down 4630
-  round 10, 720 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
-  round 11, 800 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5123
+  round 9, 640 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 14051, down 4630
+  round 10, 720 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
+  round 11, 800 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5222
   round 12, 880 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id2} [get_claim] -> 200, up 0, down 2976
-  round 13, 960 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 14, 1040 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
-  round 15, 1120 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
+  round 13, 960 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 14, 1040 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
+  round 15, 1120 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
   round 16, 1200 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  round 17, 1280 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 18, 1360 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
-  round 19, 1440 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
+  round 17, 1280 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 18, 1360 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
+  round 19, 1440 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
   round 20, 1520 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  round 21, 1600 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 22, 1680 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
+  round 21, 1600 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 22, 1680 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
   1760 ms | rail transfer
-  round 23, 1760 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 24, 1840 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
-  round 25, 1920 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
+  round 23, 1760 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 24, 1840 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
+  round 25, 1920 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
   round 26, 2000 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  round 27, 2080 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 28, 2160 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
-  round 29, 2240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
+  round 27, 2080 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 28, 2160 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
+  round 29, 2240 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
   round 30, 2320 ms | wallet -> own-dispatch GET /v1/{payer}/allow [get_allow] -> 200, up 0, down 253
-  round 31, 2400 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10312
-  round 32, 2480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4078
+  round 31, 2400 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id7} [get_record] -> 200, up 0, down 10411
+  round 32, 2480 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id1} [get_record] -> 200, up 0, down 4038
   2560 ms | rail transfer
   2560 ms | mark money_can_move
   2560 ms | rail pay
   2560 ms | mark user_sees_result
-  round 33, 2560 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
-  round 34, 2640 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5123
-  round 35, 2720 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 9594, down 3584
-  round 36, 2800 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14787
-  round 37, 2880 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5004
+  round 33, 2560 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
+  round 34, 2640 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5222
+  round 35, 2720 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 9792, down 3584
+  round 36, 2800 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id3} [get_record] -> 200, up 0, down 14886
+  round 37, 2880 ms | wallet -> own-dispatch GET /v1/{payer}/records/{id4} [get_record] -> 200, up 0, down 5103
   round 38, 2960 ms | wallet -> own-dispatch GET /v1/{payer}/claims/{id2} [get_claim] -> 200, up 0, down 447
   round 39, 3040 ms | wallet -> peer-dispatch POST /v1/{seller}/inbox?apps_version [append] -> 200, up 1024, down 118
   3120 ms | mark background_done

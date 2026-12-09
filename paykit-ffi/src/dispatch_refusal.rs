@@ -53,6 +53,8 @@ pub enum DispatchRefusalKind {
     NotJoined,
     /// The host must resolve an outstanding restore question.
     RestoreQuestionOpen,
+    /// The backup's naming key could not be authenticated (Dispatch spec 12.4).
+    BackupNamingKey,
     /// The current state prevents the operation.
     NotNow,
     /// The caller's input violates a rule.
@@ -118,6 +120,7 @@ impl From<&Refusal> for DispatchRefusalKind {
             Refusal::Approval(_) => Self::Approval,
             Refusal::NotJoined => Self::NotJoined,
             Refusal::RestoreQuestionOpen => Self::RestoreQuestionOpen,
+            Refusal::BackupNamingKey => Self::BackupNamingKey,
             Refusal::NotNow(_) => Self::NotNow,
             Refusal::Usage(_) => Self::Usage,
             Refusal::Certificate { protocol, .. } => Self::Certificate {

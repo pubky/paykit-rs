@@ -658,6 +658,7 @@ impl Paykit {
         let mut claims = HashMap::new();
         let Ok(ledger) = bind_ledger(
             &current.value,
+            &self.identity(),
             self.app.naming_key(),
             &ledger_key,
             &accepted.record,

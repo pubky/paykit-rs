@@ -421,7 +421,10 @@ mod tests {
         let fixed = ActivityTarget::payee(vec![1], None).record_target();
         assert_eq!(fixed.collection.policy.read_scope, "paykit_request");
         let payer = ActivityTarget::payer(natural_key::request_record(&[1; 32], &[2; 32]));
-        assert_eq!(payer.record_target().collection.name, "payer_activity");
+        assert_eq!(
+            payer.record_target().collection.name,
+            Collection::PayerActivity.name()
+        );
     }
 
     #[test]

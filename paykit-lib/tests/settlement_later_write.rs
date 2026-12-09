@@ -3,6 +3,7 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::ident::NamingKey;
 
 const BUCKET: u16 = 17;
+const OWN: [u8; 32] = [2; 32];
 
 fn mark(settlement: u8, occurrence: u8) -> SettlementMark {
     SettlementMark {
@@ -23,8 +24,8 @@ fn write(pairs: &[(u8, u8)]) -> SettlementBucket {
     let bytes: Vec<u8> = marks.iter().flat_map(|m| m.to_bytes()).collect();
     let json = format!(r#"{{"v":1,"marks":"{}"}}"#, b64(&bytes));
     let nk = NamingKey::from_bytes([3; 32]);
-    let key = SettlementBucket::record_key(BUCKET, &nk).unwrap();
-    SettlementBucket::bind(json.as_bytes(), BUCKET, &nk, &key).unwrap()
+    let key = SettlementBucket::record_key(BUCKET, &OWN, &nk).unwrap();
+    SettlementBucket::bind(json.as_bytes(), BUCKET, &OWN, &nk, &key).unwrap()
 }
 
 /// Paykit wire 5.7, Seen marks: what a reader holding seen marks does with each later write.
@@ -80,9 +81,10 @@ fn test_settlement_later_write_merges_back_and_shows_its_writer() {
                 assert_eq!(show_writer, shown, "{name}");
                 // The write back holds everything: merging again writes nothing.
                 let nk = NamingKey::from_bytes([3; 32]);
-                let key = SettlementBucket::record_key(BUCKET, &nk).unwrap();
+                let key = SettlementBucket::record_key(BUCKET, &OWN, &nk).unwrap();
                 let read =
-                    SettlementBucket::bind(&bucket.to_json().unwrap(), BUCKET, &nk, &key).unwrap();
+                    SettlementBucket::bind(&bucket.to_json().unwrap(), BUCKET, &OWN, &nk, &key)
+                        .unwrap();
                 assert_eq!(read, bucket, "{name}");
                 assert!(
                     matches!(

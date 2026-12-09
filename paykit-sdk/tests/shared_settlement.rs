@@ -846,7 +846,7 @@ async fn check_period_mark(
         paykit_sdk::rail::fake_settlement_id(&proof.proof).ok_or("missing method settlement ID")?;
     let tag = settlement_tag(naming, &id);
     let number = settlement_bucket(&tag);
-    let key = SettlementBucket::record_key(number, naming)?;
+    let key = SettlementBucket::record_key(number, &shop.identity(), naming)?;
     let shared = shop
         .app()
         .shared_record(&key)
@@ -858,6 +858,7 @@ async fn check_period_mark(
             .value()
             .ok_or("unreadable settlement bucket")?,
         number,
+        &shop.identity(),
         naming,
         &key,
     )?;

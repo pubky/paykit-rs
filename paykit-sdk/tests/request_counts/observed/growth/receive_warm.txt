@@ -12,9 +12,9 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 217 at N, 217 at 8N
   entries read or scanned: 44 at N, 72 at 8N
-  store bytes scanned: 63586 at N, 226724 at 8N
+  store bytes scanned: 63832 at N, 227348 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -31,6 +31,7 @@ axis: records
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -100,7 +101,7 @@ axis: records
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 67551 at N, 228841 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 67824 at N, 229492 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
@@ -113,9 +114,9 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 217 at N, 217 at 8N
   entries read or scanned: 50 at N, 120 at 8N
-  store bytes scanned: 76804 at N, 332420 at 8N
+  store bytes scanned: 77328 at N, 335268 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -132,6 +133,7 @@ axis: messages
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -201,7 +203,7 @@ axis: messages
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 75495 at N, 292345 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 76046 at N, 295220 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N
@@ -214,9 +216,9 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 217 at N, 217 at 8N
   entries read or scanned: 56 at N, 168 at 8N
-  store bytes scanned: 95894 at N, 485160 at 8N
+  store bytes scanned: 96416 at N, 487994 at 8N
   reads by key family (calls; entries; bytes):
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     clcert/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -233,6 +235,7 @@ axis: journal
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
     opq/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -302,7 +305,7 @@ axis: journal
     proct/: 1 at N, 1 at 8N; 3 at N, 17 at 8N; 396 at N, 2244 at 8N
     rcdiv/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 87601 at N, 389221 at 8N
+    rec/: 13 at N, 13 at 8N; 5 at N, 19 at 8N; 88150 at N, 392082 at 8N
     reopen: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     retell: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rexp: 6 at N, 6 at 8N; 6 at N, 6 at 8N; 180 at N, 180 at 8N

@@ -16,9 +16,9 @@ totals
   requests still open at the end: 0
   virtual time: 480 ms
   rounds: 6
-  wire bytes: up 10320, down 24894
+  wire bytes: up 10383, down 24910
   store calls: get 223, scan 67, commit 16, commit_if 0, acquire 0
-  store bytes: read 216784, scanned 139894, written 96756
+  store bytes: read 217760, scanned 140611, written 97167
   timers armed: none
   rail calls: none
 
@@ -32,7 +32,7 @@ store bytes scanned by key family
   claim/: 0
   clent/: 0
   ocert/: 4460
-  opq/: 27256
+  opq/: 27424
   out/: 7700
   p/paykit/ae/: 0
   p/paykit/ao/: 0
@@ -41,16 +41,16 @@ store bytes scanned by key family
   p/paykit/dw/: 0
   p/paykit/pr/: 0
   p/paykit/se/: 0
-  rec/: 74091
+  rec/: 74640
   sent/: 18788
 
 calls in order
   0 ms | mark start
-  round 1, 0 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 8804
+  round 1, 0 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 8757
   round 2, 80 ms | shop -> own-dispatch GET /v1/{seller}/records/{id2} [get_record] -> 404, up 0, down 61
-  round 3, 160 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 9296, down 2212
-  round 4, 240 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 3198
-  round 5, 320 ms | shop -> own-dispatch GET /v1/{seller}/records/{id2} [get_record] -> 200, up 0, down 10501
+  round 3, 160 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 9359, down 2212
+  round 4, 240 ms | shop -> own-dispatch GET /v1/{seller}/records/{id1} [get_record] -> 200, up 0, down 3296
+  round 5, 320 ms | shop -> own-dispatch GET /v1/{seller}/records/{id2} [get_record] -> 200, up 0, down 10466
   round 6, 400 ms | shop -> peer-dispatch POST /v1/{payer}/inbox?apps_version [append] -> 200, up 1024, down 118
   480 ms | mark user_sees_result
   480 ms | mark background_done

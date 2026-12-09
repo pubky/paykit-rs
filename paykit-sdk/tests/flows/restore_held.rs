@@ -2381,7 +2381,7 @@ async fn test_restore_held_expired_list_without_history_still_sends_a_fresh_with
     let original = queue_unpublished_list(&w, &mut shop, to).await;
     assert!(shop
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap()
         .is_empty());

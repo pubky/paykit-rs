@@ -13,9 +13,9 @@ totals
   requests still open at the end: 0
   virtual time: 240 ms
   rounds: 3
-  wire bytes: up 4637, down 6442
-  store calls: get 136, scan 78, commit 6, commit_if 0, acquire 0
-  store bytes: read 14982, scanned 10585, written 28252
+  wire bytes: up 4597, down 6442
+  store calls: get 137, scan 78, commit 6, commit_if 0, acquire 0
+  store bytes: read 15009, scanned 10612, written 28242
   timers armed: none
   rail calls: none
 
@@ -70,13 +70,13 @@ store bytes scanned by key family
   p/paykit/ud/: 0
   proct/: 0
   rcread/: 0
-  rec/: 9558
+  rec/: 9585
   sent/: 0
 
 calls in order
   0 ms | mark start
   round 1, 0 ms | wallet -> own-dispatch GET /v1/{payer}/feed?after&limit [feed] -> 200, up 0, down 4427
   round 2, 80 ms | wallet -> peer-homeserver GET /{seller}/pub/pubky-dispatch/v1/identity.json -> found, up 0, down 806
-  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4637, down 1209
+  round 3, 160 ms | wallet -> own-dispatch POST /v1/{payer}/ops [ops] -> 200, up 4597, down 1209
   240 ms | mark user_sees_result
   240 ms | mark background_done

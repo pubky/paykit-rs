@@ -1173,6 +1173,14 @@ project_event_families! {
             /// Why the record wasn't taken.
             cause: RecordBaseCause => cause.into(),
         },
+        /// Two different records of this app share one `updated_at` (Dispatch spec 4.2): the
+        /// client acted on neither and kept its earlier accepted record. A record with a
+        /// strictly later `updated_at` ends the conflict.
+        OwnRecordConflict {
+            /// The `updated_at` timestamp shared by the two differing records, in Unix
+            /// milliseconds.
+            updated_at_ms: u64 => updated_at,
+        } as (Source::OwnRecordConflict { updated_at, .. }),
         /// This app was removed from the identity.
         Removed,
         /// The app left its account.

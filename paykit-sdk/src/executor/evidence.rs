@@ -6,7 +6,6 @@ use paykit_lib::AttemptId;
 use pubky_dispatch_client::app::{App, KeptOp, RecordContent, RecordTarget, SharedRecord};
 use pubky_dispatch_core::chain::{check_attempt_proof, TransitionProof};
 use pubky_dispatch_core::claims::{ClaimStatus, ClaimType, ClaimView, Outcome};
-use pubky_dispatch_core::ident::collection_id;
 use pubky_dispatch_core::ops::{
     check_permission, check_shape, Condition, OpKind, RecordVersion, SignedOp, Writer,
 };
@@ -121,7 +120,7 @@ impl AppliedOperation {
             return None;
         };
         if put.key != app.record_key(target).ok()?
-            || put.collection != collection_id(&target.collection.name, &app.identity())
+            || put.collection != app.collection_id(&target.collection.name)
             || put.policy != target.collection.policy
         {
             return None;

@@ -3556,7 +3556,7 @@ async fn test_provider_loss_keeps_the_floor_divergence_hold() {
     let mut wallet = w.wallet("wallet").await;
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -3617,7 +3617,7 @@ async fn test_provider_loss_floor_upload_seen_only_in_a_listing_shows_no_generat
     drop(phone);
     let target = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -4410,7 +4410,7 @@ async fn reconcile_and_end(app: &mut Paykit) {
 /// The block floor `app` holds in the identity's `block_floor` record (Paykit wire 5.6).
 async fn block_floor(app: &Paykit) -> Option<u64> {
     app.app()
-        .records_of("block_floor")
+        .records_of("paykit.block_floor")
         .await
         .unwrap()
         .iter()

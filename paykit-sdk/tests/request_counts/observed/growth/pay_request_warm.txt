@@ -14,7 +14,7 @@ axis: records
   rounds: 6 at N, 6 at 8N
   store calls: 174 at N, 174 at 8N
   entries read or scanned: 85 at N, 85 at 8N
-  store bytes scanned: 53128 at N, 53128 at 8N
+  store bytes scanned: 53392 at N, 53392 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -28,7 +28,7 @@ axis: records
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31592 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31856 at N, 31856 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
@@ -50,7 +50,7 @@ axis: records
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 307987 at 8N
+    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 310662 at N, 310662 at 8N
     sent/: 5 at N, 5 at 8N; 10 at N, 10 at 8N; 10215 at N, 10215 at 8N
   verdict: flat
 
@@ -60,7 +60,7 @@ axis: messages
   rounds: 6 at N, 6 at 8N
   store calls: 174 at N, 174 at 8N
   entries read or scanned: 95 at N, 165 at 8N
-  store bytes scanned: 61918 at N, 123450 at 8N
+  store bytes scanned: 62182 at N, 123714 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2668 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -74,7 +74,7 @@ axis: messages
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31594 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31856 at N, 31858 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
@@ -96,7 +96,7 @@ axis: messages
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 307987 at 8N
+    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 310662 at N, 310662 at 8N
     sent/: 5 at N, 5 at 8N; 20 at N, 90 at 8N; 19005 at N, 80535 at 8N
   verdict: known gap: the store work grows with unrelated history, in sent/
 
@@ -106,7 +106,7 @@ axis: journal
   rounds: 6 at N, 6 at 8N
   store calls: 174 at N, 174 at 8N
   entries read or scanned: 107 at N, 261 at 8N
-  store bytes scanned: 88952 at N, 339784 at 8N
+  store bytes scanned: 89216 at N, 340046 at 8N
   reads by key family (calls; entries; bytes):
     chain: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 2668 at N, 2692 at 8N
     chain/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -120,7 +120,7 @@ axis: journal
     list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 4 at N, 4 at 8N; 4 at N, 4 at 8N; 3616 at N, 3616 at 8N
-    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31592 at N, 31604 at 8N
+    opq/: 9 at N, 9 at 8N; 2 at N, 2 at 8N; 31856 at N, 31866 at 8N
     out/: 5 at N, 5 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bk/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/dl: 3 at N, 3 at 8N; 3 at N, 3 at 8N; 42 at N, 42 at 8N
@@ -142,6 +142,6 @@ axis: journal
     p/paykit/so/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcdiv/: 21 at N, 21 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     rcread/: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 307987 at N, 308245 at 8N
+    rec/: 27 at N, 27 at 8N; 27 at N, 27 at 8N; 310662 at N, 310906 at 8N
     sent/: 5 at N, 5 at 8N; 30 at N, 170 at 8N; 30645 at N, 173655 at 8N
   verdict: known gap: the store work grows with unrelated history, in p/paykit/j/, sent/

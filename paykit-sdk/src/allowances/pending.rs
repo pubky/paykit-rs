@@ -114,7 +114,7 @@ pub(super) fn absent(key: [u8; 32]) -> Condition {
 }
 
 pub(super) fn is_create(op: &OpKind) -> bool {
-    matches!(op, OpKind::RecordPut(put) if put.expected_version == RecordVersion::NONE && put.id_inputs.is_some())
+    matches!(op, OpKind::RecordPut(put) if put.expected_version == RecordVersion::NONE)
 }
 
 pub(super) const LIMIT: usize = 8;
