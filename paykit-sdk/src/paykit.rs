@@ -1001,9 +1001,10 @@ impl Paykit {
     /// spec 12.4). Calls through it bypass
     /// Paykit's gates, the telling of a held endpoint change and the decisions on messages
     /// held at a restore included: sign or clear Paykit's member, and release or withdraw
-    /// Paykit's held messages, only through Paykit. After a restore, Paykit decides every held
-    /// message of its own kinds, a hold of one message included, by Paykit spec 7.2: a host
-    /// holds a counterparty (`hold_queued`), never one of Paykit's messages (`hold_message`).
+    /// Paykit's held messages, only through Paykit. A host holds a counterparty
+    /// (`hold_queued`), not one of Paykit's messages (`hold_message`): a host's hold of one
+    /// of Paykit's messages does not keep it queued in every case. The host guide section
+    /// "Messages held at restore" gives the rule (Paykit spec 7.2, 8.1).
     pub fn app_mut(&mut self) -> &mut App {
         &mut self.app
     }

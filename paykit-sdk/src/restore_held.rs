@@ -1139,43 +1139,30 @@ mod tests {
         body: serde_json::Value,
     ) -> (Paykit, [u8; 32]) {
         use crate::stored::StoredNote;
-        use crate::testkit::{object, Dispatches};
+        use crate::testkit::object;
         use crate::AppScopes;
 
-        let w = Dispatches::new();
-        let mut wallet =
-            Box::pin(w.join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())).await;
-        let shop =
-            Box::pin(w.join(&w.bob, "shop", AppScopes::new().request().build().unwrap())).await;
-        let bob = shop.identity();
-        let signed = shop
-            .sign(wallet.identity(), kind, vec![request], object(body))
-            .unwrap();
-        wallet.app_mut().invite(&bob).await.unwrap();
-        // An unreadable notice parks this verified entry before it can write a reply or stop.
-        let notice = key::message_notice(&bob, signed.msg_id());
-        wallet.local_put(&notice, &false).await.unwrap();
-        let seq = w
-            .alice
-            .dispatch()
-            .send_plaintext(bob, shop.app.cert(), signed.plaintext(), &[wallet.app_id()])
-            .unwrap();
-        Box::pin(wallet.app_mut().receive(None)).await.unwrap();
-        wallet.local_delete(&notice).await.unwrap();
-        let parked = wallet.app_mut().parked_entries().await.unwrap();
-        let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;
+        let (mut wallet, bob, id, _) = Box::pin(crate::stored::tests::parked_at_wallet(
+            AppScopes::new().pay().build().unwrap(),
+            AppScopes::new().request().build().unwrap(),
+            kind,
+            vec![request],
+            object(body),
+        ))
+        .await;
         let entry = wallet.app_mut().parked_entry(id).await.unwrap().unwrap();
         let stored = crate::stored::parked_message(&entry, &wallet.identity()).unwrap();
+        let msg_id = stored.message().msg_id.clone();
         let note = StoredNote {
             stored_id: id,
             hash: stored.hash(),
             sender: bob,
-            msg_id: signed.msg_id().to_owned(),
-            message: KeptMessage::taken(&stored, seq),
+            msg_id: msg_id.clone(),
+            message: KeptMessage::taken(&stored, entry.seq),
             placed: false,
         };
         wallet
-            .local_put(&key::stored_note(&bob, signed.msg_id()), &note)
+            .local_put(&key::stored_note(&bob, &msg_id), &note)
             .await
             .unwrap();
         (wallet, bob)
@@ -1270,6 +1257,59 @@ mod tests {
                 matches
             );
         }
+    }
+
+    /// A payment request the client stores and tries again, told with no event ID as an
+    /// entry waiting for admission is, reaches Paykit as no duty: Paykit keeps no note of it,
+    /// so a restore-held stop over the payer's record of the request never waits for it
+    /// (Paykit spec 7.2). The control: `note_stored` keeps a note for the same entry when
+    /// called for it, and that note holds the stop.
+    #[tokio::test]
+    async fn test_restore_held_unplaced_ignores_an_entry_the_client_retries() {
+        use crate::stored::tests::{no_notes, note_committed, note_staged, parked_at_wallet};
+        use crate::testkit::object;
+        use crate::AppScopes;
+        use pubky_dispatch_client::app::AppEvent;
+
+        let (mut wallet, bob, id, mut events) = Box::pin(parked_at_wallet(
+            AppScopes::new().pay().build().unwrap(),
+            AppScopes::new().request().build().unwrap(),
+            Kind::PaymentRequest,
+            vec![],
+            object(serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "order-1", "proposal_expires_at": null
+            })),
+        ))
+        .await;
+        assert!(events.iter().any(|event| matches!(event,
+            AppEvent::Parked { stored_id, .. } if *stored_id == id && event.id().is_none())));
+        // The entry is one Paykit keeps a note for when told of it as a duty; what that
+        // staged is dropped, so the store still holds no note.
+        assert_eq!(Box::pin(note_staged(&mut wallet, id)).await, (true, true));
+        assert!(no_notes(&wallet).await);
+        // Paykit is handed the receive's events and every duty the client still owes it.
+        events.extend(wallet.app_mut().unacknowledged_events().await.unwrap());
+        Box::pin(wallet.take_stored_events(&events)).await.unwrap();
+        assert!(no_notes(&wallet).await);
+        let entry = wallet.app_mut().parked_entry(id).await.unwrap().unwrap();
+        let stored = crate::stored::parked_message(&entry, &wallet.identity()).unwrap();
+        let payer = ActivityTarget::payer(natural_key::request_record(&bob, &stored.hash()));
+        let record = wallet.activity_key(&payer).unwrap();
+        assert!(!wallet
+            .unplaced_for(&[record], &bob, Records::Activity)
+            .await
+            .unwrap());
+        // The control: with the note it would get from `note_stored` committed, the same
+        // record waits for it.
+        assert_eq!(
+            Box::pin(note_committed(&mut wallet, id)).await,
+            (true, true)
+        );
+        assert!(wallet
+            .unplaced_for(&[record], &bob, Records::Activity)
+            .await
+            .unwrap());
     }
 
     // send_holds.rs leaves a restore-held stop to the restore's verified service clock.
