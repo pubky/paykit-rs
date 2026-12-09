@@ -688,9 +688,18 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
     }
 }
 
-/// After a restore, Paykit decides every held message of its own kinds, a hold of one message
-/// included (Paykit spec 7.2; the host guide, "Messages held at restore"). The bindings offer a
-/// host no hold of one message: a binding that adds one needs that rule settled first.
+/// After a restore, Paykit decides the held messages of its own kinds that the restore itself
+/// holds (Paykit spec 7.2; the host guide, "Messages held at restore"). A message the host held
+/// with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no
+/// restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held
+/// both ways, such as one the host held after the restore, Paykit's release lifts only the
+/// restore's hold, and its withdrawal ends the delivery and every hold with it. One exception:
+/// in its first pass that decides held messages, Paykit withdraws a carried Private Payment
+/// List whether the restore, the host or nothing holds it, unless the host's choice since the
+/// restore made that exact issue the current one, and records the fresh withdrawal owed to its
+/// recipient first. Outside a restore, Paykit can still give up one of its messages past its
+/// 30 days whatever holds it (Paykit spec 8.1). The bindings offer a host no hold of one
+/// message: a binding that adds a hold or release of one message must keep this rule.
 #[test]
 fn test_bindings_expose_no_hold_of_one_message() {
     fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
