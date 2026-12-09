@@ -1,8 +1,9 @@
 //! Token rail candidates: paying a Payee's endpoint for an asset other than `btc`, such as a
 //! `usdt-arbitrum-address` endpoint, as bitkit-core's `paykit_route` module pays it.
 //!
-//! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s: one per balance
-//! of the requested asset on an endpoint's rail (direct), and one per service leg that delivers
+//! [`candidates`] turns what a wallet can spend into ranked-ready [`Candidate`]s: for each balance
+//! of the requested asset, its cheapest endpoint on the balance's rail and, where it is dearer and
+//! the spends are priced, its cheapest single-use one (direct), and one per service leg that delivers
 //! exactly the requested amount to a published endpoint of that asset, such as a withdrawal that
 //! debits sats and delivers USDT. [`route_payment`] ranks them and returns the route the review
 //! screen shows.
@@ -26,8 +27,8 @@ use paykit_lib::{
 
 use crate::bitcoin::{destination, Endpoint, QUOTE_FRESHNESS_S};
 use crate::rank::{
-    fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError,
+    comparable_spend, fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId,
+    Mode, Policy, SolverError,
 };
 
 /// A balance the wallet pays a token rail from directly.
@@ -286,9 +287,11 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
         })
 }
 
-/// The candidates for paying `request`, each with the route it stands for: a direct candidate
-/// per balance of the requested asset that covers the amount and its fees, on a rail a published
-/// endpoint of that asset names, and a routed one per service leg that delivers exactly the
+/// The candidates for paying `request`, each with the route it stands for: for each balance of
+/// the requested asset that covers the amount and its fees, a direct candidate to its cheapest
+/// published endpoint of that asset on its rail and, where it is dearer and the spends are
+/// priced, one to its cheapest single-use one, and a
+/// routed one per service leg that delivers exactly the
 /// amount, rounded up to the endpoint's smallest unit in `request.units`, to a published
 /// endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in milliseconds
 /// since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
@@ -307,8 +310,11 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
         if repeated || balance.spendable.asset != amount.asset || !fees_covered(balance, asset) {
             continue;
         }
-        // The first endpoint on the balance's rail, single-use first, whose route has not
-        // already failed.
+        // The endpoint on the balance's rail that it pays for least at the endpoint's smallest
+        // unit, as units differ per identifier, single-use first where costs tie, and the
+        // cheapest single-use one if that is dearer and the spends are priced, which
+        // `MostPrivate` may prefer (solver-modes Section 3). One whose route already failed is
+        // left out.
         let mut on_rail: Vec<&Endpoint> = request
             .endpoints
             .iter()
@@ -319,37 +325,58 @@ pub fn candidates(request: &Request, now_ms: u64) -> Vec<(Candidate, Route)> {
             })
             .collect();
         on_rail.sort_by_key(|e| e.reusable);
-        // The first that the balance can pay at its smallest unit wins.
-        let found = on_rail.into_iter().find_map(|e| {
-            let id = route_id("direct", &balance.rail, "", "", &e.app_id, &destination(e));
-            if request.excluded_routes.contains(&id) {
-                return None;
-            }
-            let paid = rounded(request, e).filter(|paid| balance.spendable.value >= paid.value)?;
-            let spend = merged(std::iter::once(&paid).chain(&balance.fees))?;
-            Some((e, id, paid, spend))
+        let payable: Vec<_> = on_rail
+            .into_iter()
+            .filter_map(|e| {
+                let id = route_id("direct", &balance.rail, "", "", &e.app_id, &destination(e));
+                if request.excluded_routes.contains(&id) {
+                    return None;
+                }
+                let paid =
+                    rounded(request, e).filter(|paid| balance.spendable.value >= paid.value)?;
+                let spend = merged(std::iter::once(&paid).chain(&balance.fees))?;
+                Some((e, id, paid, spend))
+            })
+            .collect();
+        // `min_by_key` keeps the first of equal keys, so single-use wins a tie.
+        let cheapest = payable
+            .iter()
+            .min_by_key(|(_, _, paid, _)| paid.value.scaled());
+        let single_use = payable
+            .iter()
+            .filter(|(e, ..)| !e.reusable)
+            .min_by_key(|(_, _, paid, _)| paid.value.scaled());
+        let mut picked: Vec<_> = cheapest.into_iter().collect();
+        // Only where the spends can be priced: unpriced, the two would tie on cost and the
+        // dearer single-use one would win every mode.
+        let priced = cheapest.is_some_and(|(_, _, _, spend)| {
+            comparable_spend(spend, amount, &request.rates).is_some()
         });
-        let Some((endpoint, id, paid, spend)) = found else {
-            continue;
-        };
-        let candidate = Candidate {
-            route_id: id.clone(),
-            group: Group::Direct,
-            spend,
-            eta_s: balance.eta_s,
-            atomicity: Atomicity::Direct,
-            custodial: false,
-            new_party: false,
-            onchain_txs: 1,
-            reusable_endpoint: endpoint.reusable,
-        };
-        let route = Route::Direct {
-            endpoint: endpoint.clone(),
-            rail: balance.rail.clone(),
-            amount: paid.clone(),
-            route_id: id,
-        };
-        out.push((candidate, route));
+        if let Some(single) = single_use.filter(|_| priced) {
+            if picked.iter().all(|(_, id, ..)| *id != single.1) {
+                picked.push(single);
+            }
+        }
+        for (endpoint, id, paid, spend) in picked {
+            let candidate = Candidate {
+                route_id: id.clone(),
+                group: Group::Direct,
+                spend: spend.clone(),
+                eta_s: balance.eta_s,
+                atomicity: Atomicity::Direct,
+                custodial: false,
+                new_party: false,
+                onchain_txs: 1,
+                reusable_endpoint: endpoint.reusable,
+            };
+            let route = Route::Direct {
+                endpoint: (*endpoint).clone(),
+                rail: balance.rail.clone(),
+                amount: paid.clone(),
+                route_id: id.clone(),
+            };
+            out.push((candidate, route));
+        }
     }
     for leg in &request.service_legs {
         let live = leg.valid_until_unix.is_none_or(|until| {
@@ -790,6 +817,7 @@ mod tests {
                 fraction_digits: 0,
             },
         );
+        // Cheapest takes the address, which costs less than the single-use invoice.
         let Route::Direct {
             endpoint: to,
             amount: pays,
@@ -798,7 +826,33 @@ mod tests {
         else {
             panic!("expected a direct route");
         };
-        assert_eq!((to, pays), (whole, amount("6", "usdt")));
+        assert_eq!((to, pays), (arbitrum(), amount("5.000001", "usdt")));
+        assert_eq!(candidates(&direct, NOW_MS).len(), 2);
+        // With an unpriced fee the single-use invoice is not offered, so the address still wins.
+        let mut unpriced = direct.clone();
+        unpriced.balances[0].fees = vec![amount("0.0001", "eth")];
+        unpriced.balances[0].fee_balances = vec![amount("1", "eth")];
+        let found = candidates(&unpriced, NOW_MS);
+        assert_eq!(found.len(), 1);
+        assert!(matches!(&found[0].1, Route::Direct { endpoint, .. } if *endpoint == arbitrum()));
+        unpriced.rates =
+            vec![Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.0003").unwrap()).unwrap()];
+        assert_eq!(candidates(&unpriced, NOW_MS).len(), 2);
+        // MostPrivate still takes the single-use invoice.
+        let private = route_payment(&direct, Mode::MostPrivate, &Policy::default(), NOW_MS);
+        let Ok(Route::Direct { endpoint: to, .. }) = private else {
+            panic!("expected a direct route");
+        };
+        assert_eq!(to, whole);
+        // Where the costs tie, the single-use endpoint goes first, in every mode.
+        direct.amount = amount("6", "usdt");
+        for mode in [Mode::Cheapest, Mode::Fastest, Mode::MostPrivate] {
+            let picked = route_payment(&direct, mode, &Policy::default(), NOW_MS).unwrap();
+            let Route::Direct { endpoint: to, .. } = picked else {
+                panic!("expected a direct route");
+            };
+            assert_eq!(to, whole);
+        }
     }
 
     #[test]
@@ -894,6 +948,11 @@ mod tests {
             "0XABCDEF1111111111111111111111111111111111",
         );
         assert_eq!(destination(&prefix), destination(&lower));
+        let linea = |payload: &str| destination(&endpoint("eth-linea-address", payload));
+        assert_eq!(
+            linea("0xABCDEF1111111111111111111111111111111111"),
+            linea("0xabcdef1111111111111111111111111111111111")
+        );
         paid.endpoints = vec![upper, lower];
         let Route::Direct { route_id, .. } = route(&paid) else {
             panic!("expected a direct route");

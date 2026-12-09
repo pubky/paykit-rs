@@ -371,14 +371,22 @@ fn btc() -> Asset {
 }
 
 /// The rails whose `address` payloads are EVM addresses, so their case is only a checksum.
-const EVM_RAILS: [&str; 7] = [
+const EVM_RAILS: [&str; 15] = [
     "arbitrum",
     "avalanche",
     "base",
+    "blast",
     "bsc",
+    "celo",
     "ethereum",
+    "gnosis",
+    "linea",
+    "mantle",
     "optimism",
     "polygon",
+    "scroll",
+    "sonic",
+    "zksync",
 ];
 
 /// The `<destination>` part of a `route_id`: the endpoint's identifier and the SHA-256 of its

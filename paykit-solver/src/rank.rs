@@ -320,7 +320,7 @@ impl Keyed {
 /// rounded up, then summed; `None` when it has no parts, no rate converts a part, or the sum
 /// overflows. Only asset-wide rates convert: a rail-qualified one (`btc-lightning`) is ignored,
 /// even when a part's asset is spelled the same.
-fn comparable_spend(
+pub(crate) fn comparable_spend(
     spend: &[PaymentAmount],
     requested: &PaymentAmount,
     rates: &[Rate],
