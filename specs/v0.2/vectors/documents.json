@@ -603,9 +603,36 @@
           "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjZmcmFvOHc5c3M1Y241NDRxZDY0aHluaWtyYnI5N2FlMXM1OTQxYzdtYTVlMWVwaWZoZ3kiLCJhcHBfaWQiOiJ3ZWpmMzduZ3I3cWl6ZWozZW9pam4zaHE0YyIsInNpZ25pbmdfa2V5IjoiMzRaR1ZtVlpMRWFXOUxWLWZ2ZGhxNUxXc3RQaGxqSEdiSmdjUVZTUjlFayIsImJ1bmRsZV9rZXkiOiJpU0ZWT1dXZXVONEV1TkI3angwSWNPQ2hYZGpGYUZGMFA5WVpHZVlMc21FIiwic2NvcGVzIjpbInBheWtpdF9wYXkiLCJwYXlraXRfY29udGFjdHMiLCJwYXlraXRfbWFuYWdlX2NvbnRhY3RzIl0sInBlcm1pc3Npb25zIjpbImNsYWltcy5yZWFkIiwiY2xhaW1zLndyaXRlIiwibGlzdHMucmVhZCIsImxpc3RzLm1hbmFnZSJdLCJpc3N1ZWRfYXQiOiIyMDI1LTEyLTAxVDAwOjAwOjAwLjAwMFoiLCJleHBpcmVzX2F0IjoiMjAyNi0xMi0wMVQwMDowMDowMC4wMDBaIn0",
           "sig": "ekJhrXCjHR1zLsIQWIi7v6br7c9PoJHXS6HRouGiaFJJeD_iz8aoqEwIdyzRMJzNYQBCpmsc37Ac8PQrflwTAQ"
         }
+      },
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_cert\",\"identity\":\"6frao8w9ss5cn544qd64hynikrbr97ae1s5941c7ma5e1epifhgy\",\"app_id\":\"wejf37ngr7qizej3eoijn3hq4c\",\"signing_key\":\"34ZGVmVZLEaW9LV-fvdhq5LWstPhljHGbJgcQVSR9Ek\",\"bundle_key\":\"iSFVOWWeuN4EuNB7jx0IcOChXdjFaFF0P9YZGeYLsmE\",\"scopes\":[\"paykit_pay\",\"paykit_contacts\",\"paykit_prune\"],\"permissions\":[\"claims.read\",\"claims.write\",\"lists.read\",\"reply.add\"],\"issued_at\":\"2025-12-01T00:00:00.000Z\",\"expires_at\":\"2026-12-01T00:00:00.000Z\"}",
+        "dispatch_accepts": true,
+        "name": "paykit_prune: held by no v0.2 certificate",
+        "paykit_permissions": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "reply.add"
+        ],
+        "permissions": [
+          "claims.read",
+          "claims.write",
+          "lists.read",
+          "reply.add"
+        ],
+        "reason": "invalid: no v0.2 certificate holds paykit_prune",
+        "scopes": [
+          "paykit_pay",
+          "paykit_contacts",
+          "paykit_prune"
+        ],
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX2NlcnQiLCJpZGVudGl0eSI6IjZmcmFvOHc5c3M1Y241NDRxZDY0aHluaWtyYnI5N2FlMXM1OTQxYzdtYTVlMWVwaWZoZ3kiLCJhcHBfaWQiOiJ3ZWpmMzduZ3I3cWl6ZWozZW9pam4zaHE0YyIsInNpZ25pbmdfa2V5IjoiMzRaR1ZtVlpMRWFXOUxWLWZ2ZGhxNUxXc3RQaGxqSEdiSmdjUVZTUjlFayIsImJ1bmRsZV9rZXkiOiJpU0ZWT1dXZXVONEV1TkI3angwSWNPQ2hYZGpGYUZGMFA5WVpHZVlMc21FIiwic2NvcGVzIjpbInBheWtpdF9wYXkiLCJwYXlraXRfY29udGFjdHMiLCJwYXlraXRfcHJ1bmUiXSwicGVybWlzc2lvbnMiOlsiY2xhaW1zLnJlYWQiLCJjbGFpbXMud3JpdGUiLCJsaXN0cy5yZWFkIiwicmVwbHkuYWRkIl0sImlzc3VlZF9hdCI6IjIwMjUtMTItMDFUMDA6MDA6MDAuMDAwWiIsImV4cGlyZXNfYXQiOiIyMDI2LTEyLTAxVDAwOjAwOjAwLjAwMFoifQ",
+          "sig": "cdX2jCTHCHdSDQ__9MiK73ml55Hlc5LxIl1IHSvs877JDOAv0xLSyUG98k2nAvoIvfFon9ERs_OMSw44fb1TBQ"
+        }
       }
     ],
-    "description": "Wire 3.1: certificates whose permissions are well formed but aren't exactly the list Paykit's table derives from their scopes (paykit_permissions). Each is the wallet's certificate of this file's certificates with scopes and permissions changed, signed by alice's identity key; the signatures verify. The Dispatch takes them and enforces exactly that list (dispatch_accepts), while Paykit's verifiers, apps and payers, refuse them. The lists that aren't well formed, which every verifier refuses, are the Dispatch set's permission_rejections. reason is paykit-lib's wording at a Paykit verifier."
+    "description": "Wire 3.1: certificates the Dispatch takes (dispatch_accepts) and Paykit's verifiers refuse: either their permissions are well formed but aren't exactly the list Paykit's table derives from their scopes (paykit_permissions), or they name paykit_prune (whose permissions match paykit_permissions, refused for the scope itself under Paykit spec 3.1). Each is the wallet's certificate of this file's certificates with scopes and permissions changed, signed by alice's identity key; the signatures verify. The Dispatch takes them and enforces their permissions list, while Paykit's verifiers, apps and payers, refuse them. The lists that aren't well formed, which every verifier refuses, are the Dispatch set's permission_rejections. reason is paykit-lib's wording at a Paykit verifier."
   },
   "certificates": {
     "cases": [

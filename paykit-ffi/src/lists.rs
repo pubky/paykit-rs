@@ -224,6 +224,21 @@ impl NativeWallet {
         .await
     }
 
+    /// Confirm a held Private Payment List over an absent or disappeared `payment_lists` key
+    /// after showing the user that an earlier list from this publisher may have been used up
+    /// or withdrawn across missing history (Paykit spec 6, "Missing history").
+    pub async fn confirm_held_list(&self, held: HeldList) -> Result<(), WalletError> {
+        let payee = fixed(held.payee, "payee")?;
+        let app_id = fixed(held.app_id, "app_id")?;
+        let version = paykit_lib::ListVersion::new(held.version.generation, held.version.counter)
+            .map_err(|_| WalletError::invalid("version"))?;
+        let shown = paykit_sdk::HeldList::new(payee, app_id, version, held.msg_id);
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.confirm_held_list(&shown, UserConfirmed::new()).await?) })
+        })
+        .await
+    }
+
     /// Read the publisher's outstanding reports of conflicting reservations (Paykit wire 5.8).
     pub async fn publication_conflicts(&self) -> Result<Vec<ListPublicationConflict>, WalletError> {
         self.with_wallet(|app| {

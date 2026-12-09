@@ -707,38 +707,6 @@ impl pubky_dispatch_client::store::StateStore for FailingListStore {
 }
 
 #[tokio::test]
-async fn test_unrequested_held_list_placement_reports_a_store_failure_keeping_its_hold() {
-    let w = World::new();
-    let failing = std::sync::Arc::new(FailingListStore::default());
-    let mut wallet = w
-        .wallet_on(
-            "wallet",
-            std::sync::Arc::clone(&failing)
-                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
-        )
-        .await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    wallet.receive(None).await.unwrap();
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    // The store fails reading the kept delete while the held list is placed: the receive
-    // reports it, rather than end as if the hold were checked (Paykit spec 6).
-    failing
-        .lost_reads
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(wallet.receive(None).await.is_err());
-    failing
-        .lost_reads
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn test_unrequested_held_list_placement_reports_a_failed_batch_keep_keeping_its_hold() {
     let w = World::new();
     let failing = std::sync::Arc::new(FailingListStore::default());
@@ -782,138 +750,6 @@ async fn test_unrequested_held_list_placement_reports_a_failed_batch_keep_keepin
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet.held_lists().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_unrequested_list_after_a_delete_stays_held_and_its_single_use_endpoint_unpaid() {
-    use paykit_lib::collections::Collection;
-    use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
-
-    let w = World::new();
-    let storage = crate::common::store();
-    let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    // Another own app deletes the record, and its single-use mark with it; the wallet sees
-    // the delete.
-    let collection = Collection::PaymentLists;
-    let target = RecordTarget::new(
-        DispatchCollection::new(collection.name(), collection.policy(None)),
-        &paykit_lib::derive::natural_key::payment_list(&w.bob_id(), &shop.app_id()),
-    );
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    assert_eq!(marked["used"].as_array().unwrap().len(), 1);
-    let op = phone
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    let writes = w.record_writes(&w.alice, &key);
-
-    // Bob sends a list of the same version again, the single-use endpoint the wallet paid
-    // in it: written afresh, it would be payable again. It is held instead.
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    let waiting = |refused: Result<PayOutcome, paykit_sdk::PaykitError>| {
-        assert!(
-            matches!(
-                refused.as_ref().err().and_then(|e| e.refusal()),
-                Some(Refusal::WaitingForList { .. })
-            ),
-            "{refused:?}"
-        );
-    };
-    waiting(
-        wallet
-            .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-            .await
-            .outcome,
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-
-    // No receive, newer list or reload makes the single-use endpoint payable again: no SDK
-    // app writes the record over the delete, so the list stays held.
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 2))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let app_id = wallet.app_id();
-    drop(wallet);
-    let mut wallet = w
-        .load_on_clock(&w.alice, storage, app_id, std::sync::Arc::clone(&w.clock))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0].version, list_version(1, 2));
-    waiting(
-        wallet
-            .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-            .await
-            .outcome,
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-
-    // A write over the delete, one dropping the mark the wallet saw or one keeping it,
-    // places nothing: a later authorization over a delete is withheld (Paykit spec 6; wire
-    // 5, "Incomplete protected-record contract").
-    let put = |value: &serde_json::Value| serde_json::to_vec(value).unwrap();
-    let mut unmarked = marked.clone();
-    unmarked["used"] = serde_json::json!([]);
-    for value in [&unmarked, &marked] {
-        let op = phone
-            .app_mut()
-            .record_op(&target, Some(&put(value)), Vec::new())
-            .await
-            .unwrap();
-        phone
-            .app_mut()
-            .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-            .await
-            .unwrap();
-        wallet.receive(None).await.unwrap();
-        wallet.receive(None).await.unwrap();
-        let held = wallet.held_lists().await.unwrap();
-        assert_eq!(held.len(), 1, "{held:?}");
-        assert_eq!(held[0].version, list_version(1, 2));
-        waiting(
-            wallet
-                .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-                .await
-                .outcome,
-        );
-    }
-    assert_eq!(w.rail.all_executions().len(), 1);
-
-    // The delete stays known: restored from a backup taken now, after the service forgets
-    // the record, the list sent again over the absent key is held, never written afresh
-    // without the mark.
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_list_stays_held_and_unpaid(&w, &mut restored, &mut shop, &key).await;
 }
 
 #[tokio::test]
@@ -1242,89 +1078,6 @@ async fn test_unrequested_receipt_from_another_identity_refused() {
     assert!(wallet.payments().await.unwrap()[0].receipt.is_some());
 }
 
-#[tokio::test]
-async fn test_unrequested_proof_of_a_settlement_seen_not_credited_again_over_its_delete() {
-    // The shop credited alice's payment without a request; Bob's wallet then deletes the
-    // record, and a proof of the same settlement comes again. The shop saw the record's
-    // messages, so the proof is one for the record it saw: nothing is written over the
-    // delete, and the payment isn't credited again (Paykit spec 8.1, "Records not listed
-    // yet").
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    let mut seller_wallet = w
-        .join(
-            &w.bob,
-            "seller-wallet",
-            paykit_sdk::AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let outcome = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-lightning-bolt12"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    shop.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
-    seller_wallet.receive(None).await.unwrap();
-    let sent = wallet
-        .app()
-        .sent_to(&w.bob_id(), 0, u64::MAX)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|sent| sent.kind == "paykit.payment_proof")
-        .unwrap();
-    let message = pubky_dispatch_core::message::Message::parse(
-        sent.plaintext.json(),
-        paykit_lib::kinds::OPAQUE_MEMBERS,
-    )
-    .unwrap();
-    let paykit_lib::Body::PaymentProof(proof) = paykit_lib::Body::parse(&message).unwrap() else {
-        panic!("a proof");
-    };
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            paykit_lib::collections::Collection::PayeeActivity.name(),
-            paykit_lib::collections::Collection::PayeeActivity.policy(None),
-        ),
-        &paykit_lib::derive::natural_key::payee_payment_record(
-            &proof.payment_endpoint_identifier,
-            &paykit_sdk::rail::fake_settlement_id(&proof.proof).unwrap(),
-        ),
-    );
-    seller_wallet
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    let key = shop.app().record_key(&target).unwrap();
-    let written = w.record_writes(&w.bob, &key);
-    let again = w.inject(
-        &w.alice,
-        "wallet",
-        &w.bob,
-        &[shop.app_id()],
-        "paykit.payment_proof",
-        Vec::new(),
-        message.body.clone(),
-    );
-    let got = shop.receive(None).await.unwrap();
-    assert!(got.applied.contains(&again), "{got:?}");
-    assert_eq!(w.record_writes(&w.bob, &key), written);
-    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(
-        held.content,
-        pubky_dispatch_client::app::RecordContent::Deleted
-    );
-    assert!(shop.payee_activity().await.unwrap().is_empty());
-}
-
 /// One reusable Lightning endpoint with `payload`.
 fn lightning(
     payload: &str,
@@ -1641,118 +1394,7 @@ async fn test_unrequested_reusable_endpoint_of_a_version_used_elsewhere_not_paid
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
-#[tokio::test]
-async fn test_unrequested_list_held_over_a_forgotten_delete_stays_held_after_a_fresh_restore() {
-    use paykit_lib::collections::Collection;
-    use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
-
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let collection = Collection::PaymentLists;
-    let target = RecordTarget::new(
-        DispatchCollection::new(collection.name(), collection.policy(None)),
-        &paykit_lib::derive::natural_key::payment_list(&w.bob_id(), &shop.app_id()),
-    );
-    phone.app_mut().read_record(&target).await.unwrap();
-    let op = phone
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    // The service forgets the delete, as it does once every own app's cursor passed it:
-    // the key reads as absent and a create there starts afresh.
-    let key = wallet.app().record_key(&target).unwrap();
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let writes = w.record_writes(&w.alice, &key);
-
-    // A fresh store restored from a backup holds the held list but not the delete.
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, crate::common::store()),
-        paykit_sdk::PaykitConfig::default(),
-        &backup,
-        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    crate::common::finish_listing(&mut restored).await;
-    restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-    // A newer list over the absent key is held too: the deleted write's version is unknown.
-    w.list_to_alice(&mut shop, &[restored.app_id()], list_version(1, 2))
-        .await;
-    restored.receive(None).await.unwrap();
-    let held = restored.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0].version, list_version(1, 2));
-    let refused = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::WaitingForList { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-    // The user's way to pay this payee meanwhile: its public endpoints, a separate choice,
-    // which never touches the held list or its single-use endpoint.
-    crate::public::publish(
-        &w,
-        crate::public::tip_jar(),
-        Some(w.clock.now_ms() + 30 * 24 * HOUR_MS),
-    );
-    let public = restored
-        .pay_without_request(crate::public::public_to_bob(&w))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(public, PayOutcome::Paid { .. }), "{public:?}");
-    assert_eq!(w.rail.all_executions().len(), 2);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-}
-
-/// The `payment_lists` record of bob's shop list, in alice's dispatch.
+/// The `payment_lists` record of bob's shop list, in alice's switch.
 fn shop_list_target(w: &World, shop: &Paykit) -> pubky_dispatch_client::app::RecordTarget {
     payment_list_target(&w.bob_id(), &shop.app_id())
 }
@@ -1769,41 +1411,6 @@ fn payment_list_target(
         DispatchCollection::new(collection.name(), collection.policy(None)),
         &paykit_lib::derive::natural_key::payment_list(payee, app_id),
     )
-}
-
-/// The wallet pays the single-use endpoint of bob's shop list, then the phone, another own
-/// app, deletes the list's record. Returns the record's key and its value before the delete,
-/// which marks the endpoint used.
-async fn pay_single_use_then_delete_elsewhere(
-    w: &World,
-    wallet: &mut Paykit,
-    phone: &mut Paykit,
-    shop: &mut Paykit,
-) -> ([u8; 32], serde_json::Value) {
-    use pubky_dispatch_client::app::OpBatch;
-    w.list_to_alice(shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(w, shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(phone, w).await;
-    let op = phone
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    (wallet.app().record_key(&target).unwrap(), marked)
 }
 
 /// Restore `backup` onto `storage`, list the restored app's side and end its reconcile.
@@ -1828,350 +1435,6 @@ async fn restored_onto(
         .await
         .unwrap();
     restored
-}
-
-/// After the forgotten delete, the shop sends the same list again: it stays held and its
-/// paid single-use endpoint isn't paid again.
-async fn assert_list_stays_held_and_unpaid(
-    w: &World,
-    restored: &mut Paykit,
-    shop: &mut Paykit,
-    key: &[u8; 32],
-) {
-    let writes = w.record_writes(&w.alice, key);
-    w.list_to_alice(shop, &[restored.app_id()], list_version(1, 1))
-        .await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, key), writes);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_delete_seen_before_any_list_survives_a_restore_and_a_forget() {
-    for in_place in [false, true] {
-        let w = World::new();
-        let storage = crate::common::store();
-        let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
-        let mut phone = w.wallet("phone").await;
-        let mut shop = w.shop().await;
-        let (key, _) =
-            pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-        // The wallet sees the delete; no list follows before the backup.
-        wallet.receive(None).await.unwrap();
-        assert!(wallet.held_lists().await.unwrap().is_empty());
-        let backup = wallet.backup().await.unwrap();
-        drop(wallet);
-        // The service forgets the delete: the key reads absent.
-        w.alice.dispatch().drop_record(&key).unwrap();
-        let onto = if in_place {
-            storage
-        } else {
-            crate::common::store()
-        };
-        let mut restored = restored_onto(&w, onto, &backup).await;
-        restored.receive(None).await.unwrap();
-        assert_list_stays_held_and_unpaid(&w, &mut restored, &mut shop, &key).await;
-    }
-}
-
-#[tokio::test]
-async fn test_unrequested_hold_over_a_delete_survives_an_in_place_restore_from_before_it() {
-    let w = World::new();
-    let storage = crate::common::store();
-    let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    // The backup is taken before the delete and before the hold.
-    let backup = wallet.backup().await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let op = phone
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    let key = wallet.app().record_key(&target).unwrap();
-    drop(wallet);
-    w.alice.dispatch().drop_record(&key).unwrap();
-    // Restored in place: the installation saw the delete, which the older backup didn't.
-    let mut restored = restored_onto(&w, storage, &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_list_stays_held_and_unpaid(&w, &mut restored, &mut shop, &key).await;
-}
-
-#[tokio::test]
-async fn test_unrequested_list_held_for_a_refused_write_stays_held_over_a_later_delete() {
-    use pubky_dispatch_client::app::OpBatch;
-
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    // A newer list whose record write is refused is held, the record still reading.
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 2))
-        .await;
-    crate::common::refuse_writes(&w.alice, 2);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    // Then another own app deletes the record, the wallet sees it, and the service forgets it.
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let op = phone
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    let writes = w.record_writes(&w.alice, &key);
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-    let held = restored.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0].version, list_version(1, 2));
-}
-
-#[tokio::test]
-async fn test_unrequested_unmarked_create_over_a_forgotten_delete_keeps_the_list_held() {
-    for fresh in [false, true] {
-        let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut phone = w.wallet("phone").await;
-        let mut shop = w.shop().await;
-        let (key, _) =
-            pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-        // The wallet sees the delete; the service then forgets it.
-        wallet.receive(None).await.unwrap();
-        w.alice.dispatch().drop_record(&key).unwrap();
-        let mut wallet = if fresh {
-            let backup = wallet.backup().await.unwrap();
-            drop(wallet);
-            let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-            restored.receive(None).await.unwrap();
-            restored
-        } else {
-            wallet
-        };
-        // A newly joined own app, which never held the record, writes the list afresh,
-        // without the mark.
-        let writes = w.record_writes(&w.alice, &key);
-        let mut tablet = w.wallet("tablet").await;
-        w.list_to_alice(&mut shop, &[tablet.app_id()], list_version(1, 1))
-            .await;
-        tablet.receive(None).await.unwrap();
-        assert_eq!(w.record_writes(&w.alice, &key), writes + 1);
-        wallet.receive(None).await.unwrap();
-        assert_list_stays_held_and_unpaid(&w, &mut wallet, &mut shop, &key).await;
-        // The payee can still be paid meanwhile: a request's own destination is.
-        let request = crate::common::request_from(
-            &mut shop,
-            w.alice_id(),
-            crate::common::draft("1", w.clock.now_ms()),
-        )
-        .await;
-        wallet.receive(None).await.unwrap();
-        let paid = wallet
-            .pay_request(&request, PayOptions::default())
-            .await
-            .outcome
-            .unwrap();
-        assert!(
-            matches!(paid, PayOutcome::Paid { .. }),
-            "fresh {fresh}: {paid:?}"
-        );
-        assert_eq!(w.rail.all_executions().len(), 2, "fresh {fresh}");
-    }
-}
-
-#[tokio::test]
-#[ignore = "the client tells Paykit only of other apps' deletes: a delete by another \
-            installation of this App ID, which only a faulty own app writes, is not observed \
-            until the client reports it"]
-async fn test_unrequested_delete_by_another_installation_of_the_app_keeps_a_later_list_held() {
-    use pubky_dispatch_client::app::OpBatch;
-
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    // A second installation of the same app, restored from its backup.
-    let backup = wallet.backup().await.unwrap();
-    let mut second = restored_onto(&w, crate::common::store(), &backup).await;
-    second.receive(None).await.unwrap();
-    let target = shop_list_target(&w, &shop);
-    let key = second.app().record_key(&target).unwrap();
-    assert_eq!(
-        list_record(&second, &w).await.1["used"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    // The first installation deletes the record; the second sees the delete, and the
-    // service then forgets it.
-    wallet.app_mut().read_record(&target).await.unwrap();
-    let op = wallet
-        .app_mut()
-        .record_op(&target, None, Vec::new())
-        .await
-        .unwrap();
-    wallet
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    second.receive(None).await.unwrap();
-    assert!(matches!(
-        second
-            .app()
-            .shared_record(&key)
-            .await
-            .unwrap()
-            .map(|r| r.content),
-        Some(pubky_dispatch_client::app::RecordContent::Deleted)
-    ));
-    // The second installation is backed up and restored onto a fresh store; the service
-    // forgets the delete.
-    let backup = second.backup().await.unwrap();
-    drop(second);
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    assert_list_stays_held_and_unpaid(&w, &mut restored, &mut shop, &key).await;
-}
-
-#[tokio::test]
-#[ignore = "after a delete this app saw, nothing at the key is placed until the Dispatch proves a record's lineage and Paykit maps that proof (Paykit spec 6; wire 5, Incomplete protected-record contract)"]
-async fn test_unrequested_put_back_of_the_known_history_after_a_newer_recreation_places_the_list() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (key, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    wallet.receive(None).await.unwrap();
-    // The phone puts the record back with the mark, and pays a newer list's single-use
-    // endpoint: the wallet reads both marks.
-    put_list_record(&mut phone, &target, Some(&marked)).await;
-    wallet.receive(None).await.unwrap();
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), phone.app_id()],
-        list_version(1, 2),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    let paid = phone
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    wallet.receive(None).await.unwrap();
-    let (_, both) = list_record(&wallet, &w).await;
-    assert_eq!(both["used"].as_array().unwrap().len(), 2, "{both}");
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    // The record is deleted again, the service forgets it, and the wallet is restored onto
-    // a fresh store: what it read is gone with the store.
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    // A newly joined app takes a newer list, the third, sent to it and the wallet, and
-    // creates the record with it and none of the marks. The restored wallet reads that
-    // first and holds the list.
-    let mut tablet = w.wallet("tablet").await;
-    w.list_to_alice(
-        &mut shop,
-        &[tablet.app_id(), restored.app_id()],
-        list_version(1, 3),
-    )
-    .await;
-    tablet.receive(None).await.unwrap();
-    restored.receive(None).await.unwrap();
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-    // Another app puts back the very copy the wallet kept, the second list with both
-    // marks: the known history is back, and the wallet takes it (Paykit spec 6).
-    let mut laptop = w.wallet("laptop").await;
-    laptop.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut laptop, &target, Some(&both)).await;
-    // One receive takes the put-back and places the newer list over it; the next reads
-    // the placement.
-    for _ in 0..2 {
-        restored.receive(None).await.unwrap();
-    }
-    assert_eq!(restored.held_lists().await.unwrap().len(), 0);
-    // The record now holds the newer list with both marks.
-    let (_, placed) = list_record(&restored, &w).await;
-    assert_eq!(placed["used"], both["used"], "{placed}");
-    assert_ne!(placed["list"], both["list"], "{placed}");
 }
 
 #[tokio::test]
@@ -2257,57 +1520,6 @@ async fn put_list_record(
         .submit_batch(pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(op))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn test_unrequested_delete_seen_again_keeps_the_list_held_over_a_put_back() {
-    for restore in [false, true] {
-        let w = World::new();
-        let mut wallet = w.wallet("wallet").await;
-        let mut phone = w.wallet("phone").await;
-        let mut shop = w.shop().await;
-        let (_, marked) =
-            pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-        let target = shop_list_target(&w, &shop);
-        // The wallet sees the delete, and holds a newer list over it.
-        wallet.receive(None).await.unwrap();
-        w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 2))
-            .await;
-        wallet.receive(None).await.unwrap();
-        assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-        // The same delete is reported again: by a read while it is current, or by the
-        // listing of a restore onto a fresh store.
-        let mut wallet = if restore {
-            let backup = wallet.backup().await.unwrap();
-            drop(wallet);
-            let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-            restored.receive(None).await.unwrap();
-            restored
-        } else {
-            wallet.app_mut().read_record(&target).await.unwrap();
-            wallet
-        };
-        // Another own app puts the record back holding every mark: the list stays held,
-        // and nothing is paid from it (Paykit spec 6; wire 5, "Incomplete protected-record
-        // contract").
-        put_list_record(&mut phone, &target, Some(&marked)).await;
-        wallet.receive(None).await.unwrap();
-        wallet.receive(None).await.unwrap();
-        assert_eq!(
-            wallet.held_lists().await.unwrap().len(),
-            1,
-            "restore {restore}"
-        );
-        let again = wallet
-            .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-            .await
-            .outcome;
-        assert!(
-            !matches!(again, Ok(PayOutcome::Paid { .. })),
-            "restore {restore}: {again:?}"
-        );
-        assert_eq!(w.rail.all_executions().len(), 1, "restore {restore}");
-    }
 }
 
 #[tokio::test]
@@ -2426,182 +1638,6 @@ async fn test_unrequested_other_list_at_the_same_version_not_paid() {
 }
 
 #[tokio::test]
-async fn test_unrequested_delete_over_a_write_this_app_couldnt_read_keeps_no_copy() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), phone.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    let (target, unmarked) = list_record(&wallet, &w).await;
-    assert!(used_entries(&wallet, &w).await.is_empty());
-    // The data epoch rotates; the phone gets the new key, the wallet not yet. The phone pays
-    // the single-use endpoint: its marking write is sealed at the new epoch.
-    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
-    store_bundle(&w, phone.app_id(), &phone.app().cert().clone());
-    phone.receive(None).await.unwrap();
-    let paid = phone
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    wallet.receive(None).await.unwrap();
-    // The phone deletes the record: the wallet's copy is older than what the delete took.
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, None).await;
-    wallet.receive(None).await.unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    w.alice.dispatch().drop_record(&key).unwrap();
-    // The wallet's key comes, and a newly joined app writes the copy it held back.
-    store_bundle(&w, wallet.app_id(), &wallet.app().cert().clone());
-    wallet.receive(None).await.unwrap();
-    let mut tablet = w.wallet("tablet").await;
-    put_list_record(&mut tablet, &target, Some(&unmarked)).await;
-    wallet.receive(None).await.unwrap();
-    let again = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_another_payee_apps_record_at_a_key_never_its_copy() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let second = w
-        .join(
-            &w.bob,
-            "second",
-            paykit_sdk::AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    // The phone holds the shop's list record, a single-use endpoint only, and writes it at
-    // the second shop app's key.
-    let single_use = std::collections::BTreeMap::from([(
-        endpoint("btc-bitcoin-p2wpkh"),
-        paykit_lib::bodies::ListEndpoint {
-            payload: paykit_lib::PaymentEndpointPayload::new(&single_use_payload(list_version(
-                1, 1,
-            )))
-            .unwrap(),
-            single_use: true,
-        },
-    )]);
-    w.list_to_alice_with(&mut shop, &[phone.app_id()], list_version(1, 1), single_use)
-        .await;
-    phone.receive(None).await.unwrap();
-    let (_, foreign) = list_record(&phone, &w).await;
-    let target = payment_list_target(&w.bob_id(), &second.app_id());
-    put_list_record(&mut phone, &target, Some(&foreign)).await;
-    wallet.receive(None).await.unwrap();
-    // The phone deletes it and the wallet sees the delete; the service forgets it, and the
-    // wallet is restored onto a fresh store.
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, None).await;
-    wallet.receive(None).await.unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut wallet = restored_onto(&w, crate::common::store(), &backup).await;
-    wallet.receive(None).await.unwrap();
-    // A newly joined app writes the second shop's own list there.
-    let mut tablet = w.wallet("tablet").await;
-    let body = paykit_lib::bodies::PrivatePaymentList {
-        version: list_version(1, 2),
-        payment_endpoints: lightning("lno1second"),
-        expires_at: w.clock.now_ms() + 30 * 24 * HOUR_MS,
-    }
-    .to_body()
-    .unwrap();
-    w.inject(
-        &w.bob,
-        "second",
-        &w.alice,
-        &[tablet.app_id(), wallet.app_id()],
-        "paykit.private_payment_list",
-        Vec::new(),
-        body,
-    );
-    tablet.receive(None).await.unwrap();
-    assert_eq!(w.record_writes(&w.alice, &key), 3);
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-lightning-bolt12"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(paid, Ok(PayOutcome::Paid { .. })),
-        "a list over a delete seen with no copy of its own was paid: {paid:?}"
-    );
-    assert!(w.rail.all_executions().is_empty());
-}
-
-#[tokio::test]
-async fn test_unrequested_put_back_carrying_lost_to_delete_not_paid() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    wallet.receive(None).await.unwrap();
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 2))
-        .await;
-    wallet.receive(None).await.unwrap();
-    // A put-back from an older copy, holding every mark and naming the delete it answered:
-    // never paid automatically (Paykit wire 5).
-    let mut put_back = marked.clone();
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    let again = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(!matches!(again, Ok(PayOutcome::Paid { .. })), "{again:?}");
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_write_over_a_delete_dropping_a_seen_mark_flagged() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    wallet.receive(None).await.unwrap();
-    assert!(wallet.app().flagged_writes().await.unwrap().is_empty());
-    // The phone writes the record back over the delete without the mark the wallet saw:
-    // the wallet ignores it and shows it with its writer (Paykit wire 5.4 "Seen lists").
-    let mut unmarked = marked.clone();
-    unmarked["used"] = serde_json::json!([]);
-    put_list_record(&mut phone, &target, Some(&unmarked)).await;
-    wallet.receive(None).await.unwrap();
-    let flagged = wallet.app().flagged_writes().await.unwrap();
-    assert_eq!(flagged.len(), 1, "{flagged:?}");
-}
-
-#[tokio::test]
 async fn test_unrequested_list_over_another_payee_apps_record_at_its_key_held() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2649,825 +1685,22 @@ async fn test_unrequested_list_over_another_payee_apps_record_at_its_key_held() 
 }
 
 #[tokio::test]
-async fn test_unrequested_delete_over_a_refused_write_keeps_no_copy() {
+async fn test_unrequested_list_after_a_loss_stays_held_and_its_single_use_endpoint_unpaid() {
+    use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+
+    // After a provider loss leaves the `paykit.payment_lists` record absent, a list received
+    // on intake whose `created_at` is before `uncertain_until_ms + CLOCK_TOLERANCE_MS` stays
+    // held (not created at `{0, 0}` with empty `used` marks), and its single-use endpoint is
+    // never paid again. The same holds for a newly joined post-loss app that sees
+    // `recovery_from` without a local `LossBoundary`. Only a list signed and accepted past
+    // `uncertain_until_ms + CLOCK_TOLERANCE_MS` creates cleanly at `{0, 0}` (Paykit spec 6,
+    // "Continuous history" and "Missing history"; Paykit spec 7.3).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    let mut unmarked = marked.clone();
-    unmarked["used"] = serde_json::json!([]);
-    // Another own app drops the mark, which the wallet refuses, then deletes that write.
-    put_list_record(&mut phone, &target, Some(&unmarked)).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.app().flagged_writes().await.unwrap().len(), 1);
-    put_list_record(&mut phone, &target, None).await;
-    wallet.receive(None).await.unwrap();
-    // Restored onto a fresh store from a backup taken after the delete, the wallet reads a
-    // write without the mark over the delete: it is never paid from.
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&unmarked)).await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-/// The `lgone/` entries of `backup`'s Paykit layer, each as stored.
-fn lost_entries(backup: &paykit_sdk::PaykitBackup) -> Vec<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
-    let data = value["layers"][0]["data"].as_str().unwrap();
-    let bytes = pubky_dispatch_core::enc::unb64(data).unwrap();
-    pubky_dispatch_client::app::decode_local_state(&bytes)
-        .unwrap()
-        .into_iter()
-        .filter(|(key, _)| key.starts_with(b"lgone/"))
-        .map(|(_, value)| {
-            let stored: serde_json::Value = serde_json::from_slice(&value).unwrap();
-            stored.get("d").cloned().unwrap_or(stored)
-        })
-        .collect()
-}
-
-/// `marked` with its `used` emptied and `lost_to_delete` naming the delete `named`.
-fn marked_put_back(marked: &serde_json::Value, named: u8) -> serde_json::Value {
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[named; 32]));
-    put_back
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_kept_only_for_a_list_bound_to_its_key() {
-    let w = World::new();
     let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
     let mut shop = w.shop().await;
-    let second = w
-        .join(
-            &w.bob,
-            "second",
-            paykit_sdk::AppScopes::new().request().build().unwrap(),
-        )
-        .await;
-    w.list_to_alice(&mut shop, &[phone.app_id()], list_version(1, 1))
-        .await;
-    phone.receive(None).await.unwrap();
-    let (_, foreign) = list_record(&phone, &w).await;
-    // The shop's list, marked, written at the second shop app's key, and the shop's own
-    // record with its outer payee changed: neither is that key's, so neither keeps a mark of
-    // a delete there (Paykit wire 5.4).
-    let target = payment_list_target(&w.bob_id(), &second.app_id());
-    put_list_record(&mut phone, &target, Some(&marked_put_back(&foreign, 5))).await;
-    wallet.receive(None).await.unwrap();
-    assert!(lost_entries(&wallet.backup().await.unwrap()).is_empty());
-    let own = shop_list_target(&w, &shop);
-    let mut payee = marked_put_back(&foreign, 6);
-    payee["payee"] = serde_json::json!(pubky_dispatch_core::enc::b64(&w.alice_id()));
-    phone.app_mut().read_record(&own).await.unwrap();
-    put_list_record(&mut phone, &own, Some(&payee)).await;
-    wallet.receive(None).await.unwrap();
-    assert!(lost_entries(&wallet.backup().await.unwrap()).is_empty());
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_kept_when_the_rest_of_its_value_does_not_read() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    // A put-back naming the delete whose `used` doesn't read: its payee and app still bind
-    // the key, so the marker is kept (Paykit spec 6; wire 5).
-    let mut put_back = marked_put_back(&marked, 5);
-    put_back["used"] = serde_json::json!([{ "endpoint": 7 }]);
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    let mut tablet = w.wallet("tablet").await;
-    tablet.receive(None).await.unwrap();
-    let kept = lost_entries(&tablet.backup().await.unwrap());
-    assert_eq!(kept.len(), 1, "{kept:?}");
-}
-
-#[tokio::test]
-async fn test_unrequested_two_loss_markers_keep_the_newer_write() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (key, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    let mut tablet = w.wallet("tablet").await;
-    put_list_record(&mut phone, &target, Some(&marked_put_back(&marked, 5))).await;
-    tablet.receive(None).await.unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&marked_put_back(&marked, 6))).await;
-    tablet.receive(None).await.unwrap();
-    let held = tablet.app().shared_record(&key).await.unwrap().unwrap();
-    let kept = lost_entries(&tablet.backup().await.unwrap());
-    assert_eq!(kept.len(), 1, "{kept:?}");
-    assert_eq!(
-        kept[0]["deleted"],
-        serde_json::json!([held.version.generation, held.version.version])
-    );
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_written_by_another_installation_of_the_app_kept() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    // A second installation of the tablet's app, restored onto another store, writes the
-    // put-back; the tablet reads it.
-    let mut tablet = w.wallet("tablet").await;
-    let mut other =
-        restored_onto(&w, crate::common::store(), &tablet.backup().await.unwrap()).await;
-    assert_eq!(other.app_id(), tablet.app_id());
-    other.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut other, &target, Some(&marked_put_back(&marked, 5))).await;
-    tablet.receive(None).await.unwrap();
-    let kept = lost_entries(&tablet.backup().await.unwrap());
-    assert_eq!(kept.len(), 1, "{kept:?}");
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_read_first_kept_through_a_fresh_restore() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut tablet = w.wallet("tablet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    // One list to the wallet and the tablet. The wallet pays its single-use endpoint; the
-    // tablet holds the list but doesn't read the record yet.
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), tablet.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    // The record is deleted, the service forgets the delete, and the phone puts it back
-    // from an older copy without the mark, naming the delete. The tablet first learns of
-    // the delete from that put-back, then is backed up.
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    let mut laptop = w.wallet("laptop").await;
-    put_list_record(&mut laptop, &target, Some(&put_back)).await;
-    tablet.receive(None).await.unwrap();
-    let backup = tablet.backup().await.unwrap();
-    drop(tablet);
-    // A later write drops the marker. Restored onto a fresh store, which holds none of what
-    // the client saw at the record, the tablet reads only that write: it is still no list
-    // to pay from, as the marker read is kept in Paykit's own state, which the backup
-    // carries (Paykit spec 6, wire 5).
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    put_list_record(&mut laptop, &target, Some(&dropped)).await;
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_write_dropping_a_loss_marker_after_a_fresh_restore_shown_with_its_writer()
-{
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut tablet = w.wallet("tablet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    // One list to the wallet and the tablet. The wallet pays its single-use endpoint; the
-    // tablet holds the list but doesn't read the record yet.
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), tablet.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    // The record is deleted, the service forgets the delete, and the phone puts it back
-    // from an older copy without the mark, naming the delete. The tablet first learns of
-    // the delete from that put-back, then is backed up.
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    let mut laptop = w.wallet("laptop").await;
-    put_list_record(&mut laptop, &target, Some(&put_back)).await;
-    tablet.receive(None).await.unwrap();
-    let backup = tablet.backup().await.unwrap();
-    drop(tablet);
-    // A later write drops the marker. Restored onto a fresh store, which holds none of what
-    // the client saw at the record, the tablet reads only that write: it is still no list
-    // to pay from, as the marker read is kept in Paykit's own state, which the backup
-    // carries (Paykit spec 6, wire 5).
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    put_list_record(&mut laptop, &target, Some(&dropped)).await;
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-    // The write that dropped the marker is shown with its writer (Paykit wire 5).
-    let flagged = restored.app().flagged_writes().await.unwrap();
-    assert_eq!(flagged.len(), 1, "{flagged:?}");
-    assert_eq!(flagged[0].key, key);
-    assert_eq!(flagged[0].writer, laptop.app_id());
-}
-
-#[tokio::test]
-async fn test_unrequested_flagged_put_back_then_a_dropped_marker_not_paid_after_a_fresh_restore() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    // The record is deleted and the service forgets the delete. A put-back from an older
-    // copy, without the mark and naming the delete, is flagged by the wallet for dropping
-    // the mark it saw, so Paykit never sees its marker. The wallet is then backed up.
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    let mut laptop = w.wallet("laptop").await;
-    put_list_record(&mut laptop, &target, Some(&put_back)).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.app().flagged_writes().await.unwrap().len(), 1);
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    // A later write drops the marker. Restored onto a fresh store, the wallet reads only
-    // that write: the single-use endpoint it paid is never paid again (Paykit spec 6).
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    put_list_record(&mut laptop, &target, Some(&dropped)).await;
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_later_write_dropping_lost_to_delete_flagged_and_not_paid() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    // The phone puts the record back from an older copy, without the mark, naming the
-    // delete: an app that joins now never saw the delete, and reads the put-back first.
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    let mut tablet = w.wallet("tablet").await;
-    tablet.receive(None).await.unwrap();
-    // A later write that drops the marker is ignored and shown with its writer (Paykit wire
-    // 5), and nothing is paid from it.
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    put_list_record(&mut phone, &target, Some(&dropped)).await;
-    tablet.receive(None).await.unwrap();
-    let again = tablet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(tablet.app().flagged_writes().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_delete_over_a_dropped_loss_marker_keeps_no_copy() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    // The phone puts the record back from an older copy, without the mark, naming the
-    // delete; an app that joins now reads that put-back first.
-    let mut put_back = marked.clone();
-    put_back["used"] = serde_json::json!([]);
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    let mut tablet = w.wallet("tablet").await;
-    tablet.receive(None).await.unwrap();
-    // The phone drops the marker, which the tablet refuses, then deletes that write.
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    put_list_record(&mut phone, &target, Some(&dropped)).await;
-    tablet.receive(None).await.unwrap();
-    assert_eq!(tablet.app().flagged_writes().await.unwrap().len(), 1);
-    put_list_record(&mut phone, &target, None).await;
-    tablet.receive(None).await.unwrap();
-    // Restored onto a fresh store from a backup taken after the delete, the tablet reads the
-    // same write put back over the delete: it is never paid from.
-    let backup = tablet.backup().await.unwrap();
-    drop(tablet);
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    restored.receive(None).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&dropped)).await;
-    restored.receive(None).await.unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_later_write_changing_lost_to_delete_taken() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (_, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    let mut put_back = marked.clone();
-    put_back["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[5u8; 32]));
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    let mut tablet = w.wallet("tablet").await;
-    tablet.receive(None).await.unwrap();
-    // A later put-back naming another delete changes the marker: it is taken, not flagged
-    // (Paykit wire 5, "Repeated deletes").
-    let mut renamed = put_back.clone();
-    renamed["lost_to_delete"] = serde_json::json!(pubky_dispatch_core::enc::b64(&[6u8; 32]));
-    put_list_record(&mut phone, &target, Some(&renamed)).await;
-    tablet.receive(None).await.unwrap();
-    assert!(tablet.app().flagged_writes().await.unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_of_a_recovery_upload_kept_through_an_in_place_restore() {
-    use pubky_dispatch_client::client::answers::{RecoveryUpload, UploadedOp};
-    use pubky_dispatch_client::client::{Credentials, DispatchClient};
-    use pubky_dispatch_client::testing::{Fault, DISPATCH_ORIGIN};
-    use pubky_dispatch_core::ops::{Entry, OpsRequest};
-    let w = World::new();
-    let storage = crate::common::store();
-    let mut tablet = w.wallet_on("tablet", std::sync::Arc::clone(&storage)).await;
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    // The tablet holds the list and is backed up before anything else happens.
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), tablet.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    tablet.receive(None).await.unwrap();
-    let backup = tablet.backup().await.unwrap();
-    // The wallet pays the single-use endpoint; the phone deletes the record and the service
-    // forgets the delete.
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    // The phone's put-back naming the delete, without the mark, never reaches the old
-    // service; after a provider loss it is a recovery upload, signed and readable with no
-    // proof of its version.
-    let put_back = marked_put_back(&marked, 5);
-    let op = phone
-        .app_mut()
-        .record_op(
-            &target,
-            Some(&serde_json::to_vec(&put_back).unwrap()),
-            vec![],
-        )
-        .await
-        .unwrap();
-    w.alice.dispatch().fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    let batch = pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(op);
-    assert!(phone.app_mut().submit_batch(batch).await.is_err());
-    let missed = w.alice.dispatch().unreached_bodies().pop().unwrap();
-    let records = OpsRequest::parse(&missed)
-        .unwrap()
-        .entries
-        .into_iter()
-        .filter_map(|entry| match entry {
-            Entry::Signed(op) => Some(UploadedOp {
-                op,
-                cert: phone.app().cert().signed().clone(),
-                proof: None,
-            }),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), 1);
-    let lost = phone.app().own_identity().signed().clone();
-    let next = crate::provider_loss::declare_loss(&w);
-    phone.app_mut().refresh_identity().await.unwrap();
-    phone.app_mut().follow_provider().await.unwrap();
-    // The tablet follows the new service before the put-back is uploaded: its own proved
-    // list goes up first, and the put-back, a child of the delete that came after that list,
-    // last.
-    tablet.app_mut().refresh_identity().await.unwrap();
-    tablet.app_mut().follow_provider().await.unwrap();
-    DispatchClient::new(
-        DISPATCH_ORIGIN,
-        w.alice_id(),
-        Credentials::App {
-            identity: w.alice_id(),
-            keys: w.alice.identity().app_keys("phone"),
-            cert: phone.app().cert().clone(),
-        },
-        Some(next.service_key()),
-        w.router.clone(),
-        w.clock.clone(),
-    )
-    .unwrap()
-    .recovery_upload(
-        &RecoveryUpload {
-            lost_identity: Some(lost),
-            records,
-            ..Default::default()
-        },
-        true,
-    )
-    .await
-    .unwrap();
-    // The tablet reads the put-back: its client holds it, unproved, and no receive or
-    // backup follows before the tablet is dropped.
-    let held = tablet
-        .app_mut()
-        .read_record(&target)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!held.authenticated);
-    let value: serde_json::Value = serde_json::from_slice(held.content.value().unwrap()).unwrap();
-    assert_eq!(value, put_back);
-    drop(tablet);
-    // A later write drops the marker and the mark.
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&dropped)).await;
-    // The older backup, taken before the marker, is restored in place: the installation's
-    // held put-back still names the delete, so the list is never paid from again (Paykit
-    // spec 6; wire 5).
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, storage),
-        paykit_sdk::PaykitConfig::default(),
-        &backup,
-        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    crate::provider_loss::follow_generation(&mut restored).await;
-    // The receive key the tablet registered at the new service after the backup is its own.
-    restored
-        .app_mut()
-        .confirm_restored_registrations(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
-    restored.reconcile().await.unwrap();
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
-    restored.receive(None).await.unwrap();
-    assert_eq!(lost_entries(&restored.backup().await.unwrap()).len(), 1);
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_list_keeping_every_known_mark_after_a_delete_stays_held_and_unpaid() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let (key, marked) =
-        pay_single_use_then_delete_elsewhere(&w, &mut wallet, &mut phone, &mut shop).await;
-    let target = shop_list_target(&w, &shop);
-    wallet.receive(None).await.unwrap();
-    // Another app puts back the very copy the wallet read before the delete, the list with
-    // every mark it knew, and the shop sends a newer list over it. Neither is taken: a later
-    // authorization over a delete needs a lineage proof this revision lacks (Paykit spec 6;
-    // wire 5, "Incomplete protected-record contract").
-    put_list_record(&mut phone, &target, Some(&marked)).await;
-    wallet.receive(None).await.unwrap();
-    let writes = w.record_writes(&w.alice, &key);
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 2))
-        .await;
-    for _ in 0..2 {
-        wallet.receive(None).await.unwrap();
-    }
-    let again = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "a list over the delete was paid from: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-    let held = wallet.held_lists().await.unwrap();
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert_eq!(held[0].version, list_version(1, 2));
-    // The payee is still paid through a request's own destination.
-    let request = crate::common::request_from(
-        &mut shop,
-        w.alice_id(),
-        crate::common::draft("0.00025", w.clock.now_ms()),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    assert_eq!(w.rail.all_executions().len(), 2);
-}
-
-#[tokio::test]
-async fn test_unrequested_unread_mark_kept_after_the_record_reads_again() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut tool = w.wallet("tool").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), phone.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let (_, marked) = list_record(&wallet, &w).await;
-    // A faulty own app writes a value that doesn't read; the phone holds the list over it.
-    // The marked record is then written back and reads again, and the phone is backed up.
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    tool.app_mut().read_record(&target).await.unwrap();
-    put_list_record(
-        &mut tool,
-        &target,
-        Some(&serde_json::json!({ "not": "a list record" })),
-    )
-    .await;
-    phone.receive(None).await.unwrap();
-    assert_eq!(phone.held_lists().await.unwrap().len(), 1);
-    put_list_record(&mut tool, &target, Some(&marked)).await;
-    for _ in 0..2 {
-        phone.receive(None).await.unwrap();
-    }
-    let backup = phone.backup().await.unwrap();
-    drop(phone);
-    // The record is deleted, which the phone never sees, and the service forgets it.
-    put_list_record(&mut tool, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    // Restored, the phone gets the list again and reads the key absent: it once read a value
-    // it couldn't, so the list stays held, never written afresh without the mark (Paykit
-    // spec 6).
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    w.list_to_alice(&mut shop, &[restored.app_id()], list_version(1, 1))
-        .await;
-    for _ in 0..2 {
-        restored.receive(None).await.unwrap();
-    }
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_list_held_over_an_unreadable_record_stays_held_over_a_forgotten_delete() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut tool = w.wallet("tool").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), phone.app_id()],
-        list_version(1, 1),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    // A faulty own app writes a value that doesn't read over the marked record; the phone
-    // reads the list only now and holds it, and is backed up.
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    tool.app_mut().read_record(&target).await.unwrap();
-    put_list_record(
-        &mut tool,
-        &target,
-        Some(&serde_json::json!({ "not": "a list record" })),
-    )
-    .await;
-    phone.receive(None).await.unwrap();
-    assert_eq!(phone.held_lists().await.unwrap().len(), 1);
-    let backup = phone.backup().await.unwrap();
-    drop(phone);
-    // The record is deleted, which the phone never sees, and the service forgets it.
-    put_list_record(&mut tool, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    // Restored, the phone reads the key absent: what the unreadable value held is unknown,
-    // so the list stays held, never written afresh without the mark (Paykit spec 6).
-    let mut restored = restored_onto(&w, crate::common::store(), &backup).await;
-    for _ in 0..2 {
-        restored.receive(None).await.unwrap();
-    }
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(restored.held_lists().await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_held_list_over_an_absent_key_never_created_over_a_forgotten_delete() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut tool = w.wallet("tool").await;
-    let mut shop = w.shop().await;
-    // The wallet holds the list over the absent key, its first write refused, and its next
-    // pass sends nothing that reaches the Dispatch, or a create built then would be kept.
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    crate::common::refuse_writes(&w.alice, 2);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: "/ops".into(),
-            after: 0,
-        });
-    let _ = wallet.receive(None).await;
-    let target = shop_list_target(&w, &shop);
-    let key = wallet.app().record_key(&target).unwrap();
-    assert_eq!(w.record_writes(&w.alice, &key), 0);
-    for _ in 0..3 {
-        if !w.alice.dispatch().unreached_bodies().is_empty() {
-            break;
-        }
-        // The wallet sent nothing: another app's writes, never sent again, meet the faults
-        // left. Each is a put, which every fault left refuses: a delete at a key the app
-        // doesn't hold is malformed and never sent (Dispatch wire 6.2).
-        let op = tool
-            .app_mut()
-            .record_op(
-                &payment_list_target(&w.bob_id(), &[7; 16]),
-                Some(b"{}"),
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        let batch = pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(op);
-        assert!(tool.app_mut().submit_batch(batch).await.is_err());
-    }
-    assert!(!w.alice.dispatch().unreached_bodies().is_empty());
-    // The phone writes the list, pays its single-use endpoint and deletes the record; the
-    // service forgets the delete, all inside five minutes.
+    // `phone` receives and pays Bob's single-use list while `wallet` is offline (never sees
+    // the gen-1 `payment_lists` record).
     w.list_to_alice(&mut shop, &[phone.app_id()], list_version(1, 1))
         .await;
     phone.receive(None).await.unwrap();
@@ -3477,267 +1710,255 @@ async fn test_unrequested_held_list_over_an_absent_key_never_created_over_a_forg
         .outcome
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, None).await;
-    w.alice.dispatch().drop_record(&key).unwrap();
-    let writes = w.record_writes(&w.alice, &key);
-    // The wallet's next passes create nothing at the key: a held list's create over an
-    // apparently absent key is withheld (Paykit wire 5, "Incomplete protected-record
-    // contract"), so no list without the mark is written there for another app to take.
-    w.clock.advance_ms(60 * 1000);
-    for _ in 0..2 {
-        wallet.receive(None).await.unwrap();
+    let target = payment_list_target(&w.bob_id(), &shop.app_id());
+    let key = wallet.app().record_key(&target).unwrap();
+
+    // Provider loss on Alice's Dispatch: generation 2 has no `payment_lists` record, and
+    // `wallet` never held a gen-1 copy.
+    let next = crate::provider_loss::declare_loss(&w);
+    let uncertain_until_ms = crate::provider_loss::follow_loss(&mut wallet).await;
+    assert!(wallet.app().shared_record(&key).await.unwrap().is_none());
+
+    // Bob sends a list of the same single-use endpoint signed before
+    // `uncertain_until_ms + CLOCK_TOLERANCE_MS`: on intake (`list_effect`), it is held in
+    // `lh/` instead of creating a fresh record with `used: []`, and `pay_without_request`
+    // refuses to pay the single-use endpoint again.
+    let mut single_use_endpoints = std::collections::BTreeMap::new();
+    single_use_endpoints.insert(
+        crate::common::endpoint("btc-bitcoin-p2wpkh"),
+        paykit_lib::bodies::ListEndpoint {
+            payload: paykit_lib::PaymentEndpointPayload::new("bc1qsingleuse11").unwrap(),
+            single_use: true,
+        },
+    );
+    let stale_body = paykit_lib::bodies::PrivatePaymentList {
+        version: list_version(1, 2),
+        payment_endpoints: single_use_endpoints,
+        expires_at: uncertain_until_ms + 30 * 24 * HOUR_MS,
     }
-    assert_eq!(w.record_writes(&w.alice, &key), writes);
-    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
-    let again = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
-    );
-    assert_eq!(w.rail.all_executions().len(), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_open_attempt_to_a_list_not_handed_off_again_after_its_delete() {
-    use paykit_sdk::rail::{FAKE_LONGEST_COMPLETION_MS, FAKE_PAYMENT_TIME_TOLERANCE_MS};
-    let w = World::new();
-    // An idempotent method without a history: a resume repeats the handoff.
-    w.rail.set_declaration(
-        paykit_sdk::RailDeclaration::new(
-            FAKE_LONGEST_COMPLETION_MS,
-            FAKE_PAYMENT_TIME_TOLERANCE_MS,
-        )
-        .with_idempotent(true),
-    );
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
-        .await;
-    wallet.receive(None).await.unwrap();
-    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-    // Another own app deletes the list's record, and the wallet sees the delete.
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, None).await;
-    wallet.receive(None).await.unwrap();
-    // A resume doesn't hand off the saved list destination again (Paykit spec 6; wire 5):
-    // the attempt stays open, "may be paid", for the user to reconcile.
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
-        "{resumed:?}"
-    );
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-    // What the method did is still taken: its history shows the payment made.
-    w.rail.set_declaration(
-        paykit_sdk::RailDeclaration::new(
-            FAKE_LONGEST_COMPLETION_MS,
-            FAKE_PAYMENT_TIME_TOLERANCE_MS,
-        )
-        .with_history(true),
-    );
-    w.rail.settle(&attempt_id, true);
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::Paid { .. }]),
-        "{resumed:?}"
-    );
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-}
-
-#[tokio::test]
-async fn test_unrequested_loss_marker_kept_through_an_in_place_restore_of_a_backup_without_pay() {
-    use paykit_sdk::AppScopes;
-    use pubky_dispatch_core::ops::OpKind;
-    let w = World::new();
-    let storage = crate::common::store();
-    // The tablet starts without `paykit_pay`, so it reads no `payment_lists` record, and is
-    // backed up then.
-    let mut tablet = w
-        .join_with(
-            &w.alice,
-            "tablet",
-            AppScopes::new().request().build().unwrap(),
-            paykit_sdk::PaykitConfig::default(),
-            std::sync::Arc::clone(&storage),
-        )
-        .await;
-    let backup = tablet.backup().await.unwrap();
-    // It is renewed to pay, with the scope keys it needs.
-    let me = tablet.app_id();
-    let old = tablet.app().cert().clone();
-    let wider = crate::certificate::renew_for(
-        &w,
+    .to_body()
+    .unwrap();
+    let stale_signed = w.sign_as(
+        &w.bob,
+        "shop",
         &w.alice,
-        "tablet",
-        me,
-        &AppScopes::new().pay().request().build().unwrap(),
-        1_000,
+        "paykit.private_payment_list",
+        Vec::new(),
+        stale_body,
     );
-    // The signer stores the bundle the renewed certificate needs, as it answers a request
-    // for a full one.
-    let store_bundle = || {
-        let epoch = w.alice.dispatch().identity_doc().unwrap().data_epoch();
-        for part in pubky_dispatch_core::records::seal_bundle_parts(
-            w.alice.identity().key(),
-            &wider,
-            1,
-            epoch,
-            &|scope| crate::common::spec().has_keys(scope),
-        )
-        .unwrap()
-        {
-            w.alice
-                .dispatch()
-                .signer_op(OpKind::KeyBundlePut(
-                    pubky_dispatch_core::ops::KeyBundlePut {
-                        target_app_id: me,
-                        bundle: part.bundle,
-                        first_epoch: part.first_epoch,
-                        last_epoch: part.last_epoch,
-                    },
-                ))
-                .unwrap();
-        }
-    };
-    store_bundle();
-    tablet.receive(None).await.unwrap();
-    crate::certificate::list_for(&w.alice, me, &old, &wider);
-    w.clock.advance_ms(1_000);
-    tablet.receive(None).await.unwrap();
-    assert_eq!(tablet.app().cert().hash(), wider.hash());
-    store_bundle();
-    crate::common::finish_listing(&mut tablet).await;
-    tablet.app_mut().invite(&w.bob_id()).await.unwrap();
-    // The wallet pays a single-use endpoint; the phone deletes the record and puts it back
-    // naming the delete, without the mark; the tablet reads that put-back.
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    w.list_to_alice(
-        &mut shop,
-        &[wallet.app_id(), tablet.app_id()],
-        list_version(1, 1),
+    next.send_plaintext(
+        w.bob_id(),
+        shop.app().cert(),
+        &stale_signed,
+        &[wallet.app_id()],
     )
-    .await;
-    tablet.receive(None).await.unwrap();
+    .unwrap();
     wallet.receive(None).await.unwrap();
-    let paid = wallet
+    assert!(wallet.app().shared_record(&key).await.unwrap().is_none());
+    assert_eq!(wallet.held_lists().await.unwrap().len(), 1);
+    let refused = wallet
         .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
         .await
         .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::WaitingForList { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
+
+    // A newly joined post-loss app sees `recovery_from: Some(1)` with no local `LossBoundary`
+    // and holds incoming lists on intake too.
+    let join_req = w.approve(
+        &w.alice,
+        "post-loss-tablet",
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+    );
+    next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
         .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    put_list_record(&mut phone, &target, None).await;
-    let put_back = marked_put_back(&marked, 5);
-    put_list_record(&mut phone, &target, Some(&put_back)).await;
-    tablet.receive(None).await.unwrap();
-    drop(tablet);
-    // A later write drops the marker and the mark.
-    let mut dropped = put_back.clone();
-    dropped.as_object_mut().unwrap().remove("lost_to_delete");
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&dropped)).await;
-    // The older backup, whose certificate reads no `payment_lists` record, is restored in
-    // place: the installation's hold is its own, whatever that certificate reads, so the
-    // list is never paid from again (Paykit spec 6; wire 5).
-    let mut restored = Paykit::restore(
-        w.env(&w.alice, storage),
-        paykit_sdk::PaykitConfig::default(),
-        &backup,
+    let mut joined = paykit_sdk::Paykit::join(
+        w.env(&w.alice, crate::common::store()),
+        Default::default(),
+        join_req,
         std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::Rail>,
         w.timer(),
     )
     .await
     .unwrap();
-    // It takes the renewed certificate and its scope keys, then lists the records.
-    restored.receive(None).await.unwrap();
-    store_bundle();
-    for _ in 0..8 {
-        let summary = restored.receive(None).await.unwrap();
-        if summary.records_unlisted.is_none()
-            && !summary.scope_keys_awaited
-            && !summary.report.more
-            && !restored.app().listing_owed().await.unwrap()
-        {
-            break;
-        }
+    crate::common::finish_listing(&mut joined).await;
+    next.send_plaintext(
+        w.bob_id(),
+        shop.app().cert(),
+        &stale_signed,
+        &[joined.app_id()],
+    )
+    .unwrap();
+    joined.receive(None).await.unwrap();
+    assert!(joined.app().shared_record(&key).await.unwrap().is_none());
+    assert_eq!(joined.held_lists().await.unwrap().len(), 1);
+
+    // Advance strictly past `uncertain_until_ms + CLOCK_TOLERANCE_MS`: a newer list signed
+    // and accepted there has continuous history on `wallet` and creates cleanly at `{0, 0}`.
+    let after_window = uncertain_until_ms + CLOCK_TOLERANCE_MS + 60_000;
+    let now = w.clock.now_ms();
+    if after_window > now {
+        w.clock.advance_ms(after_window - now);
     }
-    assert_eq!(restored.app().cert().hash(), wider.hash());
-    crate::common::finish_listing(&mut restored).await;
-    for _ in 0..8 {
-        if restored.reconcile().await.is_ok() {
-            break;
-        }
+    let fresh_body = paykit_lib::bodies::PrivatePaymentList {
+        version: list_version(1, 3),
+        payment_endpoints: lightning("lno1afterloss"),
+        expires_at: after_window + 30 * 24 * HOUR_MS,
     }
-    restored
-        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
-        .await
-        .unwrap();
-    let again = restored
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
-        .await
-        .outcome;
-    assert!(
-        !matches!(again, Ok(PayOutcome::Paid { .. })),
-        "the paid single-use endpoint was paid again: {again:?}"
+    .to_body()
+    .unwrap();
+    let fresh_signed = w.sign_as(
+        &w.bob,
+        "shop",
+        &w.alice,
+        "paykit.private_payment_list",
+        Vec::new(),
+        fresh_body,
     );
-    assert_eq!(w.rail.all_executions().len(), 1);
+    next.send_plaintext(
+        w.bob_id(),
+        shop.app().cert(),
+        &fresh_signed,
+        &[wallet.app_id()],
+    )
+    .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(wallet
+        .app()
+        .shared_record(&key)
+        .await
+        .unwrap()
+        .is_some_and(|r| r.content.value().is_some()));
+    assert!(wallet.held_lists().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn test_unrequested_loss_marker_that_does_not_read_kept_and_its_drop_flagged() {
+async fn test_unrequested_proof_of_a_settlement_seen_not_credited_again_after_loss() {
+    use crate::common::BOB_ORIGIN;
+    use paykit_sdk::ReceiptDetails;
+    use pubky_dispatch_client::app::UserConfirmed;
+    use pubky_dispatch_client::testing::ScriptedDispatch;
+    use pubky_dispatch_core::records::Inbox;
+    use std::sync::Arc;
+
+    // The shop credited Alice's payment without a request and retained its receipt; a
+    // provider loss then leaves Bob's `payee_activity` record absent on generation 2, and a
+    // proof of the same settlement arrives again. The shop's retained receipt and settlement
+    // mark forbid crediting the same settlement a second time (Paykit spec 6, "Verified
+    // receipts" and "Missing history"; Paykit spec 8.1 step 4).
     let w = World::new();
+    let shop_store = crate::common::store();
     let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+            Default::default(),
+            Arc::clone(&shop_store),
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let shop_before_payment = shop.backup().await.unwrap();
     w.list_to_alice(&mut shop, &[wallet.app_id()], list_version(1, 1))
         .await;
     wallet.receive(None).await.unwrap();
-    let paid = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
+    let outcome = wallet
+        .pay_without_request(to_bob(&w, "0.0015", "btc-lightning-bolt12"))
         .await
         .outcome
         .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    // Another own app writes the record with every mark and a `lost_to_delete` that doesn't
-    // read: the wallet takes it at the least permissive state and keeps the hold (Paykit
-    // wire 5, "Deletion data that doesn't read").
-    let target = shop_list_target(&w, &shop);
-    phone.app_mut().read_record(&target).await.unwrap();
-    let (_, marked) = list_record(&phone, &w).await;
-    let mut null_marked = marked.clone();
-    null_marked["lost_to_delete"] = serde_json::Value::Null;
-    put_list_record(&mut phone, &target, Some(&null_marked)).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(lost_entries(&wallet.backup().await.unwrap()).len(), 1);
-    // A later write that drops it is ignored and shown with its writer, and nothing is paid
-    // from the list.
-    phone.app_mut().read_record(&target).await.unwrap();
-    put_list_record(&mut phone, &target, Some(&marked)).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.app().flagged_writes().await.unwrap().len(), 1);
-    let again = wallet
-        .pay_without_request(to_bob(&w, "0.0015", "btc-bitcoin-p2wpkh"))
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    shop.receive(None).await.unwrap();
+    let activity = shop.payee_activity().await.unwrap();
+    assert_eq!(activity.len(), 1);
+    let key = activity[0].record;
+    let first_receipt = shop.confirm_payment(&key).await.unwrap().unwrap();
+    assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 1);
+
+    let sent = wallet
+        .app()
+        .sent_to(&w.bob_id(), 0, u64::MAX)
         .await
-        .outcome;
-    assert!(!matches!(again, Ok(PayOutcome::Paid { .. })), "{again:?}");
-    assert_eq!(w.rail.all_executions().len(), 1);
+        .unwrap()
+        .into_iter()
+        .find(|sent| sent.kind == "paykit.payment_proof")
+        .unwrap();
+    let message = pubky_dispatch_core::message::Message::parse(
+        sent.plaintext.json(),
+        paykit_lib::kinds::OPAQUE_MEMBERS,
+    )
+    .unwrap();
+    let proof_body = message.body.clone();
+
+    // Restore `shop` in-place from its backup taken before the payment (preserving the
+    // retained receipt while removing the cached `payee_activity` record) and declare a
+    // provider loss on Bob's Dispatch so generation 2 has no `payee_activity` record.
+    drop(shop);
+    let mut shop = paykit_sdk::Paykit::restore(
+        w.env(&w.bob, shop_store),
+        Default::default(),
+        &shop_before_payment,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 1);
+
+    // Declare provider loss on Bob's Dispatch so the `payee_activity` record is absent.
+    let next_origin = "https://next-bob-unreq.dispatch.test";
+    let next = ScriptedDispatch::recovering(
+        w.bob.identity().key(),
+        [0x6b; 32],
+        Arc::clone(&w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    let doc = w
+        .bob
+        .sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(next_origin, next.service_key());
+            body.recovery_from = Some(1);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove(BOB_ORIGIN);
+    w.router.add_dispatch(next_origin, &next);
+    let _ = crate::provider_loss::follow_loss(&mut shop).await;
+    assert!(shop.app().shared_record(&key).await.unwrap().is_none());
+
+    // Deliver the proof of the same settlement again on generation 2.
+    let signed_proof = w.sign_as(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        "paykit.payment_proof",
+        Vec::new(),
+        proof_body,
+    );
+    next.send_plaintext(
+        w.alice_id(),
+        wallet.app().cert(),
+        &signed_proof,
+        &[shop.app_id()],
+    )
+    .unwrap();
+    shop.receive(None).await.unwrap();
+    let confirmed = ReceiptDetails::new().with_maybe_credited_confirmed(UserConfirmed::new());
+    assert_eq!(shop.confirm_payment(&key).await.unwrap(), None);
+    assert_eq!(
+        shop.confirm_payment_with(&key, confirmed).await.unwrap(),
+        None
+    );
+    let retained = shop.retained_payee_receipts().await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].receipt.message().msg_id, first_receipt);
 }

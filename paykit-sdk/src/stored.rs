@@ -1473,6 +1473,22 @@ impl Paykit {
         if crate::records::activity_base_changed(held.as_ref()) {
             return Ok(Placed::Not);
         }
+        // A held live activity record that disappeared from the service with no delete and no
+        // covering provider loss must not be rebuilt at `{0, 0}` from the stale local copy
+        // (Paykit spec 6, "A record that disappears").
+        if let Some(ref record) = held {
+            if record.content.value().is_some() {
+                let condition = self.app.record_condition(&key).await?;
+                let recovery_from = self.app.own_identity().body().recovery_from;
+                if crate::receive::record_disappeared_without_loss(
+                    record,
+                    &condition,
+                    recovery_from,
+                ) {
+                    return Ok(Placed::Not);
+                }
+            }
+        }
         let disputed = held.as_ref().is_some_and(crate::records::content_disputed);
         let content = held.map(|record| record.content);
         // Absent or deleted while the copy of its side may lack records: the copy decides

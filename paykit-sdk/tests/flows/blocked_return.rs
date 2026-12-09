@@ -539,7 +539,7 @@ async fn test_blocked_return_late_start_asks_what_is_kept_and_tells_the_rest_los
     let now = w.clock.now_ms();
     let earliest = now - paykit_sdk::KEPT_MESSAGE_MS - 24 * 60 * MINUTE_MS;
     let mark = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(&w.bob_id()),
             "earliest_ms": earliest,
@@ -1295,7 +1295,7 @@ async fn test_blocked_return_entry_held_while_no_mark_may_go() {
     for i in 0..paykit_sdk::MAX_DROPPED_MARKS {
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let value = serde_json::json!({
-            "v": 2,
+            "v": 3,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": now - 2_000 - i as u64,
@@ -1332,7 +1332,7 @@ async fn test_blocked_return_entry_held_while_no_mark_may_go() {
 /// A block mark of `sender`, unasked, from `earliest` to `latest`.
 async fn seed_block_mark(app: &mut Paykit, sender: &[u8; 32], earliest: u64, latest: u64) {
     let mark = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "earliest_ms": earliest,
@@ -1390,7 +1390,7 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
     let ahead = w.clock.now_ms() + 2 * 24 * 60 * MINUTE_MS;
     crate::common::seed_marks(&mut wallet, "bd/", 1, ahead).await;
     let id = pubky_dispatch_core::enc::b64(&[19; 16]);
-    let widening = serde_json::json!({ "v": 2, "d": {
+    let widening = serde_json::json!({ "v": 3, "d": {
         "id": id, "deny": null,
         "windows": [{ "from_ms": ahead, "until_ms": ahead, "floor_ms": ahead }]
     } });
@@ -1505,7 +1505,7 @@ async fn test_blocked_return_request_after_its_mark_went_for_the_bound_paid_only
     for i in 0..paykit_sdk::MAX_DROPPED_MARKS {
         let sender = [u8::try_from(i + 100).unwrap(); 32];
         let value = serde_json::json!({
-            "v": 2,
+            "v": 3,
             "d": {
                 "sender": pubky_dispatch_core::enc::b64(&sender),
                 "earliest_ms": now - 1_000 + i as u64,
@@ -3998,7 +3998,7 @@ async fn missed_widening_read(app: &Paykit) -> bool {
 /// A mark of an entry from `sender` dropped unverified, due to be asked for again.
 async fn due_mark(app: &mut Paykit, sender: &[u8; 32], at: u64) {
     let value = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "earliest_ms": at,
@@ -4562,7 +4562,7 @@ async fn test_blocked_return_raise_retry_that_does_not_read_is_taken_as_none() {
     };
     wallet
         .app_mut()
-        .protocol_commit("paykit", &damage(br#"{"v":2,"d":{"tries":"many"}}"#))
+        .protocol_commit("paykit", &damage(br#"{"v":3,"d":{"tries":"many"}}"#))
         .await
         .unwrap();
     w.clock.advance_ms(5_000);
@@ -4757,7 +4757,7 @@ async fn test_blocked_return_new_widening_at_a_waiting_raise_time_tried_at_once(
     let to_ms = owed["d"]["to_ms"].as_u64().unwrap();
     let hold = pubky_dispatch_core::enc::b64(&[0x61; 16]);
     let widening = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "id": hold,
             "windows": [{"from_ms": to_ms - 60_000, "until_ms": to_ms, "floor_ms": to_ms}],
@@ -5913,7 +5913,7 @@ async fn keep_queued_ask(
     queued: &pubky_dispatch_client::app::QueuedMessage,
 ) {
     let ask = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "from_ms": from_ms,
@@ -5942,7 +5942,7 @@ async fn keep_queued_ask(
 
 async fn keep_ask(app: &mut Paykit, sender: &[u8; 32], from_ms: u64) {
     let ask = serde_json::json!({
-        "v": 2,
+        "v": 3,
         "d": {
             "sender": pubky_dispatch_core::enc::b64(sender),
             "from_ms": from_ms,
@@ -6118,7 +6118,7 @@ async fn test_blocked_return_entry_held_while_the_notices_owed_are_full() {
         .map(|i| {
             let msg_id = format!("6f1c2b8e-3d4a-4f5b-9c6d-{i:012x}");
             let value = serde_json::json!({
-                "v": 2,
+                "v": 3,
                 "d": {
                     "sender": pubky_dispatch_core::enc::b64(&other),
                     "earliest_ms": i,

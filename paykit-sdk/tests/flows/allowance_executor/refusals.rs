@@ -1272,7 +1272,7 @@ async fn test_allowance_refusals_missed_mark_waits_with_its_reason() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":2,"d":true}"#.to_vec(),
+                value: br#"{"v":3,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -1406,7 +1406,7 @@ impl HoldOnLanding {
         out.put(
             &ns,
             b"p/paykit/he".to_vec(),
-            format!(r#"{{"v":2,"d":"{epoch}"}}"#),
+            format!(r#"{{"v":3,"d":"{epoch}"}}"#),
         )
         .unwrap();
         out
@@ -1610,7 +1610,7 @@ async fn test_allowance_refusals_removal_comes_before_a_missed_mark() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":2,"d":true}"#.to_vec(),
+                value: br#"{"v":3,"d":true}"#.to_vec(),
             }],
         )
         .await

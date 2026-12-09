@@ -469,6 +469,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
                 after_distrust: false,
                 early_pin: false,
                 before_loss: None,
+                unverified_history: false,
             }),
         },
         RefusalKind::LossChanged { boundary: None },

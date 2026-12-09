@@ -519,9 +519,6 @@ impl Paykit {
         let record = self
             .read_activity(target, Some(held))
             .ok_or_else(period_record_unread)?;
-        if record.lost_to_delete.is_some() {
-            return Err(payment_history_lost().into());
-        }
         Ok(record)
     }
 

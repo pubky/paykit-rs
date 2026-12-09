@@ -306,8 +306,6 @@ async fn test_recurring_rejection_past_expiry_seen_first_shows_what_another_app_
 /// it was.
 #[derive(Clone, Copy, Debug)]
 enum PhoneWrite {
-    /// It deletes the record.
-    Delete,
     /// A value that doesn't read as an activity record.
     Invalid,
     /// The record of another request, bound to that request's key.
@@ -352,7 +350,7 @@ async fn rejected_over(w: &World, write: PhoneWrite, heard: bool) -> paykit_sdk:
     // The wallet keeps no mark of what it saw: a later value is taken as it is.
     store.armed.store(true, Ordering::SeqCst);
     let value = match write {
-        PhoneWrite::Delete | PhoneWrite::NotFoundAtTheDispatch => None,
+        PhoneWrite::NotFoundAtTheDispatch => None,
         PhoneWrite::Invalid => Some(crate::outcome_record::INVALID.to_vec()),
         PhoneWrite::AnotherRequest => {
             let target = crate::outcome_record::payer_record(&other);
@@ -386,11 +384,9 @@ async fn test_recurring_rejection_past_expiry_over_a_record_gone_or_unreadable()
     // anything is sent, a record gone is not found, and one that doesn't read as this
     // request a conflict; after a `409`, the conflict is the answer.
     for (write, heard, gone) in [
-        (PhoneWrite::Delete, true, true),
         (PhoneWrite::NotFoundAtTheDispatch, true, true),
         (PhoneWrite::Invalid, true, false),
         (PhoneWrite::AnotherRequest, true, false),
-        (PhoneWrite::Delete, false, false),
         (PhoneWrite::Invalid, false, false),
         (PhoneWrite::AnotherRequest, false, false),
     ] {
