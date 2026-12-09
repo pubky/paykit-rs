@@ -1203,9 +1203,9 @@ impl Paykit {
         if held_period.as_ref().is_some_and(ActivityRecord::shows_paid) {
             return Err(Refusal::AlreadyPaid.into());
         }
-        // A payment of the period's obligation seen made while its claim didn't show it
-        // `done`: paid, whatever the claim shows now or whether it is still there, and read
-        // before any warning a user could confirm (Paykit spec 7.1, No new attempt once paid).
+        // A payment of the period's obligation seen made: paid, whatever the claim shows now
+        // or whether it is still there, and read before any warning a user could confirm
+        // (Paykit spec 7.1, No new attempt once paid).
         let obligation =
             self.obligation(&request.payee, &request.request_hash, period.start_secs());
         if self.obligation_seen_paid(&obligation).await? {

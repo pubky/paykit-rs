@@ -910,10 +910,10 @@ pub(crate) fn restore_paykit_layer(
         };
         facts.insert(attempt, merged);
     }
-    // The obligations seen paid while their claims didn't show it (`ObligationPaidSeen`): the
-    // backup's, and the installation's where an in-place restore replaces one, merged, so a
-    // backup taken before the sighting never drops one the installation holds (Paykit spec
-    // 7.1, No new attempt once paid). Each attempt named keeps its facts below, which must hold a strong
+    // The obligations seen paid (`ObligationPaidSeen`): the backup's, and the
+    // installation's where an in-place restore replaces one, merged, so a backup taken
+    // before the sighting never drops one the installation holds (Paykit spec 7.1, No new
+    // attempt once paid). Each attempt named keeps its facts below, which must hold a strong
     // sighting of that obligation, as every read checks. A restore from a backup older than
     // a sighting, into another store, holds neither, as for any fact the backup lacks.
     let mut paid_seen: std::collections::BTreeMap<Vec<u8>, state::ObligationPaidSeen> =
