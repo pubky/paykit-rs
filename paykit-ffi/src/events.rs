@@ -445,11 +445,8 @@ project_events! {
 /// base the next record builds on (`AppEvent::RecordBaseUnread`, Dispatch spec 4.2).
 RecordBaseCause from app::RecordBaseCause {
     /// The app's entry in the Dispatch's directory doesn't verify, its record or its receive
-    /// key record (Dispatch spec 8.1). Each read looks again, and a read that shows another
-    /// entry that doesn't verify reports the event again with a new ID. If it never verifies,
-    /// the user may go on from the record this device holds (`build_on_held_record`, with the
-    /// ID of the newest event the user answered): the next change then replaces that entry
-    /// (Dispatch spec 4.2, 12.4).
+    /// key record (Dispatch spec 8.1). The user may go on from the record this device holds
+    /// with `build_on_held_record`, passing the event's ID (Dispatch spec 4.2, 12.4).
     EntryUnverified,
     /// The record is under a renewal of the app's certificate that the app refused
     /// (`CertificateRefused`). A renewal the app runs with settles it.

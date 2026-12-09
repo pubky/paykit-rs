@@ -205,25 +205,17 @@ impl NativeWallet {
     /// and that change replaces it.
     ///
     /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`
-    /// with `EntryUnverified`, the one the user was shown and answered. The go-ahead is for
-    /// the entry that event names only. Acknowledging the event does not end its ID.
-    ///
-    /// The go-ahead is kept in memory only and sends nothing. It ends when a read finds the
-    /// entry verifying or gone, when a read finds another entry that doesn't verify, when
-    /// the app's provider changes, and when the client loads its state again after a failed
-    /// store write. While the base is still unread, `RecordBaseUnread` is then reported
-    /// again with a new ID: show it and ask the user again. Opening the wallet again never
-    /// restores the go-ahead. While the event is unacknowledged it is handed back among the
-    /// unacknowledged events and its ID still answers it; only once it was acknowledged is a
-    /// new event reported and the old ID refused. A host that wants the user asked after
-    /// every restart asks before it calls. Nothing changes when no base is unread.
+    /// with `EntryUnverified`, the one the user answered. The go-ahead is for the entry that
+    /// event reported only: when the event is reported again with a new `id`, show it and ask
+    /// the user again. The host guide's "Publish a public endpoint" section says when the
+    /// go-ahead ends and what opening the wallet again does (Dispatch spec 4.2, 12.4).
     ///
     /// Bytes that are not an event ID fail as `InvalidInput` (`event id`), checked first,
-    /// even when no base is unread. Refused as `client_not_now` after a restore whose first
-    /// read is still to be made, for an ID that is not of the newest event reported for the
-    /// entry (receive, show the newest event and ask again), and after a store written by an
-    /// earlier build until a receive reports the entry. Refused as `client_usage` when the
-    /// base is unread for another cause, or for an ID of another store.
+    /// even when no base is unread. Refused as `client_not_now` before a restore's first
+    /// read and for an ID that is not of the newest event reported for the entry (receive,
+    /// show the newest event and ask again). Refused as `client_usage` when the base is
+    /// unread for another cause, or for an ID of another store. Nothing changes when no base
+    /// is unread.
     pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
         let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
         self.with_wallet(move |app| {
