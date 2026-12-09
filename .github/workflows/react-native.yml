@@ -58,7 +58,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: paykit-react-native/.nvmrc
           cache: npm
@@ -120,7 +120,7 @@ jobs:
           toolchain: stable
           targets: aarch64-linux-android,x86_64-linux-android
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: paykit-react-native/.nvmrc
           cache: npm
@@ -169,7 +169,7 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: paykit-react-native/.nvmrc
           cache: npm
@@ -221,7 +221,7 @@ jobs:
           path: target/local-stack/*/bin
           key: local-stack-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: paykit-react-native/.nvmrc
           cache: npm
@@ -318,7 +318,7 @@ jobs:
           path: target/local-stack/*/bin
           key: local-stack-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: paykit-react-native/.nvmrc
           cache: npm
