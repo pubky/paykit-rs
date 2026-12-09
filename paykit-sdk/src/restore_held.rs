@@ -1266,7 +1266,7 @@ mod tests {
     /// would hold the stop.
     #[tokio::test]
     async fn test_restore_held_unplaced_ignores_an_entry_the_client_retries() {
-        use crate::stored::tests::{no_notes, note_staged, parked_at_wallet};
+        use crate::stored::tests::{no_notes, note_committed, note_staged, parked_at_wallet};
         use crate::testkit::object;
         use crate::AppScopes;
         use pubky_dispatch_client::app::AppEvent;
@@ -1297,6 +1297,16 @@ mod tests {
         let payer = ActivityTarget::payer(natural_key::request_record(&bob, &stored.hash()));
         let record = wallet.activity_key(&payer).unwrap();
         assert!(!wallet
+            .unplaced_for(&[record], &bob, Records::Activity)
+            .await
+            .unwrap());
+        // The control: with the note it would get as a duty committed, the same record
+        // waits for it.
+        assert_eq!(
+            Box::pin(note_committed(&mut wallet, id)).await,
+            (true, true)
+        );
+        assert!(wallet
             .unplaced_for(&[record], &bob, Records::Activity)
             .await
             .unwrap());

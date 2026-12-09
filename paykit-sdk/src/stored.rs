@@ -2311,6 +2311,22 @@ pub(crate) mod tests {
         (kept, staged)
     }
 
+    /// What `note_stored` stages for the entry at `stored_id`, told of it as a duty, this
+    /// time committed: whether it returns that the entry is kept, and whether the store now
+    /// holds the entry's note.
+    pub(crate) async fn note_committed(wallet: &mut Paykit, stored_id: u64) -> (bool, bool) {
+        let entry = wallet.app.parked_entry(stored_id).await.unwrap().unwrap();
+        let stored = parked_message(&entry, &wallet.identity()).unwrap();
+        let note = key::stored_note(&entry.sender, &stored.message().msg_id);
+        let mut tx = Tx::default();
+        let kept = Box::pin(wallet.note_stored(stored_id, &mut tx))
+            .await
+            .unwrap();
+        wallet.local_commit(tx).await.unwrap();
+        let held = wallet.stored_note(&note).await.unwrap().is_some();
+        (kept, held)
+    }
+
     /// The entry at `stored_id` reads as a message that verifies for this app, and goes into
     /// no record of this app's: the reason `note_stored` keeps no note for it.
     async fn verifies_with_no_place(wallet: &mut Paykit, stored_id: u64) {
