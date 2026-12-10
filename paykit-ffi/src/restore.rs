@@ -204,19 +204,20 @@ impl NativeWallet {
     /// entry this build can't read may hold a record another build of the app signed later,
     /// and that change replaces it.
     ///
-    /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`
-    /// with `EntryUnverified`, the one the user answered. The go-ahead is for the entry that
-    /// event reported only: when the event is reported again with a new `id`, show it and ask
-    /// the user again. The host guide's "Publish a public endpoint" section says when the
-    /// go-ahead ends and what opening the wallet again does (Dispatch spec 4.2, 12.4).
+    /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`,
+    /// the one the user answered; offer the go-ahead only when its cause is `EntryUnverified`.
+    /// The go-ahead is for the entry that event reported only: when the event is reported
+    /// again with a new `id`, show it and, for `EntryUnverified`, ask the user again. The host
+    /// guide's "Publish a public endpoint" section says when the go-ahead ends and what
+    /// opening the wallet again does (Dispatch spec 4.2, 12.4).
     ///
-    /// Bytes that are not an event ID fail as `InvalidInput` (`event id`), checked first,
-    /// even when no base is unread. Refused as `client_not_now` before a restore's first
-    /// read, before a receive has reported the entry (a store written by an earlier build),
-    /// and for an ID that is not of the newest report of the entry: in each case receive,
-    /// show the newest report and ask the user again. Refused as `client_usage` when the base
-    /// is unread for another cause, and, once the entry was reported, for an ID of another
-    /// store. Nothing changes when no base is unread.
+    /// Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
+    /// first, even when no base is unread. Refused as `client_not_now` before a restore's
+    /// first read, before a receive has reported the entry (a store written by an earlier
+    /// build), and for an ID that is not of the newest report of the entry: in each case
+    /// receive, show the newest report and, for `EntryUnverified`, ask the user again.
+    /// Refused as `client_usage` when the base is unread for another cause, and, once the
+    /// entry was reported, for an ID of another store. Nothing changes when no base is unread.
     pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
         let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
         self.with_wallet(move |app| {

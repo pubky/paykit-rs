@@ -10,7 +10,7 @@ internal suspend fun checkPublic(fixture: CheckoutFixture, wallet: NativeWallet)
     check(wallet.setPublicEndpoint(endpoint.identifier, endpoint.payload) is PublicationState.Published)
     check(wallet.ownPublicEndpoints() == listOf(endpoint))
     // No record base is left unread here, so the go-ahead changes nothing: the bytes are
-    // checked as an event ID, but no event is matched (Dispatch spec 4.2).
+    // checked as the `id` of an event, but no event is matched (Dispatch spec 4.2).
     wallet.buildOnHeldRecord(ByteArray(24))
     check(wallet.ownPublicEndpoints() == listOf(endpoint))
     check(wallet.removePublicEndpoint(endpoint.identifier) is PublicationState.Published)
