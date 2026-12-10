@@ -15,9 +15,10 @@ name an unambiguous way for a payee to receive value. It defines:
 
 1. The recommended three-segment identifier grammar and payload convention.
 2. A versioned normative identifier facts table (Section 7) binding each
-   listed identifier to its canonical asset, smallest unit, network (where the
-   identifier names one), and settling proof profiles so independent wallets and
-   route solvers agree on what an identifier means for automatic routing.
+   listed identifier to its canonical asset, smallest unit, and network (where
+   the identifier names one), together with an informative list of settling
+   proof profiles, so independent wallets and route solvers agree on what an
+   identifier means for automatic route solving.
 
 The intent is to give implementers and downstream bindings (Swift, Kotlin) a
 single, consistent vocabulary to exchange, so that a payer and payee who
@@ -37,13 +38,21 @@ The three-segment naming convention in Sections 4-6 is recommended for
 interoperability and required by Paykit v0.2 for requests with conversion terms
 (Paykit wire 1.4).
 
-Section 7 publishes the **normative identifier facts table** (`table_version`).
-Implementations performing automatic routing (such as `paykit-solver` or
-automatic Allowance execution) MUST treat Section 7 as normative: an identifier
-that is absent from the table, or whose entry was added in a table version newer
-than the reader supports, is ineligible for automatic routing. A user-initiated
-payment by hand to any valid `PaymentEndpointIdentifier` supported by the host's
-payment method still works.
+Section 7 publishes the **normative identifier facts table** (`table_version`)
+for `asset`, `unit`, and `network` per identifier. Route solvers choosing among
+candidate routes automatically (such as `paykit-solver`) MUST treat Section 7's
+`asset`, `unit`, and `network` columns as normative: an identifier that is
+absent from the table, or whose entry was added in a table version newer than
+the reader supports, is ineligible for automatic route solving. This table does
+not alter Paykit v0.2 Allowances (Paykit spec 8.3, Paykit wire 4.15), which may
+use any `terms.asset` and `allowed_payment_endpoint_identifiers` supported by
+the wallet's payment method; user-initiated payments by hand likewise work for
+any valid `PaymentEndpointIdentifier` the host's payment method supports.
+
+The `settling_proofs` column and Section 7.4 are **informative** until
+individual proof profiles and `paykit-features/1` are specified under
+`specs/v0.2/`; until then, Paykit defines no proof format and no settlement ID
+(Paykit wire 1.5).
 
 ## 2. Conformance
 
@@ -166,41 +175,51 @@ gbp-fps-sortcode
 
 ## 7. Normative Identifier Facts Table
 
-For automatic routing and amount rounding to agree across independent wallets,
-payer and payee MUST agree on four facts for each listed Payment Endpoint
-Identifier: its `asset`, its smallest `unit`, its `network` (where the
-identifier names one), and the `settling_proofs` that settle a payment to it.
-In Paykit v0.2, `paykit-sdk` already relies on payer and payee agreeing on the
-smallest unit (`Rail::fraction_digits` and `paykit_lib::amount_for_endpoint`;
-Paykit spec 7.2 step 1, Paykit wire 1.2).
+For automatic route solving and amount rounding to agree across independent
+wallets, payer and payee MUST agree on three normative facts for each listed
+Payment Endpoint Identifier: its `asset`, its smallest `unit`, and its
+`network` (where the identifier names one). In Paykit v0.2, `paykit-sdk`
+already relies on payer and payee agreeing on the smallest unit
+(`Rail::fraction_digits` and `paykit_lib::amount_for_endpoint`; Paykit spec 7.2
+step 1, Paykit wire 1.2). The `settling_proofs` column and Section 7.4 record
+the intended proof-profile mapping **informatively** until those proof profiles
+and `paykit-features/1` are specified under `specs/v0.2/`.
 
 ### 7.1 Versioning and Automatic-Routing Eligibility
 
 - **Table version (`table_version`):** a positive integer starting at `1`. Each
   row records the table version (`added_in`) that introduced it.
-- **Immutability:** once published, an entry's `asset`, `unit`, and `network`
-  MUST NOT change. Introducing incompatible semantics requires minting a new
-  identifier (Section 9). Adding new identifiers or appending new settling proof
-  profiles increments `table_version` by 1.
-- **Automatic-routing eligibility:** a reader supporting table version `V` MUST
-  treat an identifier as eligible for automatic routing (including shared route
-  solvers such as `paykit-solver` and automatic Allowance execution) only if the
-  identifier appears in the table with `added_in <= V`.
+- **Immutability and profile evolution:** once published, an entry's `asset`,
+  `unit`, `network`, and unadvertised direct rail proof profiles MUST NOT
+  change. Introducing incompatible semantics or new direct rail proof
+  requirements requires minting a new identifier (Section 9) rather than
+  mutating an existing row, so an older payee never refuses an honest payment
+  under an identifier both sides treat as eligible. Only explicitly advertised
+  route proof profiles (requiring payee opt-in via `paykit-features/1`) may be
+  appended to an existing row when `table_version` increments (or, if a later
+  table version adds direct profiles, each profile MUST carry its own
+  `added_in` version). Adding new identifiers increments `table_version` by 1.
+- **Automatic-routing eligibility (route solvers):** a route solver supporting
+  table version `V` (such as `paykit-solver`) MUST treat an identifier as
+  eligible for automatic route selection only if the identifier appears in the
+  table with `added_in <= V`. This rule scopes automatic route solvers only and
+  does not restrict Paykit spec 8.3 Allowances (Paykit wire 4.15), which remain
+  governed by their `terms.asset` and `allowed_payment_endpoint_identifiers`.
 - **Missing or newer entries:** an identifier that is missing from the table, or
   whose entry has `added_in > V`, MUST be treated as ineligible for automatic
-  routing. A user-initiated payment by hand to that identifier still works if
-  the host's payment method supports it.
+  route solving. A user-initiated payment by hand to that identifier still works
+  if the host's payment method supports it.
 
 ### 7.2 Column Definitions
 
-| Column | Type | Meaning |
-| --- | --- | --- |
-| `identifier` | string | Exact Payment Endpoint Identifier compared byte-for-byte (Section 4, rule 4). |
-| `added_in` | integer | Table version (`>= 1`) in which this entry became normative. |
-| `asset` | string | Canonical lowercase `Asset` code matching Paykit wire 1.2 (for example `btc`). |
-| `unit` | integer (`0..=18`) | Decimal fraction digits of the smallest unit paid on this endpoint (`Rail::fraction_digits`): `8` for satoshis (`10^-8 btc`), `11` for millisatoshis (`10^-11 btc`). Payer and payee MUST use this exact value when rounding amounts (`amount_for_endpoint`, Paykit spec 7.2 step 1). |
-| `network` | string or `-` | Normative settlement network named by the identifier (`bitcoin`, `testnet`, `signet`, `regtest`), or `-` (`null`) when the identifier is network-agnostic and the payload or wallet rail fixes the network (such as Lightning invoices/offers). |
-| `settling_proofs` | list of strings | Proof profiles whose verification settles a payment to this identifier. Direct rail profiles are always eligible; route proof profiles marked *(if advertised)* are accepted only when the payee advertises them in `paykit-features/1` (Section 7.4). |
+| Column | Status | Type | Meaning |
+| --- | --- | --- | --- |
+| `identifier` | Normative | string | Exact Payment Endpoint Identifier compared byte-for-byte (Section 4, rule 4). |
+| `added_in` | Normative | integer | Table version (`>= 1`) in which this entry became normative. |
+| `asset` | Normative | string | Canonical lowercase `Asset` code matching Paykit wire 1.2 (for example `btc`). |
+| `unit` | Normative | integer (`0..=18`) | Decimal fraction digits of the smallest unit paid on this endpoint (`Rail::fraction_digits`): `8` for satoshis (`10^-8 btc`), `11` for millisatoshis (`10^-11 btc`). Payer and payee MUST use this exact value when rounding amounts (`amount_for_endpoint`, Paykit spec 7.2 step 1). |
+| `network` | Normative | string or `-` | Normative settlement network named by the identifier (`bitcoin`, `testnet`, `signet`, `regtest`), or `-` (`null`) when the identifier is network-agnostic and the payload or wallet rail fixes the network (such as Lightning invoices/offers). |
+| `settling_proofs` | Informative | list of strings | Planned proof profiles that settle a payment to this identifier once specified under `specs/v0.2/`. Direct rail profiles require no payee advertisement; route proof profiles marked *(if advertised)* will require payee opt-in in `paykit-features/1` (Section 7.4). |
 
 ### 7.3 Table (Version 1)
 
@@ -239,27 +258,30 @@ Notes on version 1 entries:
   then, wallets MAY still pay USDT endpoints manually or via host-supplied
   units, but USDT identifiers are not part of normative table version `1`.
 
-### 7.4 Route Proof Leg-Binding Rule
+### 7.4 Route Proof Leg-Binding Rule (Informative)
 
 Paykit v0.2 core wire validation treats `paykit.payment_proof`'s `proof` object
-as opaque and defines no core proof format or settlement ID on the wire (Paykit
-wire 1.5 and 4.10); verification and settlement-ID extraction are performed by
-the payee's payment method (`Rail::verify` and `Rail::settlement_id`).
+as opaque and defines no proof format and no settlement ID on the wire (Paykit
+wire 1.5 and 4.10); verification and settlement-ID extraction remain the
+payment method's (`Rail::verify` and `Rail::settlement_id`). This subsection is
+informative until the individual rail proof profiles, `routed-fill-v1`, and
+`paykit-features/1` are specified under `specs/v0.2/`.
 
-For proof profiles used by routed payments (such as `routed-fill-v1`):
+When those proof profiles and `paykit-features/1` are specified:
 
-1. **Delivered-leg binding:** a route proof MUST carry the settlement ID of the
-   underlying rail leg that paid the payee, taken from that leg's delivery
-   reference (for example, the confirmed transaction output for an on-chain
-   delivery or the payment hash/preimage for a Lightning delivery), rather than
-   inventing a route-only identifier. When the payee's payment method credits
-   the proof, its `Rail::settlement_id` MUST derive the same settlement ID bytes
-   as a direct proof of that underlying delivery so Paykit's permanent
-   `settlements` marks (Paykit spec 6 and 8.1 step 4) prevent one payment from
-   being credited twice across direct and routed proofs.
-2. **Explicit payee advertisement:** a payee's payment method MUST accept a
-   route proof profile (such as `routed-fill-v1`) only if the payee advertises
-   that profile in `paykit-features/1`. Without that advertisement, the payee
+1. **Delivered-leg binding:** a route proof such as `routed-fill-v1` is
+   expected to carry the settlement ID of the underlying rail leg that paid the
+   payee, taken from that leg's delivery reference (for example, the confirmed
+   transaction output for an on-chain delivery or the payment hash/preimage for
+   a Lightning delivery), rather than inventing a route-only identifier. When
+   the payee's payment method credits the proof, its `Rail::settlement_id`
+   derives the same settlement ID bytes as its direct proof of that underlying
+   delivery so Paykit's permanent `settlements` marks (Paykit spec 6 and 8.1
+   step 4) prevent one payment from being credited twice across direct and
+   routed proofs.
+2. **Explicit payee advertisement:** a payee's payment method accepts a route
+   proof profile (such as `routed-fill-v1`) only if the payee advertises that
+   profile in `paykit-features/1`. Without that advertisement, the payee
    accepts only direct rail proof profiles for the endpoint's identifier.
 
 ## 8. Payload
