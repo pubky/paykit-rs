@@ -1,5 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { load } from 'js-yaml';
 
 // Static checks on the hand-edited native glue and build settings that no
 // build checks: they only show up on a device.
@@ -47,6 +49,16 @@ describe('Android TurboModule install', () => {
 });
 
 describe('Android build', () => {
+  test('test_example_min_sdk_matches_android_api_level', () => {
+    // The example app runs the libpaykit.so built for this API level.
+    const { android } = load(read(packageDir, 'ubrn.config.yaml')) as {
+      android: { apiLevel: number };
+    };
+    expect(read(packageDir, 'example/android/build.gradle')).toMatch(
+      new RegExp(`^\\s+minSdkVersion = ${android.apiLevel}$`, 'm')
+    );
+  });
+
   test('test_android_api_level_matches_build_android_script', () => {
     // libpaykit.so is built for this API level, so the package must not
     // fall back to a lower minSdk.
@@ -84,8 +96,132 @@ describe('iOS build', () => {
     const expected = buildIos.match(/IPHONEOS_DEPLOYMENT_TARGET=([\d.]+)/)?.[1];
     const { scripts } = JSON.parse(read(packageDir, 'package.json'));
     expect(expected).toBeDefined();
-    expect(scripts['build:ios:xcframework']).toContain(
-      `IPHONEOS_DEPLOYMENT_TARGET=${expected} `
+    const iosBuilds = Object.values<string>(scripts).filter((script) =>
+      script.includes('ubrn build ios')
     );
+    expect(iosBuilds).toHaveLength(2);
+    for (const script of iosBuilds) {
+      expect(script).toContain(`IPHONEOS_DEPLOYMENT_TARGET=${expected} `);
+    }
+  });
+
+  test('test_example_ios_deployment_target_covers_the_xcframework', () => {
+    const buildIos = read(repoRoot, 'paykit-ffi/build_ios.sh');
+    const minimum = Number(
+      buildIos.match(/IPHONEOS_DEPLOYMENT_TARGET=([\d.]+)/)?.[1]
+    );
+    const targets = [
+      ...read(
+        packageDir,
+        'example/ios/PaykitExample.xcodeproj/project.pbxproj'
+      ).matchAll(/IPHONEOS_DEPLOYMENT_TARGET = ([\d.]+);/g),
+    ].map((match) => Number(match[1]));
+    expect(targets.length).toBeGreaterThan(0);
+    for (const target of targets) {
+      expect(target).toBeGreaterThanOrEqual(minimum);
+    }
+  });
+
+  test('test_ios_smoke_streams_info_level_logs', () => {
+    // React Native logs console.log at the os_log Info level, which
+    // `log stream` leaves out by default.
+    expect(read(packageDir, 'example/scripts/ios-smoke.sh')).toMatch(
+      /log stream --level info /
+    );
+  });
+});
+
+describe('example tarball install', () => {
+  test('test_example_lock_has_no_tarball_integrity', () => {
+    // With an integrity, npm installs the cached tarball for that hash instead
+    // of the freshly packed one, so the example would run stale natives.
+    const lock = JSON.parse(read(packageDir, 'example/package-lock.json'));
+    const entry = lock.packages['node_modules/@synonymdev/react-native-paykit'];
+    expect(entry.resolved).toBe(
+      'file:tarballs/synonymdev-react-native-paykit.tgz'
+    );
+    expect(entry).not.toHaveProperty('integrity');
+  });
+});
+
+describe('Test wallet build', () => {
+  const FEATURE = ['--features', 'test-wallet'];
+
+  test('test_test_wallet_config_differs_only_by_the_feature', () => {
+    // The example's smoke must test the same build as the package, plus the
+    // test checkout.
+    const production = load(read(packageDir, 'ubrn.config.yaml')) as Record<
+      string,
+      { cargoExtras?: string[] }
+    >;
+    const testWallet = load(
+      read(packageDir, 'ubrn.test-wallet.config.yaml')
+    ) as typeof production;
+    for (const platform of ['ios', 'android']) {
+      expect(testWallet[platform]!.cargoExtras).toEqual([
+        ...production[platform]!.cargoExtras!,
+        ...FEATURE,
+      ]);
+      testWallet[platform]!.cargoExtras = production[platform]!.cargoExtras;
+    }
+    expect(testWallet).toEqual(production);
+  });
+
+  test('test_test_wallet_builds_use_the_test_wallet_config', () => {
+    const { scripts } = JSON.parse(read(packageDir, 'package.json'));
+    for (const platform of ['ios', 'android']) {
+      expect(scripts[`build:${platform}:test-wallet`]).toContain(
+        `ubrn build ${platform} --config ubrn.test-wallet.config.yaml `
+      );
+      // The same post steps as the production build.
+      expect(scripts[`postbuild:${platform}:test-wallet`]).toBe(
+        scripts[`postbuild:${platform}`]
+      );
+    }
+  });
+
+  test('test_pack_check_finds_every_test_wallet_export', () => {
+    // pack-check.mjs refuses generated bindings that call these.
+    const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
+    const probe = `
+      import { readFileSync } from 'node:fs';
+      import { testWalletExports } from ${JSON.stringify(script)};
+      const pattern = testWalletExports(readFileSync(process.argv[1], 'utf8'));
+      const names = JSON.parse(process.argv[2]);
+      console.log(JSON.stringify(names.map((name) => pattern.test(name))));
+    `;
+    const names = [
+      'ubrn_uniffi_paykit_fn_func_enrolled_test_checkout',
+      'uniffi_paykit_fn_func_test_callback_answers',
+      'uniffi_paykit_fn_func_test_method_answers',
+      'uniffi_paykit_fn_func_test_outside_text_error',
+      'uniffi_paykit_fn_method_checkoutfixture_host',
+      'uniffi_paykit_fn_free_checkoutfixture',
+      // Production names.
+      'uniffi_paykit_fn_method_wallethost_complete_enrollment',
+      'uniffi_paykit_fn_constructor_methodtransfer_new',
+    ];
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        probe,
+        path.join(repoRoot, 'paykit-ffi/tests/hosts/checkout.rs'),
+        JSON.stringify(names),
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(result.stderr).toBe('');
+    expect(JSON.parse(result.stdout)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+    ]);
   });
 });

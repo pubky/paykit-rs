@@ -1,0 +1,4 @@
+<resources>
+    <!-- Matches LIGHT.background in src/App.tsx. -->
+    <color name="status_bar">#EDF1F0</color>
+</resources>

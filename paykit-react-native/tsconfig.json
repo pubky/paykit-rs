@@ -27,8 +27,17 @@
     "target": "ESNext",
     "verbatimModuleSyntax": true
   },
-  // Includes the example app's sources, so CI type-checks its SDK calls and
-  // callback mocks against the generated bindings. "paths" resolves the
-  // package to ./src instead of the installed tarball.
-  "exclude": ["example/node_modules", "lib", "node_modules"]
+  // Includes the example app's sources, so CI type-checks its callback mocks
+  // against the generated bindings. "paths" resolves the package to ./src
+  // instead of the installed tarball. The smoke steps and the screen that
+  // runs them call the test-wallet exports, which only a test-wallet build
+  // generates, so `npm run typecheck` in example/ checks them against the
+  // installed test-wallet package instead.
+  "exclude": [
+    "example/node_modules",
+    "example/src/App.tsx",
+    "example/src/smoke.ts",
+    "lib",
+    "node_modules"
+  ]
 }

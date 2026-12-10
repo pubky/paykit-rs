@@ -1,10 +1,18 @@
 // Check what `npm pack` would publish: the prebuilt iOS XCFramework and
 // Android libraries, the C++ and TypeScript sources and the compiled lib/.
-// Every generated binding must have been prepared by prepare-bindings.mjs.
+// Every generated binding must have been prepared by prepare-bindings.mjs,
+// and none may come from a test-wallet build (`build:*:test-wallet`).
 // Run `npm run build:native` first. Prints the file list and the sizes.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { XCFRAMEWORK, packJson, packageDir, ubrnConfig } from './lib.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  XCFRAMEWORK,
+  packJson,
+  packageDir,
+  repoRoot,
+  ubrnConfig,
+} from './lib.mjs';
 import { MARKER } from './prepare-bindings.mjs';
 
 const REQUIRED = [
@@ -38,35 +46,98 @@ const FORBIDDEN = [
   'src/__tests__/',
 ];
 
-const pack = packJson(['--dry-run']);
-const files = pack.files.map((file) => file.path).sort();
+// The test-wallet feature exports the items of this file: the test checkout
+// and the host-test helpers (paykit-ffi/src/lib.rs).
+const TEST_WALLET_SOURCE = path.join(
+  repoRoot,
+  'paykit-ffi',
+  'tests',
+  'hosts',
+  'checkout.rs'
+);
 
-for (const file of files) {
-  console.log(file);
+/**
+ * A pattern for the UniFFI scaffolding names of every item that
+ * `checkout.rs` exports: `uniffi_paykit_fn_func_<function>` for a function,
+ * and `uniffi_paykit_fn_<kind>_<object>` for an object's constructors,
+ * methods, clone and free. The TypeScript and the C++ bindings call them
+ * by these names, the TypeScript with a `ubrn_` prefix.
+ */
+export function testWalletExports(source) {
+  const functions = [
+    ...source.matchAll(
+      /^#\[uniffi::export\b[^\]]*\]\npub (?:async )?fn (\w+)/gm
+    ),
+  ].map((match) => `func_${match[1]}`);
+  const objects = [
+    ...source.matchAll(/^#\[derive\(uniffi::Object\)\]\npub struct (\w+)/gm),
+  ].map((match) => `[a-z]+_${match[1].toLowerCase()}`);
+  if (functions.length === 0 || objects.length === 0) {
+    throw new Error(
+      'found no exported function or object in the test-wallet source'
+    );
+  }
+  return new RegExp(
+    String.raw`uniffi_paykit_fn_(?:${[...functions, ...objects].join('|')})`
+  );
 }
-const megabytes = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-console.log(
-  `${pack.filename}: ${files.length} files, tarball ${megabytes(pack.size)}, unpacked ${megabytes(pack.unpackedSize)}`
-);
 
-const missing = REQUIRED.filter((file) => !files.includes(file));
-const forbidden = files.filter((file) =>
-  FORBIDDEN.some((prefix) => file.startsWith(prefix))
-);
-const unprepared = files.filter(
-  (file) =>
-    /^(?:src|cpp)\/generated\/.*\.(?:ts|cpp|hpp)$/.test(file) &&
-    !readFileSync(path.join(packageDir, file), 'utf8').startsWith(`${MARKER}\n`)
-);
-if (missing.length > 0 || forbidden.length > 0 || unprepared.length > 0) {
-  for (const file of missing) {
-    console.error(`missing: ${file}`);
+function checkPack() {
+  const pack = packJson(['--dry-run']);
+  const files = pack.files.map((file) => file.path).sort();
+
+  for (const file of files) {
+    console.log(file);
   }
-  for (const file of forbidden) {
-    console.error(`must not be packed: ${file}`);
+  const megabytes = (bytes) => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  console.log(
+    `${pack.filename}: ${files.length} files, tarball ${megabytes(pack.size)}, unpacked ${megabytes(pack.unpackedSize)}`
+  );
+
+  const missing = REQUIRED.filter((file) => !files.includes(file));
+  const forbidden = files.filter((file) =>
+    FORBIDDEN.some((prefix) => file.startsWith(prefix))
+  );
+  const generated = files
+    .filter((file) => /^(?:src|cpp)\/generated\/.*\.(?:ts|cpp|hpp)$/.test(file))
+    .map((file) => ({
+      file,
+      source: readFileSync(path.join(packageDir, file), 'utf8'),
+    }));
+  const unprepared = generated
+    .filter(({ source }) => !source.startsWith(`${MARKER}\n`))
+    .map(({ file }) => file);
+  const testExport = testWalletExports(
+    readFileSync(TEST_WALLET_SOURCE, 'utf8')
+  );
+  const testWallet = generated
+    .filter(({ source }) => testExport.test(source))
+    .map(({ file }) => file);
+  if (
+    missing.length > 0 ||
+    forbidden.length > 0 ||
+    unprepared.length > 0 ||
+    testWallet.length > 0
+  ) {
+    for (const file of missing) {
+      console.error(`missing: ${file}`);
+    }
+    for (const file of forbidden) {
+      console.error(`must not be packed: ${file}`);
+    }
+    for (const file of unprepared) {
+      console.error(`not prepared by prepare-bindings.mjs: ${file}`);
+    }
+    for (const file of testWallet) {
+      console.error(
+        `from a test-wallet build, run \`npm run build:native\`: ${file}`
+      );
+    }
+    process.exit(1);
   }
-  for (const file of unprepared) {
-    console.error(`not prepared by prepare-bindings.mjs: ${file}`);
-  }
-  process.exit(1);
+}
+
+// Run as a script, not when a test imports testWalletExports.
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  checkPack();
 }

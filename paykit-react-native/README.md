@@ -416,6 +416,32 @@ npm run pack:check         # lists what npm would publish, with sizes
 `npm run android:assemble` uses the standalone Gradle build in
 `android-check/` and the Gradle wrapper from React Native's Gradle plugin.
 
+## Example
+
+[`example/`](example/) is a bare React Native app that runs a smoke test of
+the package on a device or simulator, entirely in process: no network, no
+Homeserver and no database. It installs the package from an `npm pack`
+tarball of a **test-wallet** build, which adds the `paykit-ffi`
+`test-wallet` feature: a test checkout with a scripted Pubky Dispatch
+service, and test helpers for the host callbacks.
+
+```sh
+npm run build:ios:test-wallet       # or build:android:test-wallet
+npm run example:refresh
+```
+
+The test-wallet builds use `ubrn.test-wallet.config.yaml`, which is
+`ubrn.config.yaml` with the feature added, and run the same post steps as
+the production builds. Never publish one: `npm run pack:check` refuses
+generated bindings with a test-wallet export. Run `npm run build:native`
+before packing again.
+
+The package's `npm run typecheck` checks the example's mocks against the
+generated bindings, but not its smoke steps, which need the test-wallet
+exports; `npm run typecheck` in `example/` checks those against the
+installed package. [`example/README.md`](example/README.md) lists the smoke
+steps and the scripts that run them.
+
 ## License
 
 MIT
