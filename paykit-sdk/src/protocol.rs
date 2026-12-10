@@ -1302,15 +1302,13 @@ pub(crate) fn restore_paykit_layer(
                 let backup =
                     state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
                         .map_err(|_| unread())?;
-                match pending_unblocks.take() {
-                    Some(mut installed) => {
-                        installed.to_ms = installed.to_ms.max(backup.to_ms);
-                        installed.senders.extend(backup.senders);
-                        installed.senders.sort_unstable();
-                        installed.senders.dedup();
-                        pending_unblocks = Some(installed);
-                    }
-                    None => pending_unblocks = Some(backup),
+                if let Some(installed) = &mut pending_unblocks {
+                    installed.to_ms = installed.to_ms.max(backup.to_ms);
+                    installed.senders.extend(backup.senders);
+                    installed.senders.sort_unstable();
+                    installed.senders.dedup();
+                } else {
+                    pending_unblocks = Some(backup);
                 }
                 continue;
             }
