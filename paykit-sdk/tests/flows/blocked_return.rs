@@ -14,6 +14,96 @@ use crate::common::{asked, draft, request_from, store, ListsStore, ReadHook, Wor
 
 const MINUTE_MS: u64 = 60_000;
 
+fn assert_paykit_backup_error(bytes: &[u8], expected: &str) {
+    let paykit = paykit_sdk::PaykitBackup::from_bytes(bytes).unwrap_err();
+    assert!(
+        matches!(
+            &paykit,
+            paykit_sdk::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::InvalidData(message)
+            ) if message == expected
+        ),
+        "{paykit:?}"
+    );
+}
+
+fn assert_backup_error(bytes: &[u8], expected: &str) {
+    let base = pubky_dispatch_client::app::AppBackup::from_bytes(bytes).unwrap_err();
+    assert!(
+        matches!(
+            &base,
+            pubky_dispatch_client::app::AppError::InvalidData(message) if message == expected
+        ),
+        "{base:?}"
+    );
+    assert_paykit_backup_error(bytes, expected);
+}
+
+fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
+    const FIELDS: [&str; 47] = [
+        "v",
+        "meta",
+        "keys",
+        "cert",
+        "record",
+        "accepted",
+        "naming",
+        "naming_part",
+        "scope_keys",
+        "own_doc",
+        "receive_keys",
+        "known",
+        "rotation",
+        "device",
+        "cursor",
+        "chain",
+        "chain_at",
+        "chain_batches",
+        "departed",
+        "bundle",
+        "stored_next",
+        "waiting",
+        "deletions",
+        "put_backs",
+        "record_settlements",
+        "peers",
+        "loss_lists",
+        "loss_answers",
+        "finished_list_upload",
+        "duties",
+        "duties_left_behind",
+        "cert_refused",
+        "taken_ms",
+        "taken_service_ms",
+        "outbox",
+        "outbox_left_out",
+        "held_counterparties",
+        "held_messages",
+        "restore_held_messages",
+        "record_expiries",
+        "record_members",
+        "record_changes",
+        "layers",
+        "beyond_cursor",
+        "owed",
+        "seen_marks",
+        "seen_marks_incomplete",
+    ];
+    let object = encoded.as_object().unwrap();
+    serde_json::Value::Array(
+        FIELDS
+            .into_iter()
+            .map(|field| {
+                object.get(field).cloned().unwrap_or_else(|| match field {
+                    "accepted" | "beyond_cursor" => serde_json::Value::Null,
+                    "record_changes" => serde_json::json!({ "accepts": null, "policies": {} }),
+                    _ => serde_json::json!([]),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, on `store`, inviting bob.
 async fn contacts_wallet(w: &World, store: Arc<dyn StateStore>) -> Paykit {
     contacts_wallet_with(w, store, PaykitConfig::default()).await
@@ -1431,6 +1521,13 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
     let backup = paykit_sdk::PaykitBackup::from_bytes(&backup_bytes).unwrap();
     assert_eq!(backup.to_bytes().unwrap(), backup_bytes);
 
+    let wrong = pubky_dispatch_client::app::SCHEMA_VERSION.saturating_add(1);
+    let sequence = backup_sequence(&encoded);
+    let sequence_bytes = serde_json::to_vec(&sequence).unwrap();
+    let _: pubky_dispatch_client::app::AppBackup = serde_json::from_slice(&sequence_bytes).unwrap();
+    let backup = paykit_sdk::PaykitBackup::from_bytes(&sequence_bytes).unwrap();
+    assert_eq!(backup.to_bytes().unwrap(), backup_bytes);
+
     let mut with_unknown = encoded.clone();
     with_unknown["unknown"] = serde_json::json!({ "future": [1, 2, 3] });
     let with_unknown =
@@ -1439,28 +1536,49 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
 
     let mut bad_time = encoded.clone();
     bad_time["taken_service_ms"] = serde_json::Value::String("later".into());
-    let error =
-        paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&bad_time).unwrap()).unwrap_err();
-    assert!(matches!(
-        error,
-        paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(
-            message
-        )) if message == "the backup doesn't read"
-    ));
-    let mut wrong_version = encoded;
-    wrong_version["v"] =
-        serde_json::Value::from(pubky_dispatch_client::app::SCHEMA_VERSION.saturating_add(1));
-    let error = paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&wrong_version).unwrap())
-        .unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(
-                message
-            )) if message == "the backup is of another schema version"
-        ),
-        "{error:?}"
+    assert_backup_error(
+        &serde_json::to_vec(&bad_time).unwrap(),
+        "the backup doesn't read",
     );
+
+    let mut wrong_version = encoded.clone();
+    wrong_version["v"] = serde_json::Value::from(wrong);
+    assert_backup_error(
+        &serde_json::to_vec(&wrong_version).unwrap(),
+        "the backup is of another schema version",
+    );
+
+    let mut wrong_sequence = sequence;
+    wrong_sequence[0] = serde_json::Value::from(wrong);
+    assert_paykit_backup_error(
+        &serde_json::to_vec(&wrong_sequence).unwrap(),
+        "the backup is of another schema version",
+    );
+
+    // The version-only read ignores the malformed member before rejecting the version.
+    let mut malformed_before_version = encoded;
+    malformed_before_version["meta"] = serde_json::Value::String("bad".into());
+    malformed_before_version["v"] = serde_json::Value::from(wrong);
+    assert_backup_error(
+        &serde_json::to_vec(&malformed_before_version).unwrap(),
+        "the backup is of another schema version",
+    );
+
+    let text = std::str::from_utf8(&backup_bytes).unwrap();
+    let duplicate_version = text.replacen(
+        &format!("{{\"v\":{}", pubky_dispatch_client::app::SCHEMA_VERSION),
+        &format!(
+            "{{\"v\":{wrong},\"v\":{}",
+            pubky_dispatch_client::app::SCHEMA_VERSION
+        ),
+        1,
+    );
+    assert_ne!(duplicate_version, text);
+    assert_backup_error(duplicate_version.as_bytes(), "the backup doesn't read");
+
+    let mut trailing = backup_bytes.clone();
+    trailing.extend_from_slice(b"null");
+    assert_backup_error(&trailing, "the backup doesn't read");
     drop(wallet);
     let restored = Paykit::restore(
         w.env(&w.alice, store()),

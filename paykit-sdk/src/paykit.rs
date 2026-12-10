@@ -188,7 +188,63 @@ mod backup_bytes {
     use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
     use serde::{Deserialize, Deserializer};
 
+    #[derive(Deserialize)]
+    struct VersionFields {
+        v: u32,
+    }
+
+    struct Version {
+        v: u32,
+    }
+
+    struct VersionVisitor;
+
+    impl<'de> Deserialize<'de> for Version {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(VersionVisitor)
+        }
+    }
+
+    impl<'de> Visitor<'de> for VersionVisitor {
+        type Value = Version;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a backup version")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            VersionFields::deserialize(de::value::MapAccessDeserializer::new(map))
+                .map(|fields| Version { v: fields.v })
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let v = seq
+                .next_element::<u32>()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(Version { v })
+        }
+    }
+
     pub(super) fn from_slice(bytes: &[u8]) -> Result<(AppBackup, Option<u64>), AppError> {
+        let mut preflight = serde_json::Deserializer::from_slice(bytes);
+        let version = Version::deserialize(&mut preflight).map_err(|_| unread())?;
+        preflight.end().map_err(|_| unread())?;
+        if version.v != SCHEMA_VERSION {
+            return Err(AppError::InvalidData(
+                "the backup is of another schema version".into(),
+            ));
+        }
+
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         let mut version = None;
         let mut taken_service_ms = None;
@@ -293,7 +349,60 @@ mod backup_bytes {
         where
             A: SeqAccess<'de>,
         {
-            self.inner.visit_seq(seq)
+            self.inner.visit_seq(CaptureSeq {
+                inner: seq,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+                position: 0,
+            })
+        }
+    }
+
+    struct CaptureSeq<'a, A> {
+        inner: A,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+        position: usize,
+    }
+
+    impl<'de, A> SeqAccess<'de> for CaptureSeq<'_, A>
+    where
+        A: SeqAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+        where
+            T: DeserializeSeed<'de>,
+        {
+            let position = self.position;
+            self.position = self.position.saturating_add(1);
+            match position {
+                0 => {
+                    let Some(version) = self.inner.next_element::<u32>()? else {
+                        return Ok(None);
+                    };
+                    *self.version = Some(version);
+                    seed.deserialize(serde_json::Value::from(version))
+                        .map(Some)
+                        .map_err(de::Error::custom)
+                }
+                33 => {
+                    let Some(time) = self.inner.next_element::<Option<u64>>()? else {
+                        return Ok(None);
+                    };
+                    *self.taken_service_ms = time;
+                    let replay = time.map_or(serde_json::Value::Null, serde_json::Value::from);
+                    seed.deserialize(replay)
+                        .map(Some)
+                        .map_err(de::Error::custom)
+                }
+                _ => self.inner.next_element_seed(seed),
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
         }
     }
 
