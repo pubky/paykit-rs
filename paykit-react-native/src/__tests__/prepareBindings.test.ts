@@ -295,3 +295,127 @@ describe('prepare-bindings host-callback-guards', () => {
     expect(prepared).toBe(source);
   });
 });
+
+// As ubrn 0.29.3-1 declares a record, a public record, an enum without
+// fields and an enum with fields, each with its converter.
+const VALUE_IMPORTS = `import {
+  AbstractFfiConverterByteArray,
+  UniffiEnum,
+  uniffiCreateRecord,
+} from 'uniffi-bindgen-react-native';
+`;
+const REDACTION_IMPORT = "import { redactLifted } from '../redaction';\n";
+const record = (name: string) => `export type ${name} = {
+  payload: string;
+};
+export const ${name} = (() => {
+  const create = (() => {
+    return uniffiCreateRecord<${name}, ReturnType<typeof defaults>>(
+      defaults
+    );
+  })();
+})();
+`;
+const converter = (
+  name: string,
+  redacted = false
+) => `const FfiConverterType${name} = (() => {
+  type TypeName = ${name};
+  class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+    read(from: RustBuffer): TypeName {
+      return { payload: FfiConverterString.read(from) };
+    }
+  }
+  return ${redacted ? `redactLifted('${name}', new FFIConverter())` : 'new FFIConverter()'};
+})();
+`;
+const values = (redacted: boolean) =>
+  record('MethodProof') +
+  converter('MethodProof', redacted) +
+  record('EnrollmentInfo') +
+  converter('EnrollmentInfo') +
+  `export enum PushPlatform {
+  Apns,
+}
+` +
+  converter('PushPlatform') +
+  `export enum MethodOutcome_Tags {
+  Paid = 'Paid',
+}
+export const MethodOutcome = (() => {
+  class Paid_ extends UniffiEnum {
+    constructor() {
+      super('MethodOutcome', 'Paid');
+    }
+  }
+})();
+` +
+  converter('MethodOutcome', redacted);
+const VALUES = VALUE_IMPORTS + values(false);
+const REDACTED_VALUES = VALUE_IMPORTS + REDACTION_IMPORT + values(true);
+
+describe('prepare-bindings redact-wallet-values', () => {
+  test('test_prepare_bindings_redacts_records_and_enums_with_fields', () => {
+    const { status, prepared } = prepare(VALUES, 'paykit.ts');
+    expect(status).toBe(0);
+    expect(prepared).toBe(MARKER + REDACTED_VALUES);
+  });
+
+  test('test_prepare_bindings_redact_wallet_values_is_idempotent', () => {
+    const { status, prepared } = prepare(MARKER + REDACTED_VALUES, 'paykit.ts');
+    expect(status).toBe(0);
+    expect(prepared).toBe(MARKER + REDACTED_VALUES);
+  });
+
+  test('test_prepare_bindings_refuses_unrecognised_converter', () => {
+    const source = VALUES.replace(
+      '  return new FFIConverter();\n})();\n',
+      '  return new FFIConverter() as Converter;\n})();\n'
+    );
+    const { status, stderr, prepared } = prepare(source, 'paykit.ts');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'redact-wallet-values: paykit.ts: the converter for MethodProof is not in a recognised form'
+    );
+    expect(prepared).toBe(source);
+  });
+
+  test('test_prepare_bindings_refuses_converter_for_unknown_type', () => {
+    const source = VALUES + converter('Mystery');
+    const { status, stderr } = prepare(source, 'paykit.ts');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'redact-wallet-values: paykit.ts: a converter for Mystery, not a record or an enum'
+    );
+  });
+
+  test('test_prepare_bindings_refuses_record_without_converter', () => {
+    const source = VALUES + record('RequestDraft');
+    const { status, stderr } = prepare(source, 'paykit.ts');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'redact-wallet-values: paykit.ts: no converter to redact for RequestDraft'
+    );
+  });
+
+  test('test_prepare_bindings_refuses_error_with_message', () => {
+    const source = VALUES.replace(
+      "super('MethodOutcome', 'Paid');",
+      "super('MethodOutcome', 'Paid', reason);"
+    );
+    const { status, stderr } = prepare(source, 'paykit.ts');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'redact-wallet-values: paykit.ts: an error is given a message at line'
+    );
+  });
+
+  test('test_prepare_bindings_refuses_thrown_object', () => {
+    const source = `${VALUES}class Thrown extends UniffiThrownObject<Wallet> {}\n`;
+    const { status, stderr } = prepare(source, 'paykit.ts');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'redact-wallet-values: paykit.ts: an object is thrown as an error'
+    );
+  });
+});

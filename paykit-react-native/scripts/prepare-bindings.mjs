@@ -14,7 +14,7 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { packageDir } from './lib.mjs';
+import { packageDir, repoRoot } from './lib.mjs';
 
 const GENERATED = [
   path.join(packageDir, 'src', 'generated'),
@@ -194,19 +194,117 @@ function hostCallbackGuards(source) {
     return prepared;
   }
   const hostImport = `import { ${[...guards, 'lowerCallbackFailure'].sort().join(', ')} } from '../hostCallbacks';\n`;
-  const existing = HOST_CALLBACKS_IMPORT.exec(prepared);
-  if (existing) {
-    if (existing[0] !== hostImport) {
-      throw new Error('unexpected import from ../hostCallbacks');
+  return withImport(prepared, hostImport, HOST_CALLBACKS_IMPORT);
+}
+
+/**
+ * `source` with `line` after the import of ubrn's runtime, unless the import
+ * `existing` matches is there already, which must then be `line`.
+ */
+function withImport(source, line, existing) {
+  const found = existing.exec(source);
+  if (found) {
+    if (found[0] !== line) {
+      throw new Error(`unexpected ${found[0].trim()}`);
     }
-    return prepared;
+    return source;
   }
-  const runtimeImport = prepared.indexOf(RUNTIME_IMPORT_END);
+  const runtimeImport = source.indexOf(RUNTIME_IMPORT_END);
   if (runtimeImport === -1) {
-    throw new Error('the callback wrappers are not imported');
+    throw new Error('the ubrn runtime is not imported');
   }
   const at = runtimeImport + RUNTIME_IMPORT_END.length;
-  return prepared.slice(0, at) + hostImport + prepared.slice(at);
+  return source.slice(0, at) + line + source.slice(at);
+}
+
+// Kotlin and Swift describe every record, every enum with fields and every
+// error redacted, except the public types that paykit-ffi/prepare-bindings.py
+// names in `public_types` (Paykit spec 7.2, "Generated bindings keep endpoint
+// payloads, payment references, proof data and nested method errors out of
+// ordinary diagnostic output"). This step does the same for TypeScript: it
+// passes the converter of each of those types through `redactLifted` in
+// src/redaction.ts, which redacts every value the converter lifts. The list
+// is read from the Python, where Kotlin spells an error `...Exception` and
+// Rust, Swift and TypeScript spell it `...Error`.
+//
+// It refuses the bindings when a record or enum has no converter in the form
+// ubrn 0.29.3-1 writes, when a converter is for anything else, and when an
+// error's message could hold a field: ubrn would put such a message in the
+// error's `message` and `stack`, which no redaction of the value reaches.
+const PYTHON_PREPARE = path.join(repoRoot, 'paykit-ffi', 'prepare-bindings.py');
+const CONVERTER =
+  /^const FfiConverterType(\w+) = \(\(\) => \{\n[\s\S]*?^\}\)\(\);$/gm;
+const CONVERTER_RETURN = '\n  return new FFIConverter();\n})();';
+const REDACTION_IMPORT = /^import \{[^}]*\} from '\.\.\/redaction';\n/m;
+
+/** The types whose values Kotlin and Swift describe in full. */
+function publicTypes() {
+  const python = readFileSync(PYTHON_PREPARE, 'utf8');
+  const found = /^ *public_types = \{([^}\n]*)\}$/m.exec(python);
+  if (!found) {
+    throw new Error(`no public_types in ${PYTHON_PREPARE}`);
+  }
+  return new Set(
+    [...found[1].matchAll(/"(\w+)"/g)].map(([, name]) =>
+      name.replace(/Exception$/, 'Error')
+    )
+  );
+}
+
+function redactWalletValues(source) {
+  const names = (pattern) =>
+    new Set([...source.matchAll(pattern)].map((match) => match[1]));
+  const records = names(/\buniffiCreateRecord<\s*(\w+),/g);
+  const withFields = names(/^export enum (\w+)_Tags \{$/gm);
+  const flat = names(/^export enum (\w+) \{$/gm);
+  if (/\bUniffiThrownObject\b/.test(source)) {
+    throw new Error(
+      'an object is thrown as an error, described in its message'
+    );
+  }
+  const errorMessage = /\bsuper\(\s*'\w+',\s*'\w+'(?!\s*\))/.exec(source);
+  if (errorMessage) {
+    throw new Error(
+      `an error is given a message at line ${lineAt(source, errorMessage.index)}`
+    );
+  }
+
+  const exempt = publicTypes();
+  const redacted = new Set();
+  const prepared = source.replace(CONVERTER, (converter, name) => {
+    if (flat.has(name)) {
+      return converter;
+    }
+    if (!records.has(name) && !withFields.has(name)) {
+      throw new Error(`a converter for ${name}, not a record or an enum`);
+    }
+    if (exempt.has(name)) {
+      return converter;
+    }
+    redacted.add(name);
+    const preparedReturn = `\n  return redactLifted('${name}', new FFIConverter());\n})();`;
+    if (converter.endsWith(preparedReturn)) {
+      return converter;
+    }
+    if (!converter.endsWith(CONVERTER_RETURN)) {
+      throw new Error(`the converter for ${name} is not in a recognised form`);
+    }
+    return converter.slice(0, -CONVERTER_RETURN.length) + preparedReturn;
+  });
+  const unredacted = [...records, ...withFields].filter(
+    (name) => !exempt.has(name) && !redacted.has(name)
+  );
+  if (unredacted.length > 0) {
+    throw new Error(`no converter to redact for ${unredacted.join(', ')}`);
+  }
+  if (redacted.size === 0) {
+    return prepared;
+  }
+  return withImport(
+    prepared,
+    "import { redactLifted } from '../redaction';\n",
+    REDACTION_IMPORT
+  );
 }
 
 // ubrn 0.29.3-1 writes Rust names into the C++ unescaped, so a Rust name that
@@ -318,6 +416,11 @@ const STEPS = [
     name: 'host-callback-guards',
     extensions: ['.ts'],
     apply: hostCallbackGuards,
+  },
+  {
+    name: 'redact-wallet-values',
+    extensions: ['.ts'],
+    apply: redactWalletValues,
   },
   {
     name: 'cpp-keyword-names',

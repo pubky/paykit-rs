@@ -240,13 +240,34 @@ which cannot be zeroized. They stay there until garbage collection and are
 visible to JS debuggers. Write them straight into encrypted storage, never
 log them and do not keep references to them.
 
-### JS records are not redacted
+### Security: wallet data in diagnostics
 
-Swift and Kotlin print sensitive records redacted. TypeScript records are
-plain objects, so `console.log`, error reporters and JS debuggers show every
-field. Do not log or report wallet records, such as requests, payments,
-approval requests and store entries. Read the typed fields explicitly when
-showing a payment to the user.
+As in Kotlin and Swift, every record, enum with fields and error that the
+wallet hands the app is redacted, except `EnrollmentInfo`, `HomeserverError`
+and `StorageError`, whose fields are public. That covers wallet calls'
+results and errors, and the arguments of host callbacks, with every value
+nested in them. Payloads, payment references, proof data and method errors
+never show in ordinary diagnostic output (Paykit spec 7.2):
+
+- Each field still reads by name, such as `proof.amount.value` or
+  `error.inner.reason`, but none is enumerable. `Object.keys` and a spread
+  find no fields, and `console.log`, `util.inspect`, `JSON.stringify` and
+  error reporters show no field values.
+- A record or enum case describes itself as `<TypeName redacted>`, from
+  `String()`, `toJSON` and `util.inspect`.
+- An error's `message` is its type and case, such as
+  `MethodError.NotSubmitted`, and never holds a field.
+
+So read the fields you need explicitly, to show a payment to the user or to
+report a failure. To change a field before passing a value back, build a new
+one with its factory, such as `PaymentOptions.create`, from fields read by
+name: spreading a redacted value copies nothing. Compare fields, not whole
+values, in tests, and serialize the fields you keep yourself.
+
+A field read by name is plain data again, and an `ArrayBuffer` or string
+logged on its own is printed in full. Values the app builds itself, with a
+factory or a literal, are not redacted. JS debuggers can still read every
+field.
 
 ## Development
 
@@ -275,7 +296,7 @@ npm run typecheck && npm run lint && npm test
 `npm run ubrn:generate`, `npm run build:ios` and `npm run build:android` then
 prepare the TypeScript and C++ bindings with `scripts/prepare-bindings.mjs`,
 the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
-0.29.3-1 defects:
+0.29.3-1 defects and redacts wallet data:
 
 - ubrn declares a callback method that returns an object, such as
   `PaymentMethod.transfer`, to return `PointerByReference`, a type TypeScript
@@ -293,6 +314,13 @@ the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
   through the guards in `src/hostCallbacks.ts` (see
   [Security: callback failures](#security-callback-failures)), and refuses
   the bindings if a callback wrapper is called in any other form.
+- ubrn lifts records as plain objects and enum cases and errors with
+  enumerable fields. The script passes the converter of every record, enum
+  with fields and error through `redactLifted` in `src/redaction.ts` (see
+  [Security: wallet data in diagnostics](#security-wallet-data-in-diagnostics)).
+  It reads the public types from `public_types` in
+  `paykit-ffi/prepare-bindings.py`, and refuses the bindings if a record or
+  enum has no converter in ubrn's form or an error is given a message.
 
 Every prepared file starts with the line
 `// Prepared by paykit-react-native/scripts/prepare-bindings.mjs`, and
