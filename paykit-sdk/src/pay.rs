@@ -2443,6 +2443,7 @@ impl Paykit {
                 .zip(allowance_key.as_ref())
                 .map(|(r, k)| (*k, r)),
         ) {
+            reservation.check_eligible(&body.amount)?;
             let ctx = ExecutorContext {
                 request: *request,
                 period: None,
@@ -2535,6 +2536,8 @@ impl Paykit {
             proof_msg_id: None,
             offline: None,
             commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -2826,6 +2829,8 @@ impl Paykit {
             proof_msg_id: None,
             offline: None,
             commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -3443,7 +3448,7 @@ impl Paykit {
             entry.end_before_the_call();
         }
         if stage != Stage::Attempted {
-            entry.commit_pending = false;
+            entry.clear_staged_commit();
         }
         entry.stage = stage;
         self.save(entry).await
@@ -5235,10 +5240,13 @@ impl Paykit {
         // acceptance is signed and journaled now, and sendable only once that call is made.
         let acceptance = on_heap(|| self.journal_acceptance(&mut entry)).await?;
         let doc = if let Some(commit) = commit {
-            // Persist `commit_pending` before invoking the provider commit stage so a crash
-            // mid-commit leaves the attempt open in `resume_payments` without releasing
-            // acceptance or auto-failing a possibly created swap (Paykit spec 7.2).
+            // Persist `commit_pending` (and any user confirmations bound to this attempt)
+            // before invoking the provider commit stage so a crash, hold, or transient error
+            // leaves the attempt open in `resume_payments` without releasing acceptance or
+            // auto-failing a possibly created swap (Paykit spec 7.2).
             entry.commit_pending = true;
+            entry.staged_blocked_confirmed = blocked_confirmed;
+            entry.staged_unconfirmed_identity = unconfirmed.is_some();
             self.save(&entry).await?;
             let staged = StagedAttempt {
                 attempt_id,
@@ -5256,7 +5264,7 @@ impl Paykit {
                     return Ok(PayOutcome::Pending { attempt_id });
                 }
                 CommitOutcome::Refused(why) => {
-                    entry.commit_pending = false;
+                    entry.clear_staged_commit();
                     entry.failed_before_call = true;
                     self.set_stage(&mut entry, Stage::RailFailed).await?;
                     return self.report(&mut entry).await.map(|outcome| match outcome {
@@ -5268,10 +5276,9 @@ impl Paykit {
                     });
                 }
                 CommitOutcome::Proceed => {
-                    entry.commit_pending = false;
-                    self.save(&entry).await?;
-                    // Re-run `pay_gate` after the commit await so own identity freshness
-                    // and destination/rate validity are re-established before funding.
+                    // Keep `commit_pending` set on disk through `pay_gate` and pre-handoff
+                    // checks; `handoff` clears it atomically when transitioning to `Paying`
+                    // (or on a terminal `failed` outcome).
                     match on_heap(|| {
                         self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, false)
                     })
@@ -5366,7 +5373,7 @@ impl Paykit {
             .into());
         };
         if attempt.outcome != Outcome::Open {
-            entry.commit_pending = false;
+            entry.clear_staged_commit();
             on_heap(|| self.finish_resolved(&mut entry, attempt.outcome)).await?;
             return Ok(PayOutcome::Resolved { attempt_id });
         }
@@ -5374,9 +5381,15 @@ impl Paykit {
         let opened_at_ms = attempt.opened_at;
         let orphan_after_s = attempt.orphan_after;
         let carrier = entry.kept_carrier(&self.identity())?;
-        entry.commit_pending = false;
-        self.save(&entry).await?;
-        let doc = match on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, None, true)).await? {
+        let blocked_confirmed = entry.staged_blocked_confirmed;
+        let unconfirmed = entry.staged_unconfirmed_identity.then(UserConfirmed::new);
+        // Keep `commit_pending` and staged confirmations on disk through `pay_gate` and
+        // pre-handoff checks so cancellation, transient errors, or `FinalCheck::Hold` leave
+        // the staged attempt intact for retry; `handoff` clears them when entering `Paying`
+        // or writing a terminal `failed` outcome.
+        let doc = match on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, true))
+            .await?
+        {
             Ok(doc) => doc,
             Err(held) => {
                 return match first_handoff_hold(held) {
@@ -5398,10 +5411,10 @@ impl Paykit {
                 entry,
                 doc,
                 by,
-                None,
+                unconfirmed,
                 Handoff::First {
                     answered,
-                    blocked_confirmed: false,
+                    blocked_confirmed,
                     staged_window: Some((orphan_after_s, (read_service_ms, read_instant))),
                 },
                 acceptance,
@@ -5438,7 +5451,7 @@ impl Paykit {
         match self.attempt_state(&entry).await? {
             Some((step, Outcome::Open | Outcome::Unknown)) => {
                 entry.step = Some(step);
-                entry.commit_pending = false;
+                entry.clear_staged_commit();
                 entry.failed_before_call = true;
                 self.set_stage(&mut entry, Stage::RailFailed).await?;
                 self.report(&mut entry).await.map(|outcome| match outcome {
@@ -5449,12 +5462,12 @@ impl Paykit {
                 })
             }
             Some((_, outcome)) => {
-                entry.commit_pending = false;
+                entry.clear_staged_commit();
                 on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
                 Ok(PayOutcome::Resolved { attempt_id })
             }
             None => {
-                entry.commit_pending = false;
+                entry.clear_staged_commit();
                 self.set_stage(&mut entry, Stage::Abandoned).await?;
                 Ok(PayOutcome::Failed { attempt_id, reason })
             }
@@ -5849,16 +5862,26 @@ impl Paykit {
             }
         }
         // Starting to pay is journaled just before the payment begins (Paykit spec 7.2): from
-        // here on it may be paid. A repeat's entry is `Paying` already.
+        // here on it may be paid. A repeat's entry is `Paying` already. Remember any staged
+        // commit marker so a fence stop or transient error before `rail.pay` can restore it
+        // when rolling back to `Attempted`.
+        let staged_flags = (
+            entry.commit_pending,
+            entry.staged_blocked_confirmed,
+            entry.staged_unconfirmed_identity,
+        );
         if matches!(kind, Handoff::First { .. }) {
             self.set_stage(&mut entry, Stage::Paying).await?;
         }
         match on_heap(|| self.payment_fence(&entry, payee, by, confirmed, kind)).await {
             Ok(FinalCheck::Pay) => {}
             Ok(stopped) => {
-                return on_heap(|| self.stopped_before_the_call(entry, kind, stopped)).await
+                return on_heap(|| self.stopped_before_the_call(entry, kind, stopped, staged_flags))
+                    .await
             }
-            Err(error) => return on_heap(|| self.unread_at_the_fence(entry, kind, error)).await,
+            Err(error) => {
+                return on_heap(|| self.unread_at_the_fence(entry, kind, error, staged_flags)).await
+            }
         }
         let outcome = self.rail.pay(payment).await;
         // The call was made and the payment may be running, its outcome not known yet: only
@@ -5913,11 +5936,12 @@ impl Paykit {
         entry: JournalEntry,
         kind: Handoff,
         stopped: FinalCheck,
+        staged_flags: (bool, bool, bool),
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
         match (kind, stopped) {
             (Handoff::First { .. }, stopped) => {
-                on_heap(|| self.stopped_at_the_fence(entry, stopped)).await
+                on_heap(|| self.stopped_at_the_fence(entry, stopped, staged_flags)).await
             }
             (Handoff::Repeat { .. }, FinalCheck::Hold) => Ok(PayOutcome::Pending { attempt_id }),
             (Handoff::Repeat { .. }, _) => Ok(PayOutcome::Uncertain { attempt_id }),
@@ -5936,17 +5960,28 @@ impl Paykit {
     /// can't be made, the entry stays `Attempted` and the fence's error is returned; a
     /// resume writes the attempt `failed` later, and until then a new payment of the same
     /// obligation is refused as in progress.
+    ///
+    /// For a staged commit (`staged_flags.0`), a transient fence error restores
+    /// `commit_pending` on `Attempted` and returns the error without writing `failed`, so the
+    /// host can retry [`Paykit::fund_staged_attempt`] or resolve the provider's state.
     async fn unread_at_the_fence(
         &mut self,
         mut entry: JournalEntry,
         kind: Handoff,
         error: PaykitError,
+        staged_flags: (bool, bool, bool),
     ) -> Result<PayOutcome> {
         // A wallet-wide stop is returned as it is: nothing more is written.
         if !matches!(kind, Handoff::First { .. }) || stops_resume(&error) {
             return Err(error);
         }
+        entry.commit_pending = staged_flags.0;
+        entry.staged_blocked_confirmed = staged_flags.1;
+        entry.staged_unconfirmed_identity = staged_flags.2;
         self.set_stage(&mut entry, Stage::Attempted).await?;
+        if staged_flags.0 {
+            return Err(error);
+        }
         match on_heap(|| self.write_outcome(&mut entry, false, false)).await {
             // Written failed: a refusal is the failed attempt's cause; any other error, such
             // as the Dispatch's own answer with its code and retry time, or a store failure, is
@@ -5979,8 +6014,12 @@ impl Paykit {
         &mut self,
         mut entry: JournalEntry,
         stopped: FinalCheck,
+        staged_flags: (bool, bool, bool),
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
+        entry.commit_pending = staged_flags.0;
+        entry.staged_blocked_confirmed = staged_flags.1;
+        entry.staged_unconfirmed_identity = staged_flags.2;
         self.set_stage(&mut entry, Stage::Attempted).await?;
         let refused = match stopped {
             FinalCheck::Refused(refusal) => Some(refusal),
@@ -6296,7 +6335,7 @@ impl Paykit {
             } else {
                 Stage::Finished
             };
-            finished.commit_pending = false;
+            finished.clear_staged_commit();
             finished.record_held = false;
             finished.proof_msg_id = proof.as_ref().map(|p| p.msg_id().to_owned());
             let written_outcome = if paid {
@@ -7029,12 +7068,12 @@ impl Paykit {
                 match self.attempt_state(&entry).await? {
                     Some((step, Outcome::Open | Outcome::Unknown)) => {
                         entry.step = Some(step);
-                        entry.commit_pending = false;
+                        entry.clear_staged_commit();
                         entry.stage = Stage::Paying;
                         out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
                     }
                     Some((_, outcome)) => {
-                        entry.commit_pending = false;
+                        entry.clear_staged_commit();
                         on_heap(|| self.finish_resolved(&mut entry, outcome)).await?
                     }
                     // A claim without the attempt, or no claim at all, proves nothing
@@ -7048,7 +7087,7 @@ impl Paykit {
                     // user resolves it ([`Paykit::resolve_attempt`]).
                     None => {
                         entry.step = None;
-                        entry.commit_pending = false;
+                        entry.clear_staged_commit();
                         entry.stage = Stage::Paying;
                         out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
                     }
@@ -7057,7 +7096,7 @@ impl Paykit {
             Stage::Recorded if self.attempt_still_kept(&entry).await? => {}
             Stage::Attempted if entry.commit_pending => match self.attempt_state(&entry).await? {
                 Some((_, outcome @ (Outcome::Done | Outcome::Failed))) => {
-                    entry.commit_pending = false;
+                    entry.clear_staged_commit();
                     on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
                 }
                 _ => {
@@ -7124,7 +7163,7 @@ impl Paykit {
             attempt_id: entry.attempt()?,
         };
         entry.end_before_the_call();
-        entry.commit_pending = false;
+        entry.clear_staged_commit();
         entry.ask_method = ask;
         entry.stage = Stage::Finished;
         let outcome_write = self.outcome_write_for(&resolved).await?;

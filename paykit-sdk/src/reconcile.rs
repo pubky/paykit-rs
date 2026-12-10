@@ -665,6 +665,8 @@ impl Paykit {
             proof_msg_id: None,
             offline: None,
             commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: true,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -914,7 +916,7 @@ impl Paykit {
                     && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
-                entry.commit_pending = false;
+                entry.clear_staged_commit();
                 entry.stage = Stage::Finished;
                 if ask {
                     self.learn(entry, |facts| {
@@ -947,7 +949,7 @@ impl Paykit {
             }
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
-            entry.commit_pending = false;
+            entry.clear_staged_commit();
             entry.stage = Stage::Finished;
             batch = batch.local(self.journal_write(entry)?);
         }

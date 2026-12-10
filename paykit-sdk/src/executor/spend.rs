@@ -564,6 +564,38 @@ impl AllowanceReservation {
         self.checked.grant
     }
 
+    /// Check the Allowance's active window, asset, and spending limits before invoking an
+    /// Executor pre-execution hook (Paykit spec 8.3). Revalidated with the chosen endpoint
+    /// and rounded transfer amount in [`AllowanceReservation::reserve`].
+    pub(crate) fn check_eligible(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
+        let terms = &self.checked.terms;
+        let at = self.checked.at;
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
+        }
+        if self.expired() || terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
+            return Err(Refusal::AllowanceEnded.into());
+        }
+        if terms
+            .active_from
+            .as_ref()
+            .is_some_and(|from| at < from.ms())
+        {
+            return Err(terms_not_active());
+        }
+        if let Err(limit) = check_limits(terms, &self.checked.usage, &amount.value) {
+            let room = lifetime_room(terms, &self.checked.usage, &amount.value);
+            return Err(limit_refusal(
+                limit,
+                period_never_fits(terms, &amount.value),
+                room,
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn reserve(
         self,
         app: &mut Paykit,

@@ -1473,6 +1473,7 @@ impl Paykit {
                 )
                 .into());
             }
+            reservation.check_eligible(&body.amount)?;
             let ctx = ExecutorContext {
                 request: *request,
                 period: Some(period),
@@ -1650,6 +1651,8 @@ impl Paykit {
             paid_at_ms: None,
             offline: None,
             commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             proof_msg_id: None,
             restored: false,
             journaled_at_ms: self.now(),

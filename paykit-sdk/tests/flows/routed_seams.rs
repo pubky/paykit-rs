@@ -623,3 +623,191 @@ async fn test_executor_period_hook_receives_period_context_and_supports_refuse_a
         .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
 }
+
+#[tokio::test]
+async fn test_fund_staged_attempt_preserves_commit_pending_across_hold_and_retries() {
+    let w = World::new();
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&wallet.identity()).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("0.06", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+
+    // Block the payee after the commit so `final_payment_check` returns `FinalCheck::Hold`.
+    wallet.block(&shop.identity()).await.unwrap();
+    let held = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(held, PayOutcome::Pending { attempt_id: id, .. } if id == attempt_id),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+
+    // `commit_pending` must remain set on disk so `resume_payments` does not auto-fail it.
+    let view = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(view.stage, Stage::Attempted);
+    assert!(view.commit_pending);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert!(
+        matches!(resumed[0], PayOutcome::Pending { attempt_id: id, .. } if id == attempt_id),
+        "{resumed:?}"
+    );
+
+    // Once the hold clears, retrying `fund_staged_attempt` funds and finishes the payment.
+    wallet.unblock(&shop.identity()).await.unwrap();
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(funded, PayOutcome::Paid { attempt_id: id, .. } if id == attempt_id),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_fund_staged_attempt_retains_blocked_payee_confirmation() {
+    let w = World::new();
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&wallet.identity()).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("0.07", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    wallet.block(&shop.identity()).await.unwrap();
+    let err = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(Refusal::Blocked { payment: shown }) = err.refusal() else {
+        panic!("{err:?}");
+    };
+    let shown = (**shown).clone();
+
+    // User explicitly confirms paying the blocked payee on the staged call, which returns Pending.
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default()
+                .with_blocked_confirmed(shown)
+                .with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+
+    // Deferred funding carries the attempt-bound confirmation and pays while still blocked.
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(funded, PayOutcome::Paid { attempt_id: id, .. } if id == attempt_id),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_executor_hook_not_invoked_when_allowance_limit_or_window_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+
+    // One-time request exceeding the 100 btc lifetime limit must fail before invoking the hook.
+    let over = request_from(&mut shop, payer.identity(), draft("101", w.clock.now_ms())).await;
+    payer.receive(None).await.unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let err = payer
+        .pay_under_allowance_with(&over, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "hook must not run when Allowance limits refuse"
+    );
+
+    // Same for a recurring Billing Period exceeding the lifetime limit.
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let recurring_over = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("101", start).with_recurrence(schedule),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    payer
+        .accept_subscription_under_allowance(&recurring_over, &key)
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+
+    let called_period = Arc::new(AtomicBool::new(false));
+    let called_period_cb = Arc::clone(&called_period);
+    let err = payer
+        .pay_period_under_allowance_with(&recurring_over, &period, move |_ctx| async move {
+            called_period_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called_period.load(Ordering::SeqCst),
+        "recurring hook must not run when Allowance limits refuse"
+    );
+}

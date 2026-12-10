@@ -382,6 +382,14 @@ pub(crate) struct JournalEntry {
     /// [`crate::Paykit::fund_staged_attempt`] or [`crate::Paykit::fail_staged_attempt`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) commit_pending: bool,
+    /// The user explicitly confirmed paying a blocked payee for this staged attempt
+    /// (Paykit spec 8.1); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_blocked_confirmed: bool,
+    /// The user explicitly confirmed paying over an unconfirmed payee identity for this
+    /// staged attempt (Paykit spec 7.2); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_unconfirmed_identity: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
     /// Device time when journaled: the earliest a handoff could start.
@@ -808,7 +816,7 @@ impl JournalEntry {
             && !self.failed_before_call
             && !self.never_dispatched;
         if self.stage != Stage::Attempted {
-            self.commit_pending = false;
+            self.clear_staged_commit();
         }
         Ok(self)
     }
@@ -925,6 +933,13 @@ pub(crate) enum OfflineRecording {
 }
 
 impl JournalEntry {
+    /// Clear the staged-commit pending marker and any staged manual confirmations bound to it.
+    pub(crate) fn clear_staged_commit(&mut self) {
+        self.commit_pending = false;
+        self.staged_blocked_confirmed = false;
+        self.staged_unconfirmed_identity = false;
+    }
+
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
     pub(crate) fn end_before_the_call(&mut self) {
         if self.allowance.is_some()
@@ -1231,6 +1246,11 @@ impl JournalEntry {
                 || self.failed_by_method
                 || self.failed_before_call
                 || self.rail_proof.is_some())
+        {
+            return bad();
+        }
+        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity)
+            && (!self.commit_pending || !self.user_started)
         {
             return bad();
         }
@@ -1662,6 +1682,8 @@ mod tests {
             proof_msg_id: None,
             offline: None,
             commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,
