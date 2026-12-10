@@ -30,9 +30,10 @@ React Native 0.88 app template sets.
 ### Android: API 28
 
 `libpaykit.so` is built for Android API 28, the same level as the Kotlin
-package. The library's Gradle build takes `minSdkVersion` from the app's root
-project when the app sets one, and React Native apps set 24 by default. Raise
-it in the app's `android/build.gradle`:
+package. The library's Gradle build sets its own `minSdkVersion` to 28, or to
+the app's root project `minSdkVersion` when that is higher. React Native apps
+set 24 by default, and an app with a `minSdkVersion` below 28 fails the
+Android manifest merger. Raise it in the app's `android/build.gradle`:
 
 ```groovy
 buildscript {
