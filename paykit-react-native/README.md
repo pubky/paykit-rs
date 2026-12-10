@@ -298,7 +298,7 @@ npm run typecheck && npm run lint && npm test
 
 `npm run ubrn:generate`, `npm run build:ios` and `npm run build:android` then
 prepare the TypeScript and C++ bindings with `scripts/prepare-bindings.mjs`,
-the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
+the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes four ubrn
 0.29.3-1 defects and redacts wallet data:
 
 - ubrn declares a callback method that returns an object, such as
@@ -310,8 +310,15 @@ the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
   `namespace` parameter of every `WalletStore` method and the `delete` method
   of `WalletHomeserver`. The script renames them to `namespace_` and
   `delete_` in the C++ only, where parameter and member names don't change
-  the ABI. JavaScript and Swift keep the Rust names. It refuses the bindings
-  if any other C++ keyword is used as a name.
+  the ABI. Kotlin and Swift keep the Rust names. It refuses the bindings if
+  any other C++ keyword is used as a name.
+- ubrn's TypeScript adds a trailing underscore to a callback named after a
+  TypeScript keyword, so it registers `WalletHomeserver.delete` as `delete_`,
+  but the C++ reads the callback by the unescaped name and fails to find it
+  when the package loads. The script makes the C++ read `delete_`, and
+  refuses the bindings if a TypeScript keyword is a string literal anywhere
+  other than such a lookup. A test checks that the C++ reads every callback
+  by the key TypeScript registers.
 - ubrn's runtime describes what a host callback threw to Rust, and throws
   again on a thrown `null` or `undefined`. The script makes the bindings
   import the callback wrappers from `src/hostCallbacks.ts`, which guards them

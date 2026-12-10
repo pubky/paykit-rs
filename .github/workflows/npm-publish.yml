@@ -155,15 +155,18 @@ jobs:
             paykit-react-native/cpp/generated
           if-no-files-found: error
 
-  publish:
-    name: Publish to npm
+  # Builds lib/ and the tarball. This job runs dependency code (install
+  # scripts, bob, Babel, tsc), so it gets no OIDC token: only `publish`
+  # holds `id-token: write`, and it runs no dependency code.
+  package:
+    name: Pack the npm package
     needs: [version, ios, android]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
-      # npm provenance attestation.
-      id-token: write
+    outputs:
+      node-version: ${{ steps.node.outputs.version }}
     defaults:
       run:
         working-directory: paykit-react-native
@@ -176,7 +179,11 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: paykit-react-native/.nvmrc
-          registry-url: https://registry.npmjs.org
+
+      # `publish` has no checkout, so it takes the Node version from here.
+      - name: Read the Node version
+        id: node
+        run: echo "version=$(tr -d '[:space:]' < .nvmrc)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -196,9 +203,46 @@ jobs:
       - name: Check package contents
         run: npm run pack:check
 
+      # Scripts are skipped: pack:check already built lib/.
+      - name: Pack
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: react-native-package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  # Publishes the tarball from `package` and nothing else: no checkout, no
+  # npm install and no package scripts, so no dependency code runs while
+  # this job can mint an OIDC token or holds the npm token.
+  publish:
+    name: Publish to npm
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # npm provenance attestation.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ needs.package.outputs.node-version }}
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: react-native-package
+          path: ${{ runner.temp }}/package
+
       # Prereleases go to the `next` dist-tag, so `latest` stays on a final
-      # release. Scripts are skipped: pack:check already built lib/, and no
-      # dependency code runs while the npm token is in the environment.
+      # release. Publishing a tarball runs no package scripts, and
+      # --ignore-scripts makes sure of it.
       - name: Publish
         shell: bash
         env:
@@ -207,12 +251,16 @@ jobs:
           NODE_AUTH_TOKEN: ${{ github.event_name == 'release' && secrets.NPM_TOKEN || '' }}
         run: |
           set -euo pipefail
+          tarballs=("$RUNNER_TEMP"/package/*.tgz)
+          [ "${#tarballs[@]}" -eq 1 ] && [ -f "${tarballs[0]}" ] || {
+            echo "Expected exactly one package tarball" >&2; exit 1;
+          }
           args=(--ignore-scripts)
           if [[ "$VERSION" == *-* ]]; then
             args+=(--tag next)
           fi
           if [ "$DRY_RUN" = "true" ]; then
-            npm publish --dry-run "${args[@]}"
+            npm publish "${tarballs[0]}" --dry-run "${args[@]}"
           else
-            npm publish --provenance --access public "${args[@]}"
+            npm publish "${tarballs[0]}" --provenance --access public "${args[@]}"
           fi

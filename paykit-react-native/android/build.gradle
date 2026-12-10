@@ -60,6 +60,15 @@ def getExtOrIntegerDefault(name) {
   return rootProject.ext.has(name) ? rootProject.ext.get(name) : (project.properties["ReactNativePaykit_" + name]).toInteger()
 }
 
+// Paykit: libpaykit.so is built for ReactNativePaykit_minSdkVersion (the
+// apiLevel in ubrn.config.yaml), so an app's lower minSdkVersion is raised
+// to it. The app's manifest merger then refuses a lower app minSdk instead
+// of the library failing to load on older devices.
+def paykitMinSdkVersion() {
+  def required = project.properties["ReactNativePaykit_minSdkVersion"].toInteger()
+  return Math.max(required, getExtOrIntegerDefault("minSdkVersion") as Integer)
+}
+
 def supportsNamespace() {
   def parsed = com.android.Version.ANDROID_GRADLE_PLUGIN_VERSION.tokenize('.')
   def major = parsed[0].toInteger()
@@ -84,7 +93,7 @@ android {
   compileSdkVersion getExtOrIntegerDefault("compileSdkVersion")
 
   defaultConfig {
-    minSdkVersion getExtOrIntegerDefault("minSdkVersion")
+    minSdkVersion paykitMinSdkVersion()
     targetSdkVersion getExtOrIntegerDefault("targetSdkVersion")
     buildConfigField "boolean", "IS_NEW_ARCHITECTURE_ENABLED", isNewArchitectureEnabled().toString()
 

@@ -225,8 +225,9 @@ function redactWalletValues(source) {
 // `WalletHomeserver` (paykit-ffi/src/environment.rs), a member of its vtable
 // struct. Renaming them in Rust would change the Swift and Kotlin argument
 // labels, so the C++ names get a trailing underscore instead. Parameter and
-// member names are not part of the C ABI, and JavaScript still sees the
-// names in the string literals that the C++ looks the callbacks up by.
+// member names are not part of the C ABI. This step skips string literals,
+// so the keys that the C++ looks the callbacks up by are left to
+// cppPropertyKeys.
 const RENAMED_CPP_KEYWORDS = ['namespace', 'delete'];
 // The C++ keywords that are valid Rust identifiers, so may be Rust names.
 const CPP_KEYWORDS = `alignas alignof and and_eq asm auto bitand bitor bool
@@ -308,6 +309,41 @@ function cppKeywordNames(source) {
   return prepared;
 }
 
+// ubrn 0.29.3-1 names a vtable field in TypeScript with `rewrite_keywords`
+// (uniffi-bindgen-react-native/crates/ubrn_bindgen/src/bindings/gen_typescript/oracle.rs:230),
+// which adds a trailing underscore to a TypeScript keyword, but writes the
+// unescaped name as the key the C++ reads the field by
+// (gen_cpp/templates/Struct.cpp:30). So paykit.ts registers
+// `WalletHomeserver.delete` as `delete_`, the C++ reads `"delete"`, finds
+// nothing, and loading the package throws. This step makes the C++ read the
+// key TypeScript writes: it escapes the keywords below in the
+// `getProperty(rt, "...")` form ubrn writes, and refuses the bindings if a
+// keyword is a string literal in any other form.
+const TS_KEYWORDS = new Set(
+  `break case catch class const continue debugger default delete do else enum
+  export extends false finally for function if import in instanceof new null
+  return super switch this throw true try typeof var void while with as
+  implements interface let package private protected public static yield`.split(
+    /\s+/
+  )
+);
+const PROPERTY_LOOKUP = 'getProperty(rt, ';
+
+function cppPropertyKeys(source) {
+  return source.replace(NOT_CODE, (text, index) => {
+    const key = /^"(\w+)"$/.exec(text)?.[1];
+    if (key === undefined || !TS_KEYWORDS.has(key)) {
+      return text;
+    }
+    if (!source.slice(0, index).endsWith(PROPERTY_LOOKUP)) {
+      throw new Error(
+        `TypeScript keyword "${key}" outside a property lookup at line ${lineAt(source, index)}`
+      );
+    }
+    return `"${key}_"`;
+  });
+}
+
 // The first line of every prepared file; pack-check.mjs refuses generated
 // bindings without it.
 export const MARKER =
@@ -324,7 +360,7 @@ const TS_STEPS = [
   redactWalletValues,
   marker,
 ];
-const CPP_STEPS = [cppKeywordNames, marker];
+const CPP_STEPS = [cppKeywordNames, cppPropertyKeys, marker];
 const STEPS = { '.ts': TS_STEPS, '.cpp': CPP_STEPS, '.hpp': CPP_STEPS };
 
 /** Prepare every binding file in `directories`; throw on a refusal. */

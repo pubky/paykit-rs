@@ -71,6 +71,19 @@ describe('Android build', () => {
       `ReactNativePaykit_minSdkVersion=${expected}\n`
     );
   });
+
+  test('test_android_min_sdk_never_falls_below_the_package_floor', () => {
+    // An app's lower ext.minSdkVersion (24 in a default React Native app)
+    // must not lower the library's, so the app's manifest merger refuses it.
+    const gradle = read(packageDir, 'android/build.gradle');
+    expect(gradle).toMatch(/^\s+minSdkVersion paykitMinSdkVersion\(\)$/m);
+    expect(gradle).toContain(
+      'def required = project.properties["ReactNativePaykit_minSdkVersion"].toInteger()'
+    );
+    expect(gradle).toContain(
+      'Math.max(required, getExtOrIntegerDefault("minSdkVersion") as Integer)'
+    );
+  });
 });
 
 describe('Package version', () => {
@@ -86,6 +99,45 @@ describe('Package version', () => {
     expect(version).toBe(expected);
     expect(lock.version).toBe(expected);
     expect(lock.packages[''].version).toBe(expected);
+  });
+});
+
+describe('npm publish workflow', () => {
+  type Job = {
+    needs?: string | string[];
+    permissions?: Record<string, string>;
+    steps: { uses?: string; run?: string }[];
+  };
+  const workflow = load(
+    read(repoRoot, '.github/workflows/npm-publish.yml')
+  ) as { permissions?: Record<string, string>; jobs: Record<string, Job> };
+
+  test('test_publish_job_with_id_token_runs_no_dependency_code', () => {
+    // Any step of a job with `id-token: write` can mint an OIDC token, which
+    // signs provenance or publishes under npm trusted publishing. Only the
+    // publish job holds it, and it only publishes the packed tarball.
+    expect(workflow.permissions?.['id-token']).toBeUndefined();
+    const withIdToken = Object.entries(workflow.jobs).filter(
+      ([, job]) => job.permissions?.['id-token'] === 'write'
+    );
+    expect(withIdToken.map(([name]) => name)).toEqual(['publish']);
+    for (const [, job] of withIdToken) {
+      for (const { uses, run } of job.steps) {
+        expect(uses ?? '').not.toMatch(/^actions\/checkout@/);
+        expect(run ?? '').not.toMatch(/\bnpm (?:ci|install|i|run|pack)\b/);
+      }
+    }
+  });
+
+  test('test_package_job_checks_contents_before_packing', () => {
+    const { package: pack, publish } = workflow.jobs;
+    expect(pack!.permissions).toEqual({ contents: 'read' });
+    const runs = pack!.steps.flatMap(({ run }) => (run ? [run] : []));
+    const check = runs.indexOf('npm run pack:check');
+    const packStep = runs.findIndex((run) => /\bnpm pack\b/.test(run));
+    expect(check).toBeGreaterThanOrEqual(0);
+    expect(packStep).toBeGreaterThan(check);
+    expect(publish!.needs).toContain('package');
   });
 });
 

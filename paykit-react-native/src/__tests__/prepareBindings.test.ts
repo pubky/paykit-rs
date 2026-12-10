@@ -129,7 +129,7 @@ RustBuffer uniffi_paykit_fn_method_walletstore_scan(
 typedef struct UniffiVTableCallbackInterfaceWalletHomeserver {
     UniffiCallbackInterfaceWalletHomeserverMethod2 delete_;
 } UniffiVTableCallbackInterfaceWalletHomeserver;
-rsObject.delete_ = makeCallbackFunction(rt, jsObject.getProperty(rt, "delete"));
+rsObject.delete_ = makeCallbackFunction(rt, jsObject.getProperty(rt, "delete_"));
 vtable->delete_ = nullptr;
 `;
 
@@ -179,6 +179,58 @@ static void* self() { return this; }
     expect(status).toBe(1);
     expect(stderr).toContain(
       'cppKeywordNames: paykit.cpp: C++ keyword `namespace` used as a name at line 6'
+    );
+    expect(prepared).toBe(source);
+  });
+});
+
+// As ubrn 0.29.3-1 reads the vtable of WalletHomeserver, whose `delete`
+// TypeScript registers as `delete_`, with the other literals around it.
+const CPP_PROPERTY_KEYS = `if (!jsValue.isObject()) {
+  throw jsi::JSError(rt, "Expected an object for the vtable");
+}
+rsObject.get = makeCallbackFunction(
+      rt, callInvoker, jsObject.getProperty(rt, "get")
+    );
+rsObject.delete_ = makeCallbackFunction(
+      rt, callInvoker, jsObject.getProperty(rt, "delete")
+    );
+`;
+const CPP_PROPERTY_KEYS_PREPARED = CPP_PROPERTY_KEYS.replace(
+  '"delete"',
+  '"delete_"'
+);
+
+describe('prepare-bindings cppPropertyKeys', () => {
+  test('test_prepare_bindings_escapes_typescript_keyword_property_keys', () => {
+    const { status, prepared } = prepare(
+      CPP_HEADER + CPP_PROPERTY_KEYS,
+      'paykit.cpp'
+    );
+    expect(status).toBe(0);
+    expect(prepared).toBe(MARKER + CPP_HEADER + CPP_PROPERTY_KEYS_PREPARED);
+  });
+
+  test('test_prepare_bindings_cpp_property_keys_is_idempotent', () => {
+    const source = MARKER + CPP_HEADER + CPP_PROPERTY_KEYS_PREPARED;
+    const { status, prepared } = prepare(source, 'paykit.cpp');
+    expect(status).toBe(0);
+    expect(prepared).toBe(source);
+  });
+
+  test('test_prepare_bindings_keeps_typescript_keywords_in_comments', () => {
+    const source = `${CPP_HEADER}// Looks up "delete" as "delete_".\n${CPP_PROPERTY_KEYS_PREPARED}`;
+    const { status, prepared } = prepare(source, 'paykit.cpp');
+    expect(status).toBe(0);
+    expect(prepared).toBe(MARKER + source);
+  });
+
+  test('test_prepare_bindings_refuses_unrecognised_typescript_keyword_key', () => {
+    const source = `${CPP_HEADER}auto value = jsObject.getProperty(rt,"delete");\n`;
+    const { status, stderr, prepared } = prepare(source, 'paykit.cpp');
+    expect(status).toBe(1);
+    expect(stderr).toContain(
+      'cppPropertyKeys: paykit.cpp: TypeScript keyword "delete" outside a property lookup at line 6'
     );
     expect(prepared).toBe(source);
   });
