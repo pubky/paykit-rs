@@ -1,14 +1,16 @@
 //! Normative Payment Endpoint Identifier facts table (`specs/payment-endpoint-identifier.md`
 //! Section 7).
 //!
-//! For automatic routing and amount rounding to agree across wallets, payer and payee share
-//! versioned facts for each listed identifier: its canonical asset, smallest unit
-//! (`Rail::fraction_digits` / `paykit_lib::amount_for_endpoint`), network where the identifier
-//! names one, and settling proof profiles.
+//! For automatic route solving and amount rounding to agree across wallets, payer and payee share
+//! versioned normative facts for each listed identifier: its canonical asset, smallest unit
+//! (`Rail::fraction_digits` / `paykit_lib::amount_for_endpoint`), and network where the identifier
+//! names one, along with informative settling proof-profile names (pending proof-profile
+//! specifications under `specs/v0.2/`).
 //!
 //! An identifier that is missing from the table, or whose entry was introduced in a table version
-//! newer than the reader supports, is ineligible for automatic routing; user-initiated manual
-//! payment still works.
+//! newer than the reader supports, is ineligible for automatic route solving; user-initiated
+//! manual payments and Paykit spec 8.3 Allowances still work for any identifier the host's
+//! payment method supports.
 
 use paykit_lib::PaymentEndpointIdentifier;
 
@@ -52,10 +54,12 @@ pub struct IdentifierFacts {
     /// Normative settlement network named by the identifier (`"bitcoin"`, `"testnet"`,
     /// `"signet"`, `"regtest"`), or `None` when the payload or rail fixes the network.
     pub network: Option<&'static str>,
-    /// Direct rail proof profiles whose verification settles a payment to this identifier.
+    /// Informative direct rail proof profile names associated with this identifier
+    /// (`specs/payment-endpoint-identifier.md` Section 7.2).
     pub direct_proofs: &'static [&'static str],
-    /// Route proof profiles that settle a payment to this identifier when advertised by the
-    /// payee in `paykit-features/1` (`specs/payment-endpoint-identifier.md` Section 7.4).
+    /// Informative route proof profile names associated with this identifier, accepted only
+    /// when advertised by the payee in `paykit-features/1`
+    /// (`specs/payment-endpoint-identifier.md` Section 7.4).
     pub route_proofs: &'static [&'static str],
 }
 
