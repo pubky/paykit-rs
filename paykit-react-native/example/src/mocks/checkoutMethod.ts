@@ -22,6 +22,7 @@ import {
   type MethodTransferInterface,
   type PaymentMethod,
 } from '@synonymdev/react-native-paykit';
+import { compareBytes } from './walletStore';
 
 /** What the test method declares to the wallet, once. */
 export const testDeclaration = MethodDeclaration.create({
@@ -34,17 +35,14 @@ export const testDeclaration = MethodDeclaration.create({
   paymentTimeToleranceMs: 0n,
 });
 
-export const testEndpoints = [
-  EndpointSupport.create({
-    identifier: 'btc-lightning-bolt11',
-    fractionDigits: 8,
-  }),
-];
-
 // The test checkout's one request (paykit-ffi/tests/hosts/checkout.rs).
 const ENDPOINT = 'btc-lightning-bolt11';
 const PAYLOAD = 'lnbc1checkout';
 const REFERENCE = 'checkout-7';
+
+export const testEndpoints = [
+  EndpointSupport.create({ identifier: ENDPOINT, fractionDigits: 8 }),
+];
 
 /** The bytes of ASCII `text`, such as an attempt ID or a JSON proof. */
 export function ascii(text: string): ArrayBuffer {
@@ -52,12 +50,7 @@ export function ascii(text: string): ArrayBuffer {
 }
 
 export function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
-  const left = new Uint8Array(a);
-  const right = new Uint8Array(b);
-  return (
-    left.length === right.length &&
-    left.every((byte, index) => byte === right[index])
-  );
+  return compareBytes(new Uint8Array(a), new Uint8Array(b)) === 0;
 }
 
 function isCheckoutAmount(amount: Amount): boolean {

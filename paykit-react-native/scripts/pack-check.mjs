@@ -113,26 +113,19 @@ function checkPack() {
   const testWallet = generated
     .filter(({ source }) => testExport.test(source))
     .map(({ file }) => file);
-  if (
-    missing.length > 0 ||
-    forbidden.length > 0 ||
-    unprepared.length > 0 ||
-    testWallet.length > 0
-  ) {
-    for (const file of missing) {
-      console.error(`missing: ${file}`);
-    }
-    for (const file of forbidden) {
-      console.error(`must not be packed: ${file}`);
-    }
-    for (const file of unprepared) {
-      console.error(`not prepared by prepare-bindings.mjs: ${file}`);
-    }
-    for (const file of testWallet) {
-      console.error(
+  const problems = [
+    ...missing.map((file) => `missing: ${file}`),
+    ...forbidden.map((file) => `must not be packed: ${file}`),
+    ...unprepared.map(
+      (file) => `not prepared by prepare-bindings.mjs: ${file}`
+    ),
+    ...testWallet.map(
+      (file) =>
         `from a test-wallet build, run \`npm run build:native\`: ${file}`
-      );
-    }
+    ),
+  ];
+  if (problems.length > 0) {
+    problems.forEach((problem) => console.error(problem));
     process.exit(1);
   }
 }

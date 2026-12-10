@@ -12,21 +12,19 @@ import {
   CALL_ERROR,
   CALL_UNEXPECTED_ERROR,
   type UniffiByteArray,
-  uniffiTraitInterfaceCall,
-  uniffiTraitInterfaceCallAsync,
-  uniffiTraitInterfaceCallAsyncWithError,
-  uniffiTraitInterfaceCallWithError,
+  uniffiTraitInterfaceCallWithError as runtimeCallWithError,
 } from 'uniffi-bindgen-react-native';
 import { MethodError } from '../generated/paykit';
 import {
   CALLBACK_FAILURE,
-  guardHostCall,
-  guardHostCallAsync,
-  lowerCallbackFailure,
+  uniffiTraitInterfaceCall,
+  uniffiTraitInterfaceCallAsync,
+  uniffiTraitInterfaceCallAsyncWithError,
+  uniffiTraitInterfaceCallWithError,
 } from '../hostCallbacks';
 
-// Runs ubrn's own callback wrappers with the guards, as the prepared
-// bindings in src/generated/ call them.
+// Runs the guarded wrappers, as the prepared bindings in src/generated/ call
+// them, over ubrn's own runtime wrappers.
 
 const HOST_TEXT = 'host secret';
 const encode = (text: string): UniffiByteArray =>
@@ -66,7 +64,7 @@ function handlers() {
     lowerError,
     handleError,
     answered,
-    lowerString: lowerCallbackFailure(lower),
+    lowerString: lower,
   };
 }
 
@@ -76,9 +74,9 @@ describe('host callback guards', () => {
     (_, thrown) => {
       const h = handlers();
       uniffiTraitInterfaceCallWithError(
-        guardHostCall(() => {
+        () => {
           throw thrown;
-        }),
+        },
         jest.fn(),
         h.handleError,
         MethodError.instanceOf,
@@ -98,7 +96,7 @@ describe('host callback guards', () => {
     async (_, thrown) => {
       const h = handlers();
       uniffiTraitInterfaceCallAsyncWithError(
-        guardHostCallAsync(() => Promise.reject(thrown)),
+        () => Promise.reject(thrown),
         jest.fn(),
         h.handleError,
         MethodError.instanceOf,
@@ -117,9 +115,9 @@ describe('host callback guards', () => {
   test('test_host_callbacks_async_reports_sync_throw_as_fixed_failure', async () => {
     const h = handlers();
     uniffiTraitInterfaceCallAsync(
-      guardHostCallAsync((): Promise<void> => {
+      (): Promise<void> => {
         throw null;
-      }),
+      },
       jest.fn(),
       h.handleError,
       h.lowerString
@@ -133,9 +131,9 @@ describe('host callback guards', () => {
   test('test_host_callbacks_without_error_type_report_fixed_failure', () => {
     const h = handlers();
     uniffiTraitInterfaceCall(
-      guardHostCall(() => {
+      () => {
         throw undefined;
-      }),
+      },
       jest.fn(),
       h.handleError,
       h.lowerString
@@ -147,10 +145,10 @@ describe('host callback guards', () => {
   });
 
   test('test_host_callbacks_unguarded_null_throws_again', () => {
-    // Why the guard exists: ubrn's wrapper itself throws on a thrown null.
+    // Why the guard exists: ubrn's own wrapper throws on a thrown null.
     const h = handlers();
     expect(() =>
-      uniffiTraitInterfaceCallWithError(
+      runtimeCallWithError(
         () => {
           throw null;
         },
@@ -168,9 +166,9 @@ describe('host callback guards', () => {
     const h = handlers();
     const error = declaredError();
     uniffiTraitInterfaceCallWithError(
-      guardHostCall(() => {
+      () => {
         throw error;
-      }),
+      },
       jest.fn(),
       h.handleError,
       MethodError.instanceOf,
@@ -186,7 +184,7 @@ describe('host callback guards', () => {
     const h = handlers();
     const error = declaredError();
     uniffiTraitInterfaceCallAsyncWithError(
-      guardHostCallAsync(() => Promise.reject(error)),
+      () => Promise.reject(error),
       jest.fn(),
       h.handleError,
       MethodError.instanceOf,
@@ -199,37 +197,36 @@ describe('host callback guards', () => {
   });
 
   test('test_host_callbacks_pass_result_and_signal', async () => {
-    expect(guardHostCall(() => 7)()).toBe(7);
-    const signal = new AbortController().signal;
-    const makeCall = jest.fn(() => Promise.resolve('paid'));
-    await expect(guardHostCallAsync(makeCall)(signal)).resolves.toBe('paid');
-    expect(makeCall).toHaveBeenCalledWith(signal);
+    const h = handlers();
+    const handleSuccess = jest.fn();
+    uniffiTraitInterfaceCall(
+      () => 7,
+      handleSuccess,
+      h.handleError,
+      h.lowerString
+    );
+    expect(handleSuccess).toHaveBeenCalledWith(7);
+
+    const makeCall = jest.fn<Promise<string>, [AbortSignal]>(() =>
+      Promise.resolve('paid')
+    );
+    const paid = new Promise((resolve) => {
+      uniffiTraitInterfaceCallAsync(
+        makeCall,
+        resolve,
+        h.handleError,
+        h.lowerString
+      );
+    });
+    await expect(paid).resolves.toBe('paid');
+    expect(makeCall.mock.calls[0]?.[0]).toBeInstanceOf(AbortSignal);
+    expect(h.handleError).not.toHaveBeenCalled();
   });
 });
 
 describe('prepared generated bindings', () => {
   const generated = path.join(__dirname, '..', 'generated');
   const files = readdirSync(generated).filter((name) => name.endsWith('.ts'));
-
-  test('test_host_callbacks_generated_bindings_are_guarded', () => {
-    let calls = 0;
-    for (const name of files) {
-      const source = readFileSync(path.join(generated, name), 'utf8');
-      expect(source.split('\n')[0]).toBe(
-        '// Prepared by paykit-react-native/scripts/prepare-bindings.mjs'
-      );
-      const count = (text: string) => source.split(text).length - 1;
-      const wrapperCalls = source.match(/\buniffiTraitInterfaceCall\w*\(/g);
-      calls += wrapperCalls?.length ?? 0;
-      expect(count('/*makeCall:*/ uniffiMakeCall')).toBe(0);
-      expect(count('/*lowerString:*/ FfiConverterString.lower')).toBe(0);
-      expect(
-        count('/*lowerString:*/ lowerCallbackFailure(FfiConverterString.lower)')
-      ).toBe(wrapperCalls?.length ?? 0);
-    }
-    // paykit-ffi has synchronous and async host callbacks.
-    expect(calls).toBeGreaterThan(0);
-  });
 
   test('test_host_callbacks_generated_bindings_need_no_preparation', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'paykit-host-callbacks-'));

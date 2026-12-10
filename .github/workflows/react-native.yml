@@ -243,6 +243,12 @@ jobs:
       - name: Install the packed package into the example app
         run: npm run example:refresh
 
+      # The package's own type-check leaves out App.tsx and smoke.ts, which
+      # use the test-wallet exports installed here.
+      - name: Type-check the example app
+        working-directory: paykit-react-native/example
+        run: npm run typecheck
+
       # Release bundles the JS, so no Metro server is needed.
       - name: Build the example APK
         working-directory: paykit-react-native/example/android
@@ -282,7 +288,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
           toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios-sim
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -302,11 +308,18 @@ jobs:
           cache-all-crates: true
           key: ${{ hashFiles('Cargo.lock') }}
 
-      - name: Build test-wallet Rust libraries, XCFramework and bindings
-        run: npm run build:ios:test-wallet
+      # The smoke runs on a simulator, so only the simulator slice is built.
+      - name: Build the test-wallet simulator library, XCFramework and bindings
+        run: npm run build:ios:test-wallet -- --sim-only
 
       - name: Install the packed package into the example app
         run: npm run example:refresh
+
+      # The package's own type-check leaves out App.tsx and smoke.ts, which
+      # use the test-wallet exports installed here.
+      - name: Type-check the example app
+        working-directory: paykit-react-native/example
+        run: npm run typecheck
 
       - name: Install pods
         working-directory: paykit-react-native/example/ios

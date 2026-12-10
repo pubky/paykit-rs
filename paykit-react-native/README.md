@@ -310,10 +310,11 @@ the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
   the ABI. JavaScript and Swift keep the Rust names. It refuses the bindings
   if any other C++ keyword is used as a name.
 - ubrn's runtime describes what a host callback threw to Rust, and throws
-  again on a thrown `null` or `undefined`. The script passes every callback
-  through the guards in `src/hostCallbacks.ts` (see
-  [Security: callback failures](#security-callback-failures)), and refuses
-  the bindings if a callback wrapper is called in any other form.
+  again on a thrown `null` or `undefined`. The script makes the bindings
+  import the callback wrappers from `src/hostCallbacks.ts`, which guards them
+  (see [Security: callback failures](#security-callback-failures)), and
+  refuses the bindings if a wrapper is unknown, aliased or used through an
+  object.
 - ubrn lifts records as plain objects and enum cases and errors with
   enumerable fields. The script passes the converter of every record, enum
   with fields and error through `redactLifted` in `src/redaction.ts` (see

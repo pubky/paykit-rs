@@ -21,7 +21,7 @@ import type {
 } from '@synonymdev/react-native-paykit';
 
 /** Text the callbacks throw, which must never reach Paykit. */
-export const THROWN_TEXT = 'SENTINEL-throwing-host';
+const THROWN_TEXT = 'SENTINEL-throwing-host';
 
 export class ThrowingStore implements WalletStore {
   get(): ArrayBuffer | undefined {

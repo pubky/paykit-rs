@@ -49,11 +49,12 @@ describe('Android TurboModule install', () => {
 });
 
 describe('Android build', () => {
+  const { android } = load(read(packageDir, 'ubrn.config.yaml')) as {
+    android: { apiLevel: number };
+  };
+
   test('test_example_min_sdk_matches_android_api_level', () => {
     // The example app runs the libpaykit.so built for this API level.
-    const { android } = load(read(packageDir, 'ubrn.config.yaml')) as {
-      android: { apiLevel: number };
-    };
     expect(read(packageDir, 'example/android/build.gradle')).toMatch(
       new RegExp(`^\\s+minSdkVersion = ${android.apiLevel}$`, 'm')
     );
@@ -65,9 +66,7 @@ describe('Android build', () => {
     const buildAndroid = read(repoRoot, 'paykit-ffi/build_android.sh');
     const expected = buildAndroid.match(/--platform (\d+)/)?.[1];
     expect(expected).toBeDefined();
-    expect(read(packageDir, 'ubrn.config.yaml')).toMatch(
-      new RegExp(`^  apiLevel: ${expected}$`, 'm')
-    );
+    expect(String(android.apiLevel)).toBe(expected);
     expect(read(packageDir, 'android/gradle.properties')).toContain(
       `ReactNativePaykit_minSdkVersion=${expected}\n`
     );
@@ -212,7 +211,9 @@ describe('Test wallet build', () => {
     expect(builds('smoke')).toEqual([
       'npm run build:android:test-wallet -- --targets x86_64',
     ]);
-    expect(builds('smoke-ios')).toEqual(['npm run build:ios:test-wallet']);
+    expect(builds('smoke-ios')).toEqual([
+      'npm run build:ios:test-wallet -- --sim-only',
+    ]);
     expect(builds('android')).toEqual(['npm run build:android']);
     expect(builds('ios')).toEqual(['npm run build:ios']);
   });

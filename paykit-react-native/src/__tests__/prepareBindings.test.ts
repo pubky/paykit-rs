@@ -60,7 +60,7 @@ function prepare(source: string, name = 'paykit-ffi.ts') {
   };
 }
 
-describe('prepare-bindings callback-object-return', () => {
+describe('prepare-bindings callbackObjectReturn', () => {
   test('test_prepare_bindings_rewrites_callback_object_return', () => {
     const { status, prepared } = prepare(IMPORTS + OBJECT_RETURN);
     expect(status).toBe(0);
@@ -78,7 +78,7 @@ describe('prepare-bindings callback-object-return', () => {
     const { status, stderr, prepared } = prepare(source);
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'callback-object-return: paykit-ffi.ts: PointerByReference outside a callback method return type'
+      'callbackObjectReturn: paykit-ffi.ts: PointerByReference outside a callback method return type'
     );
     expect(prepared).toBe(source);
   });
@@ -133,7 +133,7 @@ rsObject.delete_ = makeCallbackFunction(rt, jsObject.getProperty(rt, "delete"));
 vtable->delete_ = nullptr;
 `;
 
-describe('prepare-bindings cpp-keyword-names', () => {
+describe('prepare-bindings cppKeywordNames', () => {
   test('test_prepare_bindings_renames_cpp_keyword_names', () => {
     const { status, prepared } = prepare(
       CPP_HEADER + CPP_KEYWORD_NAMES,
@@ -168,7 +168,7 @@ static void* self() { return this; }
     const { status, stderr, prepared } = prepare(source, 'paykit.cpp');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'cpp-keyword-names: paykit.cpp: C++ keyword `this` used as a name at line 22'
+      'cppKeywordNames: paykit.cpp: C++ keyword `this` used as a name at line 22'
     );
     expect(prepared).toBe(source);
   });
@@ -178,64 +178,56 @@ static void* self() { return this; }
     const { status, stderr, prepared } = prepare(source, 'paykit.cpp');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'cpp-keyword-names: paykit.cpp: C++ keyword `namespace` used as a name at line 6'
+      'cppKeywordNames: paykit.cpp: C++ keyword `namespace` used as a name at line 6'
     );
     expect(prepared).toBe(source);
   });
 });
 
-// As ubrn 0.29.3-1 calls the wrappers around PaymentMethod.selectEndpoints
-// and PaymentMethod.pay.
+// As ubrn 0.29.3-1 imports and calls the wrappers around
+// PaymentMethod.selectEndpoints and PaymentMethod.pay.
 const RUNTIME_IMPORT = `import {
   FfiConverterInt32,
   uniffiTraitInterfaceCallAsyncWithError,
   uniffiTraitInterfaceCallWithError,
 } from 'uniffi-bindgen-react-native';
 `;
-const HOST_IMPORT = `import { guardHostCall, guardHostCallAsync, lowerCallbackFailure } from '../hostCallbacks';
+const PREPARED_IMPORTS = `import {
+  FfiConverterInt32,
+} from 'uniffi-bindgen-react-native';
+import { uniffiTraitInterfaceCallAsyncWithError, uniffiTraitInterfaceCallWithError } from '../hostCallbacks';
 `;
-const wrapperCalls = (
-  makeCall: (guard: string) => string,
-  lowerString: string
-) => `      uniffiTraitInterfaceCallWithError(
-        /*makeCall:*/ ${makeCall('guardHostCall')},
+const CALLS = `      uniffiTraitInterfaceCallWithError(
+        /*makeCall:*/ uniffiMakeCall,
         /*handleSuccess:*/ uniffiHandleSuccess,
         /*handleError:*/ uniffiHandleError,
         /*isErrorType:*/ MethodError.instanceOf,
         /*lowerError:*/ FfiConverterTypeMethodError.lower.bind(
           FfiConverterTypeMethodError
         ),
-        /*lowerString:*/ ${lowerString}
+        /*lowerString:*/ FfiConverterString.lower
       );
       const uniffiForeignFuture = uniffiTraitInterfaceCallAsyncWithError(
-        /*makeCall:*/ ${makeCall('guardHostCallAsync')},
+        /*makeCall:*/ uniffiMakeCall,
         /*handleSuccess:*/ uniffiHandleSuccess,
         /*handleError:*/ uniffiHandleError,
         /*isErrorType:*/ MethodError.instanceOf,
         /*lowerError:*/ FfiConverterTypeMethodError.lower.bind(
           FfiConverterTypeMethodError
         ),
-        /*lowerString:*/ ${lowerString}
+        /*lowerString:*/ FfiConverterString.lower
       );
-      FfiConverterString.lower(value);
 `;
-const CALLS = wrapperCalls(() => 'uniffiMakeCall', 'FfiConverterString.lower');
-const GUARDED_CALLS = wrapperCalls(
-  (guard) => `${guard}(uniffiMakeCall)`,
-  'lowerCallbackFailure(FfiConverterString.lower)'
-);
 
-describe('prepare-bindings host-callback-guards', () => {
+describe('prepare-bindings hostCallbackGuards', () => {
   test('test_prepare_bindings_guards_host_callbacks', () => {
     const { status, prepared } = prepare(RUNTIME_IMPORT + CALLS, 'paykit.ts');
     expect(status).toBe(0);
-    expect(prepared).toBe(
-      MARKER + RUNTIME_IMPORT + HOST_IMPORT + GUARDED_CALLS
-    );
+    expect(prepared).toBe(MARKER + PREPARED_IMPORTS + CALLS);
   });
 
   test('test_prepare_bindings_host_callback_guards_is_idempotent', () => {
-    const source = MARKER + RUNTIME_IMPORT + HOST_IMPORT + GUARDED_CALLS;
+    const source = MARKER + PREPARED_IMPORTS + CALLS;
     const { status, prepared } = prepare(source, 'paykit.ts');
     expect(status).toBe(0);
     expect(prepared).toBe(source);
@@ -246,53 +238,53 @@ describe('prepare-bindings host-callback-guards', () => {
     const { status, stderr, prepared } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'host-callback-guards: paykit.ts: unknown callback wrapper uniffiTraitInterfaceCallBlocking'
+      'hostCallbackGuards: paykit.ts: unknown callback wrapper uniffiTraitInterfaceCallBlocking'
     );
     expect(prepared).toBe(source);
   });
 
-  test('test_prepare_bindings_refuses_unrecognised_callback_wrapper_call', () => {
+  test('test_prepare_bindings_refuses_aliased_callback_wrapper', () => {
     const source =
-      RUNTIME_IMPORT +
-      CALLS.replace(
-        '/*lowerString:*/ FfiConverterString.lower\n',
-        '/*lowerString:*/ (text) => FfiConverterString.lower(text)\n'
-      );
+      RUNTIME_IMPORT.replace(
+        '  uniffiTraitInterfaceCallWithError,',
+        '  uniffiTraitInterfaceCallWithError as callWithError,'
+      ) + CALLS;
     const { status, stderr, prepared } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'host-callback-guards: paykit.ts: a uniffiTraitInterfaceCallWithError call at line 6 is not in a recognised form'
+      'hostCallbackGuards: paykit.ts: a callback wrapper imported in an unrecognised form'
     );
     expect(prepared).toBe(source);
   });
 
-  test('test_prepare_bindings_refuses_callback_wrapper_with_other_arguments', () => {
-    const source =
-      RUNTIME_IMPORT +
-      CALLS.replace('        /*isErrorType:*/ MethodError.instanceOf,\n', '');
+  test('test_prepare_bindings_refuses_qualified_callback_wrapper', () => {
+    const source = `${RUNTIME_IMPORT}${CALLS}runtime.uniffiTraitInterfaceCallWithError(uniffiMakeCall);\n`;
     const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
-    expect(stderr).toContain('is not in a recognised form');
+    expect(stderr).toContain(
+      'hostCallbackGuards: paykit.ts: a callback wrapper used through an object'
+    );
   });
 
-  test('test_prepare_bindings_refuses_guarded_argument_outside_wrapper_call', () => {
-    const source = `${RUNTIME_IMPORT}${CALLS}// /*makeCall:*/ guardHostCall(uniffiMakeCall)\n`;
-    const { status, stderr, prepared } = prepare(source, 'paykit.ts');
+  test('test_prepare_bindings_refuses_namespace_import', () => {
+    const source = `import * as runtime from 'uniffi-bindgen-react-native';\n${RUNTIME_IMPORT}${CALLS}`;
+    const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'host-callback-guards: paykit.ts: 3 guarded makeCall and 2 guarded lowerString arguments for 2 callback wrapper calls'
+      'hostCallbackGuards: paykit.ts: a module imported other than by name'
     );
-    expect(prepared).toBe(source);
   });
 
-  test('test_prepare_bindings_refuses_unguarded_string_lowering', () => {
-    const source = `${RUNTIME_IMPORT}${CALLS}const lowerString = FfiConverterString.lower;\n`;
-    const { status, stderr, prepared } = prepare(source, 'paykit.ts');
+  test('test_prepare_bindings_refuses_other_host_callbacks_import', () => {
+    const source = `${PREPARED_IMPORTS.replace(
+      ', uniffiTraitInterfaceCallWithError',
+      ''
+    )}${CALLS}`;
+    const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'host-callback-guards: paykit.ts: FfiConverterString.lower passed on unguarded'
+      'hostCallbackGuards: paykit.ts: unexpected import'
     );
-    expect(prepared).toBe(source);
   });
 });
 
@@ -354,7 +346,7 @@ export const MethodOutcome = (() => {
 const VALUES = VALUE_IMPORTS + values(false);
 const REDACTED_VALUES = VALUE_IMPORTS + REDACTION_IMPORT + values(true);
 
-describe('prepare-bindings redact-wallet-values', () => {
+describe('prepare-bindings redactWalletValues', () => {
   test('test_prepare_bindings_redacts_records_and_enums_with_fields', () => {
     const { status, prepared } = prepare(VALUES, 'paykit.ts');
     expect(status).toBe(0);
@@ -375,7 +367,7 @@ describe('prepare-bindings redact-wallet-values', () => {
     const { status, stderr, prepared } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'redact-wallet-values: paykit.ts: the converter for MethodProof is not in a recognised form'
+      'redactWalletValues: paykit.ts: the converter for MethodProof is not in a recognised form'
     );
     expect(prepared).toBe(source);
   });
@@ -385,7 +377,7 @@ describe('prepare-bindings redact-wallet-values', () => {
     const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'redact-wallet-values: paykit.ts: a converter for Mystery, not a record or an enum'
+      'redactWalletValues: paykit.ts: a converter for Mystery, not a record or an enum'
     );
   });
 
@@ -394,7 +386,7 @@ describe('prepare-bindings redact-wallet-values', () => {
     const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'redact-wallet-values: paykit.ts: no converter to redact for RequestDraft'
+      'redactWalletValues: paykit.ts: no converter to redact for RequestDraft'
     );
   });
 
@@ -406,7 +398,7 @@ describe('prepare-bindings redact-wallet-values', () => {
     const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'redact-wallet-values: paykit.ts: an error is given a message at line'
+      'redactWalletValues: paykit.ts: an error is given a message at line'
     );
   });
 
@@ -415,7 +407,7 @@ describe('prepare-bindings redact-wallet-values', () => {
     const { status, stderr } = prepare(source, 'paykit.ts');
     expect(status).toBe(1);
     expect(stderr).toContain(
-      'redact-wallet-values: paykit.ts: an object is thrown as an error'
+      'redactWalletValues: paykit.ts: an object is thrown as an error'
     );
   });
 });

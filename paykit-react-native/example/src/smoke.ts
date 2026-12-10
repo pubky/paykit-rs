@@ -1,7 +1,7 @@
 // The smoke steps. Each step logs one line,
-//   SMOKE_STEP <name> pass|fail|skip <short reason>
+//   SMOKE_STEP <name> pass|fail <short reason>
 // and the run ends with `SMOKE_RESULT pass|fail`, which the smoke scripts
-// grep for. A run passes when no step failed. No step skips at present.
+// grep for. A run passes when no step failed.
 //
 // Everything runs in this process, on the test-wallet build of the package:
 // `enrolledTestCheckout` starts a scripted Dispatch service, a signer and a
@@ -92,7 +92,7 @@ function failureOf(error: WalletError): WalletFailureInterface | undefined {
 }
 
 /** A short, secret-free description of a failure. */
-export function describeError(error: unknown): string {
+function describeError(error: unknown): string {
   if (WalletError.instanceOf(error)) {
     const code = failureOf(error)?.code();
     return `WalletError.${error.tag}${code ? ` ${code}` : ''}`;

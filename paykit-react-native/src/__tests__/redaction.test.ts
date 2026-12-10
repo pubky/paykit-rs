@@ -210,26 +210,11 @@ describe('redaction of lifted wallet values', () => {
 });
 
 describe('redacted types', () => {
-  // paykit-ffi/prepare-bindings.py names them as Kotlin spells them, with
-  // `...Exception` for an error.
-  test('test_redaction_exempts_the_public_types_of_prepare_bindings_py', () => {
-    const python = readFileSync(
-      path.join(
-        __dirname,
-        '..',
-        '..',
-        '..',
-        'paykit-ffi',
-        'prepare-bindings.py'
-      ),
-      'utf8'
-    );
-    const kotlin = /^ *public_types = \{([^}\n]*)\}$/m.exec(python)?.[1];
-    expect(kotlin).toBeDefined();
-    const exempt = [...(kotlin ?? '').matchAll(/"(\w+)"/g)]
-      .map(([, name]) => name!.replace(/Exception$/, 'Error'))
-      .sort();
-
+  // The public types of paykit-ffi/prepare-bindings.py, where Kotlin spells
+  // an error `...Exception`. Every other record and enum with fields is
+  // redacted.
+  test('test_redaction_exempts_only_the_public_types', () => {
+    const exempt = ['EnrollmentInfo', 'HomeserverError', 'StorageError'];
     const generated = readFileSync(
       path.join(__dirname, '..', 'generated', 'paykit.ts'),
       'utf8'
