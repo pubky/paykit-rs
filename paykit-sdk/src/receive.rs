@@ -2926,8 +2926,11 @@ pub(crate) fn list_version(stored: &StoredMessage) -> Option<ListVersion> {
     }
 }
 
-/// Hold `stored`, a list whose `payment_lists` record doesn't read, with the cursor move,
-/// unless a newer list is held already ([`list_effect`]).
+/// Hold `stored`, a list whose `payment_lists` record doesn't read, with the cursor move
+/// ([`list_effect`]). A newer list replaces the held one and an older one changes nothing. At an
+/// equal version the held signed message stays selected while the copies' Missing history
+/// protections are merged. Local state is written only when the selected hold or its protection
+/// changes.
 fn hold_list(
     cx: &mut ReceiveContext<'_>,
     target: &pubky_dispatch_client::app::RecordTarget,
@@ -2935,9 +2938,19 @@ fn hold_list(
     missing_history: bool,
 ) -> Result<(), Fail> {
     let kept = key::held_list(&cx.record_key(target)?);
-    if let Some(held) = state::cx_get::<KeptMessage>(cx, &kept)? {
-        let held = held.stored(&cx.identity()).map_err(|_| Fail::corrupt())?;
-        if list_version(&held) >= list_version(stored) {
+    if let Some(mut held) = state::cx_get::<KeptMessage>(cx, &kept)? {
+        let held_message = held.stored(&cx.identity()).map_err(|_| Fail::corrupt())?;
+        let held_version = list_version(&held_message);
+        if held_version > list_version(stored) {
+            return Ok(());
+        }
+        if held_version == list_version(stored) {
+            let merged = held.missing_history || missing_history;
+            if merged == held.missing_history {
+                return Ok(());
+            }
+            held.missing_history = merged;
+            keep_local(cx, local(&kept, &held)?);
             return Ok(());
         }
     }
