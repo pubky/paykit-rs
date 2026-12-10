@@ -1,8 +1,10 @@
 # Release the wallet bindings
 
-The Swift package and Android AAR use the version in the root Cargo.toml.
-Build both from a clean checkout on macOS. Fetch the tags and check GitHub
-Releases and GitHub Packages for the next unused version.
+The Swift package, the Android AAR and the React Native npm package use the
+version in the root Cargo.toml. Build the Swift package and the AAR from a clean
+checkout on macOS; the npm package is built by its publish workflow. Fetch the
+tags and check GitHub Releases, GitHub Packages and npm for the next unused
+version.
 
 A release, its tag and a package publication are the maintainers' decision.
 Nothing here runs by itself: the build scripts change only your checkout, and the
@@ -16,6 +18,11 @@ publish workflow runs only for a release a maintainer publishes, or by hand.
   secret is needed.
 - Confirm the package name `com.synonym:paykit-android` and the Swift package's
   release URL in `paykit-ffi/swift/Package.release.swift`.
+- Let the npm Package workflow publish `@synonymdev/react-native-paykit`: add
+  it on npmjs.com as the package's trusted publisher (GitHub Actions,
+  repository `pubky/paykit-rs`, workflow `npm-publish.yml`, with `npm publish`
+  allowed), or save a granular access token for the `@synonymdev` scope as the
+  `NPM_TOKEN` repository secret.
 - There is no `Package.swift` at the repository root until the first release: a
   release build adds it, with that release's tag and archive checksum, and the
   release commit carries it with the generated Swift sources.
@@ -59,7 +66,9 @@ Add `--rc` to a patch or minor bump to start that version at `-rc1`. The build
 refuses a version that doesn't come after the current one, such as a candidate
 of a version already final.
 The three crates inherit the workspace version. The build updates the exact
-workspace dependency, lockfile and Android version together. After both builds
+workspace dependency, lockfile, Android version and the React Native package's
+version in `paykit-react-native/package.json` and `package-lock.json` together,
+and stops if any of them isn't the current version. After both builds
 succeed, a release build writes `Package.swift` at the repository root from
 `paykit-ffi/swift/Package.release.swift`, with the release tag and the archive's
 checksum, and copies the prepared Paykit.swift and WalletRedaction.swift into
@@ -89,13 +98,18 @@ minification. An app that minifies should run its own build against the AAR.
 | JDK 17 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
 | iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml` |
 | Swift tools 5.9 | `swift/Package.release.swift`, `swift/Package.swift`, `.github/workflows/packages.yml` |
+| React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml` and `ubrn.test-wallet.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
+| React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`) |
+| React Native NDK r28c | `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle`, `.github/actions/rn-android-setup/action.yml` |
+| cargo-ndk 3.5.4, for ubrn | `.github/actions/rn-android-setup/action.yml`, `paykit-react-native/README.md` |
 
 ## Commit and tag
 
 1. Inspect the version changes and both generated Swift files. Run the workspace
    format, Clippy, test and documentation checks.
 2. Stage Cargo.toml, Cargo.lock, Package.swift, the Android gradle.properties,
-   and both generated Swift files. Create a signed commit with `git commit -S`.
+   the React Native package.json and package-lock.json, and both generated
+   Swift files. Create a signed commit with `git commit -S`.
 3. Verify the signatures of all commits in the PR range before pushing the
    release branch. Check GitHub verifies every commit and wait for package CI.
 4. On the approved release commit, create a fresh signed tag using
@@ -112,6 +126,14 @@ minification. An app that minifies should run its own build against the AAR.
    publishes `com.synonym:paykit-android:$VERSION` to GitHub Packages.
    If publication has not occurred, the workflow also accepts the version
    or tag as a manual input.
+4. The **npm Package** workflow checks that the tag, the workspace version and
+   `paykit-react-native/package.json` agree, builds the XCFramework and the
+   Android libraries and bindings with the production `ubrn.config.yaml`, runs
+   `npm run pack:check` and publishes `@synonymdev/react-native-paykit` with
+   provenance. An alpha or candidate goes to the `next` dist-tag, so `latest`
+   stays on the last final release. A manual run with the version or tag
+   builds the same way but only runs `npm publish --dry-run`. If a release run
+   fails, re-run its failed jobs.
 
 Never reuse a published tag or replace its artifacts. A correction needs
 a new version, a new signed tag and the matching archive and checksum.
