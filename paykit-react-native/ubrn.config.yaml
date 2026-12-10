@@ -1,0 +1,49 @@
+# uniffi-bindgen-react-native configuration.
+# Reference: node_modules/uniffi-bindgen-react-native/docs/src/reference/config-yaml.md
+#
+# `npm run build:native` runs `ubrn build ios` and `ubrn build android` with
+# this file. It is the only list of targets: scripts that need them read it.
+rust:
+  # Local crate in this repository; never a git checkout.
+  directory: ../paykit-ffi
+  manifestPath: Cargo.toml
+bindings:
+  # Generated TypeScript and C++ bindings (gitignored; run `npm run ubrn:generate`).
+  ts: src/generated
+  cpp: cpp/generated
+ios:
+  # Same targets as paykit-ffi/build_ios.sh. The deployment target is set in
+  # the `build:ios` npm script.
+  targets:
+    - aarch64-apple-ios
+    - aarch64-apple-ios-sim
+  cargoExtras:
+    - --locked
+android:
+  # 64-bit ABIs only. The ubrn 0.29.3-1 C++ runtime declares RustBuffer with
+  # size_t fields, but UniFFI's are uint64_t, so on armeabi-v7a and x86 every
+  # RustBuffer crossing JSI has the wrong layout. ubrn 0.30.0-1 fixes this;
+  # add the 32-bit ABIs back with that upgrade. android/build.gradle drops
+  # them from the app's reactNativeArchitectures for the same reason.
+  targets:
+    - arm64-v8a
+    - x86_64
+  # The API level paykit-ffi/build_android.sh builds for (`--platform 28`),
+  # and the minSdk of the Kotlin package
+  # (paykit-ffi/bindings/android/lib/build.gradle.kts).
+  apiLevel: 28
+  cargoExtras:
+    - --locked
+  # Link libpaykit.so, the cdylib built with the 16 KB page-size and linker
+  # flags from the workspace .cargo/config.toml.
+  useSharedLibrary: true
+# Rendered once by ubrn, then edited by hand. `ubrn generate` leaves them
+# alone, so the CI drift check does not cover them.
+noOverwrite:
+  # Adds 16 KB alignment, the 64-bit ABI filter, AGP 9 support and the
+  # packaging excludes.
+  - android/build.gradle
+  # Carries the ubrn 0.30.0-1 CallInvokerHolder lookup: the 0.29.3-1 template
+  # reads mHybridData, which React Native 0.80 removed. Drop this entry once
+  # ubrn is 0.30.0-1 or later, which needs UniFFI 0.30 for all bindings.
+  - android/cpp-adapter.cpp
