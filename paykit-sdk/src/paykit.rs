@@ -178,6 +178,7 @@ impl Default for PaykitConfig {
 #[derive(Clone)]
 pub struct PaykitBackup {
     app: AppBackup,
+    taken_service_ms: Option<u64>,
 }
 
 /// The client's completed read, before the SDK's outgoing recovery work.
@@ -215,21 +216,23 @@ impl PaykitBackup {
     ///
     /// The client's error for bytes that don't read as a backup.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Ok(Self {
-            app: AppBackup::from_bytes(bytes)?,
-        })
-    }
-
-    fn taken_service_ms(&self) -> Result<Option<u64>> {
         #[derive(serde::Deserialize)]
         struct BackupTime {
             taken_service_ms: Option<u64>,
         }
 
-        let time: BackupTime = serde_json::from_slice(&self.app.to_bytes()?).map_err(|_| {
+        let app = AppBackup::from_bytes(bytes)?;
+        let time: BackupTime = serde_json::from_slice(bytes).map_err(|_| {
             AppError::InvalidData("the backup's verified service time can't be read".into())
         })?;
-        Ok(time.taken_service_ms)
+        Ok(Self {
+            app,
+            taken_service_ms: time.taken_service_ms,
+        })
+    }
+
+    fn taken_service_ms(&self) -> Option<u64> {
+        self.taken_service_ms
     }
 }
 
@@ -964,12 +967,12 @@ impl Paykit {
             check_orphan_window(&config, rail.as_ref())?;
             crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
-            protocol.set_restore_unblock_bound(
-                backup
-                    .taken_service_ms()?
-                    .unwrap_or_else(|| env.clock.now_ms())
-                    .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
-            );
+            if let Some(taken_service_ms) = backup.taken_service_ms() {
+                protocol.set_restore_unblock_bound(
+                    taken_service_ms
+                        .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
+                );
+            }
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
@@ -997,8 +1000,10 @@ impl Paykit {
         // as the hold (`crate::floor`), whatever the receive that met it got to, under a
         // refused certificate too: it is this app's own state.
         on_heap(|| self.keep_held_floor()).await?;
+        let app = self.app.backup_layered().await?;
         Ok(PaykitBackup {
-            app: self.app.backup_layered().await?,
+            app,
+            taken_service_ms: self.app.highest_service_time(),
         })
     }
 

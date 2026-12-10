@@ -1780,6 +1780,22 @@ async fn put_pending_unblocks(app: &mut Paykit, to_ms: u64, senders: &[[u8; 32]]
         .unwrap();
 }
 
+/// An automatic attempt on `request` stays floor-held before the payment method.
+async fn automatic_floor_held(w: &World, app: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let outcome = app
+        .pay_request_automatically(request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("expected a floor-held automatic payment, got {outcome:?}");
+    };
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    let payment = app.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
 #[tokio::test]
 async fn test_blocked_return_payer_records_another_apps_unblock_with_the_floor() {
     let w = World::new();
@@ -5181,7 +5197,7 @@ async fn test_blocked_return_fresh_restore_preserves_backup_unblock_cutoff_with_
 
     let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
     let mut env = w.env(&w.alice, store());
-    env.clock = lagging as Arc<dyn Clock>;
+    env.clock = Arc::clone(&lagging) as Arc<dyn Clock>;
     let mut restored = Box::pin(Paykit::restore(
         env,
         PaykitConfig::default(),
@@ -5195,16 +5211,100 @@ async fn test_blocked_return_fresh_restore_preserves_backup_unblock_cutoff_with_
     assert_eq!(pending["d"]["to_ms"], cutoff);
     assert_eq!(pending["d"]["senders"], serde_json::json!([w.bob_id()]));
 
+    // Remove the device skew after the restore checks so the clock guard cannot mask the floor.
+    lagging.set_ms(cutoff - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS);
     reconciled(&mut restored).await;
     restored.receive(None).await.unwrap();
     assert!(!unblock_raise_owed(&restored).await);
     assert_eq!(shared_floor(&restored).await, Some(cutoff));
     assert!(restored.request(&delayed).await.unwrap().manual_only);
-    let _ = restored
-        .pay_request_automatically(&delayed, paykit_sdk::PayOptions::default())
+    automatic_floor_held(&w, &mut restored, &delayed).await;
+}
+
+#[tokio::test]
+async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_clock() {
+    // A restore clears the app's verified service time. Its immediate backup must not let a
+    // second fresh restore bound the pending unblock by the restoring device's lagging clock.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    wallet.app_mut().deny(&w.bob_id()).await.unwrap();
+    w.clock.advance_ms(11 * MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.bob_id()).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    w.clock.advance_ms(11 * MINUTE_MS);
+    let _ = wallet.receive(None).await;
+    assert!(unblock_raise_owed(&wallet).await);
+    let cutoff = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let backup = wallet.backup().await.unwrap();
+    let backup_bytes = backup.to_bytes().unwrap();
+    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup_bytes).unwrap();
+    assert_eq!(backup.to_bytes().unwrap(), backup_bytes);
+    let delayed = request_from(&mut shop, w.alice_id(), draft("1", cutoff - MINUTE_MS)).await;
+    drop(wallet);
+
+    let mut first = Box::pin(Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let rebackup = first.backup().await.unwrap();
+    drop(first);
+
+    let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
+    let mut env = w.env(&w.alice, store());
+    env.clock = Arc::clone(&lagging) as Arc<dyn Clock>;
+    let mut restored = Box::pin(Paykit::restore(
+        env,
+        PaykitConfig::default(),
+        &rebackup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let pending = pending_unblocks(&restored).await;
+    assert_eq!(pending["d"]["to_ms"], cutoff);
+    assert_eq!(pending["d"]["senders"], serde_json::json!([w.bob_id()]));
+
+    // Remove the device skew after the restore checks so the clock guard cannot mask the floor.
+    lagging.set_ms(cutoff - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS);
+    reconciled(&mut restored).await;
+    restored.receive(None).await.unwrap();
+    assert!(!unblock_raise_owed(&restored).await);
+    assert_eq!(shared_floor(&restored).await, Some(cutoff));
+    let view = restored.request(&delayed).await.unwrap();
+    assert!(view.manual_only);
+    restored
+        .confirm_possibly_cancelled(
+            &delayed,
+            &view.held.unwrap(),
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
         .await
-        .outcome;
-    assert!(w.rail.all_pay_calls().is_empty());
+        .unwrap();
+    assert!(restored.request(&delayed).await.unwrap().manual_only);
+    automatic_floor_held(&w, &mut restored, &delayed).await;
 }
 
 #[tokio::test]
@@ -5257,20 +5357,20 @@ async fn test_blocked_return_restore_preserves_unblock_cutoff_with_a_lagging_clo
     .unwrap();
     let app_id = restored.app_id();
     drop(restored);
-    let mut restored = w.load_on_clock(&w.alice, storage, app_id, lagging).await;
+    let mut restored = w
+        .load_on_clock(&w.alice, storage, app_id, Arc::clone(&lagging))
+        .await;
     let pending = pending_unblocks(&restored).await;
     assert_eq!(pending["d"]["to_ms"], cutoff);
 
+    // Remove the device skew after the restore checks so the clock guard cannot mask the floor.
+    lagging.set_ms(cutoff - pubky_dispatch_core::records::CLOCK_TOLERANCE_MS);
     reconciled(&mut restored).await;
     restored.receive(None).await.unwrap();
     assert!(!unblock_raise_owed(&restored).await);
     assert_eq!(shared_floor(&restored).await, Some(cutoff));
     assert!(restored.request(&delayed).await.unwrap().manual_only);
-    let _ = restored
-        .pay_request_automatically(&delayed, paykit_sdk::PayOptions::default())
-        .await
-        .outcome;
-    assert!(w.rail.all_pay_calls().is_empty());
+    automatic_floor_held(&w, &mut restored, &delayed).await;
 }
 
 #[tokio::test]
