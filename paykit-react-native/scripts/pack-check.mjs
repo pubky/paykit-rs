@@ -1,7 +1,11 @@
 // Check what `npm pack` would publish: the prebuilt iOS XCFramework and
 // Android libraries, the C++ and TypeScript sources and the compiled lib/.
+// Every generated binding must have been prepared by prepare-bindings.mjs.
 // Run `npm run build:native` first. Prints the file list and the sizes.
-import { XCFRAMEWORK, packJson, ubrnConfig } from './lib.mjs';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { XCFRAMEWORK, packJson, packageDir, ubrnConfig } from './lib.mjs';
+import { MARKER } from './prepare-bindings.mjs';
 
 const REQUIRED = [
   'package.json',
@@ -49,12 +53,20 @@ const missing = REQUIRED.filter((file) => !files.includes(file));
 const forbidden = files.filter((file) =>
   FORBIDDEN.some((prefix) => file.startsWith(prefix))
 );
-if (missing.length > 0 || forbidden.length > 0) {
+const unprepared = files.filter(
+  (file) =>
+    /^(?:src|cpp)\/generated\/.*\.(?:ts|cpp|hpp)$/.test(file) &&
+    !readFileSync(path.join(packageDir, file), 'utf8').startsWith(`${MARKER}\n`)
+);
+if (missing.length > 0 || forbidden.length > 0 || unprepared.length > 0) {
   for (const file of missing) {
     console.error(`missing: ${file}`);
   }
   for (const file of forbidden) {
     console.error(`must not be packed: ${file}`);
+  }
+  for (const file of unprepared) {
+    console.error(`not prepared by prepare-bindings.mjs: ${file}`);
   }
   process.exit(1);
 }

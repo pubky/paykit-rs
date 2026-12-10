@@ -6,8 +6,8 @@
 //
 // Each step rewrites only a form it recognises and refuses the bindings when
 // it finds the defect in any other form, so a new ubrn is never prepared
-// silently. A prepared file has nothing left to rewrite, so running it again
-// changes nothing.
+// silently. A prepared file starts with `MARKER` and has nothing left to
+// rewrite, so running it again changes nothing.
 //
 // Usage: node scripts/prepare-bindings.mjs [directory...]
 // The directories default to src/generated and cpp/generated.
@@ -51,6 +51,162 @@ function callbackObjectReturn(source) {
     throw new Error('PointerByReference outside a callback method return type');
   }
   return prepared;
+}
+
+// ubrn 0.29.3-1's runtime wrappers around a host callback hand Rust the text
+// of what the callback threw, and throw again, or never answer, when it threw
+// `null` or `undefined`. src/hostCallbacks.ts holds the guards; this step
+// makes every wrapper call use them: its `makeCall` goes through
+// `guardHostCall` or `guardHostCallAsync`, and its `lowerString`, which
+// lowers that text, becomes `lowerCallbackFailure`, which lowers only the
+// fixed `host callback failed`. Every other argument stays as generated, so a
+// declared error is still lowered as the host's own answer. A wrapper call in
+// any other form, or any other use of `FfiConverterString.lower` as a value,
+// refuses the bindings.
+//
+// Each wrapper's arguments, as the generated calls name them in comments.
+const ARGS = 'makeCall,handleSuccess,handleError,lowerString';
+const ARGS_WITH_ERROR =
+  'makeCall,handleSuccess,handleError,isErrorType,lowerError,lowerString';
+const CALLBACK_WRAPPERS = new Map([
+  ['uniffiTraitInterfaceCall', { guard: 'guardHostCall', args: ARGS }],
+  [
+    'uniffiTraitInterfaceCallWithError',
+    { guard: 'guardHostCall', args: ARGS_WITH_ERROR },
+  ],
+  [
+    'uniffiTraitInterfaceCallAsync',
+    { guard: 'guardHostCallAsync', args: ARGS },
+  ],
+  [
+    'uniffiTraitInterfaceCallAsyncWithError',
+    { guard: 'guardHostCallAsync', args: ARGS_WITH_ERROR },
+  ],
+]);
+const MAKE_CALL = 'uniffiMakeCall';
+const LOWER_STRING = 'FfiConverterString.lower';
+const GUARDED_LOWER_STRING = `lowerCallbackFailure(${LOWER_STRING})`;
+const HOST_CALLBACKS_IMPORT =
+  /^import \{[^}]*\} from '\.\.\/hostCallbacks';\n/m;
+const RUNTIME_IMPORT_END = "} from 'uniffi-bindgen-react-native';\n";
+
+/** The offset just past the parenthesis that closes the one before `open`. */
+function closingParen(source, open) {
+  let depth = 1;
+  for (let index = open; index < source.length; index++) {
+    if (source[index] === '(') {
+      depth++;
+    } else if (source[index] === ')' && --depth === 0) {
+      return index + 1;
+    }
+  }
+  throw new Error('a callback wrapper call is not closed');
+}
+
+/**
+ * The top-level arguments in `text`, which starts at `offset`, as their
+ * comment `name` and their `value`, with its `start` and `end` offsets.
+ */
+function wrapperArgs(text, offset) {
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index <= text.length; index++) {
+    const char = text[index];
+    if (char === '(') {
+      depth++;
+    } else if (char === ')') {
+      depth--;
+    } else if (depth === 0 && (char === ',' || index === text.length)) {
+      const arg = text.slice(start, index);
+      if (arg.trim() !== '') {
+        const found = /^(\s*\/\*(\w+):\*\/\s*)([\s\S]*?)\s*$/.exec(arg);
+        const valueStart = offset + start + (found?.[1].length ?? 0);
+        args.push({
+          name: found?.[2],
+          value: found?.[3],
+          start: valueStart,
+          end: valueStart + (found?.[3].length ?? 0),
+        });
+      }
+      start = index + 1;
+    }
+  }
+  return args;
+}
+
+function hostCallbackGuards(source) {
+  const calls = [...source.matchAll(/\b(uniffiTraitInterfaceCall\w*)\s*\(/g)];
+  const edits = [];
+  const guards = new Set();
+  for (const call of calls) {
+    const wrapper = CALLBACK_WRAPPERS.get(call[1]);
+    if (!wrapper) {
+      throw new Error(`unknown callback wrapper ${call[1]}`);
+    }
+    const open = call.index + call[0].length;
+    const close = closingParen(source, open);
+    const args = wrapperArgs(source.slice(open, close - 1), open);
+    const byName = Object.fromEntries(args.map((arg) => [arg.name, arg]));
+    const makeCall = byName.makeCall?.value;
+    const lowerString = byName.lowerString?.value;
+    if (
+      args.map((arg) => arg.name).join() !== wrapper.args ||
+      ![MAKE_CALL, `${wrapper.guard}(${MAKE_CALL})`].includes(makeCall) ||
+      ![LOWER_STRING, GUARDED_LOWER_STRING].includes(lowerString)
+    ) {
+      throw new Error(
+        `a ${call[1]} call at line ${lineAt(source, call.index)} is not in a recognised form`
+      );
+    }
+    edits.push(
+      { ...byName.makeCall, value: `${wrapper.guard}(${MAKE_CALL})` },
+      { ...byName.lowerString, value: GUARDED_LOWER_STRING }
+    );
+    guards.add(wrapper.guard);
+  }
+  let prepared = source;
+  for (const { start, end, value } of edits.sort((a, b) => b.start - a.start)) {
+    prepared = prepared.slice(0, start) + value + prepared.slice(end);
+  }
+
+  const occurrences = (text) => prepared.split(text).length - 1;
+  const makeCalls =
+    occurrences(`/*makeCall:*/ guardHostCall(${MAKE_CALL})`) +
+    occurrences(`/*makeCall:*/ guardHostCallAsync(${MAKE_CALL})`);
+  const lowerStrings = occurrences(`/*lowerString:*/ ${GUARDED_LOWER_STRING}`);
+  if (makeCalls !== calls.length || lowerStrings !== calls.length) {
+    throw new Error(
+      `${makeCalls} guarded makeCall and ${lowerStrings} guarded lowerString arguments for ${calls.length} callback wrapper calls`
+    );
+  }
+  // Outside the guard, `FfiConverterString.lower` is only ever called on a
+  // value, never handed to a wrapper to lower what a callback threw.
+  if (
+    /FfiConverterString\.lower\b(?!\s*\()/.test(
+      prepared.replaceAll(GUARDED_LOWER_STRING, '')
+    )
+  ) {
+    throw new Error('FfiConverterString.lower passed on unguarded');
+  }
+
+  if (calls.length === 0) {
+    return prepared;
+  }
+  const hostImport = `import { ${[...guards, 'lowerCallbackFailure'].sort().join(', ')} } from '../hostCallbacks';\n`;
+  const existing = HOST_CALLBACKS_IMPORT.exec(prepared);
+  if (existing) {
+    if (existing[0] !== hostImport) {
+      throw new Error('unexpected import from ../hostCallbacks');
+    }
+    return prepared;
+  }
+  const runtimeImport = prepared.indexOf(RUNTIME_IMPORT_END);
+  if (runtimeImport === -1) {
+    throw new Error('the callback wrappers are not imported');
+  }
+  const at = runtimeImport + RUNTIME_IMPORT_END.length;
+  return prepared.slice(0, at) + hostImport + prepared.slice(at);
 }
 
 // ubrn 0.29.3-1 writes Rust names into the C++ unescaped, so a Rust name that
@@ -143,6 +299,15 @@ function cppKeywordNames(source) {
   return prepared;
 }
 
+// The first line of every prepared file; pack-check.mjs refuses generated
+// bindings without it.
+export const MARKER =
+  '// Prepared by paykit-react-native/scripts/prepare-bindings.mjs';
+
+function marker(source) {
+  return source.startsWith(`${MARKER}\n`) ? source : `${MARKER}\n${source}`;
+}
+
 const STEPS = [
   {
     name: 'callback-object-return',
@@ -150,9 +315,19 @@ const STEPS = [
     apply: callbackObjectReturn,
   },
   {
+    name: 'host-callback-guards',
+    extensions: ['.ts'],
+    apply: hostCallbackGuards,
+  },
+  {
     name: 'cpp-keyword-names',
     extensions: ['.cpp', '.hpp'],
     apply: cppKeywordNames,
+  },
+  {
+    name: 'marker',
+    extensions: ['.ts', '.cpp', '.hpp'],
+    apply: marker,
   },
 ];
 

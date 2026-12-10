@@ -201,6 +201,23 @@ and Paykit waits for it to settle. So:
   callback, and a callback that awaits it hangs until Paykit stops waiting for
   that callback.
 
+### Security: callback failures
+
+When a callback throws, or its Promise rejects, with anything other than the
+method's declared error, Paykit gets only the fixed text
+`host callback failed`, never the host's message, and handles the call as an
+undeclared failure, as the [`paykit-ffi` README](../paykit-ffi/README.md)
+describes for each method.
+A declared error, such as `StorageError`, `HomeserverError` or `MethodError`,
+is the host's own answer and goes to Paykit as it is, reason included, so
+never put wallet data or secrets in its reason. Throwing `null`, `undefined`,
+a string or a plain object is handled the same way as throwing an `Error`.
+
+ubrn 0.29.3-1 would hand Paykit the text of what was thrown, and a thrown
+`null` or `undefined` would break its error handling. The bindings are
+guarded against both by `src/hostCallbacks.ts`, which
+`scripts/prepare-bindings.mjs` wires into every callback.
+
 ### The store
 
 `WalletStore` is synchronous, so the store must be **synchronous,
@@ -257,7 +274,7 @@ npm run typecheck && npm run lint && npm test
 
 `npm run ubrn:generate`, `npm run build:ios` and `npm run build:android` then
 prepare the TypeScript and C++ bindings with `scripts/prepare-bindings.mjs`,
-the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes two ubrn
+the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes three ubrn
 0.29.3-1 defects:
 
 - ubrn declares a callback method that returns an object, such as
@@ -271,6 +288,15 @@ the counterpart of `paykit-ffi/prepare-bindings.py`. It fixes two ubrn
   `delete_` in the C++ only, where parameter and member names don't change
   the ABI. JavaScript and Swift keep the Rust names. It refuses the bindings
   if any other C++ keyword is used as a name.
+- ubrn's runtime describes what a host callback threw to Rust, and throws
+  again on a thrown `null` or `undefined`. The script passes every callback
+  through the guards in `src/hostCallbacks.ts` (see
+  [Security: callback failures](#security-callback-failures)), and refuses
+  the bindings if a callback wrapper is called in any other form.
+
+Every prepared file starts with the line
+`// Prepared by paykit-react-native/scripts/prepare-bindings.mjs`, and
+`npm run pack:check` refuses generated bindings without it.
 
 Run `node scripts/prepare-bindings.mjs` yourself after calling ubrn directly.
 
