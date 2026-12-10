@@ -105,6 +105,25 @@ describe('iOS build', () => {
     }
   });
 
+  test('test_ios_simulator_builds_are_arm64_only', () => {
+    // The XCFramework has no x86_64 simulator slice, so simulator builds
+    // that also build x86_64 fail to link.
+    for (const config of ['ubrn.config.yaml', 'ubrn.test-wallet.config.yaml']) {
+      expect(read(packageDir, config)).not.toContain('x86_64-apple-ios');
+    }
+    expect(read(packageDir, 'example/ios/Podfile')).toMatch(
+      /'EXCLUDED_ARCHS\[sdk=iphonesimulator\*\]'[\s\S]*= 'x86_64'/
+    );
+    const workflow = read(repoRoot, '.github/workflows/react-native.yml');
+    const simulatorBuilds = workflow
+      .split(/\n\s*\n/)
+      .filter((block) => /xcodebuild[\s\S]*-sdk iphonesimulator/.test(block));
+    expect(simulatorBuilds).not.toHaveLength(0);
+    for (const block of simulatorBuilds) {
+      expect(block).toContain('ARCHS=arm64');
+    }
+  });
+
   test('test_example_ios_deployment_target_covers_the_xcframework', () => {
     const buildIos = read(repoRoot, 'paykit-ffi/build_ios.sh');
     const minimum = Number(
@@ -178,6 +197,24 @@ describe('Test wallet build', () => {
         scripts[`postbuild:${platform}`]
       );
     }
+  });
+
+  test('test_only_the_smoke_jobs_build_the_test_wallet', () => {
+    // The example app runs the test checkout, which only a test-wallet build
+    // exports. The package checks build what npm would publish.
+    const { jobs } = load(
+      read(repoRoot, '.github/workflows/react-native.yml')
+    ) as { jobs: Record<string, { steps: { run?: string }[] }> };
+    const builds = (job: string) =>
+      jobs[job]!.steps.flatMap(({ run }) =>
+        run?.startsWith('npm run build:') ? [run] : []
+      );
+    expect(builds('smoke')).toEqual([
+      'npm run build:android:test-wallet -- --targets x86_64',
+    ]);
+    expect(builds('smoke-ios')).toEqual(['npm run build:ios:test-wallet']);
+    expect(builds('android')).toEqual(['npm run build:android']);
+    expect(builds('ios')).toEqual(['npm run build:ios']);
   });
 
   test('test_pack_check_finds_every_test_wallet_export', () => {
