@@ -1451,55 +1451,6 @@ impl Paykit {
             (None, None)
         };
         let allowance_endpoints = funding.as_ref().and_then(|under| under.endpoints());
-        if let (Some(hook), Some(key), Some(reservation)) =
-            (authorize, funding_key, funding.as_ref())
-        {
-            let accepted_endpoints = match (
-                body.accepted_payment_endpoint_identifiers.as_deref(),
-                allowance_endpoints,
-            ) {
-                (Some(req_ids), Some(term_ids)) => Some(
-                    req_ids
-                        .iter()
-                        .filter(|id| term_ids.contains(id))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                ),
-                (req_ids, term_ids) => req_ids.or(term_ids).map(<[_]>::to_vec),
-            };
-            if accepted_endpoints.as_ref().is_some_and(Vec::is_empty) {
-                return Err(Refusal::Destination(
-                    "the request and Allowance share no permitted endpoint".into(),
-                )
-                .into());
-            }
-            reservation.check_eligible(&body.amount)?;
-            let ctx = ExecutorContext {
-                request: *request,
-                period: Some(period),
-                allowance_id: reservation.id.clone(),
-                allowance_record_key: key,
-                amount: body.amount.clone(),
-                payment_reference: body.payment_reference.as_str().to_owned(),
-                metadata: body.metadata.clone(),
-                accepted_endpoints,
-                deadline_ms: deadline,
-                mode: ExecutionMode::BillingPeriodAllowance,
-            };
-            match hook(ctx).await {
-                ExecutorDecision::Allow(overrides) => {
-                    if let Some(endpoint) = overrides.endpoint {
-                        options.endpoint = Some(endpoint);
-                    }
-                    if let Some(orphan_after_s) = overrides.orphan_after_s {
-                        options.orphan_after_s = Some(orphan_after_s);
-                    }
-                }
-                ExecutorDecision::Refuse(why) => {
-                    return Err(Refusal::NotAutomatic(why).into());
-                }
-            }
-        }
         let per_period_destination = needs_period_destination(&body, period)?;
         let mut details = held_period
             .as_ref()
@@ -1542,6 +1493,73 @@ impl Paykit {
                 .into(),
         )
         .into();
+        if let (Some(hook), Some(key), Some(reservation)) =
+            (authorize, funding_key, funding.as_ref())
+        {
+            let accepted_endpoints = match (
+                body.accepted_payment_endpoint_identifiers.as_deref(),
+                allowance_endpoints,
+            ) {
+                (Some(req_ids), Some(term_ids)) => Some(
+                    req_ids
+                        .iter()
+                        .filter(|id| term_ids.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                (req_ids, term_ids) => req_ids.or(term_ids).map(<[_]>::to_vec),
+            };
+            if accepted_endpoints.as_ref().is_some_and(Vec::is_empty) {
+                return Err(Refusal::Destination(
+                    "the request and Allowance share no permitted endpoint".into(),
+                )
+                .into());
+            }
+            reservation.check_window_and_asset(&body.amount)?;
+            if per_period_destination && destinations.is_empty() {
+                return Err(with_clock_note(unavailable, device_clock_behind));
+            }
+            let candidates = self
+                .allowance_candidate_endpoints(
+                    &request.payee,
+                    &body,
+                    per_period_destination.then_some(destinations.as_slice()),
+                    accepted_endpoints.as_deref(),
+                    &options,
+                )
+                .await?;
+            reservation.check_eligible(
+                &*self.rail,
+                &body.amount,
+                crate::conversion::fixed_rates(body.conversion.as_ref()),
+                &candidates,
+            )?;
+            let ctx = ExecutorContext {
+                request: *request,
+                period: Some(period),
+                allowance_id: reservation.id.clone(),
+                allowance_record_key: key,
+                amount: body.amount.clone(),
+                payment_reference: body.payment_reference.as_str().to_owned(),
+                metadata: body.metadata.clone(),
+                accepted_endpoints,
+                deadline_ms: deadline,
+                mode: ExecutionMode::BillingPeriodAllowance,
+            };
+            match hook(ctx).await {
+                ExecutorDecision::Allow(overrides) => {
+                    if let Some(endpoint) = overrides.endpoint {
+                        options.endpoint = Some(endpoint);
+                    }
+                    if let Some(orphan_after_s) = overrides.orphan_after_s {
+                        options.orphan_after_s = Some(orphan_after_s);
+                    }
+                }
+                ExecutorDecision::Refuse(why) => {
+                    return Err(Refusal::NotAutomatic(why).into());
+                }
+            }
+        }
         let mut payee_identity = None;
         let Chosen {
             destination,

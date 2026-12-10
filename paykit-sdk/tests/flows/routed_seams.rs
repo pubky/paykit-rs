@@ -811,3 +811,254 @@ async fn test_executor_hook_not_invoked_when_allowance_limit_or_window_fails() {
         "recurring hook must not run when Allowance limits refuse"
     );
 }
+
+#[tokio::test]
+async fn test_executor_hook_allows_rounded_transfer_at_allowance_minimum() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "1",
+        "period_limits": [],
+        "per_payment_amount": {
+            "minimum": "0.00000001",
+            "maximum": "1"
+        },
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let (w, mut payer, mut shop, key) = setup_allowance(terms).await;
+
+    // Request for 0.000000001 BTC rounds up to 0.00000001 BTC on an 8-digit BTC endpoint,
+    // which satisfies the 0.00000001 BTC per-payment minimum (Paykit spec 7.2, 8.3).
+    let req = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("0.000000001", w.clock.now_ms()),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let outcome = payer
+        .pay_under_allowance_with(&req, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        called.load(Ordering::SeqCst),
+        "hook must run when rounded transfer satisfies Allowance minimum"
+    );
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("expected Paid, got {outcome:?}");
+    };
+    assert_eq!(
+        w.rail.paid_amount(&attempt_id),
+        Some(btc("0.00000001")),
+        "rounded transfer amount must be paid"
+    );
+}
+
+#[tokio::test]
+async fn test_executor_hook_skips_authorization_when_rounded_transfer_exceeds_allowance() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "0.000000005",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let (w, mut payer, mut shop, key) = setup_allowance(terms).await;
+
+    // 0.000000001 BTC nominal fits under 0.000000005 BTC, but rounds up to 0.00000001 BTC
+    // on an 8-digit BTC endpoint, which exceeds the lifetime cap.
+    let one_time = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("0.000000001", w.clock.now_ms()),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let err = payer
+        .pay_under_allowance_with(&one_time, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "one-time hook must not run when rounded transfer exceeds lifetime limit"
+    );
+
+    // Same for the staged one-time Allowance hook entrypoint.
+    let staged_called = Arc::new(AtomicBool::new(false));
+    let staged_called_cb = Arc::clone(&staged_called);
+    let commit_called = Arc::new(AtomicBool::new(false));
+    let commit_called_cb = Arc::clone(&commit_called);
+    let err = payer
+        .pay_under_allowance_staged(
+            &one_time,
+            &key,
+            move |_ctx| async move {
+                staged_called_cb.store(true, Ordering::SeqCst);
+                ExecutorDecision::Allow(ExecutorPayOptions::default())
+            },
+            move |_staged| async move {
+                commit_called_cb.store(true, Ordering::SeqCst);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!staged_called.load(Ordering::SeqCst));
+    assert!(!commit_called.load(Ordering::SeqCst));
+
+    // Same for a recurring Billing Period hook path.
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let recurring = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("0.000000001", start).with_recurrence(schedule),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    payer
+        .accept_subscription_under_allowance(&recurring, &key)
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+
+    let called_period = Arc::new(AtomicBool::new(false));
+    let called_period_cb = Arc::clone(&called_period);
+    let err = payer
+        .pay_period_under_allowance_with(&recurring, &period, move |_ctx| async move {
+            called_period_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called_period.load(Ordering::SeqCst),
+        "recurring hook must not run when rounded transfer exceeds lifetime limit"
+    );
+}
+
+#[tokio::test]
+async fn test_executor_hook_mixed_precision_endpoints_respect_rail_and_rounding() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "0.000000005",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let (w, mut payer, mut shop, key) = setup_allowance(terms).await;
+    let p2tr = endpoint("btc-bitcoin-p2tr");
+    let bolt11 = endpoint("btc-lightning-bolt11");
+    w.rail.set_fraction_digits(p2tr.clone(), Some(8));
+    w.rail.set_fraction_digits(bolt11.clone(), Some(11));
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        p2tr.clone(),
+        PaymentEndpointPayload::new("bc1q-8digit").unwrap(),
+    );
+    endpoints.insert(
+        bolt11.clone(),
+        PaymentEndpointPayload::new("lnbc-11digit").unwrap(),
+    );
+    let req = request_from(
+        &mut shop,
+        payer.identity(),
+        RequestDraft::new(
+            btc("0.000000001"),
+            paykit_lib::PaymentReference::new("ref-mixed").unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(w.clock.now_ms() + HOUR_MS),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    // When the rail only supports the 8-digit endpoint, no payable candidate fits the cap
+    // so authorization must be skipped.
+    w.rail.set_endpoint_identifiers(vec![p2tr.clone()]);
+    let called_unpayable = Arc::new(AtomicBool::new(false));
+    let called_unpayable_cb = Arc::clone(&called_unpayable);
+    let err = payer
+        .pay_under_allowance_with(&req, &key, move |_ctx| async move {
+            called_unpayable_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!called_unpayable.load(Ordering::SeqCst));
+
+    // Once the rail also supports the 11-digit endpoint (which transfers 0.000000001 BTC),
+    // the hook runs and can select it to pay within the 0.000000005 BTC cap.
+    w.rail.set_endpoint_identifiers(vec![p2tr, bolt11.clone()]);
+    let called_payable = Arc::new(AtomicBool::new(false));
+    let called_payable_cb = Arc::clone(&called_payable);
+    let choose = bolt11.clone();
+    let outcome = payer
+        .pay_under_allowance_with(&req, &key, move |_ctx| async move {
+            called_payable_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default().with_endpoint(choose))
+        })
+        .await
+        .outcome
+        .unwrap();
+    assert!(called_payable.load(Ordering::SeqCst));
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("expected Paid, got {outcome:?}");
+    };
+    assert_eq!(w.rail.paid_amount(&attempt_id), Some(btc("0.000000001")));
+}

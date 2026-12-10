@@ -2443,7 +2443,17 @@ impl Paykit {
                 .zip(allowance_key.as_ref())
                 .map(|(r, k)| (*k, r)),
         ) {
-            reservation.check_eligible(&body.amount)?;
+            reservation.check_window_and_asset(&body.amount)?;
+            let candidates = self
+                .allowance_candidate_endpoints(
+                    &request.payee,
+                    &body,
+                    None,
+                    accepted.as_deref(),
+                    &options,
+                )
+                .await?;
+            reservation.check_eligible(&*self.rail, &body.amount, None, &candidates)?;
             let ctx = ExecutorContext {
                 request: *request,
                 period: None,
@@ -2671,6 +2681,147 @@ impl Paykit {
         };
         on_heap(|| self.list_destination(payee, app, accepted, pricing, options, public_failures))
             .await
+    }
+
+    /// Gather candidate Payment Endpoint Identifiers for an Allowance pre-execution
+    /// eligibility check before invoking an Executor hook (Paykit spec 7.2, 8.3).
+    ///
+    /// Uses inline request endpoints, per-period destination endpoints, or locally held
+    /// Private Payment Lists when present, narrowed by [`Rail::select_endpoints`] when
+    /// concrete endpoint payloads are available in memory.
+    pub(crate) async fn allowance_candidate_endpoints(
+        &self,
+        payee: &[u8; 32],
+        body: &PaymentRequest,
+        period_destinations: Option<&[&StoredMessage]>,
+        accepted: Option<&[PaymentEndpointIdentifier]>,
+        options: &PayOptions,
+    ) -> Result<Vec<PaymentEndpointIdentifier>> {
+        let allowed = |id: &PaymentEndpointIdentifier| {
+            accepted.is_none_or(|ids| ids.contains(id))
+                && options.endpoint.as_ref().is_none_or(|want| want == id)
+        };
+        let mut pairs: Vec<(PaymentEndpointIdentifier, PaymentEndpointPayload)> = Vec::new();
+        let mut explicit_source = false;
+
+        if let Some(destinations) = period_destinations {
+            explicit_source = true;
+            for signed in destinations {
+                if let Body::PaymentPeriodDetails(detail) = signed.body() {
+                    if let Some(endpoints) = detail.payment_endpoints.as_ref() {
+                        for (id, payload) in endpoints {
+                            if allowed(id) {
+                                pairs.push((id.clone(), payload.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let RequestDestination::Endpoints(endpoints) = &body.destination {
+            explicit_source = true;
+            for (id, payload) in endpoints {
+                if allowed(id) {
+                    pairs.push((id.clone(), payload.clone()));
+                }
+            }
+        } else if matches!(options.mode, PaymentMode::Private) {
+            let app = match &body.destination {
+                RequestDestination::RequiredApp(app) => Some(*app),
+                _ => options.list_app,
+            };
+            let now = self.clocks();
+            for (record, _) in self.lists_read_of(payee).await? {
+                if app.is_some_and(|want| want != record.app_id) {
+                    continue;
+                }
+                let Body::PrivatePaymentList(list) = record.list.body() else {
+                    continue;
+                };
+                if now.past(list.expires_at) {
+                    continue;
+                }
+                for (id, ep) in &list.payment_endpoints {
+                    if !allowed(id) {
+                        continue;
+                    }
+                    if ep.single_use
+                        && record
+                            .used
+                            .iter()
+                            .any(|u| u.version == list.version && &u.endpoint == id)
+                    {
+                        continue;
+                    }
+                    pairs.push((id.clone(), ep.payload.clone()));
+                }
+            }
+        }
+
+        if !pairs.is_empty() {
+            let candidates: Vec<crate::PaymentEndpointCandidate> = pairs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (id, payload))| {
+                    u32::try_from(i).ok().map(|n| {
+                        crate::PaymentEndpointCandidate::new(
+                            crate::CandidateId::new(n),
+                            id.clone(),
+                            payload.clone(),
+                        )
+                    })
+                })
+                .collect();
+            if let Ok(selection) = self.rail.select_endpoints(&candidates, Some(&body.amount)) {
+                if selection.errors.is_empty() {
+                    let mut payable_ids = Vec::new();
+                    for cid in selection.payable {
+                        if let Some((id, _)) = pairs.get(cid.get() as usize) {
+                            if !payable_ids.contains(id) {
+                                payable_ids.push(id.clone());
+                            }
+                        }
+                    }
+                    if payable_ids.is_empty() && explicit_source {
+                        return Err(unsupported("the signed endpoints"));
+                    }
+                    if !payable_ids.is_empty() {
+                        return Ok(payable_ids);
+                    }
+                }
+            }
+            let mut ids = Vec::new();
+            for (id, _) in pairs {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            return Ok(ids);
+        }
+
+        if explicit_source {
+            return Err(Refusal::NoDestination(
+                "Paykit spec 8.1: the request has no such endpoint".into(),
+            )
+            .into());
+        }
+
+        let mut fallback: Vec<PaymentEndpointIdentifier> = if let Some(ep) = &options.endpoint {
+            if allowed(ep) {
+                vec![ep.clone()]
+            } else {
+                Vec::new()
+            }
+        } else if let Some(ids) = accepted {
+            ids.iter().filter(|id| allowed(id)).cloned().collect()
+        } else {
+            self.rail
+                .endpoint_identifiers()
+                .into_iter()
+                .filter(|id| allowed(id))
+                .collect()
+        };
+        fallback.dedup();
+        Ok(fallback)
     }
 
     /// Pay without a request (Paykit spec 8.4): to the payee's Private Payment List, or its
