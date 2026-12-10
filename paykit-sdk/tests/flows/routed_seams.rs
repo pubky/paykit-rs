@@ -1,0 +1,625 @@
+//! Additive routed-execution seams (Paykit spec 7.2, 8.2, 8.3; Dispatch spec 10.2):
+//!
+//! 1. Per-attempt `orphan_after_s` override (`PayOptions::with_orphan_after_s`).
+//! 2. Staged commit / funding handoff (`pay_*_staged`, `fund_staged_attempt`,
+//!    `fail_staged_attempt`).
+//! 3. Executor pre-execution context and authorization hook (`pay_under_allowance_with`,
+//!    `pay_period_under_allowance_with`, `pay_under_allowance_staged`).
+
+use std::sync::{Arc, Mutex};
+
+use paykit_lib::allowances::AllowanceTerms;
+use paykit_lib::bodies::RequestDestination;
+use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
+use paykit_lib::{AttemptId, PaymentEndpointPayload};
+use paykit_sdk::{
+    orphan_floor_s, AppScopes, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
+    ExecutorPayOptions, PayOptions, PayOutcome, PayeeStatus, PaykitError, Rail, Refusal,
+    RequestDraft, RequestStatus, Stage, StagedAttempt,
+};
+use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::clock::Clock;
+use serde_json::{json, Map, Value};
+
+use crate::common::{btc, draft, endpoint, request_from, World, HOUR_MS};
+
+fn allowance_terms(allowed_endpoints: Option<Vec<&str>>) -> AllowanceTerms {
+    let allowed = allowed_endpoints
+        .map(|ids| Value::Array(ids.into_iter().map(|s| Value::String(s.into())).collect()))
+        .unwrap_or(Value::Null);
+    AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "100",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": allowed
+    }))
+    .unwrap()
+}
+
+async fn setup_allowance(
+    terms: AllowanceTerms,
+) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+    let world = World::new();
+    let mut payer = Box::pin(world.join(
+        &world.alice,
+        "wallet",
+        AppScopes::new().allowance_execute().build().unwrap(),
+    ))
+    .await;
+    let mut shop = Box::pin(world.join(
+        &world.bob,
+        "shop",
+        AppScopes::new().allowance().request().build().unwrap(),
+    ))
+    .await;
+    payer.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    let _proposal =
+        Box::pin(payer.propose_executable_allowance(shop.identity(), terms, UserConfirmed::new()))
+            .await
+            .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let accepted = payer.allowances().await.unwrap().pop().unwrap();
+    let key = accepted.record;
+    // Grant executor authority so automatic payments can execute.
+    Box::pin(payer.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    world.rail.set_history_payer(payer.identity());
+    (world, payer, shop, key)
+}
+
+#[tokio::test]
+async fn test_orphan_after_override_writes_custom_horizon_on_claim() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.01", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    // Multi-day horizon (7 days, e.g. reverse swap / VHTLC) above the rail's default floor.
+    let custom_orphan_s = 7 * 86_400;
+    assert!(custom_orphan_s > orphan_floor_s(&w.rail.declaration()));
+
+    let outcome = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_orphan_after_s(custom_orphan_s),
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let payment = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    let claim = wallet
+        .app_mut()
+        .read_claim(&payment.obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempt = claim.view.attempt(&attempt_id.to_bytes()).unwrap();
+    assert_eq!(attempt.orphan_after, custom_orphan_s);
+}
+
+#[tokio::test]
+async fn test_orphan_after_override_below_rail_floor_is_refused() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.01", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let floor = orphan_floor_s(&w.rail.declaration());
+    let err = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_orphan_after_s(floor - 1),
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err, PaykitError::Lib(paykit_lib::Error::Validation(_))),
+        "{err:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_staged_commit_proceed_verifies_attempt_before_commit_and_funds() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.02", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let custom_orphan_s = 3 * 86_400;
+    let seen: Arc<Mutex<Option<StagedAttempt>>> = Arc::new(Mutex::new(None));
+    let seen_cb = Arc::clone(&seen);
+    let rail = Arc::clone(&w.rail);
+
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(custom_orphan_s),
+            move |staged| async move {
+                // Rail must not have been called yet during commit.
+                assert!(rail.all_executions().is_empty());
+                assert_eq!(staged.orphan_after_s, custom_orphan_s);
+                // Debug must redact sensitive payload and payment_reference.
+                let dbg = format!("{staged:?}");
+                assert!(!dbg.contains(staged.payload.as_str()), "{dbg}");
+                if let Some(ref reference) = staged.payment_reference {
+                    assert!(!dbg.contains(reference.as_str()), "{dbg}");
+                }
+                *seen_cb.lock().unwrap() = Some(staged);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap();
+
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let staged = seen.lock().unwrap().clone().expect("commit ran");
+    assert_eq!(staged.attempt_id, attempt_id);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+
+    // Payee receives acceptance and proof after funding.
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
+async fn test_staged_commit_refused_fails_attempt_without_releasing_acceptance() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.03", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let outcome = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Refused("liquidity_unavailable".into())
+        })
+        .await
+        .outcome
+        .unwrap();
+
+    let PayOutcome::Failed {
+        attempt_id, reason, ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reason, "liquidity_unavailable");
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+
+    // Payee must never have received an acceptance for the refused commit.
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::Requested);
+
+    // Request stays open and can be paid cleanly on a subsequent attempt.
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Open
+    );
+    let second = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(second, PayOutcome::Paid { .. }), "{second:?}");
+}
+
+#[tokio::test]
+async fn test_staged_commit_pending_holds_open_across_resume_then_fails_cleanly() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.04", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let outcome = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+
+    // Journal reports Stage::Attempted with commit_pending = true.
+    let view = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(view.stage, Stage::Attempted);
+    assert!(view.commit_pending);
+
+    // Payee must not see acceptance while commit is pending.
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+
+    // resume_payments must leave a commit_pending attempt open (not auto-fail it).
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert_eq!(resumed.len(), 1);
+    assert!(
+        matches!(resumed[0], PayOutcome::Pending { attempt_id: id, .. } if id == attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+
+    // Once provider reports not_found, fail_staged_attempt closes it as failed without
+    // releasing acceptance.
+    let failed = wallet
+        .fail_staged_attempt(attempt_id, "swap not_found".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            failed,
+            PayOutcome::Failed {
+                attempt_id: id,
+                ref reason,
+                ..
+            } if id == attempt_id && reason == "swap not_found"
+        ),
+        "{failed:?}"
+    );
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+
+    // Calling fail_staged_attempt again on a finished attempt is refused as Usage.
+    let again = wallet
+        .fail_staged_attempt(attempt_id, "again".into())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(again.refusal(), Some(Refusal::Usage(_))),
+        "{again:?}"
+    );
+
+    // Unknown attempt ID returns NotFound.
+    let missing = wallet
+        .fund_staged_attempt(AttemptId::from_bytes([99; 16]))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.refusal(), Some(&Refusal::NotFound));
+}
+
+#[tokio::test]
+async fn test_staged_commit_pending_then_fund_staged_attempt_completes_payment() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.05", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+
+    // Advance 20 minutes (past the normal 10-minute pre-handoff budget, but well within
+    // the 2-day custom orphan_after horizon) and fund the confirmed staged swap.
+    w.clock.advance_ms(20 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(funded, PayOutcome::Paid { attempt_id: id, .. } if id == attempt_id),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1);
+    assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
+async fn test_fund_staged_attempt_past_orphan_window_fails_without_paying() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.05", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+
+    let floor = orphan_floor_s(&w.rail.declaration());
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(floor),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+
+    // Advance past orphan_after so funding can no longer complete before orphaning.
+    w.clock.advance_ms(floor * 1000 + 60_000);
+    let err = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::AttemptFailed(_))),
+        "{err:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+    wallet.flush().await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::Requested
+    );
+}
+
+#[tokio::test]
+async fn test_executor_hook_receives_context_and_applies_overrides() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(Some(vec![
+        "btc-lightning-bolt11",
+        "btc-bitcoin-p2wpkh",
+    ])))
+    .await;
+
+    let mut metadata = Map::new();
+    metadata.insert("route_tag".into(), json!("secret-flow-42"));
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        endpoint("btc-lightning-bolt11"),
+        PaymentEndpointPayload::new("lnbc1hook").unwrap(),
+    );
+    endpoints.insert(
+        endpoint("btc-bitcoin-p2wpkh"),
+        PaymentEndpointPayload::new("bc1qhook").unwrap(),
+    );
+    let req_draft = RequestDraft::new(
+        btc("10"),
+        paykit_lib::PaymentReference::new("order-secret-ref").unwrap(),
+        RequestDestination::Endpoints(endpoints),
+    )
+    .with_proposal_expires_at_ms(w.clock.now_ms() + 2 * HOUR_MS)
+    .with_metadata(metadata.clone());
+    let request = request_from(&mut shop, payer.identity(), req_draft).await;
+    payer.receive(None).await.unwrap();
+
+    let custom_orphan_s = 5 * 86_400;
+    let seen_ctx: Arc<Mutex<Option<ExecutorContext>>> = Arc::new(Mutex::new(None));
+    let seen_cb = Arc::clone(&seen_ctx);
+    let expected_key = key;
+
+    let outcome = payer
+        .pay_under_allowance_with(&request, &key, move |ctx| async move {
+            assert_eq!(ctx.mode, ExecutionMode::OneTimeAllowance);
+            assert_eq!(ctx.period, None);
+            assert_eq!(ctx.allowance_record_key, expected_key);
+            assert_eq!(ctx.amount, btc("10"));
+            assert_eq!(ctx.payment_reference, "order-secret-ref");
+            assert_eq!(ctx.metadata, Some(metadata));
+            // Debug must redact metadata and payment_reference.
+            let dbg = format!("{ctx:?}");
+            assert!(!dbg.contains("secret-flow-42"), "{dbg}");
+            assert!(!dbg.contains("order-secret-ref"), "{dbg}");
+            *seen_cb.lock().unwrap() = Some(ctx);
+            ExecutorDecision::Allow(
+                ExecutorPayOptions::default()
+                    .with_endpoint(endpoint("btc-bitcoin-p2wpkh"))
+                    .with_orphan_after_s(custom_orphan_s),
+            )
+        })
+        .await
+        .outcome
+        .unwrap();
+
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(seen_ctx.lock().unwrap().is_some());
+    let payment = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(payment.endpoint_id, endpoint("btc-bitcoin-p2wpkh"));
+    let claim = payer
+        .app_mut()
+        .read_claim(&payment.obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim
+            .view
+            .attempt(&attempt_id.to_bytes())
+            .unwrap()
+            .orphan_after,
+        custom_orphan_s
+    );
+}
+
+#[tokio::test]
+async fn test_executor_hook_refuse_blocks_auto_pay_but_leaves_manual_payment_open() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let request = request_from(&mut shop, payer.identity(), draft("15", w.clock.now_ms())).await;
+    payer.receive(None).await.unwrap();
+
+    let err = payer
+        .pay_under_allowance_with(&request, &key, |_ctx| async {
+            ExecutorDecision::Refuse("policy rejected route".into())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        err.refusal(),
+        Some(&Refusal::NotAutomatic("policy rejected route".into()))
+    );
+    assert!(w.rail.all_executions().is_empty());
+    assert!(payer.payments().await.unwrap().is_empty());
+
+    // The request remains payable by hand.
+    let manual = payer
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(manual, PayOutcome::Paid { .. }), "{manual:?}");
+}
+
+#[tokio::test]
+async fn test_executor_hook_cannot_select_endpoint_outside_allowance_terms() {
+    let (w, mut payer, mut shop, key) =
+        setup_allowance(allowance_terms(Some(vec!["btc-lightning-bolt11"]))).await;
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        endpoint("btc-lightning-bolt11"),
+        PaymentEndpointPayload::new("lnbc1allowed").unwrap(),
+    );
+    endpoints.insert(
+        endpoint("btc-bitcoin-p2wpkh"),
+        PaymentEndpointPayload::new("bc1qdisallowed").unwrap(),
+    );
+    let req_draft = RequestDraft::new(
+        btc("5"),
+        paykit_lib::PaymentReference::new("ref-scope").unwrap(),
+        RequestDestination::Endpoints(endpoints),
+    )
+    .with_proposal_expires_at_ms(w.clock.now_ms() + 2 * HOUR_MS);
+    let request = request_from(&mut shop, payer.identity(), req_draft).await;
+    payer.receive(None).await.unwrap();
+
+    // Hook attempts to override to an endpoint disallowed by the Allowance terms.
+    let err = payer
+        .pay_under_allowance_with(&request, &key, |_ctx| async {
+            ExecutorDecision::Allow(
+                ExecutorPayOptions::default().with_endpoint(endpoint("btc-bitcoin-p2wpkh")),
+            )
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NoDestination(_))),
+        "{err:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_executor_period_hook_receives_period_context_and_supports_refuse_and_allow() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let request = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("20", start).with_recurrence(schedule),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    payer
+        .accept_subscription_under_allowance(&request, &key)
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+
+    // First, hook refuses the Billing Period.
+    let refused = payer
+        .pay_period_under_allowance_with(&request, &period, move |ctx| async move {
+            assert_eq!(ctx.mode, ExecutionMode::BillingPeriodAllowance);
+            assert_eq!(ctx.period, Some(period));
+            ExecutorDecision::Refuse("fee cap exceeded".into())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::NotAutomatic("fee cap exceeded".into()))
+    );
+    assert!(w.rail.all_executions().is_empty());
+
+    // Next, hook allows with a custom orphan_after_s and staged commit proceeds.
+    let custom_orphan_s = 4 * 86_400;
+    let paid = payer
+        .pay_period_under_allowance_staged(
+            &request,
+            &period,
+            move |ctx| async move {
+                assert_eq!(ctx.mode, ExecutionMode::BillingPeriodAllowance);
+                assert_eq!(ctx.period, Some(period));
+                ExecutorDecision::Allow(
+                    ExecutorPayOptions::default().with_orphan_after_s(custom_orphan_s),
+                )
+            },
+            move |staged| async move {
+                assert_eq!(staged.orphan_after_s, custom_orphan_s);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+}

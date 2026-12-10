@@ -59,15 +59,27 @@ pub fn orphan_floor_s(declaration: &RailDeclaration) -> u64 {
 
 /// Refuse a `config` whose `orphan_after_s` is set below the floor its rail needs.
 pub(crate) fn check_orphan_window(config: &PaykitConfig, rail: &dyn Rail) -> Result<()> {
+    check_orphan_window_override(None, config, rail)
+}
+
+/// Refuse an explicit per-attempt `orphan_after_s` override or `config.orphan_after_s`
+/// below the floor `rail` needs (Dispatch spec 10.2).
+pub(crate) fn check_orphan_window_override(
+    override_s: Option<u64>,
+    config: &PaykitConfig,
+    rail: &dyn Rail,
+) -> Result<()> {
     let floor = orphan_floor_s(&rail.declaration());
-    match config.orphan_after_s {
-        Some(set) if set < floor => Err(paykit_lib::Error::Validation(format!(
-            "Dispatch spec 10.2: orphan_after_s {set} is below the rail's floor of {floor} s, its \
-             longest completion plus the pre-handoff budget"
-        ))
-        .into()),
-        _ => Ok(()),
+    for set in [config.orphan_after_s, override_s].into_iter().flatten() {
+        if set < floor {
+            return Err(paykit_lib::Error::Validation(format!(
+                "Dispatch spec 10.2: orphan_after_s {set} is below the rail's floor of {floor} s, its \
+                 longest completion plus the pre-handoff budget"
+            ))
+            .into());
+        }
     }
+    Ok(())
 }
 
 /// The default number of messages re-sent to one requester identity a day (Paykit spec 9).
