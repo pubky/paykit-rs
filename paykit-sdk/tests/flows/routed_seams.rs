@@ -1062,3 +1062,249 @@ async fn test_executor_hook_mixed_precision_endpoints_respect_rail_and_rounding(
     };
     assert_eq!(w.rail.paid_amount(&attempt_id), Some(btc("0.000000001")));
 }
+
+#[tokio::test]
+async fn test_executor_hook_skips_authorization_when_only_errored_endpoint_fits_cap() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "0.000000005",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let (w, mut payer, mut shop, key) = setup_allowance(terms).await;
+    let p2tr = endpoint("btc-bitcoin-p2tr");
+    let bolt11 = endpoint("btc-lightning-bolt11");
+    w.rail.set_fraction_digits(p2tr.clone(), Some(8));
+    w.rail.set_fraction_digits(bolt11.clone(), Some(11));
+
+    // Mark the 8-digit endpoint payable and the 11-digit endpoint as errored in rail selection.
+    let p2tr_sel = p2tr.clone();
+    let bolt11_sel = bolt11.clone();
+    w.rail.set_selection(move |candidates, _| {
+        let mut payable = Vec::new();
+        let mut sel_err = None;
+        for c in candidates {
+            if c.endpoint_id == p2tr_sel {
+                payable.push(c.id);
+            } else if c.endpoint_id == bolt11_sel {
+                sel_err = Some(c.id);
+            }
+        }
+        let mut selection = paykit_sdk::EndpointSelection::new(payable);
+        if let Some(id) = sel_err {
+            selection = selection.with_error(
+                id,
+                paykit_sdk::RailError::Unavailable("channel offline".into()),
+            );
+        }
+        Ok(selection)
+    });
+
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        p2tr,
+        PaymentEndpointPayload::new("bc1q-8digit-payable").unwrap(),
+    );
+    endpoints.insert(
+        bolt11,
+        PaymentEndpointPayload::new("lnbc-11digit-errored").unwrap(),
+    );
+    let req = request_from(
+        &mut shop,
+        payer.identity(),
+        RequestDraft::new(
+            btc("0.000000001"),
+            paykit_lib::PaymentReference::new("ref-errored-cand").unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(w.clock.now_ms() + HOUR_MS),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let err = payer
+        .pay_under_allowance_with(&req, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "hook must not run when only an errored rail candidate fits the cap"
+    );
+}
+
+#[tokio::test]
+async fn test_executor_hook_excludes_consumed_private_list_version_from_eligibility() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "0.000000005",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let world = World::new();
+    let mut payer = Box::pin(world.join(
+        &world.alice,
+        "wallet",
+        AppScopes::new().pay().allowance_execute().build().unwrap(),
+    ))
+    .await;
+    let mut shop = Box::pin(world.join(
+        &world.bob,
+        "shop",
+        AppScopes::new().allowance().request().build().unwrap(),
+    ))
+    .await;
+    let mut shop_b = Box::pin(world.join(
+        &world.bob,
+        "shop_b",
+        AppScopes::new().request().build().unwrap(),
+    ))
+    .await;
+    payer.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&payer.identity()).await.unwrap();
+    shop_b.app_mut().invite(&payer.identity()).await.unwrap();
+
+    let _proposal =
+        Box::pin(payer.propose_executable_allowance(shop.identity(), terms, UserConfirmed::new()))
+            .await
+            .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    let key = payer.allowances().await.unwrap().pop().unwrap().record;
+    Box::pin(payer.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    world.rail.set_history_payer(payer.identity());
+
+    let p2wpkh = endpoint("btc-bitcoin-p2wpkh");
+    let p2tr = endpoint("btc-bitcoin-p2tr");
+    let bolt11 = endpoint("btc-lightning-bolt11");
+    world.rail.set_fraction_digits(p2wpkh.clone(), Some(8));
+    world.rail.set_fraction_digits(p2tr.clone(), Some(8));
+    world.rail.set_fraction_digits(bolt11.clone(), Some(11));
+
+    // App 1 (`shop`) publishes list version (0, 1) with a single-use endpoint and a
+    // reusable 11-digit endpoint.
+    let mut list_a = BTreeMap::new();
+    list_a.insert(
+        p2wpkh.clone(),
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("bc1q-single-use").unwrap(),
+            single_use: true,
+        },
+    );
+    list_a.insert(
+        bolt11,
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("lnbc-reusable-11digit").unwrap(),
+            single_use: false,
+        },
+    );
+    let version = paykit_lib::ListVersion::new(1, 1).unwrap();
+    world
+        .list_to_alice_with(&mut shop, &[payer.app().app_id()], version, list_a)
+        .await;
+
+    // App 2 (`shop_b`) publishes a live list with only an 8-digit endpoint.
+    let mut list_b = BTreeMap::new();
+    list_b.insert(
+        p2tr,
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("bc1q-other-app-8digit").unwrap(),
+            single_use: false,
+        },
+    );
+    let body_b = paykit_lib::bodies::PrivatePaymentList {
+        version,
+        payment_endpoints: list_b,
+        expires_at: world.clock.now_ms() + 30 * 24 * HOUR_MS,
+    }
+    .to_body()
+    .unwrap();
+    world.inject(
+        &world.bob,
+        "shop_b",
+        &world.alice,
+        &[payer.app().app_id()],
+        "paykit.private_payment_list",
+        Vec::new(),
+        body_b,
+    );
+    payer.receive(None).await.unwrap();
+
+    // Consume `shop`'s single-use endpoint, which consumes all of `shop`'s version (0, 1),
+    // including its reusable 11-digit endpoint (Paykit spec 8.4).
+    let paid = payer
+        .pay_without_request(
+            paykit_sdk::UnrequestedPayment::new(shop.identity(), btc("0.00000001")).with_options(
+                PayOptions::default()
+                    .with_list_app(shop.app().app_id())
+                    .with_endpoint(p2wpkh),
+            ),
+        )
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+
+    // Now send a request using the payee's Private Payment Lists (`RequestDestination::Any`).
+    // Only `shop_b`'s 8-digit endpoint remains usable, rounding to 0.00000001 > 0.000000005.
+    let req = request_from(
+        &mut shop,
+        payer.identity(),
+        RequestDraft::new(
+            btc("0.000000001"),
+            paykit_lib::PaymentReference::new("ref-consumed-list").unwrap(),
+            RequestDestination::Any,
+        )
+        .with_proposal_expires_at_ms(world.clock.now_ms() + HOUR_MS),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let err = payer
+        .pay_under_allowance_with(&req, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "hook must not run when only a consumed private-list version fits the cap"
+    );
+}

@@ -957,6 +957,34 @@ struct Ordered {
     error: Option<RailError>,
 }
 
+/// Outcome of checking Allowance spending eligibility across gathered payment candidates
+/// before invoking an Executor pre-execution hook (Paykit spec 7.2, 8.3).
+enum GatheredEligibility {
+    Eligible,
+    Limit(PaykitError),
+    Error(PaykitError),
+    Unusable(&'static str),
+    NonePayable,
+}
+
+/// Private Payment List candidates and state gathered for destination selection or
+/// pre-hook Allowance eligibility checks (Paykit spec 4, 6, 7.2, 8.4).
+struct GatheredLists {
+    gathered: Vec<Choice>,
+    identity: Option<PeerIdentity>,
+    held: Vec<([u8; 16], ListVersion)>,
+    installed: Vec<([u8; 16], ListVersion)>,
+    others: Vec<[u8; 16]>,
+    paused_apps: Vec<[u8; 16]>,
+    paused_lists: Vec<[u8; 32]>,
+    paused_held_records: Vec<[u8; 32]>,
+    offered: bool,
+    live: bool,
+    expired: bool,
+    used_up: bool,
+    device_clock_behind: bool,
+}
+
 /// Why the transfer check refuses `transfer` for `amount` (Paykit spec 7.2 step 1): another
 /// amount or asset, or one the method can't tell. Paykit makes no check of the fee: it is
 /// the payment method's. `None` when it passes.
@@ -2436,6 +2464,16 @@ impl Paykit {
             )
             .into());
         }
+        // The amount to each endpoint, by the request's fixed rates under conversion terms
+        // (Paykit spec 7.2 step 1); a one-time request has no period details to price it.
+        let pricing =
+            Pricing::of_request(&body.amount, *request, None, body.conversion.as_ref(), by);
+        let pricing = if allowance.is_some() {
+            pricing.under_allowance()
+        } else {
+            pricing
+        };
+        let mut payee_identity = None;
         if let (Some(hook), Some((key, reservation))) = (
             authorize,
             allowance
@@ -2444,16 +2482,18 @@ impl Paykit {
                 .map(|(r, k)| (*k, r)),
         ) {
             reservation.check_window_and_asset(&body.amount)?;
-            let candidates = self
-                .allowance_candidate_endpoints(
-                    &request.payee,
-                    &body,
-                    None,
-                    accepted.as_deref(),
-                    &options,
-                )
-                .await?;
-            reservation.check_eligible(&*self.rail, &body.amount, None, &candidates)?;
+            Box::pin(self.check_request_allowance_eligible(
+                &request.payee,
+                &stored,
+                &body,
+                &options,
+                accepted.as_deref(),
+                &pricing,
+                reservation,
+                &mut payee_identity,
+                public_failures,
+            ))
+            .await?;
             let ctx = ExecutorContext {
                 request: *request,
                 period: None,
@@ -2480,10 +2520,6 @@ impl Paykit {
                 }
             }
         }
-        // The amount to each endpoint, by the request's fixed rates under conversion terms
-        // (Paykit spec 7.2 step 1); a one-time request has no period details to price it.
-        let pricing =
-            Pricing::of_request(&body.amount, *request, None, body.conversion.as_ref(), by);
         let Chosen {
             destination,
             carrier,
@@ -2500,7 +2536,7 @@ impl Paykit {
                 &options,
                 accepted.as_deref(),
                 &pricing,
-                &mut None,
+                &mut payee_identity,
                 public_failures,
             )
         })
@@ -2683,145 +2719,205 @@ impl Paykit {
             .await
     }
 
-    /// Gather candidate Payment Endpoint Identifiers for an Allowance pre-execution
-    /// eligibility check before invoking an Executor hook (Paykit spec 7.2, 8.3).
+    /// Check Allowance spending eligibility against every usable, payable candidate endpoint
+    /// before invoking an Executor pre-execution hook (Paykit spec 7.2, 8.3).
     ///
-    /// Uses inline request endpoints, per-period destination endpoints, or locally held
-    /// Private Payment Lists when present, narrowed by [`Rail::select_endpoints`] when
-    /// concrete endpoint payloads are available in memory.
-    pub(crate) async fn allowance_candidate_endpoints(
-        &self,
+    /// Reuses the payment path's destination filtering (inline request endpoints, per-period
+    /// destination details, public records, and usable Private Payment Lists), validated rail
+    /// selection ([`Paykit::rail_order`]), and endpoint pricing ([`Paykit::price_choice`]) so
+    /// errored rail candidates and expired, paused, replaced, or consumed list versions never
+    /// admit authorization when every usable transfer exceeds the Allowance.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn check_request_allowance_eligible(
+        &mut self,
         payee: &[u8; 32],
+        stored: &StoredMessage,
         body: &PaymentRequest,
-        period_destinations: Option<&[&StoredMessage]>,
-        accepted: Option<&[PaymentEndpointIdentifier]>,
         options: &PayOptions,
-    ) -> Result<Vec<PaymentEndpointIdentifier>> {
-        let allowed = |id: &PaymentEndpointIdentifier| {
-            accepted.is_none_or(|ids| ids.contains(id))
-                && options.endpoint.as_ref().is_none_or(|want| want == id)
+        accepted: Option<&[PaymentEndpointIdentifier]>,
+        pricing: &Pricing<'_>,
+        reservation: &crate::executor::AllowanceReservation,
+        identity: &mut Option<PeerIdentity>,
+        public_failures: &mut Vec<PublicAppFailure>,
+    ) -> Result<()> {
+        let accepted_ids = accepted_request_endpoints(body, accepted);
+        let accepted = accepted_ids.as_deref();
+        let endpoints = match (&body.destination, stored.body()) {
+            (_, Body::PaymentPeriodDetails(details)) => Some(
+                details
+                    .payment_endpoints
+                    .as_ref()
+                    .ok_or_else(PaykitError::corrupt)?,
+            ),
+            (RequestDestination::Endpoints(endpoints), _) => Some(endpoints),
+            _ => None,
         };
-        let mut pairs: Vec<(PaymentEndpointIdentifier, PaymentEndpointPayload)> = Vec::new();
-        let mut explicit_source = false;
-
-        if let Some(destinations) = period_destinations {
-            explicit_source = true;
-            for signed in destinations {
-                if let Body::PaymentPeriodDetails(detail) = signed.body() {
-                    if let Some(endpoints) = detail.payment_endpoints.as_ref() {
-                        for (id, payload) in endpoints {
-                            if allowed(id) {
-                                pairs.push((id.clone(), payload.clone()));
-                            }
-                        }
-                    }
-                }
-            }
-        } else if let RequestDestination::Endpoints(endpoints) = &body.destination {
-            explicit_source = true;
-            for (id, payload) in endpoints {
-                if allowed(id) {
-                    pairs.push((id.clone(), payload.clone()));
-                }
-            }
-        } else if matches!(options.mode, PaymentMode::Private) {
-            let app = match &body.destination {
-                RequestDestination::RequiredApp(app) => Some(*app),
-                _ => options.list_app,
-            };
-            let now = self.clocks();
-            for (record, _) in self.lists_read_of(payee).await? {
-                if app.is_some_and(|want| want != record.app_id) {
-                    continue;
-                }
-                let Body::PrivatePaymentList(list) = record.list.body() else {
-                    continue;
-                };
-                if now.past(list.expires_at) {
-                    continue;
-                }
-                for (id, ep) in &list.payment_endpoints {
-                    if !allowed(id) {
-                        continue;
-                    }
-                    if ep.single_use
-                        && record
-                            .used
-                            .iter()
-                            .any(|u| u.version == list.version && &u.endpoint == id)
-                    {
-                        continue;
-                    }
-                    pairs.push((id.clone(), ep.payload.clone()));
-                }
-            }
-        }
-
-        if !pairs.is_empty() {
-            let candidates: Vec<crate::PaymentEndpointCandidate> = pairs
+        if let Some(endpoints) = endpoints {
+            let allowed =
+                |id: &PaymentEndpointIdentifier| accepted.is_none_or(|ids| ids.contains(id));
+            let gathered: Vec<Choice> = endpoints
                 .iter()
-                .enumerate()
-                .filter_map(|(i, (id, payload))| {
-                    u32::try_from(i).ok().map(|n| {
-                        crate::PaymentEndpointCandidate::new(
-                            crate::CandidateId::new(n),
-                            id.clone(),
-                            payload.clone(),
-                        )
-                    })
+                .filter(|(id, _)| {
+                    allowed(id) && options.endpoint.as_ref().is_none_or(|want| want == *id)
+                })
+                .map(|(id, payload)| {
+                    let destination = Destination::new(
+                        stored.message().from.app_id,
+                        id,
+                        payload,
+                        DestinationSource::Request,
+                        None,
+                        false,
+                    );
+                    let carrier = Carrier::Message(Box::new(stored.clone()));
+                    Choice::new(id, payload, destination, carrier, None)
                 })
                 .collect();
-            if let Ok(selection) = self.rail.select_endpoints(&candidates, Some(&body.amount)) {
-                if selection.errors.is_empty() {
-                    let mut payable_ids = Vec::new();
-                    for cid in selection.payable {
-                        if let Some((id, _)) = pairs.get(cid.get() as usize) {
-                            if !payable_ids.contains(id) {
-                                payable_ids.push(id.clone());
-                            }
-                        }
-                    }
-                    if payable_ids.is_empty() && explicit_source {
-                        return Err(unsupported("the signed endpoints"));
-                    }
-                    if !payable_ids.is_empty() {
-                        return Ok(payable_ids);
-                    }
+            let Some(first) = gathered.first() else {
+                return Err(Refusal::NoDestination(
+                    "Paykit spec 8.1: the request has no such endpoint".into(),
+                )
+                .into());
+            };
+            let period_destination = matches!(stored.body(), Body::PaymentPeriodDetails(_));
+            let period_rates =
+                matches!(&pricing.rates, Rates::Period(details) if !details.is_empty());
+            if identity.is_none() && (period_destination || period_rates) {
+                *identity = Some(
+                    self.payee_identity(
+                        payee,
+                        Need::FreshCopy,
+                        pricing.by,
+                        options.unconfirmed_identity_confirmed,
+                    )
+                    .await??,
+                );
+            }
+            if let Some(peer) = identity.as_ref().filter(|_| period_destination) {
+                crate::destination::current(
+                    &peer.doc,
+                    &stored.message().from.app_id,
+                    &first.carrier,
+                    self.clocks(),
+                )
+                .map_err(Refusal::NoDestination)?;
+            }
+            return match self.check_gathered_allowance_eligible(
+                &gathered,
+                pricing,
+                options,
+                reservation,
+                identity.as_ref(),
+            )? {
+                GatheredEligibility::Eligible => Ok(()),
+                GatheredEligibility::Limit(err) | GatheredEligibility::Error(err) => Err(err),
+                GatheredEligibility::Unusable(why) => {
+                    Err(Refusal::UnsupportedEndpoint(why.into()).into())
                 }
-            }
-            let mut ids = Vec::new();
-            for (id, _) in pairs {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            return Ok(ids);
+                GatheredEligibility::NonePayable => Err(unsupported("the signed endpoints")),
+            };
         }
-
-        if explicit_source {
-            return Err(Refusal::NoDestination(
-                "Paykit spec 8.1: the request has no such endpoint".into(),
-            )
-            .into());
-        }
-
-        let mut fallback: Vec<PaymentEndpointIdentifier> = if let Some(ep) = &options.endpoint {
-            if allowed(ep) {
-                vec![ep.clone()]
-            } else {
-                Vec::new()
-            }
-        } else if let Some(ids) = accepted {
-            ids.iter().filter(|id| allowed(id)).cloned().collect()
-        } else {
-            self.rail
-                .endpoint_identifiers()
-                .into_iter()
-                .filter(|id| allowed(id))
-                .collect()
+        let app = match &body.destination {
+            RequestDestination::RequiredApp(app) => Some(*app),
+            _ => options.list_app,
         };
-        fallback.dedup();
-        Ok(fallback)
+        if let PaymentMode::Public(_) = options.mode {
+            let (peer_identity, gathered) = self
+                .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
+                .await?;
+            return match self.check_gathered_allowance_eligible(
+                &gathered,
+                pricing,
+                options,
+                reservation,
+                Some(&peer_identity),
+            )? {
+                GatheredEligibility::Eligible => Ok(()),
+                GatheredEligibility::Limit(err) | GatheredEligibility::Error(err) => Err(err),
+                GatheredEligibility::Unusable(why) => {
+                    Err(Refusal::UnsupportedEndpoint(why.into()).into())
+                }
+                GatheredEligibility::NonePayable => {
+                    Err(unsupported("the payee's public endpoints"))
+                }
+            };
+        }
+        let lists =
+            on_heap(|| self.gather_private_list_choices(payee, app, accepted, pricing.by, options))
+                .await?;
+        match self.check_gathered_allowance_eligible(
+            &lists.gathered,
+            pricing,
+            options,
+            reservation,
+            lists.identity.as_ref(),
+        )? {
+            GatheredEligibility::Eligible => Ok(()),
+            GatheredEligibility::Limit(err) | GatheredEligibility::Error(err) => Err(err),
+            GatheredEligibility::Unusable(why) => {
+                let err = Refusal::UnsupportedEndpoint(why.into()).into();
+                self.finish_no_private_list(payee, app, options, lists, Some(err))
+                    .await
+                    .map(|_| ())
+            }
+            GatheredEligibility::NonePayable => self
+                .finish_no_private_list(payee, app, options, lists, None)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    fn check_gathered_allowance_eligible(
+        &self,
+        gathered: &[Choice],
+        pricing: &Pricing<'_>,
+        options: &PayOptions,
+        reservation: &crate::executor::AllowanceReservation,
+        identity: Option<&PeerIdentity>,
+    ) -> Result<GatheredEligibility> {
+        if gathered.is_empty() {
+            return Ok(GatheredEligibility::NonePayable);
+        }
+        let ordered = self.rail_order(gathered, Some(pricing.requested))?;
+        let mut first_limit = None;
+        let mut unusable = None;
+        let mut refused = None;
+        for at in ordered.payable {
+            let Some(choice) = gathered.get(at) else {
+                continue;
+            };
+            match self.price_choice(choice, pricing, options, identity) {
+                Ok(Taken::Pay(rounded, _)) => match reservation.check_amount_limits(&rounded) {
+                    Ok(()) => return Ok(GatheredEligibility::Eligible),
+                    Err(err) => {
+                        first_limit.get_or_insert(err);
+                    }
+                },
+                Ok(Taken::ByHand(_)) => {
+                    unusable.get_or_insert(conversion::BY_HAND_ONLY);
+                }
+                Ok(Taken::Unusable(why)) => {
+                    unusable.get_or_insert(why);
+                }
+                Err(err) if matches!(err.refusal(), Some(Refusal::PricedByRate { .. })) => {
+                    refused.get_or_insert(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(err) = first_limit {
+            return Ok(GatheredEligibility::Limit(err));
+        }
+        if let Some(err) = ordered.error {
+            return Ok(GatheredEligibility::Error(err.into()));
+        }
+        if let Some(err) = refused {
+            return Ok(GatheredEligibility::Error(err));
+        }
+        if let Some(why) = unusable {
+            return Ok(GatheredEligibility::Unusable(why));
+        }
+        Ok(GatheredEligibility::NonePayable)
     }
 
     /// Pay without a request (Paykit spec 8.4): to the payee's Private Payment List, or its
@@ -4073,57 +4169,111 @@ impl Paykit {
         options: &PayOptions,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Chosen> {
-        let wanted = |id: &PaymentEndpointIdentifier| {
-            options.endpoint.as_ref().is_none_or(|want| want == id)
-                && allowed.is_none_or(|ids| ids.contains(id))
-        };
         if let PaymentMode::Public(_) = options.mode {
-            // The failures go into the call's list as each app is judged, so an error later in
-            // the read still returns those found before it ([`PayResult`]).
-            let (identity, mut records) = on_heap(|| {
-                self.public_records(
-                    payee,
-                    app,
-                    pricing.by,
-                    options.unconfirmed_identity_confirmed,
-                    public_failures,
-                )
-            })
-            .await??;
-            // The payee's public Payment List is every current app's public endpoints together
-            // (Paykit spec 4), handed to the method by App ID, then by identifier, so every
-            // payer device hands the same for the same records.
-            records.sort_by_key(|usable| usable.record.body().app_id);
-            let gathered: Vec<Choice> = records
-                .iter()
-                .flat_map(|usable| {
-                    usable
-                        .member
-                        .public_endpoints
-                        .iter()
-                        .filter(|(id, _)| wanted(id))
-                        .map(|(id, payload)| {
-                            let carrier = Carrier::Record(Box::new(usable.record.clone()));
-                            Choice::new(id, payload, usable.destination(id, payload), carrier, None)
-                        })
-                })
-                .collect();
-            // An app whose record served now failed gave no endpoints (`public_records`), so
-            // a request requiring it has no public destination (Paykit spec 4, 8.1), unless
-            // its records conflict and it keeps an earlier one (Dispatch spec 4.2). Each failure
-            // is in the refusal, and in the call's `PayResult` with any outcome.
-            if gathered.is_empty() {
-                let mut text =
-                    String::from("Paykit spec 4: the payee has no usable public endpoint");
-                for failure in public_failures.iter() {
-                    text.push_str(&format!("; {failure}"));
-                }
-                return Err(Refusal::NoDestination(text).into());
-            }
+            let (identity, gathered) = self
+                .gather_public_choices(payee, app, allowed, pricing.by, options, public_failures)
+                .await?;
             return self
                 .choose(payee, gathered, pricing, options, Some(&identity))?
                 .ok_or_else(|| unsupported("the payee's public endpoints"));
         }
+        let lists =
+            on_heap(|| self.gather_private_list_choices(payee, app, allowed, pricing.by, options))
+                .await?;
+        // Endpoints the conversion terms leave unusable refuse the payment for that, unless a
+        // list has expired or is used up: a newer list may serve then, and the payee is asked
+        // for it as below.
+        let unusable_by_terms = match self.choose(
+            payee,
+            lists.gathered,
+            pricing,
+            options,
+            lists.identity.as_ref(),
+        ) {
+            Ok(Some(chosen)) => return Ok(chosen),
+            Ok(None) => None,
+            Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+        let lists = GatheredLists {
+            gathered: Vec::new(),
+            ..lists
+        };
+        self.finish_no_private_list(payee, app, options, lists, unusable_by_terms)
+            .await
+    }
+
+    async fn gather_public_choices(
+        &mut self,
+        payee: &[u8; 32],
+        app: Option<[u8; 16]>,
+        allowed: Option<&[PaymentEndpointIdentifier]>,
+        pricing_by: Initiator,
+        options: &PayOptions,
+        public_failures: &mut Vec<PublicAppFailure>,
+    ) -> Result<(PeerIdentity, Vec<Choice>)> {
+        let wanted = |id: &PaymentEndpointIdentifier| {
+            options.endpoint.as_ref().is_none_or(|want| want == id)
+                && allowed.is_none_or(|ids| ids.contains(id))
+        };
+        // The failures go into the call's list as each app is judged, so an error later in
+        // the read still returns those found before it ([`PayResult`]).
+        let (identity, mut records) = on_heap(|| {
+            self.public_records(
+                payee,
+                app,
+                pricing_by,
+                options.unconfirmed_identity_confirmed,
+                public_failures,
+            )
+        })
+        .await??;
+        // The payee's public Payment List is every current app's public endpoints together
+        // (Paykit spec 4), handed to the method by App ID, then by identifier, so every
+        // payer device hands the same for the same records.
+        records.sort_by_key(|usable| usable.record.body().app_id);
+        let gathered: Vec<Choice> = records
+            .iter()
+            .flat_map(|usable| {
+                usable
+                    .member
+                    .public_endpoints
+                    .iter()
+                    .filter(|(id, _)| wanted(id))
+                    .map(|(id, payload)| {
+                        let carrier = Carrier::Record(Box::new(usable.record.clone()));
+                        Choice::new(id, payload, usable.destination(id, payload), carrier, None)
+                    })
+            })
+            .collect();
+        // An app whose record served now failed gave no endpoints (`public_records`), so
+        // a request requiring it has no public destination (Paykit spec 4, 8.1), unless
+        // its records conflict and it keeps an earlier one (Dispatch spec 4.2). Each failure
+        // is in the refusal, and in the call's `PayResult` with any outcome.
+        if gathered.is_empty() {
+            let mut text = String::from("Paykit spec 4: the payee has no usable public endpoint");
+            for failure in public_failures.iter() {
+                text.push_str(&format!("; {failure}"));
+            }
+            return Err(Refusal::NoDestination(text).into());
+        }
+        Ok((identity, gathered))
+    }
+
+    async fn gather_private_list_choices(
+        &mut self,
+        payee: &[u8; 32],
+        app: Option<[u8; 16]>,
+        allowed: Option<&[PaymentEndpointIdentifier]>,
+        pricing_by: Initiator,
+        options: &PayOptions,
+    ) -> Result<GatheredLists> {
+        let wanted = |id: &PaymentEndpointIdentifier| {
+            options.endpoint.as_ref().is_none_or(|want| want == id)
+                && allowed.is_none_or(|ids| ids.contains(id))
+        };
         let read = self.lists_read_of(payee).await?;
         // The version of each record's write selected from: every attempt on a list endpoint
         // is conditioned on it, never on a write the app refused (Dispatch spec 8.2).
@@ -4230,7 +4380,7 @@ impl Paykit {
                 .payee_identity(
                     payee,
                     Need::FreshCopy,
-                    pricing.by,
+                    pricing_by,
                     options.unconfirmed_identity_confirmed,
                 )
                 .await?
@@ -4443,18 +4593,45 @@ impl Paykit {
                 .collect(),
             _ => Vec::new(),
         };
-        // Endpoints the conversion terms leave unusable refuse the payment for that, unless a
-        // list has expired or is used up: a newer list may serve then, and the payee is asked
-        // for it as below.
-        let unusable_by_terms =
-            match self.choose(payee, gathered, pricing, options, identity.as_ref()) {
-                Ok(Some(chosen)) => return Ok(chosen),
-                Ok(None) => None,
-                Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
-                    Some(error)
-                }
-                Err(error) => return Err(error),
-            };
+        Ok(GatheredLists {
+            gathered,
+            identity,
+            held,
+            installed,
+            others,
+            paused_apps,
+            paused_lists,
+            paused_held_records,
+            offered,
+            live,
+            expired,
+            used_up,
+            device_clock_behind,
+        })
+    }
+
+    async fn finish_no_private_list(
+        &mut self,
+        payee: &[u8; 32],
+        app: Option<[u8; 16]>,
+        options: &PayOptions,
+        lists: GatheredLists,
+        unusable_by_terms: Option<PaykitError>,
+    ) -> Result<Chosen> {
+        let GatheredLists {
+            held,
+            installed,
+            others,
+            paused_apps,
+            paused_lists,
+            paused_held_records,
+            offered,
+            live,
+            expired,
+            used_up,
+            device_clock_behind,
+            ..
+        } = lists;
         if let Some(error) = unusable_by_terms {
             if !expired && !used_up {
                 return Err(error);

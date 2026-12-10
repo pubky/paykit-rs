@@ -1493,6 +1493,7 @@ impl Paykit {
                 .into(),
         )
         .into();
+        let mut payee_identity = None;
         if let (Some(hook), Some(key), Some(reservation)) =
             (authorize, funding_key, funding.as_ref())
         {
@@ -1516,24 +1517,48 @@ impl Paykit {
                 .into());
             }
             reservation.check_window_and_asset(&body.amount)?;
-            if per_period_destination && destinations.is_empty() {
+            let mut eligible = false;
+            for &candidate in destinations.iter().rev() {
+                let (rates, named) = if per_period_destination {
+                    (vec![candidate], None)
+                } else {
+                    (details.clone(), options.selected_period_rate())
+                };
+                let pricing = self
+                    .period_pricing(request, period, &body, rates, by, named)?
+                    .under_allowance();
+                match Box::pin(self.check_request_allowance_eligible(
+                    &request.payee,
+                    candidate,
+                    &body,
+                    &options,
+                    allowance_endpoints,
+                    &pricing,
+                    reservation,
+                    &mut payee_identity,
+                    public_failures,
+                ))
+                .await
+                {
+                    Ok(()) => {
+                        eligible = true;
+                        break;
+                    }
+                    Err(error)
+                        if per_period_destination
+                            && matches!(
+                                error.refusal(),
+                                Some(Refusal::NoDestination(_) | Refusal::UnsupportedEndpoint(_))
+                            ) =>
+                    {
+                        unavailable = error;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !eligible {
                 return Err(with_clock_note(unavailable, device_clock_behind));
             }
-            let candidates = self
-                .allowance_candidate_endpoints(
-                    &request.payee,
-                    &body,
-                    per_period_destination.then_some(destinations.as_slice()),
-                    accepted_endpoints.as_deref(),
-                    &options,
-                )
-                .await?;
-            reservation.check_eligible(
-                &*self.rail,
-                &body.amount,
-                crate::conversion::fixed_rates(body.conversion.as_ref()),
-                &candidates,
-            )?;
             let ctx = ExecutorContext {
                 request: *request,
                 period: Some(period),
@@ -1560,7 +1585,6 @@ impl Paykit {
                 }
             }
         }
-        let mut payee_identity = None;
         let Chosen {
             destination,
             carrier,

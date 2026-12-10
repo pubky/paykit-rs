@@ -587,59 +587,24 @@ impl AllowanceReservation {
         Ok(())
     }
 
-    /// Check the Allowance's active window, asset, and spending limits against candidate
-    /// rounded transfer amounts before invoking an Executor pre-execution hook (Paykit
-    /// spec 7.2, 8.3). Revalidated with the chosen endpoint and transfer amount in
+    /// Check whether a candidate rounded transfer `amount` satisfies the Allowance's asset
+    /// and spending limits before invoking an Executor pre-execution hook (Paykit spec 7.2,
+    /// 8.3). Revalidated with the chosen endpoint and transfer amount in
     /// [`AllowanceReservation::reserve`].
-    pub(crate) fn check_eligible(
-        &self,
-        rail: &dyn crate::Rail,
-        requested: &paykit_lib::PaymentAmount,
-        rates: Option<&[paykit_lib::Rate]>,
-        candidates: &[PaymentEndpointIdentifier],
-    ) -> Result<()> {
-        self.check_window_and_asset(requested)?;
+    pub(crate) fn check_amount_limits(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
         let terms = &self.checked.terms;
-        let mut first_limit_error = None;
-        let mut any_priced = false;
-        for endpoint_id in candidates {
-            if let crate::conversion::Priced::Plain(rounded) =
-                crate::conversion::price(rail, requested, rates, endpoint_id)
-            {
-                any_priced = true;
-                match check_limits(terms, &self.checked.usage, &rounded.value) {
-                    Ok(()) => return Ok(()),
-                    Err(limit) => {
-                        if first_limit_error.is_none() {
-                            let room = lifetime_room(terms, &self.checked.usage, &rounded.value);
-                            first_limit_error = Some(limit_refusal(
-                                limit,
-                                period_never_fits(terms, &rounded.value),
-                                room,
-                            ));
-                        }
-                    }
-                }
-            }
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
         }
-        if let Some(error) = first_limit_error {
-            return Err(error);
-        }
-        if !any_priced && !candidates.is_empty() {
-            return Err(Refusal::UnsupportedEndpoint(
-                "no candidate endpoint can transfer the Allowance's asset".into(),
-            )
-            .into());
-        }
-        if candidates.is_empty() {
-            if let Err(limit) = check_limits(terms, &self.checked.usage, &requested.value) {
-                let room = lifetime_room(terms, &self.checked.usage, &requested.value);
-                return Err(limit_refusal(
-                    limit,
-                    period_never_fits(terms, &requested.value),
-                    room,
-                ));
-            }
+        if let Err(limit) = check_limits(terms, &self.checked.usage, &amount.value) {
+            let room = lifetime_room(terms, &self.checked.usage, &amount.value);
+            return Err(limit_refusal(
+                limit,
+                period_never_fits(terms, &amount.value),
+                room,
+            ));
         }
         Ok(())
     }
