@@ -142,6 +142,9 @@ pub struct PaykitProtocol {
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
     /// set it, as for a protocol a host registers itself, when only the scopes decide.
     publishes_record: std::sync::atomic::AtomicU8,
+    /// The device-time bound for the backup's pending unblock cutoff during restore. The
+    /// installation's cutoff is merged without it. `u64::MAX` outside the SDK's constructor.
+    restore_unblock_bound: std::sync::atomic::AtomicU64,
     /// The app's rail, which names a proof's settlement (Paykit wire 1.5); without one, no
     /// proof names a settlement.
     rail: Option<Arc<dyn Rail>>,
@@ -178,6 +181,7 @@ impl PaykitProtocol {
             own: RwLock::new(None),
             continuity: RwLock::new(crate::loss::Continuity::default()),
             publishes_record: std::sync::atomic::AtomicU8::new(PUBLISHES_UNKNOWN),
+            restore_unblock_bound: std::sync::atomic::AtomicU64::new(u64::MAX),
             rail: None,
             extensions: Vec::new(),
             held_inventory: Default::default(),
@@ -195,6 +199,11 @@ impl PaykitProtocol {
         };
         self.publishes_record
             .store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_restore_unblock_bound(&self, bound: u64) {
+        self.restore_unblock_bound
+            .store(bound, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the app publishes its record: `None` when Paykit wasn't told.
@@ -606,6 +615,7 @@ pub(crate) fn restore_paykit_layer(
     layer: Option<&ProtocolLayer>,
     restoring: &RestoreContext<'_>,
     settlement: crate::receive::Settlement<'_>,
+    restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
@@ -1299,9 +1309,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::BlockFloor => {
-                let backup =
+                let mut backup =
                     state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
                         .map_err(|_| unread())?;
+                backup.to_ms = backup.to_ms.min(restore_unblock_bound);
                 if let Some(installed) = &mut pending_unblocks {
                     installed.to_ms = installed.to_ms.max(backup.to_ms);
                     installed.senders.extend(backup.senders);
@@ -2437,9 +2448,13 @@ impl Protocol for PaykitProtocol {
         // certificate the Dispatch takes and Paykit refuses writes nothing.
         check_certificate(restoring.cert())
             .map_err(|error| format!("the backup's certificate: {error}"))?;
-        restore_paykit_layer(layer, restoring, &|endpoint, proof| {
-            self.settlement_id(endpoint, proof)
-        })
+        restore_paykit_layer(
+            layer,
+            restoring,
+            &|endpoint, proof| self.settlement_id(endpoint, proof),
+            self.restore_unblock_bound
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     /// Check the applied original before delivering any Allowance reply (Paykit spec

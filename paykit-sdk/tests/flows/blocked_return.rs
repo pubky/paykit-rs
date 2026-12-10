@@ -1383,8 +1383,8 @@ async fn test_blocked_return_request_written_later_still_paid_only_by_hand() {
 
 #[tokio::test]
 async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_at_a_restore() {
-    // A backup carries a block mark and a widening dated two days past any service time it
-    // verified: a restore bounds them by that time plus the clock tolerance.
+    // A backup carries a block mark, a widening and an unblock cutoff dated two days past any
+    // service time it verified: a restore bounds them by that time plus the clock tolerance.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let ahead = w.clock.now_ms() + 2 * 24 * 60 * MINUTE_MS;
@@ -1405,6 +1405,7 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
         )
         .await
         .unwrap();
+    put_pending_unblocks(&mut wallet, ahead, w.bob_id()).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let restored = Paykit::restore(
@@ -1417,6 +1418,7 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
     .await
     .unwrap();
     let bound = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    assert_eq!(pending_unblocks(&restored).await["d"]["to_ms"], bound);
     let marks = restored
         .app()
         .protocol_scan("paykit", b"bd/")
@@ -1746,6 +1748,36 @@ async fn shared_floor(app: &Paykit) -> Option<u64> {
                 .ok()
                 .map(|record| record.floor_ms)
         })
+}
+
+/// The pending unblocks `app` holds (`bf`).
+async fn pending_unblocks(app: &Paykit) -> serde_json::Value {
+    serde_json::from_slice(
+        &app.app()
+            .protocol_get("paykit", b"bf")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+/// Set the pending unblocks `app` holds (`bf`) to one cutoff and sender.
+async fn put_pending_unblocks(app: &mut Paykit, to_ms: u64, sender: [u8; 32]) {
+    let pending = serde_json::json!({ "v": 3, "d": {
+        "to_ms": to_ms,
+        "senders": [sender]
+    } });
+    app.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"bf".to_vec(),
+                value: serde_json::to_vec(&pending).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -5027,6 +5059,146 @@ async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock
     assert!(restored.request(&request).await.unwrap().manual_only);
     let _ = restored
         .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
+    for installation_higher in [true, false] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+        wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+        let mut shop = w.shop().await;
+        let mut carol_shop = w
+            .join(
+                &w.carol,
+                "shop",
+                AppScopes::new().request().build().unwrap(),
+            )
+            .await;
+        let created = w.clock.now_ms();
+        let bobs = request_from(&mut shop, w.alice_id(), draft("1", created)).await;
+        let carols = request_from(&mut carol_shop, w.alice_id(), draft("2", created)).await;
+        wallet.receive(None).await.unwrap();
+        let lower = created + MINUTE_MS;
+        let higher = created + 2 * MINUTE_MS;
+        let (backup_cutoff, installation_cutoff) = if installation_higher {
+            (lower, higher)
+        } else {
+            (higher, lower)
+        };
+        put_pending_unblocks(&mut wallet, backup_cutoff, w.bob_id()).await;
+        let backup = wallet.backup().await.unwrap();
+        put_pending_unblocks(&mut wallet, installation_cutoff, w.carol_id()).await;
+        drop(wallet);
+
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(&w.alice, storage),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        let pending = pending_unblocks(&restored).await;
+        assert_eq!(
+            pending["d"]["to_ms"], higher,
+            "installation higher: {installation_higher}"
+        );
+        let mut senders = [w.bob_id(), w.carol_id()];
+        senders.sort_unstable();
+        assert_eq!(
+            pending["d"]["senders"],
+            serde_json::json!(senders),
+            "installation higher: {installation_higher}"
+        );
+        assert!(unblock_raise_owed(&restored).await);
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+        let _ = restored.receive(None).await;
+        assert!(unblock_raise_owed(&restored).await);
+        for request in [&bobs, &carols] {
+            assert!(restored.request(request).await.unwrap().manual_only);
+            let _ = restored
+                .pay_request_automatically(request, paykit_sdk::PayOptions::default())
+                .await
+                .outcome;
+        }
+        assert!(w.rail.all_pay_calls().is_empty());
+        assert!(unblock_raise_owed(&restored).await);
+    }
+}
+
+#[tokio::test]
+async fn test_blocked_return_restore_preserves_unblock_cutoff_with_a_lagging_clock() {
+    // The installation's service-time-derived cutoff must survive a restore and reload on a
+    // device whose clock is behind it, including the delayed request that the cutoff covers.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let backup = wallet.backup().await.unwrap();
+    wallet.app_mut().deny(&w.bob_id()).await.unwrap();
+    w.clock.advance_ms(11 * MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.bob_id()).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    w.clock.advance_ms(11 * MINUTE_MS);
+    let _ = wallet.receive(None).await;
+    assert!(unblock_raise_owed(&wallet).await);
+    let cutoff = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let delayed = request_from(&mut shop, w.alice_id(), draft("1", cutoff - MINUTE_MS)).await;
+    drop(wallet);
+
+    let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
+    let mut env = w.env(&w.alice, Arc::clone(&storage));
+    env.clock = lagging.clone() as Arc<dyn Clock>;
+    let restored = Box::pin(Paykit::restore(
+        env,
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let app_id = restored.app_id();
+    drop(restored);
+    let mut restored = w.load_on_clock(&w.alice, storage, app_id, lagging).await;
+    let pending = pending_unblocks(&restored).await;
+    assert_eq!(pending["d"]["to_ms"], cutoff);
+
+    reconciled(&mut restored).await;
+    restored.receive(None).await.unwrap();
+    assert!(!unblock_raise_owed(&restored).await);
+    assert_eq!(shared_floor(&restored).await, Some(cutoff));
+    assert!(restored.request(&delayed).await.unwrap().manual_only);
+    let _ = restored
+        .pay_request_automatically(&delayed, paykit_sdk::PayOptions::default())
         .await
         .outcome;
     assert!(w.rail.all_pay_calls().is_empty());

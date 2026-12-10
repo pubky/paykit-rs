@@ -952,6 +952,11 @@ impl Paykit {
             check_orphan_window(&config, rail.as_ref())?;
             crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
+            protocol.set_restore_unblock_bound(
+                env.clock
+                    .now_ms()
+                    .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
+            );
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
