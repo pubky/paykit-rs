@@ -1000,10 +1000,15 @@ impl Paykit {
         // as the hold (`crate::floor`), whatever the receive that met it got to, under a
         // refused certificate too: it is this app's own state.
         on_heap(|| self.keep_held_floor()).await?;
+        let taken_service_ms = self.app.highest_service_time();
+        self.protocol
+            .set_restore_unblock_bound(taken_service_ms.map_or(u64::MAX, |time| {
+                time.saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
+            }));
         let app = self.app.backup_layered().await?;
         Ok(PaykitBackup {
             app,
-            taken_service_ms: self.app.highest_service_time(),
+            taken_service_ms,
         })
     }
 

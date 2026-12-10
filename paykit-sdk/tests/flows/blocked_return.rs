@@ -1407,6 +1407,7 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
         .unwrap();
     put_pending_unblocks(&mut wallet, ahead, &[w.bob_id()]).await;
     let backup = wallet.backup().await.unwrap();
+    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     drop(wallet);
     let restored = Paykit::restore(
         w.env(&w.alice, store()),
