@@ -4963,6 +4963,76 @@ async fn test_blocked_return_divergent_floor_holds_a_repeat_the_user_started() {
 }
 
 #[tokio::test]
+async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock() {
+    // The backup predates the observed unblock. Restoring it in place must not drop the
+    // installation's owed raise without replacing it with a floor that covers the old request.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let created = w.clock.now_ms();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", created)).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!wallet.request(&request).await.unwrap().manual_only);
+    let backup = wallet.backup().await.unwrap();
+
+    // Block through the client so this request predates every floor, and observe that block.
+    // Another app's unblock is then observed, but one retryable failure leaves its raise owed
+    // by this installation alone.
+    wallet.app_mut().deny(&w.bob_id()).await.unwrap();
+    w.clock.advance_ms(11 * MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.bob_id()).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    w.clock.advance_ms(11 * MINUTE_MS);
+    let _ = wallet.receive(None).await;
+    assert!(unblock_raise_owed(&wallet).await);
+    let _ = wallet
+        .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(w.rail.all_pay_calls().is_empty());
+    assert!(unblock_raise_owed(&wallet).await);
+    drop(wallet);
+
+    let mut restored = Box::pin(Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let covering_floor = shared_floor(&restored)
+        .await
+        .is_some_and(|floor| floor >= created);
+    assert!(unblock_raise_owed(&restored).await || covering_floor);
+    reconciled(&mut restored).await;
+    assert!(restored.request(&request).await.unwrap().manual_only);
+    let _ = restored
+        .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
 async fn test_blocked_return_in_place_restore_keeps_the_highest_floor_seen() {
     // The wallet sees the floor at the hour; its backup is from before. Restored in place,
     // it keeps the floor it saw, so a request from before the hour is paid only by hand.

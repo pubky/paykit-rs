@@ -505,6 +505,27 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
+/// A fresh destination has none.
+fn previous_pending_unblocks(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<Option<crate::floor::PendingUnblocks>, String> {
+    let mut pending = None;
+    for (k, value) in restoring
+        .previous_local_scan(key::BLOCK_FLOOR.as_bytes())
+        .map_err(|_| "the installation's pending unblocks cannot be read")?
+    {
+        if k == key::BLOCK_FLOOR.as_bytes() {
+            pending = Some(
+                state::restored::<crate::floor::PendingUnblocks>(&k, &value, binder)
+                    .map_err(|_| "invalid retained pending unblocks")?,
+            );
+        }
+    }
+    Ok(pending)
+}
+
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
 /// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
@@ -774,6 +795,9 @@ pub(crate) fn restore_paykit_layer(
     // An in-place restore from an earlier backup keeps the installation's divergence hold
     // and highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
+    // Keep the installation's owed unblock raises and merge any the backup carries too: the
+    // later cutoff covers both, and either copy's senders stay held until the raise applies.
+    let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
     // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
     // (Paykit spec 8.1, wire 5.6).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
@@ -1275,9 +1299,19 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::BlockFloor => {
-                state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                let backup =
+                    state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
+                        .map_err(|_| unread())?;
+                match pending_unblocks.take() {
+                    Some(mut installed) => {
+                        installed.to_ms = installed.to_ms.max(backup.to_ms);
+                        installed.senders.extend(backup.senders);
+                        installed.senders.sort_unstable();
+                        installed.senders.dedup();
+                        pending_unblocks = Some(installed);
+                    }
+                    None => pending_unblocks = Some(backup),
+                }
                 continue;
             }
             StateKey::Ask { .. } => {
@@ -1965,6 +1999,12 @@ pub(crate) fn restore_paykit_layer(
         writes.push(
             state::local_put(key::LOSS_RECORDED, &recorded)
                 .map_err(|_| "the recorded provider loss cannot be written")?,
+        );
+    }
+    if let Some(pending) = pending_unblocks {
+        writes.push(
+            state::local_put(key::BLOCK_FLOOR, &pending)
+                .map_err(|_| "the pending unblocks cannot be written")?,
         );
     }
     if !floor_kept.is_empty() {
