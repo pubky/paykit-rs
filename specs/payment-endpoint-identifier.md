@@ -3,16 +3,21 @@
 | Field       | Value                                      |
 | ----------- | ------------------------------------------ |
 | Status      | Draft                                      |
-| Version     | 0.1                                        |
-| Last updated| 2026-04-21                                 |
+| Version     | 0.2                                        |
+| Last updated| 2026-12-10                                 |
 | Repository  | <https://github.com/pubky/paykit-rs>       |
 
 ## Abstract
 
-This document specifies a naming convention for *Payment Endpoint Identifiers*
-in Paykit: short, structured strings that name an unambiguous way for a payee
-to receive value. It also describes the recommended interoperable payload
-convention for the receiving details that accompany each identifier.
+This document specifies the naming convention and normative per-identifier facts
+for *Payment Endpoint Identifiers* in Paykit: short, structured strings that
+name an unambiguous way for a payee to receive value. It defines:
+
+1. The recommended three-segment identifier grammar and payload convention.
+2. A versioned normative identifier facts table (Section 7) binding each
+   listed identifier to its canonical asset, smallest unit, network (where the
+   identifier names one), and settling proof profiles so independent wallets and
+   route solvers agree on what an identifier means for automatic routing.
 
 The intent is to give implementers and downstream bindings (Swift, Kotlin) a
 single, consistent vocabulary to exchange, so that a payer and payee who
@@ -21,20 +26,24 @@ side-channel coordination.
 
 ## 1. Status of this document
 
-This is a *recommended* convention, not a mandatory one. Paykit's routing
-layer does not enforce identifier shape beyond the structural checks performed
-by [`PaymentEndpointIdentifier`](../paykit-lib/src/payment_endpoint.rs) (ASCII alphanumeric, `-`, `_`, `.`;
-max 64 characters; no path traversal; reserved Paykit storage values are
-rejected).
+Paykit's core protocol layer enforces only the structural syntax checks performed
+by [`PaymentEndpointIdentifier`](../paykit-lib/src/identifiers.rs) (ASCII
+alphanumeric, `-`, `_`, `.`; max 64 characters; no path traversal; reserved
+Paykit storage values are rejected; Paykit wire 1.4). Paykit never executes a
+rail and never interprets Payment Endpoint Payloads or verifies proofs on the
+wire.
 
-Identifiers that follow this specification are interoperable with Paykit
-clients that follow the same conventions. Identifiers that do not follow it
-may still be valid `PaymentEndpointIdentifier` values, but carry no cross-implementation
-guarantees.
+The three-segment naming convention in Sections 4-6 is recommended for
+interoperability and required by Paykit v0.2 for requests with conversion terms
+(Paykit wire 1.4).
 
-A future revision may introduce a formal registry, additional conformance
-checks, or normative validators. Until then, the grammar and conventions
-below are the working agreement.
+Section 7 publishes the **normative identifier facts table** (`table_version`).
+Implementations performing automatic routing (such as `paykit-solver` or
+automatic Allowance execution) MUST treat Section 7 as normative: an identifier
+that is absent from the table, or whose entry was added in a table version newer
+than the reader supports, is ineligible for automatic routing. A user-initiated
+payment by hand to any valid `PaymentEndpointIdentifier` supported by the host's
+payment method still works.
 
 ## 2. Conformance
 
@@ -99,9 +108,16 @@ The *asset* segment names the unit of value being transferred.
 The *rail* segment names the settlement system carrying the asset. Examples:
 
 - Base chain: `bitcoin`, `ethereum`, `solana`, `tron`.
+- Bitcoin test networks (normative rail values, Section 7): `testnet`, `signet`,
+  `regtest`.
 - Layer-2 or off-chain: `lightning`, `liquid`, `arbitrum`.
 - Fiat network: `sepa`, `ach`, `fps`.
 - Custodial provider: `revolut`, `cashapp`, `wise`.
+
+For on-chain Bitcoin endpoints, the rail segment MUST name the network explicitly
+using one of the four normative values: `bitcoin` (mainnet), `testnet`, `signet`,
+or `regtest`. Testnet4 defines neither a normative rail value nor a BOLT11
+currency in table version 1 and is therefore not automatically routable.
 
 When a rail is commonly written with an internal space or hyphen (e.g.
 "Faster Payments"), collapse it to a single lowercase token (`fps`) rather
@@ -148,7 +164,105 @@ gbp-fps-sortcode
 | `-btc-bitcoin-p2tr`            | Empty leading segment.                  |
 | `btc--p2tr`                    | Empty middle segment.                   |
 
-## 7. Payload
+## 7. Normative Identifier Facts Table
+
+For automatic routing and amount rounding to agree across independent wallets,
+payer and payee MUST agree on four facts for each listed Payment Endpoint
+Identifier: its `asset`, its smallest `unit`, its `network` (where the
+identifier names one), and the `settling_proofs` that settle a payment to it.
+In Paykit v0.2, `paykit-sdk` already relies on payer and payee agreeing on the
+smallest unit (`Rail::fraction_digits` and `paykit_lib::amount_for_endpoint`;
+Paykit spec 7.2 step 1, Paykit wire 1.2).
+
+### 7.1 Versioning and Automatic-Routing Eligibility
+
+- **Table version (`table_version`):** a positive integer starting at `1`. Each
+  row records the table version (`added_in`) that introduced it.
+- **Immutability:** once published, an entry's `asset`, `unit`, and `network`
+  MUST NOT change. Introducing incompatible semantics requires minting a new
+  identifier (Section 9). Adding new identifiers or appending new settling proof
+  profiles increments `table_version` by 1.
+- **Automatic-routing eligibility:** a reader supporting table version `V` MUST
+  treat an identifier as eligible for automatic routing (including shared route
+  solvers such as `paykit-solver` and automatic Allowance execution) only if the
+  identifier appears in the table with `added_in <= V`.
+- **Missing or newer entries:** an identifier that is missing from the table, or
+  whose entry has `added_in > V`, MUST be treated as ineligible for automatic
+  routing. A user-initiated payment by hand to that identifier still works if
+  the host's payment method supports it.
+
+### 7.2 Column Definitions
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `identifier` | string | Exact Payment Endpoint Identifier compared byte-for-byte (Section 4, rule 4). |
+| `added_in` | integer | Table version (`>= 1`) in which this entry became normative. |
+| `asset` | string | Canonical lowercase `Asset` code matching Paykit wire 1.2 (for example `btc`). |
+| `unit` | integer (`0..=18`) | Decimal fraction digits of the smallest unit paid on this endpoint (`Rail::fraction_digits`): `8` for satoshis (`10^-8 btc`), `11` for millisatoshis (`10^-11 btc`). Payer and payee MUST use this exact value when rounding amounts (`amount_for_endpoint`, Paykit spec 7.2 step 1). |
+| `network` | string or `-` | Normative settlement network named by the identifier (`bitcoin`, `testnet`, `signet`, `regtest`), or `-` (`null`) when the identifier is network-agnostic and the payload or wallet rail fixes the network (such as Lightning invoices/offers). |
+| `settling_proofs` | list of strings | Proof profiles whose verification settles a payment to this identifier. Direct rail profiles are always eligible; route proof profiles marked *(if advertised)* are accepted only when the payee advertises them in `paykit-features/1` (Section 7.4). |
+
+### 7.3 Table (Version 1)
+
+Current `table_version`: `1`
+
+| `identifier` | `added_in` | `asset` | `unit` | `network` | `settling_proofs` |
+| --- | --- | --- | --- | --- | --- |
+| `btc-lightning-bolt11` | `1` | `btc` | `11` | `-` | `bitcoin-bolt11-preimage`, `routed-fill-v1` *(if advertised)* |
+| `btc-lightning-bolt12` | `1` | `btc` | `11` | `-` | `bitcoin-bolt12-preimage`, `routed-fill-v1` *(if advertised)* |
+| `btc-lightning-lnurl` | `1` | `btc` | `11` | `-` | `bitcoin-bolt11-preimage`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2tr` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2wpkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2sh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-bitcoin-p2pkh` | `1` | `btc` | `8` | `bitcoin` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2tr` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2wpkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2sh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-testnet-p2pkh` | `1` | `btc` | `8` | `testnet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2tr` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2wpkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2sh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-signet-p2pkh` | `1` | `btc` | `8` | `signet` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2tr` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2wpkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2sh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+| `btc-regtest-p2pkh` | `1` | `btc` | `8` | `regtest` | `bitcoin-onchain-txout`, `routed-fill-v1` *(if advertised)* |
+
+Notes on version 1 entries:
+
+- `btc-lightning-lnurl` settles through a resolved BOLT11 invoice, so its direct
+  settling proof profile is `bitcoin-bolt11-preimage`.
+- **Deferred USDT entries:** USDT identifiers (such as `usdt-arbitrum-address`,
+  `usdt-ethereum-address`, and `usdt-tron-address`) wait for Paykit v0.2's USDT
+  proof profile and are intentionally omitted from table version `1`. They will
+  be added in a later table version once that proof profile is specified. Until
+  then, wallets MAY still pay USDT endpoints manually or via host-supplied
+  units, but USDT identifiers are not part of normative table version `1`.
+
+### 7.4 Route Proof Leg-Binding Rule
+
+Paykit v0.2 core wire validation treats `paykit.payment_proof`'s `proof` object
+as opaque and defines no core proof format or settlement ID on the wire (Paykit
+wire 1.5 and 4.10); verification and settlement-ID extraction are performed by
+the payee's payment method (`Rail::verify` and `Rail::settlement_id`).
+
+For proof profiles used by routed payments (such as `routed-fill-v1`):
+
+1. **Delivered-leg binding:** a route proof MUST carry the settlement ID of the
+   underlying rail leg that paid the payee, taken from that leg's delivery
+   reference (for example, the confirmed transaction output for an on-chain
+   delivery or the payment hash/preimage for a Lightning delivery), rather than
+   inventing a route-only identifier. When the payee's payment method credits
+   the proof, its `Rail::settlement_id` MUST derive the same settlement ID bytes
+   as a direct proof of that underlying delivery so Paykit's permanent
+   `settlements` marks (Paykit spec 6 and 8.1 step 4) prevent one payment from
+   being credited twice across direct and routed proofs.
+2. **Explicit payee advertisement:** a payee's payment method MUST accept a
+   route proof profile (such as `routed-fill-v1`) only if the payee advertises
+   that profile in `paykit-features/1`. Without that advertisement, the payee
+   accepts only direct rail proof profiles for the endpoint's identifier.
+
+## 8. Payload
 
 Each identifier is paired with a *Payment Endpoint Payload* that carries the
 actual receiving details. At the Paykit layer, this payload is opaque UTF-8
@@ -160,13 +274,13 @@ recommended payload convention is a JSON object encoded as UTF-8. Endpoint
 Format-specific code MAY require that convention for a given identifier, but
 the low-level Paykit library does not reject non-JSON payload strings.
 
-### 7.1 Recommended JSON fields
+### 8.1 Recommended JSON fields
 
 - `value` *(string, recommended)*: the primary handle on the rail. This is the
   address, invoice, offer, IBAN, tag, or equivalent identifier that a payer
   needs in order to initiate a transfer.
 
-### 7.2 Recommended field names
+### 8.2 Recommended field names
 
 Beyond `value`, a JSON payload MAY contain any fields the Endpoint Format
 requires. Additional fields MAY be of any JSON type (string, number,
@@ -189,14 +303,14 @@ Authors defining a new Endpoint Format MAY introduce further fields or may use a
 non-JSON payload shape when that is the native representation for the rail.
 Consistency with existing patterns is encouraged but not enforced.
 
-### 7.3 What does not belong in the payload
+### 8.3 What does not belong in the payload
 
 Per-payment details (the specific amount being sent, a memo for a single
 transfer, a label attached to one payment) belong in the *payment request*,
 not in the Payment Endpoint Payload. The payload describes what the payee
 accepts; the request describes a specific transfer.
 
-### 7.4 Examples
+### 8.4 Examples
 
 ```json
 // btc-bitcoin-p2tr
@@ -221,28 +335,33 @@ accepts; the request describes a specific transfer.
 }
 ```
 
-## 8. Extending the format
+## 9. Extending the format
 
 New identifiers are introduced simply by using them, following the
 conventions in Section 5. Before minting a new identifier, authors SHOULD
 check whether an existing identifier already covers the case. Duplicate
 names for the same semantic Endpoint Format harm interoperability.
 
+For automatic routing, a new identifier becomes eligible only when added to the
+normative identifier facts table (Section 7) under a new `table_version`. Until
+then, it remains usable for manual payment.
+
 Changes to an identifier's *meaning* after it is in use are a breaking
 change for any payer that has already implemented it. Where a new variant
 of a format emerges on the same rail, prefer a new Endpoint Format segment
 (`bolt12` alongside `bolt11`) to redefining an existing one.
 
-## 9. Relation to `paykit-lib`
+## 10. Relation to `paykit-lib`
 
 In the reference implementation, a Payment Endpoint Identifier is stored
-as a [`PaymentEndpointIdentifier`](../paykit-lib/src/payment_endpoint.rs). The `PaymentEndpointIdentifier` constructor
+as a [`PaymentEndpointIdentifier`](../paykit-lib/src/identifiers.rs). The `PaymentEndpointIdentifier` constructor
 performs structural validation (character set, length, reserved values,
 path-traversal rejection) but does not enforce the three-segment shape
 defined here. Callers that want to verify conformance to this
-specification SHOULD apply an additional check on top of `PaymentEndpointIdentifier::new`.
+specification SHOULD apply `PaymentEndpointIdentifier::is_recommended_form`
+on top of `PaymentEndpointIdentifier::new`.
 
-Payment Endpoint Payloads are stored as [`PaymentEndpointPayload`](../paykit-lib/src/payment_endpoint.rs)
+Payment Endpoint Payloads are stored as [`PaymentEndpointPayload`](../paykit-lib/src/identifiers.rs)
 UTF-8 strings. The reference implementation does not parse or validate payloads
 as JSON at the Paykit layer.
 
@@ -250,7 +369,7 @@ The reserved identifier `private` is used internally by Paykit storage paths; it
 `PaymentEndpointIdentifier` construction and therefore cannot appear as
 conforming identifiers under this specification either.
 
-## 10. Security considerations
+## 11. Security considerations
 
 - Identifiers are untrusted input when received from a counterparty. Implementations
   MUST treat them as opaque tokens and MUST NOT interpret any segment as a
@@ -264,14 +383,13 @@ conforming identifiers under this specification either.
   party that knows the payee's public key; authors MUST consider this when
   deciding which Payment Endpoints to publish publicly versus exchange privately. See
   the Private Payment List sections of the [README](../README.md) and
-  [paykit-lib README](../paykit-lib/README.md) for the current Encrypted Link
-  flow.
+  [paykit-lib README](../paykit-lib/README.md).
 - Byte-for-byte comparison (Section 4, rule 4) is a security property as
   well as a correctness one: case-insensitive or normalising matchers can
   cause a payer to treat two distinct identifiers as equivalent and select
   the wrong Payment Endpoint.
 
-## 11. References
+## 12. References
 
 - [RFC 2119]: Key words for use in RFCs to indicate requirement levels.
 - [RFC 5234]: Augmented BNF for Syntax Specifications: ABNF.
