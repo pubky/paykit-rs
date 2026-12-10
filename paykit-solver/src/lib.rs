@@ -6,6 +6,10 @@
 //!
 //! - [`rank`] orders candidates by the facts adapters supply ([`Candidate`]); it knows no provider
 //!   by name. The same function pre-ranks candidates before quoting, from indicative prices.
+//! - [`identifiers`] holds the versioned normative Payment Endpoint Identifier facts table
+//!   (`specs/payment-endpoint-identifier.md` Section 7).
+//! - [`mod@plan`] runs Stage A/B hard eligibility gates, direct-first short-circuiting, mode-specific
+//!   RFQ discovery, and single-route confirmed execution over host-supplied adapters.
 //! - [`bitcoin`] holds the Bitcoin rail checks and the direct and service-leg candidates moved
 //!   from bitkit-core's `paykit_route` module, so a wallet gets the same routing from Paykit.
 //! - [`token`] holds the direct and service-leg candidates for other assets, such as USDT on
@@ -24,10 +28,21 @@
 )]
 
 pub mod bitcoin;
+pub mod identifiers;
 mod math;
+pub mod plan;
 mod rank;
 pub mod token;
 
+pub use identifiers::{
+    IdentifierFacts, IdentifierTable, IDENTIFIER_TABLE_VERSION, PROOF_BITCOIN_BOLT11_PREIMAGE,
+    PROOF_BITCOIN_BOLT12_PREIMAGE, PROOF_BITCOIN_ONCHAIN_TXOUT, PROOF_ROUTED_FILL_V1,
+};
+pub use plan::{
+    execute, plan, ExecuteOutcome, FundingOutcome, IndicativeRoute, PlanDeadlines, PlanPolicy,
+    PlanRequest, PlannedRoute, ProviderCommitOutcome, QuoteAdapter, QuotedRoute, RouteExecutor,
+    RoutePlan, DEFAULT_MIN_QUOTE_FRESHNESS_S,
+};
 pub use rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, EtaBucket, Group, Mode, Policy,
     SolverError,
