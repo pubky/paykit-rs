@@ -22,6 +22,10 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    ignore:
+      # Moves only with the `uniffi` crate pin, the podspec dependency and
+      # scripts/prepare-bindings.mjs, so a lone bump cannot merge.
+      - dependency-name: "uniffi-bindgen-react-native"
 
   - package-ecosystem: npm
     directory: /paykit-react-native/example

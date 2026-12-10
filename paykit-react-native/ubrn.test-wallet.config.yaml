@@ -1,16 +1,13 @@
 # uniffi-bindgen-react-native configuration for the example app's smoke test.
-# It is ubrn.config.yaml with the paykit-ffi `test-wallet` feature, which adds
-# the in-process test checkout (paykit-ffi/tests/hosts/checkout.rs). The
-# `build:ios:test-wallet` and `build:android:test-wallet` npm scripts use it.
-# Never publish a package built with it: `npm run pack:check` refuses one.
-# A test in src/__tests__/native-build.test.ts keeps the two files the same
-# apart from the feature.
-#
-# uniffi-bindgen-react-native configuration.
 # Reference: node_modules/uniffi-bindgen-react-native/docs/src/reference/config-yaml.md
 #
-# `npm run build:native` runs `ubrn build ios` and `ubrn build android` with
-# this file. It is the only list of targets: scripts that need them read it.
+# Only the `build:ios:test-wallet` and `build:android:test-wallet` npm
+# scripts read this file; `npm run build:native` and the other scripts read
+# ubrn.config.yaml. It must differ from ubrn.config.yaml only by the
+# paykit-ffi `test-wallet` feature, which adds the in-process test checkout
+# (paykit-ffi/tests/hosts/checkout.rs); a test in
+# src/__tests__/native-build.test.ts enforces that. Never publish a package
+# built with it: `npm run pack:check` refuses one.
 rust:
   # Local crate in this repository; never a git checkout.
   directory: ../paykit-ffi

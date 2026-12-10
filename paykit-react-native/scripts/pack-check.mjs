@@ -1,7 +1,8 @@
 // Check what `npm pack` would publish: the prebuilt iOS XCFramework and
 // Android libraries, the C++ and TypeScript sources and the compiled lib/.
 // Every generated binding must have been prepared by prepare-bindings.mjs,
-// and none may come from a test-wallet build (`build:*:test-wallet`).
+// and no binding or native library may come from a test-wallet build
+// (`build:*:test-wallet`).
 // Run `npm run build:native` first. Prints the file list and the sizes.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -82,6 +83,18 @@ export function testWalletExports(source) {
   );
 }
 
+/**
+ * Whether a native library names a test-wallet export. An exported name is
+ * stored as plain text in the symbol string table of each packed format:
+ * the ELF `.dynstr` of `libpaykit.so`, which stripping keeps, and the Mach-O
+ * string tables in the XCFramework's `libpaykit.a`. Scanning the bytes reads
+ * both formats on every runner, with no `nm` that has to know them, and
+ * finds every name `nm` would list.
+ */
+export function namesTestWalletExport(bytes, testExport) {
+  return testExport.test(bytes.toString('latin1'));
+}
+
 function checkPack() {
   const pack = packJson(['--dry-run']);
   const files = pack.files.map((file) => file.path).sort();
@@ -110,9 +123,19 @@ function checkPack() {
   const testExport = testWalletExports(
     readFileSync(TEST_WALLET_SOURCE, 'utf8')
   );
-  const testWallet = generated
-    .filter(({ source }) => testExport.test(source))
-    .map(({ file }) => file);
+  const testWallet = [
+    ...generated
+      .filter(({ source }) => testExport.test(source))
+      .map(({ file }) => file),
+    ...files
+      .filter((file) => /\.(?:a|so)$/.test(file))
+      .filter((file) =>
+        namesTestWalletExport(
+          readFileSync(path.join(packageDir, file)),
+          testExport
+        )
+      ),
+  ];
   const problems = [
     ...missing.map((file) => `missing: ${file}`),
     ...forbidden.map((file) => `must not be packed: ${file}`),
@@ -130,7 +153,7 @@ function checkPack() {
   }
 }
 
-// Run as a script, not when a test imports testWalletExports.
+// Run as a script, not when a test imports its helpers.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   checkPack();
 }

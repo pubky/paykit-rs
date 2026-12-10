@@ -212,10 +212,13 @@ A declared error, such as `StorageError`, `HomeserverError` or `MethodError`,
 is the host's own answer and goes to Paykit as it is, reason included, so
 never put wallet data or secrets in its reason. Throwing `null`, `undefined`,
 a string or a plain object is handled the same way as throwing an `Error`.
+So is a result or declared error that the bindings can't convert, such as
+`undefined` where the method returns a record, or a number in a reason.
 
 ubrn 0.29.3-1 would hand Paykit the text of what was thrown, and a thrown
-`null` or `undefined` would break its error handling. The bindings are
-guarded against both by `src/hostCallbacks.ts`, which
+`null` or `undefined`, or a result or declared error that can't be
+converted, would break its error handling. The bindings are guarded against
+these by `src/hostCallbacks.ts`, which
 `scripts/prepare-bindings.mjs` wires into every callback.
 
 ### The store

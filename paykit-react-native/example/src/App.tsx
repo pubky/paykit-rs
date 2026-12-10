@@ -44,10 +44,10 @@ const STATUS: Record<
   StepStatus,
   { mark: string; label: string; color: keyof Palette }
 > = {
-  pending: { mark: '·', label: 'Not run', color: 'muted' },
+  pending: { mark: '\u00b7', label: 'Not run', color: 'muted' },
   running: { mark: '', label: 'Running', color: 'muted' },
-  pass: { mark: '✓', label: 'Passed', color: 'pass' },
-  fail: { mark: '✕', label: 'Failed', color: 'fail' },
+  pass: { mark: '\u2713', label: 'Passed', color: 'pass' },
+  fail: { mark: '\u2715', label: 'Failed', color: 'fail' },
 };
 
 function initialRows(): StepResult[] {

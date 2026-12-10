@@ -14,7 +14,7 @@ import {
   type UniffiByteArray,
   uniffiTraitInterfaceCallWithError as runtimeCallWithError,
 } from 'uniffi-bindgen-react-native';
-import { MethodError } from '../generated/paykit';
+import paykit, { MethodError, type MethodOutcome } from '../generated/paykit';
 import {
   CALLBACK_FAILURE,
   uniffiTraitInterfaceCall,
@@ -67,6 +67,20 @@ function handlers() {
     lowerString: lower,
   };
 }
+
+const { FfiConverterTypeMethodError, FfiConverterTypeMethodOutcome } =
+  paykit.converters;
+const lowerMethodError = FfiConverterTypeMethodError.lower.bind(
+  FfiConverterTypeMethodError
+);
+
+/** A declared error with a number where its string belongs. */
+function malformedDeclaredError() {
+  return new MethodError.Unknown({ reason: 42 as unknown as string });
+}
+
+/** Lets every pending promise callback run. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('host callback guards', () => {
   test.each(UNDECLARED)(
@@ -196,6 +210,90 @@ describe('host callback guards', () => {
     expect(h.lowered).toEqual([]);
   });
 
+  test('test_host_callbacks_async_reports_value_that_fails_to_lower', async () => {
+    // As the generated async `handleSuccess` does: lower, then answer Rust.
+    const h = handlers();
+    const complete = jest.fn();
+    uniffiTraitInterfaceCallAsyncWithError(
+      () => Promise.resolve(undefined as unknown as MethodOutcome),
+      (value: MethodOutcome) =>
+        complete(FfiConverterTypeMethodOutcome.lower(value)),
+      h.handleError,
+      MethodError.instanceOf,
+      lowerMethodError,
+      h.lowerString
+    );
+    await expect(h.answered).resolves.toEqual([
+      CALL_UNEXPECTED_ERROR,
+      CALLBACK_FAILURE,
+    ]);
+    await settle();
+    expect(complete).not.toHaveBeenCalled();
+    expect(h.handleError).toHaveBeenCalledTimes(1);
+    expect(h.lowered).toEqual([CALLBACK_FAILURE]);
+  });
+
+  test('test_host_callbacks_async_reports_declared_error_that_fails_to_lower', async () => {
+    const h = handlers();
+    uniffiTraitInterfaceCallAsyncWithError(
+      () => Promise.reject(malformedDeclaredError()),
+      jest.fn(),
+      h.handleError,
+      MethodError.instanceOf,
+      lowerMethodError,
+      h.lowerString
+    );
+    await expect(h.answered).resolves.toEqual([
+      CALL_UNEXPECTED_ERROR,
+      CALLBACK_FAILURE,
+    ]);
+    await settle();
+    expect(h.handleError).toHaveBeenCalledTimes(1);
+    expect(h.lowered).toEqual([CALLBACK_FAILURE]);
+  });
+
+  test('test_host_callbacks_sync_reports_declared_error_that_fails_to_lower', () => {
+    const h = handlers();
+    expect(() =>
+      uniffiTraitInterfaceCallWithError(
+        () => {
+          throw malformedDeclaredError();
+        },
+        jest.fn(),
+        h.handleError,
+        MethodError.instanceOf,
+        lowerMethodError,
+        h.lowerString
+      )
+    ).not.toThrow();
+    expect(h.handleError).toHaveBeenCalledTimes(1);
+    expect(h.handleError).toHaveBeenCalledWith(
+      CALL_UNEXPECTED_ERROR,
+      encode(CALLBACK_FAILURE)
+    );
+    expect(h.lowered).toEqual([CALLBACK_FAILURE]);
+  });
+
+  test('test_host_callbacks_sync_reports_value_that_fails_to_lower', () => {
+    const h = handlers();
+    const written = jest.fn();
+    uniffiTraitInterfaceCallWithError(
+      () => undefined as unknown as MethodOutcome,
+      (value: MethodOutcome) =>
+        written(FfiConverterTypeMethodOutcome.lower(value)),
+      h.handleError,
+      MethodError.instanceOf,
+      lowerMethodError,
+      h.lowerString
+    );
+    expect(written).not.toHaveBeenCalled();
+    expect(h.handleError).toHaveBeenCalledTimes(1);
+    expect(h.handleError).toHaveBeenCalledWith(
+      CALL_UNEXPECTED_ERROR,
+      encode(CALLBACK_FAILURE)
+    );
+  });
+
   test('test_host_callbacks_pass_result_and_signal', async () => {
     const h = handlers();
     const handleSuccess = jest.fn();
@@ -227,6 +325,27 @@ describe('host callback guards', () => {
 describe('prepared generated bindings', () => {
   const generated = path.join(__dirname, '..', 'generated');
   const files = readdirSync(generated).filter((name) => name.endsWith('.ts'));
+
+  test('test_host_callbacks_generated_async_success_answers_last', () => {
+    // The async `handleSuccess` guard answers a throw with `handleError`.
+    // That is a single answer only while every generated async
+    // `handleSuccess` is one `uniffiFutureCallback.call(...)`, whose
+    // arguments, and so any lowering, are built before Rust is answered.
+    const source = readFileSync(path.join(generated, 'paykit.ts'), 'utf8');
+    const bodies = [
+      ...source.matchAll(
+        /const uniffiHandleSuccess = \(\s*returnValue[^)]*\) => \{([\s\S]*?)\n {6}\};/g
+      ),
+    ].map((match) => match[1]!.trim());
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const body of bodies) {
+      expect(body.startsWith('uniffiFutureCallback.call(')).toBe(true);
+      expect(body.endsWith(');')).toBe(true);
+      expect(
+        body.split('\n').filter((line) => line.endsWith(';'))
+      ).toHaveLength(1);
+    }
+  });
 
   test('test_host_callbacks_generated_bindings_need_no_preparation', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'paykit-host-callbacks-'));

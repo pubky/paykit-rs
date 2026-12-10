@@ -262,4 +262,50 @@ describe('Test wallet build', () => {
       false,
     ]);
   });
+
+  test('test_pack_check_finds_test_wallet_exports_in_native_libraries', () => {
+    // pack-check.mjs also refuses a packed libpaykit.so or libpaykit.a that
+    // exports one, as a test-wallet Android build next to a production iOS
+    // build leaves them.
+    const script = path.join(packageDir, 'scripts', 'pack-check.mjs');
+    const probe = `
+      import { readFileSync } from 'node:fs';
+      import { namesTestWalletExport, testWalletExports } from ${JSON.stringify(script)};
+      const pattern = testWalletExports(readFileSync(process.argv[1], 'utf8'));
+      const libraries = JSON.parse(process.argv[2]);
+      console.log(JSON.stringify(libraries.map((names) =>
+        namesTestWalletExport(Buffer.from(names, 'latin1'), pattern)
+      )));
+    `;
+    // Symbol string tables between binary bytes: ELF names have no prefix,
+    // Mach-O names a leading underscore.
+    const table = (...names: string[]) =>
+      `\x7fELF\x02\x01\x00\xff${names.join('\x00')}\x00\x8b`;
+    const libraries = [
+      table(
+        'uniffi_paykit_fn_method_wallethost_complete_enrollment',
+        'uniffi_paykit_fn_func_enrolled_test_checkout'
+      ),
+      table('_uniffi_paykit_fn_method_checkoutfixture_host'),
+      table('_uniffi_paykit_fn_free_checkoutfixture'),
+      // Production names only.
+      table(
+        'uniffi_paykit_fn_method_wallethost_complete_enrollment',
+        '_uniffi_paykit_fn_constructor_methodtransfer_new'
+      ),
+    ];
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        probe,
+        path.join(repoRoot, 'paykit-ffi/tests/hosts/checkout.rs'),
+        JSON.stringify(libraries),
+      ],
+      { encoding: 'utf8' }
+    );
+    expect(result.stderr).toBe('');
+    expect(JSON.parse(result.stdout)).toEqual([true, true, true, false]);
+  });
 });

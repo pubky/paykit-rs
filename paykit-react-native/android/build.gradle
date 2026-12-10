@@ -25,7 +25,15 @@ def reactNativeArchitectures() {
   def supported = ["x86_64", "arm64-v8a"]
   def value = rootProject.getProperties().get("reactNativeArchitectures")
   def requested = value ? value.split(",").collect { it.trim() } : supported
-  return requested.findAll { supported.contains(it) }
+  def filtered = requested.findAll { supported.contains(it) }
+  // An empty list would apply no ABI filter at all.
+  if (filtered.isEmpty()) {
+    throw new GradleException(
+      "@synonymdev/react-native-paykit supports only the 64-bit ABIs arm64-v8a and x86_64, " +
+        "but reactNativeArchitectures is ${value}. Add at least one of them."
+    )
+  }
+  return filtered
 }
 
 def isNewArchitectureEnabled() {

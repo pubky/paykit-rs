@@ -12,7 +12,14 @@
 // Swift, only a fixed text crosses to Paykit for a failure the method doesn't
 // declare (paykit-ffi/README.md). A declared error is the host's own answer
 // and goes as it is.
+//
+// A value or declared error that doesn't lower, such as an async method
+// resolving with `undefined` where it returns a record, throws from code the
+// wrappers run outside their own error handling. The asynchronous wrapper then
+// never answers, and the synchronous one throws into the C++. The guards below
+// answer such a call with the fixed failure too.
 import {
+  CALL_UNEXPECTED_ERROR,
   type UniffiByteArray,
   type UniffiForeignFuture,
   uniffiTraitInterfaceCall as runtimeCall,
@@ -86,6 +93,57 @@ function lowerCallbackFailure(lower: LowerString): LowerString {
   return () => lower(CALLBACK_FAILURE);
 }
 
+/**
+ * An async callback's `lowerError`, throwing only the fixed failure when the
+ * host's declared error doesn't lower, such as one with a number where a
+ * string belongs.
+ *
+ * ubrn's async wrapper calls `handleError(CALL_ERROR, lowerError(error))`, so
+ * a throw here comes before that answer. It catches the throw and answers
+ * `handleError(CALL_UNEXPECTED_ERROR, lowerString(...))` once instead. The
+ * fixed `Error` keeps the text it builds from the throw from throwing again.
+ */
+function guardLowerErrorAsync<E>(
+  lowerError: (error: E) => UniffiByteArray
+): (error: E) => UniffiByteArray {
+  return (error) => {
+    try {
+      return lowerError(error);
+    } catch {
+      throw new Error(CALLBACK_FAILURE);
+    }
+  };
+}
+
+/**
+ * An async callback's `handleSuccess`, answering with the fixed failure when
+ * the host's value doesn't lower.
+ *
+ * ubrn calls it as `.then(handleSuccess, onRejected)`, so nothing catches a
+ * throw from it and Rust would never be answered. Answering from here can't
+ * answer Rust twice: every generated async `handleSuccess` is the one statement
+ * `uniffiFutureCallback.call(..., { returnValue: lower(value), ... })`, and
+ * the C++ behind `call` converts both arguments before it calls Rust's
+ * completion and does nothing after it. So a throw out of it means Rust has
+ * not been answered yet. `onRejected` of the same `.then` never runs for it,
+ * and ubrn's `settled` is already set in the `.finally` before it, so a later
+ * free of the future doesn't abort it. A test checks that shape of the
+ * generated bindings.
+ */
+function guardHandleSuccessAsync<T>(
+  handleSuccess: (value: T) => void,
+  handleError: HandleError,
+  lowerString: LowerString
+): (value: T) => void {
+  return (value) => {
+    try {
+      handleSuccess(value);
+    } catch {
+      handleError(CALL_UNEXPECTED_ERROR, lowerString(CALLBACK_FAILURE));
+    }
+  };
+}
+
 export function uniffiTraitInterfaceCall<T>(
   makeCall: () => T,
   handleSuccess: (value: T) => void,
@@ -108,14 +166,25 @@ export function uniffiTraitInterfaceCallWithError<T, E extends Error>(
   lowerError: (error: E) => UniffiByteArray,
   lowerString: LowerString
 ): void {
-  runtimeCallWithError(
-    guardHostCall(makeCall),
-    handleSuccess,
-    handleError,
-    isErrorType,
-    lowerError,
-    lowerCallbackFailure(lowerString)
-  );
+  try {
+    runtimeCallWithError(
+      guardHostCall(makeCall),
+      handleSuccess,
+      handleError,
+      isErrorType,
+      lowerError,
+      lowerCallbackFailure(lowerString)
+    );
+  } catch {
+    // ubrn's catch runs `handleError(CALL_ERROR, lowerError(error))`, so a
+    // declared error that doesn't lower throws out of it before it answers.
+    // A value that doesn't lower throws from `handleSuccess` inside ubrn's
+    // `try`, and is answered there through the guarded `lowerString`. Even
+    // an answer written before a throw couldn't make this a second one: a
+    // synchronous callback answers Rust only by returning, and
+    // `handleError` just writes the result the generated code returns.
+    handleError(CALL_UNEXPECTED_ERROR, lowerString(CALLBACK_FAILURE));
+  }
 }
 
 export function uniffiTraitInterfaceCallAsync<T>(
@@ -126,7 +195,7 @@ export function uniffiTraitInterfaceCallAsync<T>(
 ): UniffiForeignFuture {
   return runtimeCallAsync(
     guardHostCallAsync(makeCall),
-    handleSuccess,
+    guardHandleSuccessAsync(handleSuccess, handleError, lowerString),
     handleError,
     lowerCallbackFailure(lowerString)
   );
@@ -142,10 +211,10 @@ export function uniffiTraitInterfaceCallAsyncWithError<T, E>(
 ): UniffiForeignFuture {
   return runtimeCallAsyncWithError(
     guardHostCallAsync(makeCall),
-    handleSuccess,
+    guardHandleSuccessAsync(handleSuccess, handleError, lowerString),
     handleError,
     isErrorType,
-    lowerError,
+    guardLowerErrorAsync(lowerError),
     lowerCallbackFailure(lowerString)
   );
 }
