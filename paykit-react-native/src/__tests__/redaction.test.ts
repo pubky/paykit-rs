@@ -13,6 +13,7 @@ import paykit, {
   MethodProof,
   StorageError,
 } from '../generated/paykit';
+import { uniffiTypeNameSymbol } from 'uniffi-bindgen-react-native';
 import { redactLifted } from '../redaction';
 
 // Lifts values through the converters of the prepared bindings in
@@ -192,6 +193,27 @@ describe('redaction of lifted wallet values', () => {
     ).value;
     expect(Object.keys(storage)).toEqual(['tag', 'inner']);
     expect(inspect(storage)).toContain('size: 9n, cap: 8n');
+  });
+
+  test('test_redaction_keeps_tuple_case_inner_an_array', () => {
+    // As ubrn lifts a tuple enum case: its fields in a frozen array.
+    const converter = redactLifted('Sample', {
+      read: () => ({
+        [uniffiTypeNameSymbol]: 'Sample',
+        tag: 'Pair',
+        inner: Object.freeze([SECRET, 2]),
+      }),
+    });
+    const value = converter.read();
+    expectRedacted(value, '<Sample redacted>');
+    const inner = value.inner;
+    expectRedacted(inner, '<Sample redacted>');
+    expect(Array.isArray(inner)).toBe(true);
+    expect(inner).toHaveLength(2);
+    const [first, second] = inner;
+    expect(first).toBe(SECRET);
+    expect(second).toBe(2);
+    expect(Object.isFrozen(inner)).toBe(true);
   });
 
   test('test_redaction_refuses_unrecognised_lifted_value', () => {

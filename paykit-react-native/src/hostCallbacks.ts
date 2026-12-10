@@ -150,12 +150,20 @@ export function uniffiTraitInterfaceCall<T>(
   handleError: HandleError,
   lowerString: LowerString
 ): void {
-  runtimeCall(
-    guardHostCall(makeCall),
-    handleSuccess,
-    handleError,
-    lowerCallbackFailure(lowerString)
-  );
+  try {
+    runtimeCall(
+      guardHostCall(makeCall),
+      handleSuccess,
+      handleError,
+      lowerCallbackFailure(lowerString)
+    );
+  } catch {
+    // ubrn's catch builds its text with `e.toString()` before it answers, so
+    // a `handleSuccess` that throws `null` or `undefined` throws out of it
+    // unanswered. As in `uniffiTraitInterfaceCallWithError` below, this
+    // can't be a second answer.
+    handleError(CALL_UNEXPECTED_ERROR, lowerString(CALLBACK_FAILURE));
+  }
 }
 
 export function uniffiTraitInterfaceCallWithError<T, E extends Error>(

@@ -52,7 +52,11 @@ function redact<T>(typeName: string, value: T): T {
   const description = `<${typeName} redacted>`;
   if ((value as Record<symbol, unknown>)[uniffiTypeNameSymbol] === typeName) {
     if ('inner' in value) {
-      const inner = { ...(value.inner as object) };
+      // A tuple case's `inner` is an array: copy it as one, so it keeps its
+      // length and stays iterable.
+      const inner: object = Array.isArray(value.inner)
+        ? [...(value.inner as unknown[])]
+        : { ...(value.inner as object) };
       Object.defineProperty(value, 'inner', {
         value: Object.freeze(conceal(inner, description)),
       });

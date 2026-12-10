@@ -158,6 +158,26 @@ describe('host callback guards', () => {
     );
   });
 
+  test('test_host_callbacks_without_error_type_report_success_throw', () => {
+    const h = handlers();
+    expect(() =>
+      uniffiTraitInterfaceCall(
+        () => 7,
+        () => {
+          throw undefined;
+        },
+        h.handleError,
+        h.lowerString
+      )
+    ).not.toThrow();
+    expect(h.handleError).toHaveBeenCalledTimes(1);
+    expect(h.handleError).toHaveBeenCalledWith(
+      CALL_UNEXPECTED_ERROR,
+      encode(CALLBACK_FAILURE)
+    );
+    expect(h.lowered).toEqual([CALLBACK_FAILURE]);
+  });
+
   test('test_host_callbacks_unguarded_null_throws_again', () => {
     // Why the guard exists: ubrn's own wrapper throws on a thrown null.
     const h = handlers();

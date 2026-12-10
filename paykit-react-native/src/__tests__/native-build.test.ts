@@ -93,12 +93,17 @@ describe('Package version', () => {
     const cargo = read(repoRoot, 'Cargo.toml');
     const workspacePackage = cargo.slice(cargo.indexOf('[workspace.package]'));
     const expected = workspacePackage.match(/^version = "([^"]+)"$/m)?.[1];
-    const { version } = JSON.parse(read(packageDir, 'package.json'));
+    const { name, version } = JSON.parse(read(packageDir, 'package.json'));
     const lock = JSON.parse(read(packageDir, 'package-lock.json'));
+    // `npm run example:refresh` rewrites a stale entry for the packed package.
+    const exampleLock = JSON.parse(
+      read(packageDir, 'example/package-lock.json')
+    );
     expect(expected).toBeDefined();
     expect(version).toBe(expected);
     expect(lock.version).toBe(expected);
     expect(lock.packages[''].version).toBe(expected);
+    expect(exampleLock.packages[`node_modules/${name}`].version).toBe(expected);
   });
 });
 
