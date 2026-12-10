@@ -219,6 +219,18 @@ impl PaykitBackup {
             app: AppBackup::from_bytes(bytes)?,
         })
     }
+
+    fn taken_service_ms(&self) -> Result<Option<u64>> {
+        #[derive(serde::Deserialize)]
+        struct BackupTime {
+            taken_service_ms: Option<u64>,
+        }
+
+        let time: BackupTime = serde_json::from_slice(&self.app.to_bytes()?).map_err(|_| {
+            AppError::InvalidData("the backup's verified service time can't be read".into())
+        })?;
+        Ok(time.taken_service_ms)
+    }
 }
 
 /// The Paykit messages a restore held for Paykit to decide (Paykit spec 7.2, Dispatch spec
@@ -953,8 +965,9 @@ impl Paykit {
             crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
             protocol.set_restore_unblock_bound(
-                env.clock
-                    .now_ms()
+                backup
+                    .taken_service_ms()?
+                    .unwrap_or_else(|| env.clock.now_ms())
                     .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
             );
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;

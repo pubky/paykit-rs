@@ -142,8 +142,9 @@ pub struct PaykitProtocol {
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
     /// set it, as for a protocol a host registers itself, when only the scopes decide.
     publishes_record: std::sync::atomic::AtomicU8,
-    /// The device-time bound for the backup's pending unblock cutoff during restore. The
-    /// installation's cutoff is merged without it. `u64::MAX` outside the SDK's constructor.
+    /// The bound for the backup's pending unblock cutoff during restore, from its verified
+    /// service time when present and the device clock otherwise. The installation's cutoff is
+    /// merged without it. `u64::MAX` outside the SDK's constructor.
     restore_unblock_bound: std::sync::atomic::AtomicU64,
     /// The app's rail, which names a proof's settlement (Paykit wire 1.5); without one, no
     /// proof names a settlement.
