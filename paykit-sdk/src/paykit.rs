@@ -181,6 +181,185 @@ pub struct PaykitBackup {
     taken_service_ms: Option<u64>,
 }
 
+mod backup_bytes {
+    use std::fmt;
+
+    use pubky_dispatch_client::app::{AppBackup, AppError, SCHEMA_VERSION};
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    pub(super) fn from_slice(bytes: &[u8]) -> Result<(AppBackup, Option<u64>), AppError> {
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let mut version = None;
+        let mut taken_service_ms = None;
+        let app = AppBackup::deserialize(Capture {
+            inner: &mut deserializer,
+            version: &mut version,
+            taken_service_ms: &mut taken_service_ms,
+        });
+        if version.is_some_and(|version| version != SCHEMA_VERSION) {
+            return Err(AppError::InvalidData(
+                "the backup is of another schema version".into(),
+            ));
+        }
+        let app = app.map_err(|_| unread())?;
+        deserializer.end().map_err(|_| unread())?;
+        Ok((app, taken_service_ms))
+    }
+
+    fn unread() -> AppError {
+        AppError::InvalidData("the backup doesn't read".into())
+    }
+
+    struct Capture<'a, D> {
+        inner: D,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+    }
+
+    impl<'de, D> Deserializer<'de> for Capture<'_, D>
+    where
+        D: Deserializer<'de>,
+    {
+        type Error = D::Error;
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.inner.deserialize_any(CaptureVisitor {
+                inner: visitor,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+            })
+        }
+
+        fn deserialize_struct<V>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.inner.deserialize_struct(
+                name,
+                fields,
+                CaptureVisitor {
+                    inner: visitor,
+                    version: self.version,
+                    taken_service_ms: self.taken_service_ms,
+                },
+            )
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            enum identifier ignored_any
+        }
+    }
+
+    struct CaptureVisitor<'a, V> {
+        inner: V,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+    }
+
+    impl<'de, V> Visitor<'de> for CaptureVisitor<'_, V>
+    where
+        V: Visitor<'de>,
+    {
+        type Value = V::Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            self.inner.expecting(formatter)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            self.inner.visit_map(CaptureMap {
+                inner: map,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+                field: Field::Other,
+            })
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            self.inner.visit_seq(seq)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Field {
+        Other,
+        Version,
+        TakenServiceMs,
+    }
+
+    struct CaptureMap<'a, A> {
+        inner: A,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+        field: Field,
+    }
+
+    impl<'de, A> MapAccess<'de> for CaptureMap<'_, A>
+    where
+        A: MapAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            let Some(key) = self.inner.next_key::<String>()? else {
+                return Ok(None);
+            };
+            self.field = match key.as_str() {
+                "v" => Field::Version,
+                "taken_service_ms" => Field::TakenServiceMs,
+                _ => Field::Other,
+            };
+            seed.deserialize(de::value::StringDeserializer::new(key))
+                .map(Some)
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            match self.field {
+                Field::Other => self.inner.next_value_seed(seed),
+                Field::Version => {
+                    let version = self.inner.next_value::<u32>()?;
+                    *self.version = Some(version);
+                    seed.deserialize(serde_json::Value::from(version))
+                        .map_err(de::Error::custom)
+                }
+                Field::TakenServiceMs => {
+                    let time = self.inner.next_value::<Option<u64>>()?;
+                    *self.taken_service_ms = time;
+                    let replay = time.map_or(serde_json::Value::Null, serde_json::Value::from);
+                    seed.deserialize(replay).map_err(de::Error::custom)
+                }
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
+        }
+    }
+}
+
 /// The client's completed read, before the SDK's outgoing recovery work.
 pub(crate) struct ReadResult {
     report: ReceiveReport,
@@ -216,18 +395,10 @@ impl PaykitBackup {
     ///
     /// The client's error for bytes that don't read as a backup.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct BackupTime {
-            taken_service_ms: Option<u64>,
-        }
-
-        let app = AppBackup::from_bytes(bytes)?;
-        let time: BackupTime = serde_json::from_slice(bytes).map_err(|_| {
-            AppError::InvalidData("the backup's verified service time can't be read".into())
-        })?;
+        let (app, taken_service_ms) = backup_bytes::from_slice(bytes)?;
         Ok(Self {
             app,
-            taken_service_ms: time.taken_service_ms,
+            taken_service_ms,
         })
     }
 
