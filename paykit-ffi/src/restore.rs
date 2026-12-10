@@ -2,6 +2,7 @@ use crate::{
     fixed, CursorStatus, DispatchAlarm, NativeWallet, ProviderLossBoundary, WalletError, WalletHost,
 };
 use paykit_sdk::{Paykit, PaykitBackup, UserConfirmed};
+use pubky_dispatch_client::app::EventId;
 use std::sync::Arc;
 
 /// Whether the user can still account for the source device (Dispatch spec 12.4).
@@ -197,23 +198,30 @@ impl NativeWallet {
     }
 
     /// Go on from the record this device holds, after a restore whose read found the app's
-    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`,
-    /// Dispatch spec 4.2): the next change of the app's record builds on the held one and
-    /// replaces that entry. Call it only when the user chose it. An entry this build can't
-    /// read may hold a record another build of the app signed later, and that change
-    /// replaces it.
+    /// entry at the Dispatch not verifying (`RecordBaseUnread` with `EntryUnverified`): the
+    /// next change of the app's record builds on the held one and replaces that entry
+    /// (Dispatch spec 4.2, 12.4). Call it only when the user chose it, never unasked. An
+    /// entry this build can't read may hold a record another build of the app signed later,
+    /// and that change replaces it.
     ///
-    /// The choice is kept in memory only and sends nothing. It ends when a read finds the
-    /// entry verifying or gone, when the app's provider changes, when the client loads its
-    /// state again after a failed store write, and when the wallet is opened again.
-    /// `RecordBaseUnread` is then reported again while the base is still unread, and the
-    /// user is asked again. Nothing changes when no base is unread.
+    /// `told` is the `id` of the `WalletEvent` that reported the newest `RecordBaseUnread`,
+    /// the one the user answered; offer the go-ahead only when its cause is `EntryUnverified`.
+    /// The go-ahead is for the entry that event reported only: when the event is reported
+    /// again with a new `id`, show it and, for `EntryUnverified`, ask the user again. The host
+    /// guide's "Publish a public endpoint" section says when the go-ahead ends and what
+    /// opening the wallet again does (Dispatch spec 4.2, 12.4).
     ///
-    /// Refused as `client_not_now` after a restore whose first read is still to be made, and
-    /// as `client_usage` when the base is unread for another cause.
-    pub async fn build_on_held_record(&self) -> Result<(), WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move { Ok(app.app_mut().build_on_held_record().await?) })
+    /// Bytes that are not the `id` of an event fail as `InvalidInput` (`event id`), checked
+    /// first, even when no base is unread. Refused as `client_not_now` before a restore's
+    /// first read, before a receive has reported the entry (a store written by an earlier
+    /// build), and for an ID that is not of the newest report of the entry: in each case
+    /// receive, show the newest report and, for `EntryUnverified`, ask the user again.
+    /// Refused as `client_usage` when the base is unread for another cause, and, once the
+    /// entry was reported, for an ID of another store. Nothing changes when no base is unread.
+    pub async fn build_on_held_record(&self, told: Vec<u8>) -> Result<(), WalletError> {
+        let told = EventId::from_bytes(&told).map_err(|_| WalletError::invalid("event id"))?;
+        self.with_wallet(move |app| {
+            Box::pin(async move { Ok(app.app_mut().build_on_held_record(told).await?) })
         })
         .await
     }

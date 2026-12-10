@@ -445,9 +445,8 @@ project_events! {
 /// base the next record builds on (`AppEvent::RecordBaseUnread`, Dispatch spec 4.2).
 RecordBaseCause from app::RecordBaseCause {
     /// The app's entry in the Dispatch's directory doesn't verify, its record or its receive
-    /// key record (Dispatch spec 8.1). Each read looks again. If it never verifies, the user
-    /// may go on from the record this device holds (`build_on_held_record`): the next change
-    /// then replaces that entry.
+    /// key record (Dispatch spec 8.1). The user may go on from the record this device holds
+    /// with `build_on_held_record`, passing the event's ID (Dispatch spec 4.2, 12.4).
     EntryUnverified,
     /// The record is under a renewal of the app's certificate that the app refused
     /// (`CertificateRefused`). A renewal the app runs with settles it.
@@ -1165,10 +1164,14 @@ project_event_families! {
         /// After a restore, a read couldn't take the record the Dispatch holds for the app as
         /// the base the next record builds on (Dispatch spec 4.2). Until a read takes one,
         /// every change of the app's record and its publication are refused with
-        /// `client_not_now`; each receive looks again. Reported again when the cause changes,
-        /// when the user's go-ahead ends while the base is still unread, and when the wallet
-        /// is opened again with no report of that cause left unacknowledged. Show the user;
-        /// for `EntryUnverified` they may choose `build_on_held_record`.
+        /// `client_not_now`; each receive looks again. While the base is still unread, it can
+        /// be reported again with a new ID, for example when the cause changes or when a read
+        /// shows another entry that doesn't verify. An older report stays among the
+        /// unacknowledged events until acknowledged, but `build_on_held_record` refuses its ID.
+        /// Show the user the newest report, the last in the order the events are reported; for
+        /// `EntryUnverified` they may choose `build_on_held_record`, which takes the ID of the
+        /// `WalletEvent` that carried it. The host guide's "Publish a public endpoint" section
+        /// says when it is reported again (Dispatch spec 4.2, 12.4).
         RecordBaseUnread {
             /// Why the record wasn't taken.
             cause: RecordBaseCause => cause.into(),
