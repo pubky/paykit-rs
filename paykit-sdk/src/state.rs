@@ -1633,6 +1633,11 @@ impl StoredEntry {
         self.0.obligation
     }
 
+    /// Whether the entry came back from a backup.
+    pub(crate) fn restored(&self) -> bool {
+        self.0.restored
+    }
+
     /// Whether the installation's offline payment still has an uninterrupted local
     /// submission history (Paykit spec 8.4).
     pub(crate) fn offline_uninterrupted(&self) -> bool {

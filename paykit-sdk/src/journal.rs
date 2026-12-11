@@ -1490,6 +1490,12 @@ impl JournalEntry {
         )
     }
 
+    /// Whether the entry is an active payment that blocks another attempt. A definitive
+    /// failure stays open only for outcome follow-up (Paykit spec 7.2).
+    pub(crate) fn payment_in_progress(&self) -> bool {
+        self.open() && self.stage != Stage::RailFailed && self.rail_proof.is_none()
+    }
+
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).
     pub(crate) fn may_have_handed_off(&self) -> bool {
         handed_off(self.stage, self.restored)

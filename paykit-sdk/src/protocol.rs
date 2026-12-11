@@ -547,8 +547,9 @@ fn previous_floor_kept(
 /// its entries marked restored (Paykit spec 7.2). The journal's checks are
 /// [`JournalEntry::check_restored`]'s, as every runtime read checks an entry, its claim
 /// keys blinded under the backup's naming key, each entry at its own attempt's key, and at
-/// most one open entry holding no proof not restored before for one obligation, since a
-/// payment in progress blocks any other; an entry an earlier restore left open beside it is
+/// most one active payment entry holding no proof not restored before for one obligation,
+/// since a payment in progress blocks any other; a definitive failure remains open only for
+/// outcome follow-up, and an entry an earlier restore left open beside an active payment is
 /// that payment's doubt, never handed off again. `Err` names the rule,
 /// without content: nothing is written. Pure: it is called at backup time too.
 ///
@@ -1767,12 +1768,7 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         };
-        let installed_restored = installed
-            .as_ref()
-            .map(|copy| copy.clone().with_facts(None).map(|copy| copy.restored))
-            .transpose()
-            .map_err(|_| disagree())?
-            .unwrap_or(false);
+        let installed_restored = installed.as_ref().is_some_and(|copy| copy.restored());
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
@@ -1811,11 +1807,11 @@ pub(crate) fn restore_paykit_layer(
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
         // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
-        // method facts over each entry, counting only entries still open and holding no proof:
-        // a paid attempt, even if a replayed batch left raw `j/` at `Paying` while `jf/` holds
-        // its proof, is no second payment in progress.
-        if entry.open()
-            && entry.rail_proof.is_none()
+        // method facts over each entry, counting only unresolved entries still open and holding
+        // no proof: a definitive failure waits only for outcome follow-up, and a paid attempt,
+        // even if a replayed batch left raw `j/` at `Paying` while `jf/` holds its proof, is no
+        // second payment in progress.
+        if entry.payment_in_progress()
             && !(entry.restored || installed_restored)
             && !open.insert(entry.obligation)
         {
@@ -1904,11 +1900,7 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
-        if entry.open()
-            && entry.rail_proof.is_none()
-            && !entry.restored
-            && !open.insert(entry.obligation)
-        {
+        if entry.payment_in_progress() && !entry.restored && !open.insert(entry.obligation) {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
         }
         match entry.offline {
