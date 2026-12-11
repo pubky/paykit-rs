@@ -251,16 +251,16 @@ execute(confirmed_plan, ...):
 - **`execute`** runs only the route the user confirmed: it writes the Paykit `attempt`, commits
   with the chosen provider, and funds. Each protocol's lifecycle stays in its own adapter, not in
   `paykit-sdk` (per `#229` opinion 5).
-- **Required `paykit-sdk` handoff seam (Code Slice A):** on `master`, `Paykit::pay` writes
+- **The `paykit-sdk` handoff seam (Code Slice A, landed in `#884`):** `Paykit::pay` writes
   `attempt`, runs `final_payment_check` and `payment_fence`, and calls `Rail::pay` in one step —
   releasing the Payee's acceptance if `Rail::pay` returns `Pending` or `Unavailable`
   (`paykit-sdk/src/pay.rs`). Running a provider commit inside `Rail::pay` would release acceptance
   on a lost commit answer (for a swap that may not exist, violating Paykit spec 7.2 step 2) and let
   a delayed contract push funding past the freshness checks that authorized it. `paykit-sdk`
-  therefore needs a staged routed-execution seam (with per-attempt `orphan_after`) that writes and
-  verifies the `attempt`, allows the provider adapter to run its commit stage without releasing
-  acceptance, and runs fresh `final_payment_check` / `payment_fence` checks immediately before the
-  funding handoff.
+  therefore has a staged routed-execution seam, with a per-attempt `orphan_after` (Section 4.2
+  item 1). It writes and verifies the `attempt`, lets the provider adapter run its commit stage
+  without releasing acceptance, and runs fresh `final_payment_check` / `payment_fence` checks
+  immediately before the funding handoff.
 
 ### 3.2 Hard Eligibility Gates (All Preference Modes)
 
@@ -344,10 +344,9 @@ as `failed` and returns to review with a new `plan`, which may reuse the solve's
 quotes. `execute` never commits a different quote under the same `attempt`, since the user confirmed
 one provider and one price. By contrast, `pending`, `internal_error`, and a lost answer do not prove
 no swap exists (`pubky-swap#142` Section 9.1): the `attempt` stays open (`ATTEMPTING`), the wallet
-queries with `swap.status_request` (closing as `failed` only on `not_found`) or replays the
-identical `swap.commit` body under a **fresh `msg_id`** (omitting `Dispatch-Invite-Code` on resend
-so the one-use invite is not re-presented, `pubky-swap#142` Sections 4 and 9.1), and takes no other
-quote meanwhile.
+queries with `swap.status_request` (closing as `failed` only on `not_found`), or, when the
+append may not have been accepted, resends the same signed `swap.commit` bytes and `msg_id` with
+the invite code it held (swap spec Sections 4.4 and 9.1), and takes no other quote meanwhile.
 
 ---
 
@@ -372,9 +371,9 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
      Asset, within all ceilings).
   2. `paykit-sdk` hands the allowed candidate Payment Endpoints (intersected with the Allowance
      terms' `allowed_payment_endpoint_identifiers`, Paykit wire 4.15) to `Rail::select_endpoints` /
-     `Rail::transfer`. Because `Rail` on `origin/v0.2` receives no request metadata, counterparty,
-     Allowance ID, or automatic-versus-manual flag (`paykit-sdk/src/rail.rs`), Code Slice A adds an
-     additive Executor routing/authorization hook so `paykit-solver` receives the `AllowanceAutoPay`
+     `Rail::transfer`. Because `Rail` receives no request metadata, counterparty,
+     Allowance ID, or automatic-versus-manual flag (`paykit-sdk/src/rail.rs`), Code Slice A (landed
+     in `#884`) adds an additive Executor routing/authorization hook so `paykit-solver` receives the `AllowanceAutoPay`
      and `BackgroundWake` context needed by Gates 4 and 6.
   3. `paykit-solver` evaluates direct and background-safe single-leg routes under the user's
      Allowance route preference (`Cheapest` by default) and enforces the host payment method's /
@@ -387,8 +386,7 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
      `manual_only` on the occurrence record so no Executor can double-pay it (Paykit spec 8.3).
 - **Shipped on `v0.2` and remaining integration work:** `Paykit::accept_allowance`,
   `Paykit::accept_executable_allowance`, and Section 8.3.1 initial ledger creation at zero already
-  ship on `v0.2` (`paykit-sdk/src/allowances.rs`). What remains for `#448` is adding the Executor
-  context/flow-binding hook in `paykit-sdk`, plugging `paykit-solver` and the host payment method's
+  ship on `v0.2` (`paykit-sdk/src/allowances.rs`). What remains for `#448` is plugging `paykit-solver` and the host payment method's
   fee policy into Executor execution, and any host-side ledger repair wiring.
 
 #### 4.1.2 Allowance-Funded Cross-Asset Routing (`allowance-route/1`)
@@ -435,9 +433,9 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
      into a fresh store (Paykit spec 7.2).
   3. `P` sends a standard `paykit.payment_request` in `btc` carrying `{"paykit_cap": {"flow_id",
      "contract_hash"}}` in its open `metadata` member.
-  4. **Flow-bound funding payment (via Code Slice A SDK hook):** on `master`, `Rail` receives no
+  4. **Flow-bound funding payment (via Code Slice A SDK hook):** `Rail` receives no
      request metadata, counterparty, or Allowance context (`paykit-sdk/src/rail.rs`), so Code Slice A
-     adds an Executor pre-execution authorization hook that passes the verified request hash,
+     (landed in `#884`) adds an Executor pre-execution authorization hook that passes the verified request hash,
      `metadata`, counterparty, and Allowance context to the host / `allowance-route/1` adapter
      before writing a funding attempt. The hook allows automatic payment of a `btc` request from
      `P` only when:
@@ -506,56 +504,195 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
   - **Submarine swap (`btc-{network}-*` -> `btc-lightning-bolt11`):** owner funds on-chain HTLC
     lockup naming the Payee's BOLT11 invoice hash in `swap.commit`; after `required_confirmations`,
     provider pays the Payee's BOLT11 invoice and claims the lockup, revealing the preimage.
-- **Paying order and recovery link (`Paykit spec 7.2, 7.3`; `pubky-swap#142` Section 10):**
-  1. **Write `attempt` before `swap.commit`:** `execute` writes Paykit's `attempt` first using the
-     per-attempt `orphan_after` override added in Code Slice A (on `master`, `pay.rs` currently
-     computes a single `orphan_after_s` per app from `PaykitConfig` / `Rail::declaration()`, which
-     cannot size short Lightning attempts separately from multi-day swap/VHTLC attempts). Set
-     `orphan_after` to cover the longest time the swap can still complete or fail (Paykit spec 7.2,
-     "Handoff window"): for a reverse swap, size `orphan_after` past the on-chain HTLC timeout to
-     cover the claim-bumping and handoff window, and keep the Attempt open while bumping continues
-     until either the claim or the provider's refund confirms (once the hold invoice has settled,
-     the adapter MUST NOT stop bumping — using CPFP with wallet coins once the pre-reserved claim
-     budget runs out — before one of those confirms, `pubky-swap#142` Section 7.1); for a submarine
-     swap, `timeout_block_height` plus claim and handoff margin. If the provider explicitly refuses
-     `swap.commit` with an error proving no swap exists (`liquidity_unavailable`, `rate_limited`,
-     `access_denied`, `busy`), nothing is funded, the `attempt` closes as `failed`, and control
-     returns to review for a new `plan`; on `pending`, `internal_error`, or a lost answer, the
-     `attempt` stays open without releasing acceptance, as in Sections 3.1 and 3.3.
-  2. **Persist swap state before sending `swap.commit`:** write the owner's ordinary `swaps` Shared
-     record (with a Dispatch claim keyed by the blinded `quote_id`; pruned 30 days after the swap
-     is final **only once the linked Paykit Attempt `paykit.attempt_id` is also resolved**, per
-     `pubky-swap#142` Section 6, so an open submarine Attempt under step 5 never loses its recovery
-     link) containing `{quote, commit, owner_ref, paykit: {attempt_id}}`, where `owner_ref` encodes
-     the 32-byte seed derivation index (`bitkit-swap-v4:<43-char base64url>`, 58 characters total).
-     Record `{attempt_id, quote_id, provider}` in the swap adapter's local durable store before
-     sending `swap.commit` (Paykit's own `JournalEntry` is `pub(crate)` with no host-data field,
-     and per `#229` opinion 5 the swap adapter owns its local state; the provider assigns `swap_id`
-     only in the later contract, whereas `quote_id` names the swap before `swap.commit` and is the
-     commit's idempotency key, `pubky-swap#142` Sections 6 and 10). Since the adapter's local store
-     is per app, another own app or a restored wallet links from the swap back to the Attempt
-     through the `swaps` record's `paykit.attempt_id`.
-  3. **Funding is not completion:** paying the hold invoice or confirming the on-chain lockup keeps
-     the Paykit Attempt open (`ATTEMPTING`) so no other own app can double-pay the Request.
-  4. **Completion evidence:** reverse swaps complete only when the claim transaction paying the
-     Payee's exact address and amount confirms (producing an ordinary on-chain `payment_proof`);
-     submarine swaps complete only when the preimage matching the Payee's BOLT11 payment hash is
-     verified (producing an ordinary Lightning `payment_proof`). The Payee needs no swap-specific
-     verification logic.
-  5. **Definitive failure (`#302` / `pubky-swap#142` Section 10):** mark the Attempt `failed`
-     automatically only when the wallet never funded its leg (never broadcast a submarine lockup or
-     never started paying a reverse hold invoice, Paykit spec 7.2, "Starting to pay", including an
-     explicitly refused `swap.commit`), or on a reverse swap once the owner's own Lightning node
-     confirms the hold invoice failed back with no claim broadcast, or the provider's refund has 6
-     confirmations so nothing can pay the Payee. On a submarine swap once the lockup is broadcast,
-     neither a provider's failure status nor a confirmed refund without a preimage proves the
-     Payee's invoice went unpaid, so the Attempt stays open (blocking automatic retries) until a
-     Payee receipt or explicit user confirmation resolves it.
-  6. **Seed restore:** a restored wallet reads its `swaps` Collection, re-derives per-commit keys
-     and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`. For a
-     swap whose `swaps` write never committed, the `swap.list_request` listing fallback rebuilds
-     reverse swaps only, since a submarine refund requires the invoice that only the `swaps` record
-     holds (`pubky-swap#142` Sections 9.2 and 9.3).
+    `btc-lightning-bolt11` counts in millisatoshis (`unit = 11`, identifier table version `1`)
+    while `swap.rfq` quotes whole satoshis, so a Payee amount that isn't a whole number of
+    satoshis is ineligible for a submarine route (Stage A); the solver never rounds it.
+- **Paying order and recovery link (`Paykit spec 7.2, 7.3`; `pubky-swap#142` Section 10):** a
+  swap pays through the `paykit-sdk` staged seam (`#884`), in three parts with three owners: the
+  commit stage belongs to the swap adapter, the funding handoff to the paying method
+  (`Rail::pay`), and the completion evidence to the paying method's history (`Rail::payment`).
+  The provider's word decides none of them. "The swap spec" is the swap protocol,
+  [`../swap/spec.md`](../swap/spec.md), the fourth draft of `pubky-swap#142`.
+  1. **Open the attempt with the swap's horizon.** `execute` calls the staged form of the payment,
+     which writes and verifies the `attempt` before anything reaches the provider, with the
+     horizon `h` as the attempt's `orphan_after`:
+     - `Paykit::pay_request_staged`, `pay_period_staged` or `pay_without_request_staged`, with
+       `PayOptions::with_orphan_after_s(h)`;
+     - `Paykit::pay_under_allowance_staged` or `pay_period_under_allowance_staged`, whose
+       Executor hook returns `ExecutorDecision::Allow(ExecutorPayOptions::default().with_orphan_after_s(h))`.
+
+     `h` covers the longest the swap can still complete or fail, counted from the `attempt`, in
+     whole seconds at 600 seconds a block. It adds, in order: the wait for the contract, which
+     ends at the quote's `valid_until` at the latest, since the adapter never funds past it
+     (`w = max(valid_until - service_now, 0)`, `service_now` the Dispatch's time from a verified
+     answer read just before the attempt opens, so a device clock that runs fast doesn't
+     shorten it); the time the SDK allows itself before the handoff
+     (`PRE_HANDOFF_BUDGET_MS / 1000`); the provider's funding window `fund_within_secs`; and the
+     quote's `htlc_timeout_blocks` `t` plus a margin `m`:
+     - `h = w + max(orphan_floor_s(declaration), PRE_HANDOFF_BUDGET_MS / 1000 +
+       fund_within_secs + 600 * (t + m))`, with `m = 12` on a submarine swap and `m = 84` on a
+       reverse swap: the hold invoice's final CLTV delta of up to `t + 72` blocks (swap spec
+       Section 7.1, Timing) bounds how long an unfunded swap's Lightning payment can stay held,
+       and 12 more cover the refund. `w` stays outside the
+       maximum, so the funding handoff keeps its full budget after the contract wait whichever
+       term is larger. Past the timeout the
+       provider's refund (reverse) or the owner's refund (submarine) can be broadcast, and 12
+       blocks cover its broadcast, fee competition and 6 confirmations. The value is never zero
+       or negative, however close the timeout.
+     - Past `h` the attempt is orphaned, not `failed`. On a reverse swap whose hold invoice has
+       settled, the paying app keeps bumping its claim until the claim or the provider's refund
+       has 6 confirmations (swap spec Section 7.1); another own app takes the attempt over
+       only once its user confirms (Paykit spec 7.2; Pubky Dispatch spec 10.2 row 6).
+  2. **The commit stage is the staged callback.** It receives the verified `StagedAttempt` and,
+     before sending anything:
+     - stores `{attempt_id, provider, quote_id}` in the swap adapter's own durable store, and
+       writes the owner's `swap.swaps` record with `paykit.attempt_id` (swap spec
+       Section 6), since Paykit's journal keeps no host data and another own app or a restored
+       wallet finds the attempt only through that record;
+     - sends nothing until a verified answer shows that record write committed. If the Dispatch
+       refused the write, no commit is sent, the adapter drops its store entry and the stage
+       returns `Refused`; if the write's fate is unknown (kept for a retry, or unanswered), it
+       returns `Pending` and reads the record later: present, it sends the commit; absent once
+       the kept write can no longer land, it fails the attempt. So every swap that may exist has
+       its record;
+     - then appends `swap.commit`. Its idempotency is the commit stage's, keyed by `quote_id`:
+       a repeat after a crash or a lost answer re-sends the same commit, or asks with
+       `swap.status_request`, as swap spec Section 9.1 says. It is never `Rail::pay`'s.
+
+     It returns one `CommitOutcome`:
+     - `Proceed` once a `swap.contract` arrives that answers this commit and verifies (its hash
+       chain, the provider's signature, and the lockup or hold invoice the owner derives from it),
+       and a verified answer shows the contract written into the `swap.swaps` record, both within
+       the SDK's pre-handoff budget (`PRE_HANDOFF_BUDGET_MS` less the clock tolerance, counted from
+       the `attempt`). A contract that takes longer returns `Pending`, and the adapter funds
+       through `Paykit::fund_staged_attempt` once it arrives. The contract's record write
+       carries a `server_time_in` condition ending at the quote's `valid_until` (Pubky Dispatch
+       wire 6.3), so the Dispatch refuses it once the quote has expired, by the Dispatch's own
+       clock; a contract whose write is refused is never funded. Until that write commits the swap
+       isn't funded, so another own app or a restored wallet always finds the contract of a swap
+       that may be funded, and can derive its lockup.
+     - `Refused` only on proof that no swap exists and nothing was funded: a `swap.refusal` to the
+       commit with code `liquidity_unavailable`, `rate_limited`, `access_denied` or `busy`, or
+       `not_found` to an authenticated `swap.status_request`. The adapter first writes the
+       refusal into the `swap.swaps` record and waits for a verified answer, so a restored wallet
+       reads it too; then the SDK writes `failed`.
+     - `Pending` for anything else: `pending`, `internal_error`, a lost answer, a timeout, and
+       `403 not_admitted`, which can't prove absence, since the provider's deny list or a pruned
+       reply grant refuses the same way after a swap was created (Pubky Dispatch spec 7). The
+       attempt stays open; once the contract arrives and its record write commits, the adapter
+       calls `Paykit::fund_staged_attempt`, only while the quote's `valid_until` hasn't passed by
+       the Dispatch's clock; past it, the adapter never funds, sets `unfunded` in the record and
+       fails the attempt. Once a proof of absence above arrives, or the quote's
+       `valid_until` has passed by the Dispatch's clock with no contract in the record, so none
+       can be written any more, it records that in `swap.swaps` and calls
+       `Paykit::fail_staged_attempt`, so the attempt doesn't wait for its horizon `h`.
+  3. **Funding is the handoff.** `Rail::pay` funds the swap's leg with the attempt ID as its
+     idempotency key: a reverse swap pays the provider's hold invoice; a submarine swap broadcasts
+     the lockup. Its own idempotency is the funding method's: a Lightning payment of the same hold
+     invoice can't be made twice, and the on-chain wallet keeps the lockup transaction under the
+     attempt ID, so a repeat broadcasts the same transaction. The transfer checked in Paykit spec
+     7.2 step 1 is the payee's exact amount, which the swap delivers (swap spec
+     Section 7.1); the swap's fees and the claim fee budget fall under the solver's fee cap
+     (Section 3.2, Gate 8), not the transfer.
+
+     When the SDK stops before the handoff (a failed `final_payment_check`, `payment_fence` or
+     budget check, or `Rail::pay` returning `RailError::Refused`), the staged call returns
+     without funding and the adapter writes that pre-funding stop into the `swap.swaps` record
+     before anything else (its `unfunded` member), so a restored wallet answers `Failed` rather than `Pending` for a
+     swap nothing funded. A crash between the SDK's `failed` and that write leaves the swap
+     `Pending` until the user resolves it.
+  4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
+     and `Rail::payment` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
+     pays the request.
+  5. **Completion comes from the paying method's history.** `Rail::payment(attempt_id)` answers
+     from the swap adapter's own store, the `swap.swaps` record that names the attempt, the
+     owner's own funding history and the chain. The wallet has one `Rail`, and the SDK asks it
+     about every `failed` or `unknown` attempt on a claim, whatever method made it (Paykit spec
+     7.2), so the swap adapter answers only for attempts it can place. The SDK reads `Ok(None)`
+     within the history's retention as "never started" and writes `failed`, and reads `Pending`
+     as "running" and releases the payee's acceptance (Paykit spec 7.2 step 2), so for a swap's
+     attempt the adapter answers:
+     - `Failed` when the `swap.swaps` record naming the attempt holds a refusal or a pre-funding
+       stop (item 3), or holds no contract and the service time of a read of it (Pubky Dispatch
+       wire 7.1) is past the quote's `valid_until`: a contract's record write must land before
+       `valid_until` by the same clock (item 2), so nothing can fund it any more. That evidence
+       lives on the owner's Dispatch, so a restored wallet reads it again. The adapter never
+       answers `Ok(None)` for a swap's attempt.
+     - An attempt that neither the adapter's store nor a complete, readable listing of
+       `swap.swaps` names isn't a swap's: the wallet's other methods answer for it. While the app
+       can't list or read `swap.swaps` (it holds no `swap` scope key yet, or a record is
+       unreadable), the adapter answers `Err(RailError::Unavailable)` for every attempt it can't
+       place, since any of them may be a funded swap's.
+     - `Err(RailError::Unavailable)` while the record holds neither a contract nor a refusal and
+       `valid_until` hasn't passed: the commit may still be answered, and a `Pending` answer would release the payee's
+       acceptance for a swap that may not exist.
+     - `Pending` for a swap with a contract until it is `Paid` or `Failed` below, however long:
+       absence of a payment on chain or in a Lightning history can't prove a funded leg won't
+       land, since a restored wallet may not hold the history and an unconfirmed lockup can
+       still confirm.
+     - `Err(RailError::Unavailable)` whenever it can't read the record or the funding history now,
+       and for every attempt it can't place while the owner's records are being uploaded again
+       after a provider loss (Pubky Dispatch spec 12.6), never `Ok(None)` and never
+       `RailError::Refused`: the attempt stays open. A resume keeps the entry for later and
+       finishes the rest; a reconcile that asks about an attempt outside the journal stops with
+       the error and runs again later.
+     - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
+       amount has 6 confirmations, the depth at which the swap's own claim writes `done`
+       (swap spec Section 6), so a reorg can't undo a settlement Paykit already marked
+       final. The proof is the ordinary `bitcoin-onchain-txout` proof of that output.
+     - **Submarine:** `Paid` once the owner holds a preimage matching the payee's BOLT11 payment
+       hash, from whichever comes first: `swap.status`, an answer to `swap.status_request`, the
+       provider's claim on chain, or the `swap.swaps` record. The proof is the ordinary
+       `bitcoin-bolt11-preimage` proof. Once a preimage is known, the owner never refunds the
+       lockup, even while the provider hasn't claimed it.
+     - **Failed** only as item 6 says. A funded swap in any other state answers `Pending`.
+
+     The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
+     `RailDeclaration`) the values below. The SDK reads one declaration for the wallet's `Rail`,
+     so the wallet declares `history_survives_restore = true` only when every method behind it
+     does, and the shortest `history_retention_ms` of them all:
+     - `history = true`, keyed by the attempt ID, which the adapter maps to its swap through its
+       store or the `swap.swaps` record;
+     - `history_survives_restore = true`: it never answers "never started" for a swap's
+       attempt, and its `Failed` answers rest on the `swap.swaps` record, which a restored device
+       reads again; every other answer it can't back with evidence it holds stays `Pending`. A provider's `swap.status`,
+       `swap.list` or `not_found` is never this history: an empty or failed provider answer after
+       a restore proves nothing about the payment;
+     - `history_retention_ms` with no bound of its own: the record is written before the commit
+       and never deleted, under a permanent policy (swap spec Section 6), so it is readable as
+       long as the account is.
+  6. **Definitive failure (`#302`; swap spec Section 10):** the adapter answers `Failed`,
+     or the SDK writes `failed`, only when:
+     - the commit stage returned `Refused`, the quote expired with no contract (item 2), or the
+       SDK stopped before the handoff (item 3), so nothing was funded;
+     - a submarine swap's lockup was never funded, or a reverse swap's hold invoice was never
+       paid or failed back, as below; in each case the adapter first sets `unfunded` in the
+       `swap.swaps` record, so a restored wallet reads the same answer:
+     - a submarine swap's lockup was never funded: the device that holds the wallet's own record
+       shows no lockup transaction was ever built under the attempt ID (a restored wallet that
+       can't tell leaves it `Pending`). A confirmed owner refund is not failure: the provider may
+       have paid the payee's invoice and failed to claim before the timeout, so a refunded
+       submarine swap without a preimage stays open;
+     - a reverse swap's hold invoice failed back on the owner's own Lightning payment, as the
+       Lightning method's record of that payment shows, with no claim broadcast; or that record,
+       on the device that holds it, shows no payment of the hold invoice was ever started under
+       the attempt ID; or the provider's refund of the lockup has 6 confirmations, so nothing can
+       pay the payee.
+
+     Otherwise the attempt stays open and blocks automatic retries, and only a payee receipt or
+     the user resolves it; the wallet shows the provider's failure status and a confirmed refund
+     as context. On Bitkit the owner's Lightning payment runs on Spark, whose payment history
+     must show a hold-invoice payment failed back for the reverse case to apply; until it does,
+     a reverse swap stays open until the refund confirms.
+  7. **Seed restore:** a restored wallet reads its `swaps` Collection, re-derives per-commit keys
+     and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`.
+     `fund_staged_attempt` and `fail_staged_attempt` refuse a restored journal entry, so a
+     restored wallet never funds a commit staged before its backup: such an attempt resolves
+     through `Rail::payment(attempt_id)` at each resume and reconcile (item 5), or by the user.
+     For a swap whose record was lost with a Dispatch provider (Pubky Dispatch spec 12.6), or a
+     swap made outside Paykit, the `swap.list_request` listing fallback
+     rebuilds reverse swaps only, since a submarine refund requires the invoice that only the
+     `swaps` record holds (swap spec Sections 9.2 and 9.3).
 
 ### 4.3 Orchestra Swaps
 
@@ -622,7 +759,7 @@ Arkade (`synonymdev/bitkit-core#183`, `#185`) contributes two distinct route sha
      (Paykit spec 7.2, "Handoff window"). Once the VHTLC is funded, neither a provider failure
      status nor a refund without a preimage proves the Payee's invoice went unpaid, so the Attempt
      stays open (blocking automatic retries) until a Payee receipt or explicit user confirmation
-     resolves it (as in Section 4.2 step 5). The wallet MUST also persist the VHTLC swap record
+     resolves it (as in Section 4.2 step 6). The wallet MUST also persist the VHTLC swap record
      (quote/RFQ IDs, preimage salt when non-HD, covenant scripts, `refund_locktime`, and linked
      `attempt_id`) in its durable encrypted backup (`swaps` Shared record or Dispatch `AppBackup`)
      *before* funding, because the Arkade indexer alone cannot reconstruct Lightning VHTLC swaps
@@ -695,7 +832,8 @@ Work proceeds in separated spec and code slices:
 2. **Code Slice A -- `paykit-sdk` Additive Routed-Execution Seams (no spec/vector changes):**
    - `Paykit::accept_allowance`, `Paykit::accept_executable_allowance`, and Section 8.3.1 initial
      ledger creation already ship on `master` (`paykit-sdk/src/allowances.rs`).
-   - Add three additive, non-breaking `paykit-sdk` seams on `master` required by routed execution:
+   - Landed in `#884`: three additive, non-breaking `paykit-sdk` seams required by routed
+     execution (Section 4.2 shows how a swap uses them):
      1. **Per-attempt `orphan_after` override:** allows callers and `paykit-solver` to size each
         route's horizon (short Lightning vs. multi-day reverse swap or VHTLC) rather than sharing
         one app-wide `orphan_after_s`.
