@@ -307,9 +307,11 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
     });
     let field = |kind: u64| records.iter().find(|(k, _)| *k == kind).map(|(_, v)| v);
     let features = field(12).is_none_or(|bits| bits.iter().all(|b| b & 0x55 == 0));
-    let issuer = field(22)
-        .is_some_and(|key| ::bitcoin::secp256k1::PublicKey::from_slice(key).is_ok())
-        || field(16).is_some_and(|paths| !paths.is_empty());
+    let issuer = match field(22) {
+        Some(key) => key.len() == 33 && ::bitcoin::secp256k1::PublicKey::from_slice(key).is_ok(),
+        None => field(16).is_some_and(|paths| !paths.is_empty()),
+    };
+    let quantity = field(20).is_none_or(|max| truncated_u64(max).is_some());
     let chain = ::bitcoin::constants::ChainHash::using_genesis_block_const(network);
     let on_chain = match field(2) {
         Some(chains) => {
@@ -328,7 +330,7 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
         }
         (None, None) => field(20).is_none(),
     };
-    known && features && issuer && on_chain && unexpired && amount
+    known && features && issuer && quantity && on_chain && unexpired && amount
 }
 
 /// A BOLT12 string with its parts joined, or `None` when a `+` is misplaced: each `+` follows a
@@ -983,7 +985,11 @@ mod tests {
             offer(&[regtest(), amount(20_000_000)]),
             Network::Regtest
         ));
-        // A maximum quantity needs an amount.
+        // A maximum quantity needs an amount, and its shortest form.
+        assert!(!at(
+            offer(&[regtest(), amount(20_000_000), coffee(), (20, vec![0, 2])]),
+            Network::Regtest
+        ));
         assert!(!at(offer(&[regtest(), (20, vec![2])]), Network::Regtest));
         assert!(at(
             offer(&[regtest(), amount(20_000_000), coffee(), (20, vec![2])]),
@@ -1002,6 +1008,21 @@ mod tests {
         ));
         assert!(at(
             bare_offer(&[regtest(), (16, vec![1; 40])]),
+            Network::Regtest
+        ));
+        // A malformed key is refused even beside a path, and so is an uncompressed one.
+        assert!(!at(
+            bare_offer(&[regtest(), (16, vec![1; 40]), (22, vec![4; 33])]),
+            Network::Regtest
+        ));
+        let secp = ::bitcoin::secp256k1::Secp256k1::new();
+        let uncompressed = ::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32])
+            .unwrap()
+            .public_key(&secp)
+            .serialize_uncompressed()
+            .to_vec();
+        assert!(!at(
+            bare_offer(&[regtest(), (22, uncompressed)]),
             Network::Regtest
         ));
         // An unknown even record or even feature bit is a field the payer must understand.
@@ -1068,6 +1089,11 @@ mod tests {
         let mut paid = request(&["btc-regtest-p2wpkh"], 0, 0, vec![bridged]);
         assert!(matches!(route(paid.clone()), Route::None { .. }));
         paid.trust.allowed_via = vec!["unknown-bridge".into()];
+        assert!(matches!(route(paid.clone()), Route::Service { .. }));
+        // So with an unlisted trust label, until the wallet lists it.
+        paid.service_legs[0].trust_labels = vec!["operator-kyc".into()];
+        assert!(matches!(route(paid.clone()), Route::None { .. }));
+        paid.trust.allowed_trust = vec!["operator-kyc".into()];
         assert!(matches!(route(paid.clone()), Route::Service { .. }));
         // An operator leg is below a floor of hash above 10,000 sats.
         paid.trust.atomicity_floors = vec![crate::AtomicityFloor {
