@@ -1898,6 +1898,13 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
+        if entry.open()
+            && entry.rail_proof.is_none()
+            && !entry.restored
+            && !open.insert(entry.obligation)
+        {
+            return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
+        }
         match entry.offline {
             Some(crate::journal::OfflineRecording::AwaitingRecording) if uninterrupted => {
                 // This uninterrupted installation never submitted a recording batch for this

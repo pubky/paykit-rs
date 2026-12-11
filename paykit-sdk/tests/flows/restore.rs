@@ -1081,6 +1081,136 @@ async fn test_restore_journal_entry_without_ask_method_refused_and_nothing_writt
     nothing_restored(&w, target, app_id).await;
 }
 
+/// A stale backup with open attempt A, and its installation with A failed and only retry B open.
+async fn stale_open_backup_with_installation_only_retry(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (
+    Paykit,
+    PaykitBackup,
+    paykit_lib::AttemptId,
+    paykit_lib::AttemptId,
+) {
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: first, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected attempt A in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+
+    w.rail.settle(&first, false);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == first
+        ),
+        "{outcomes:?}"
+    );
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected installation-only retry B in flight");
+    };
+    (wallet, backup, first, retry)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_rejects_duplicate_open_from_installation_only_entry() {
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+
+    let w = World::new();
+    let storage = store();
+    let (wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let observed = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+    let error = match Paykit::restore(
+        w.env(&w.alice, Arc::clone(&observed) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    {
+        Ok(_) => panic!("stale open A and installation-only open B were both restored"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(observed.commits(), 0);
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.app().protocol_scan("paykit", b"").await.unwrap(),
+        before
+    );
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_allows_installation_only_open_beside_earlier_restored_entry() {
+    let w = World::new();
+    let storage = store();
+    let (wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    let backup = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let backup = with_journal_member(&backup, "restored", serde_json::json!(true));
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    drop(wallet);
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("an earlier-restored open entry is the permitted exception");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(
+        payments.iter().all(|payment| payment.restored),
+        "{payments:?}"
+    );
+    assert!(payments.iter().any(|payment| payment.attempt_id == first));
+    assert!(payments.iter().any(|payment| payment.attempt_id == retry));
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
 #[tokio::test]
 async fn test_restore_two_open_entries_for_one_obligation_refused() {
     let w = World::new();
