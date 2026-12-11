@@ -1308,3 +1308,164 @@ async fn test_executor_hook_excludes_consumed_private_list_version_from_eligibil
         "hook must not run when only a consumed private-list version fits the cap"
     );
 }
+
+#[tokio::test]
+async fn test_executor_hook_skips_authorization_when_only_incompatible_transfer_fits_cap() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "lifetime_amount_limit": "0.000000005",
+        "period_limits": [],
+        "per_payment_amount": null,
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let (w, mut payer, mut shop, key) = setup_allowance(terms).await;
+    let p2tr = endpoint("btc-bitcoin-p2tr");
+    let bolt11 = endpoint("btc-lightning-bolt11");
+    w.rail.set_fraction_digits(p2tr.clone(), Some(8));
+    w.rail.set_fraction_digits(bolt11.clone(), Some(11));
+
+    // 11-digit endpoint fixes its transfer at 0.000000002 BTC (incompatible with the
+    // 0.000000001 BTC request); 8-digit endpoint is compatible but rounds to 0.00000001 BTC,
+    // which exceeds the 0.000000005 BTC lifetime cap.
+    let mut endpoints = BTreeMap::new();
+    endpoints.insert(
+        bolt11,
+        PaymentEndpointPayload::new("lnbc-11digit?amount=0.000000002").unwrap(),
+    );
+    endpoints.insert(p2tr, PaymentEndpointPayload::new("bc1q-8digit").unwrap());
+
+    // 1. One-time direct hook.
+    let one_time = request_from(
+        &mut shop,
+        payer.identity(),
+        RequestDraft::new(
+            btc("0.000000001"),
+            paykit_lib::PaymentReference::new("ref-incompat-1").unwrap(),
+            RequestDestination::Endpoints(endpoints.clone()),
+        )
+        .with_proposal_expires_at_ms(w.clock.now_ms() + HOUR_MS),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+
+    let called = Arc::new(AtomicBool::new(false));
+    let called_cb = Arc::clone(&called);
+    let err = payer
+        .pay_under_allowance_with(&one_time, &key, move |_ctx| async move {
+            called_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!called.load(Ordering::SeqCst));
+
+    // 2. One-time staged hook.
+    let called_staged = Arc::new(AtomicBool::new(false));
+    let called_staged_cb = Arc::clone(&called_staged);
+    let commit_called = Arc::new(AtomicBool::new(false));
+    let commit_called_cb = Arc::clone(&commit_called);
+    let err = payer
+        .pay_under_allowance_staged(
+            &one_time,
+            &key,
+            move |_ctx| async move {
+                called_staged_cb.store(true, Ordering::SeqCst);
+                ExecutorDecision::Allow(ExecutorPayOptions::default())
+            },
+            move |_staged| async move {
+                commit_called_cb.store(true, Ordering::SeqCst);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!called_staged.load(Ordering::SeqCst));
+    assert!(!commit_called.load(Ordering::SeqCst));
+
+    // 3 & 4. Recurring Billing Period direct and staged hooks.
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let recurring = request_from(
+        &mut shop,
+        payer.identity(),
+        RequestDraft::new(
+            btc("0.000000001"),
+            paykit_lib::PaymentReference::new("ref-incompat-period").unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+        .with_proposal_expires_at_ms(start + HOUR_MS)
+        .with_recurrence(schedule),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    payer
+        .accept_subscription_under_allowance(&recurring, &key)
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+
+    let called_period = Arc::new(AtomicBool::new(false));
+    let called_period_cb = Arc::clone(&called_period);
+    let err = payer
+        .pay_period_under_allowance_with(&recurring, &period, move |_ctx| async move {
+            called_period_cb.store(true, Ordering::SeqCst);
+            ExecutorDecision::Allow(ExecutorPayOptions::default())
+        })
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!called_period.load(Ordering::SeqCst));
+
+    let called_period_staged = Arc::new(AtomicBool::new(false));
+    let called_period_staged_cb = Arc::clone(&called_period_staged);
+    let period_commit_called = Arc::new(AtomicBool::new(false));
+    let period_commit_called_cb = Arc::clone(&period_commit_called);
+    let err = payer
+        .pay_period_under_allowance_staged(
+            &recurring,
+            &period,
+            move |_ctx| async move {
+                called_period_staged_cb.store(true, Ordering::SeqCst);
+                ExecutorDecision::Allow(ExecutorPayOptions::default())
+            },
+            move |_staged| async move {
+                period_commit_called_cb.store(true, Ordering::SeqCst);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(err.refusal(), Some(Refusal::NotAutomatic(_))),
+        "{err:?}"
+    );
+    assert!(!called_period_staged.load(Ordering::SeqCst));
+    assert!(!period_commit_called.load(Ordering::SeqCst));
+}

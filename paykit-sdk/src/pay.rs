@@ -2803,6 +2803,7 @@ impl Paykit {
                 .map_err(Refusal::NoDestination)?;
             }
             return match self.check_gathered_allowance_eligible(
+                payee,
                 &gathered,
                 pricing,
                 options,
@@ -2826,6 +2827,7 @@ impl Paykit {
                 .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
                 .await?;
             return match self.check_gathered_allowance_eligible(
+                payee,
                 &gathered,
                 pricing,
                 options,
@@ -2846,6 +2848,7 @@ impl Paykit {
             on_heap(|| self.gather_private_list_choices(payee, app, accepted, pricing.by, options))
                 .await?;
         match self.check_gathered_allowance_eligible(
+            payee,
             &lists.gathered,
             pricing,
             options,
@@ -2869,6 +2872,7 @@ impl Paykit {
 
     fn check_gathered_allowance_eligible(
         &self,
+        payee: &[u8; 32],
         gathered: &[Choice],
         pricing: &Pricing<'_>,
         options: &PayOptions,
@@ -2887,12 +2891,30 @@ impl Paykit {
                 continue;
             };
             match self.price_choice(choice, pricing, options, identity) {
-                Ok(Taken::Pay(rounded, _)) => match reservation.check_amount_limits(&rounded) {
-                    Ok(()) => return Ok(GatheredEligibility::Eligible),
-                    Err(err) => {
-                        first_limit.get_or_insert(err);
+                Ok(Taken::Pay(rounded, price)) => {
+                    let bound = match self.check_transfer(
+                        payee,
+                        &choice.destination,
+                        &rounded,
+                        price.as_ref(),
+                        false,
+                        None,
+                    ) {
+                        Ok(bound) => bound,
+                        Err(err) if matches!(err.refusal(), Some(Refusal::Transfer { .. })) => {
+                            refused.get_or_insert(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let paid = bound.paid_amount(&rounded)?.unwrap_or(rounded);
+                    match reservation.check_amount_limits(&paid) {
+                        Ok(()) => return Ok(GatheredEligibility::Eligible),
+                        Err(err) => {
+                            first_limit.get_or_insert(err);
+                        }
                     }
-                },
+                }
                 Ok(Taken::ByHand(_)) => {
                     unusable.get_or_insert(conversion::BY_HAND_ONLY);
                 }
