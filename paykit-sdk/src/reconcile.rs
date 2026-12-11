@@ -403,13 +403,12 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Some(RailOutcome::Failed) => {
-                            // Reported failed by the method, so asked again while its history
-                            // keeps the handoff, and a payment that completed after all sends
-                            // its proof (Paykit spec 7.2): only with an entry that can do it.
-                            // Without one, writing `failed` would free the claim for a second
-                            // payment while a late success could never be reported: the
-                            // attempt stays doubtful, for a receipt or the user.
+                        Some(RailOutcome::Failed)
+                            if self.rail.declaration().history_survives_restore =>
+                        {
+                            // Only surviving history can free the claim for a second payment,
+                            // and only with an entry that can report the outcome and a late
+                            // proof (Paykit spec 7.2). Otherwise the attempt stays doubtful.
                             if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
