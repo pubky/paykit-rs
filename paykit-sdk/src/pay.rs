@@ -2066,6 +2066,7 @@ fn unread(copy: DispatchCopy) -> bool {
 pub(crate) struct RestoredAttempts {
     doubtful: Vec<AttemptId>,
     entries: Vec<JournalEntry>,
+    method_failed: HashSet<AttemptId>,
 }
 
 impl Paykit {
@@ -3741,7 +3742,18 @@ impl Paykit {
     ) -> Result<RestoredAttempts> {
         let entries = self.journal_for_obligation(obligation).await?;
         let mut doubtful = Vec::new();
+        let mut method_failed = HashSet::new();
         for entry in &entries {
+            if entry.restored {
+                let attempt = entry.attempt()?;
+                if self
+                    .attempt_facts(&attempt)
+                    .await?
+                    .is_some_and(|facts| facts.method_failed)
+                {
+                    method_failed.insert(attempt);
+                }
+            }
             // The user said a restored handoff no claim showed was paid: its obligation is
             // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
             if entry.user_paid {
@@ -3761,7 +3773,11 @@ impl Paykit {
             doubtful.push(entry.attempt()?);
         }
         doubtful.sort();
-        Ok(RestoredAttempts { doubtful, entries })
+        Ok(RestoredAttempts {
+            doubtful,
+            entries,
+            method_failed,
+        })
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
@@ -3902,7 +3918,12 @@ impl Paykit {
             );
         }
         let (pending_at_method, other_app_failed, restored_failed) = self
-            .pending_at_method(obligation, view.as_ref(), &restored.entries)
+            .pending_at_method(
+                obligation,
+                view.as_ref(),
+                &restored.entries,
+                &restored.method_failed,
+            )
             .await?;
         restored.doubtful.extend(restored_failed);
         restored.doubtful.sort();
@@ -4003,6 +4024,7 @@ impl Paykit {
         obligation: &[u8; 32],
         view: Option<&ClaimView>,
         journal: &[JournalEntry],
+        method_failed: &HashSet<AttemptId>,
     ) -> Result<(Vec<AttemptId>, Vec<AttemptId>, Vec<AttemptId>)> {
         let me = self.app_id();
         // The `failed` attempts, each with whether another own app made it, and the
@@ -4035,7 +4057,12 @@ impl Paykit {
         {
             journal
                 .iter()
-                .filter(|entry| entry.restored)
+                .filter(|entry| {
+                    entry.restored
+                        && entry.user_resolved != Some(crate::journal::UserResolution::Failed)
+                        && !entry.failed_before_call
+                        && !entry.failed_by_method
+                })
                 .map(|entry| entry.attempt())
                 .collect::<Result<_>>()?
         } else {
@@ -4064,7 +4091,9 @@ impl Paykit {
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Some(RailOutcome::Pending) => pending.push(attempt),
-                _ if restored.contains(&attempt) => restored_failed.push(attempt),
+                _ if restored.contains(&attempt) && !method_failed.contains(&attempt) => {
+                    restored_failed.push(attempt)
+                }
                 Some(RailOutcome::Failed) | None => {}
             }
         }
@@ -7453,7 +7482,8 @@ impl Paykit {
             }
             Stage::Recorded | Stage::Attempted | Stage::Paying | Stage::RailFailed
                 if entry.restored
-                    && (entry.stage != Stage::RailFailed || !entry.failed_by_method) =>
+                    && (entry.stage != Stage::RailFailed
+                        || !entry.failed_by_method && !entry.failed_before_call) =>
             {
                 // Restored, it may have been handed off (Paykit spec 7.2): the backup
                 // can't tell.

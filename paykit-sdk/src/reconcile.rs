@@ -323,6 +323,7 @@ impl Paykit {
         let payer_pass = self.holds("paykit_pay");
         let restore_payer_pass = payer_pass && self.payer_pass_owed().await?;
         let _ = self.resume_payments().await?;
+        let mut unrebuildable_restore_failure = false;
         let mut report = ReconcileReport {
             resolved: Vec::new(),
             doubtful: Vec::new(),
@@ -426,6 +427,12 @@ impl Paykit {
                                     resolved_here = true;
                                     continue;
                                 }
+                            } else if restore_payer_pass
+                                && !self.rail.declaration().history_survives_restore
+                            {
+                                // No journal entry can hold this provenance. Keep the restore
+                                // pass owed so an automatic replacement stays blocked.
+                                unrebuildable_restore_failure = true;
                             }
                         }
                         _ => {}
@@ -492,9 +499,12 @@ impl Paykit {
             });
         }
         // Every own attempt on the payer's obligations was read: new attempts may follow
-        // once reconcile mode ends (`Paykit::payer_pass_owed`).
+        // once reconcile mode ends, unless a failure without a rebuildable entry still needs
+        // the restore pass to hold an automatic replacement (`Paykit::payer_pass_owed`).
         if restore_payer_pass {
-            self.local_delete(key::PAYER_PASS_OWED).await?;
+            if !unrebuildable_restore_failure {
+                self.local_delete(key::PAYER_PASS_OWED).await?;
+            }
         } else if payer_pass {
             self.payer_pass_ran().await?;
         }
