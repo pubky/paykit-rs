@@ -8,9 +8,10 @@
 //! a withdrawal that debits sats and delivers USDT. [`route_payment`] ranks them and returns the
 //! route the review screen shows.
 //!
-//! A leg's debit in another asset than the requested one is priced only by the host's reference
-//! rates (solver-modes Section 2.1): without a rate for it, the leg is unpriced, and ranks by its
-//! other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
+//! A leg's debit in another asset than the requested one compares with no rate when every
+//! candidate spends that one asset, such as sats for USDT (solver-modes Section 2.1). Otherwise
+//! the host's reference rates price it: without a rate for it, the leg is unpriced, and ranks by
+//! its other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
 //! needs its checks, and on-chain amounts round to whole satoshis.
 //!
 //! Each source pays the requested amount rounded up once to its endpoint's smallest unit (Paykit
@@ -65,8 +66,8 @@ pub struct EndpointUnit {
 }
 
 /// A one-leg route through a service the wallet holds a balance on, delivering the requested
-/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only once no
-/// direct candidate passes (solver-modes Section 3 item 2).
+/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only when no
+/// direct candidate ends discovery ([`crate::ends_discovery`], solver-modes Section 3 item 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -543,6 +544,15 @@ mod tests {
         route_payment(request, Mode::Cheapest, &Policy::default(), NOW_MS).unwrap()
     }
 
+    /// The route with [`Policy::direct_first`] set.
+    fn direct_first(request: &Request) -> Route {
+        let policy = Policy {
+            direct_first: true,
+            ..Policy::default()
+        };
+        route_payment(request, Mode::Cheapest, &policy, NOW_MS).unwrap()
+    }
+
     fn service_offer(route: Route) -> String {
         let Route::Service { leg, .. } = route else {
             panic!("expected a service route, got {route:?}");
@@ -576,19 +586,18 @@ mod tests {
             leg("b-cheap", "5", amount("0.00006", "btc"), None),
         ];
         let mut priced = request(vec![], legs);
-        // Without a btc rate both legs are unpriced: the route ID decides.
-        assert_eq!(service_offer(route(&priced)), "a-dear");
-        // 0.00001 btc per usdt: 6 usdt against 9.
+        // Both legs spend only btc, so they compare in btc without a rate.
+        assert_eq!(service_offer(route(&priced)), "b-cheap");
+        // Beside a leg debiting 7 usdt, the sats legs need a rate: without one they are
+        // unpriced, and the usdt leg wins.
+        priced
+            .service_legs
+            .push(leg("c-usdt", "5", amount("7", "usdt"), None));
+        assert_eq!(service_offer(route(&priced)), "c-usdt");
+        // 0.00001 btc per usdt: 6 usdt and 9 against 7.
         priced.rates =
             vec![Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap()).unwrap()];
         assert_eq!(service_offer(route(&priced)), "b-cheap");
-        // A leg debiting the requested asset is priced without a rate, so it beats an unpriced
-        // sats leg.
-        priced.rates.clear();
-        priced
-            .service_legs
-            .push(leg("c-usdt", "5", amount("5.2", "usdt"), None));
-        assert_eq!(service_offer(route(&priced)), "c-usdt");
     }
 
     #[test]
@@ -704,14 +713,21 @@ mod tests {
 
     #[test]
     fn test_token_prices_direct_fees_and_refuses_debits_below_the_delivery() {
-        // Gas in eth is priced only with an eth rate; a direct route still ranks first.
+        // Gas in eth is priced only with an eth rate: without one the direct route is unpriced
+        // and the priced leg wins, unless the wallet pays directly first.
         let mut gas = balance("5");
         gas.fees = vec![amount("0.0001", "eth")];
         gas.fee_balances = vec![amount("0.0001", "eth")];
-        let paid = request(
+        let mut paid = request(
             vec![gas],
             vec![leg("leg", "5", amount("5.1", "usdt"), None)],
         );
+        assert_eq!(service_offer(route(&paid)), "leg");
+        assert!(matches!(direct_first(&paid), Route::Direct { .. }));
+        paid.rates =
+            vec![Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.001").unwrap()).unwrap()];
+        // 0.0001 eth at 0.001 eth per usdt is 0.1 usdt: 5.1 against the leg's 5.1, a tie the
+        // direct route wins on atomicity.
         assert!(matches!(route(&paid), Route::Direct { .. }));
         let candidates = candidates(&paid, Mode::Cheapest, NOW_MS);
         assert_eq!(candidates[0].0.spend.len(), 2);
@@ -863,12 +879,12 @@ mod tests {
         gas.fee_balances = vec![amount("0.0001", "eth")];
         let legs = vec![leg("leg", "5", amount("5.1", "usdt"), None)];
         let mut paid = request(vec![gas], legs);
-        assert_eq!(service_offer(route(&paid)), "leg");
+        assert_eq!(service_offer(direct_first(&paid)), "leg");
         paid.balances[0].fee_balances = vec![amount("0.0002", "eth")];
-        assert!(matches!(route(&paid), Route::Direct { .. }));
+        assert!(matches!(direct_first(&paid), Route::Direct { .. }));
         // Two fees in one asset are owed together.
         paid.balances[0].fees.push(amount("0.0001", "eth"));
-        assert_eq!(service_offer(route(&paid)), "leg");
+        assert_eq!(service_offer(direct_first(&paid)), "leg");
     }
 
     #[test]
