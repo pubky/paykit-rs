@@ -2,6 +2,8 @@
 
 `WalletEnrollment` prepares a wallet application for the signer and keeps the selected approval on the device. Both languages use the same native implementation. The Kotlin package is `com.synonym.paykit`. The Swift module is `Paykit`.
 
+React Native hosts use [`paykit-react-native/`](../paykit-react-native/), the `@synonymdev/react-native-paykit` npm package. It is generated from this same crate, so it has the same calls and the same host traits: the store, the Homeserver and the payment method.
+
 Use a host-owned, protected store with process-wide and cross-process writer exclusion for each physical namespace. Implement key reads and an atomic, durable commit that verifies the exact owner in the same transaction. Report an unknown outcome when a commit may have applied. If acquisition may have applied before its answer was lost, report an unknown outcome. A release can be retried with the original token. It must leave a newer owner intact. A process exit must release its ownership. Keep signing material and the protected approval out of system backups and logs.
 
 1. Save a random 16-byte enrollment reference, then call `beginEnrollment` for its App ID and public record path.
