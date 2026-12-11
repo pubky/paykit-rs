@@ -706,6 +706,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          before revealing), outside any upload after a provider loss (item 5). From then on no app
          claims the lockup, so it can't pay the payee;
        - the provider's refund of a reverse lockup has 6 confirmations, read from the chain.
+       - a confirmed reverse claim of a record holding `user_resolved: true` has 6 confirmations
+         and no output paying `paykit.pay_to`'s exact address and amount (swap spec Section 6,
+         Several devices).
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
        under swap spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose
        invoice has expired with no lockup ever seen on chain, or a reverse swap whose hold invoice
