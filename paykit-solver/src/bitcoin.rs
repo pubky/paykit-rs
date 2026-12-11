@@ -286,14 +286,28 @@ pub fn lightning_payable(
     }
 }
 
-/// Whether a BOLT12 offer can be paid `amount_msat` on `network` at `now_ms`: it decodes, it
-/// lists the network's chain (Bitcoin when it lists none), it has not passed its absolute expiry,
-/// and it names no amount, or exactly `amount_msat` with no currency (BOLT 12, offers).
+/// The even offer record types this module reads or knows (BOLT 12, offers): an even type not
+/// listed is a field the payer must understand, so an offer with one is not paid.
+const BOLT12_EVEN: [u64; 11] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22];
+
+/// Whether a BOLT12 offer can be paid `amount_msat` on `network` at `now_ms` (BOLT 12, offers,
+/// reader requirements): it decodes, has only offer record types and no unknown even one, sets no
+/// even feature bit, names an issuer key or a blinded path, lists the network's chain (Bitcoin
+/// when it lists none) and has not passed its absolute expiry. It names no amount, or exactly
+/// `amount_msat` with a description and no currency.
 fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64) -> bool {
     let Some(records) = bolt12_records(payload) else {
         return false;
     };
+    let known = records.iter().all(|(kind, _)| {
+        let offer_type = *kind <= 79 || (1_000_000_000..=1_999_999_999).contains(kind);
+        offer_type && (kind % 2 == 1 || BOLT12_EVEN.contains(kind))
+    });
     let field = |kind: u64| records.iter().find(|(k, _)| *k == kind).map(|(_, v)| v);
+    let features = field(12).is_none_or(|bits| bits.iter().all(|b| b & 0x55 == 0));
+    let issuer = field(22)
+        .is_some_and(|key| ::bitcoin::secp256k1::PublicKey::from_slice(key).is_ok())
+        || field(16).is_some_and(|paths| !paths.is_empty());
     let chain = ::bitcoin::constants::ChainHash::using_genesis_block_const(network);
     let on_chain = match field(2) {
         Some(chains) => {
@@ -307,10 +321,12 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
     };
     let amount = match (field(6), field(8)) {
         (Some(_), _) => false,
-        (None, Some(offered)) => truncated_u64(offered) == Some(amount_msat),
+        (None, Some(offered)) => {
+            field(10).is_some() && truncated_u64(offered) == Some(amount_msat) && amount_msat > 0
+        }
         (None, None) => true,
     };
-    on_chain && unexpired && amount
+    known && features && issuer && on_chain && unexpired && amount
 }
 
 /// A BOLT12 string with its parts joined, or `None` when a `+` is misplaced: each `+` follows a
@@ -731,8 +747,20 @@ mod tests {
             .to_vec()
     }
 
-    /// A BOLT12 offer of `records`, each with a one-byte type and length.
+    /// A BOLT12 offer of `records`, each with a one-byte type and length, then an issuer key.
     fn offer(records: &[(u8, Vec<u8>)]) -> String {
+        bare_offer(&[records, &[(22, issuer_key())]].concat())
+    }
+
+    /// A valid compressed public key, for `offer_issuer_id`.
+    fn issuer_key() -> Vec<u8> {
+        let secp = ::bitcoin::secp256k1::Secp256k1::new();
+        let key = ::bitcoin::secp256k1::SecretKey::from_slice(&[7; 32]).unwrap();
+        key.public_key(&secp).serialize().to_vec()
+    }
+
+    /// A BOLT12 offer of exactly `records`.
+    fn bare_offer(records: &[(u8, Vec<u8>)]) -> String {
         let bytes: Vec<u8> = records
             .iter()
             .flat_map(|(kind, value)| {
@@ -939,25 +967,51 @@ mod tests {
         let described = || offer(&[(10, b"coffee".to_vec())]);
         assert!(!at(described(), Network::Regtest));
         assert!(at(described(), Network::Bitcoin));
-        // The exact amount, in msat, or none; a currency price is never paid.
+        // The exact amount, in msat, with a description, or none; a currency price is never paid.
         let tu64 = |v: u64| {
             let bytes = v.to_be_bytes();
             bytes[v.leading_zeros() as usize / 8..].to_vec()
         };
         let amount = |msat: u64| (8u8, tu64(msat));
-        assert!(at(
-            offer(&[regtest(), amount(20_000_000)]),
-            Network::Regtest
-        ));
+        let coffee = || (10u8, b"coffee".to_vec());
+        let priced = |msat: u64| offer(&[regtest(), amount(msat), coffee()]);
+        assert!(at(priced(20_000_000), Network::Regtest));
+        assert!(!at(priced(19_000_000), Network::Regtest));
         assert!(!at(
-            offer(&[regtest(), amount(19_000_000)]),
+            offer(&[regtest(), amount(20_000_000)]),
             Network::Regtest
         ));
         let usd = (6u8, b"USD".to_vec());
         assert!(!at(
-            offer(&[regtest(), usd, amount(20_000_000)]),
+            offer(&[regtest(), usd, amount(20_000_000), coffee()]),
             Network::Regtest
         ));
+        // It names its issuer by a valid key or a blinded path.
+        assert!(!at(bare_offer(&[regtest()]), Network::Regtest));
+        assert!(!at(
+            bare_offer(&[regtest(), (22, vec![4; 33])]),
+            Network::Regtest
+        ));
+        assert!(at(
+            bare_offer(&[regtest(), (16, vec![1; 40])]),
+            Network::Regtest
+        ));
+        // An unknown even record or even feature bit is a field the payer must understand.
+        assert!(!at(offer(&[(0, vec![]), regtest()]), Network::Regtest));
+        assert!(at(
+            bare_offer(&[regtest(), (22, issuer_key()), (23, vec![1])]),
+            Network::Regtest
+        ));
+        assert!(!at(
+            bare_offer(&[regtest(), (22, issuer_key()), (24, vec![1])]),
+            Network::Regtest
+        ));
+        assert!(!at(
+            bare_offer(&[regtest(), (22, issuer_key()), (80, vec![1])]),
+            Network::Regtest
+        ));
+        assert!(at(offer(&[regtest(), (12, vec![0x02])]), Network::Regtest));
+        assert!(!at(offer(&[regtest(), (12, vec![0x01])]), Network::Regtest));
         // An absolute expiry in seconds, which must be after now.
         let expiry = |secs: u64| (14u8, tu64(secs));
         assert!(at(offer(&[regtest(), expiry(NOW + 1)]), Network::Regtest));
@@ -968,9 +1022,17 @@ mod tests {
         cut.truncate(cut.len() - 8);
         let unordered = offer(&[amount(20_000_000), regtest()]);
         // A leading zero byte in an amount, or a BigSize longer than it needs, is no offer.
-        let padded = offer(&[regtest(), (8, vec![0, 1])]);
+        let padded = offer(&[regtest(), (8, vec![0, 1]), coffee()]);
         // Type 2 written as 0xfd 0x00 0x02, which BigSize forbids.
-        let long_type = raw_offer(&[[0xfd, 0x00, 0x02, 32].as_slice(), &regtest_chain()].concat());
+        let long_type = raw_offer(
+            &[
+                [0xfd, 0x00, 0x02, 32].as_slice(),
+                &regtest_chain(),
+                &[22, 33],
+                &issuer_key(),
+            ]
+            .concat(),
+        );
         // Leftover padding: one more character after a whole offer.
         let extra = format!("{}q", offer(&[regtest()]));
         for bad in [
