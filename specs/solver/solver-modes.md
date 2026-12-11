@@ -26,8 +26,10 @@ route's mechanics (Section 4). The identifier facts come from the normative iden
 2. **Route-agnostic.** The solver knows no provider by name. Each adapter describes its candidate
    with the facts in Section 2, and the modes compare those facts only. A new provider kind needs an
    adapter, not a new rule here.
-3. **Own balance first.** A payment the wallet can make from its own balance, with no third party,
-   is preferred in every mode (Section 3).
+3. **Own balance on a tie.** A payment the wallet can make from its own balance, with no third
+   party, competes with routed payments on the mode's keys and wins wherever they tie (Section 3).
+   A wallet that pays from its own balance whenever it can says so in its policy (`direct_first`,
+   Section 5).
 4. **Deterministic.** The same inputs give the same ranking on every implementation: integer
    arithmetic, named rounding, and a final tie-break on `route_id`.
 5. **Single leg.** With `allow_two_leg = false` (Gate 5), every candidate has one leg at most.
@@ -48,6 +50,8 @@ Gate 3).
 | `atomicity` | The route's class, `min(leg.atomicity)` in the ordering of Gate 3. |
 | `custodial` | `true` when someone other than the payer and Payee can hold the funds mid-route and the payer cannot get them back on its own. The adapter supplies it per leg, apart from atomicity: a leg with a unilateral exit the payer can take alone is not custodial (an Arkade offboard is `operator` but not custodial). A `provider_trusted` or `fiat_attested` leg is always custodial and a `hash` or stronger leg never: the solver sets those itself, whatever the adapter says. |
 | `new_party` | `true` when the route involves a third party that is neither one of the payer's Contacts nor a service the wallet already holds a balance with. Always `false` for `direct`. |
+| `trust` | The named trust assumptions of the route's legs beyond their atomicity class, as the provider's offer or the adapter names them; empty when none. |
+| `via` | The external networks a provider uses inside a leg, such as a bridge or an intent network, as its offer names them; empty when none. |
 | `onchain_txs` | The number of on-chain transactions the route publishes that spend the payer's coins or pay the Payee's endpoint. |
 | `reusable_endpoint` | `false` when the Payee gave the endpoint for one payment: a Private Payment List entry with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's per-period endpoint (`per_period_endpoints: true`, from the Request for its first period and from Period details after). `true` otherwise, including a recurring Request's `payment_endpoints` without `per_period_endpoints`, which serve every period (Paykit spec 8.2). |
 | `valid_until` | When the quote stops holding (Gate 8). |
@@ -60,11 +64,21 @@ eligible, and the difference is part of `spend`.
 
 ### 2.1 Cost
 
-A candidate's **cost** is its `spend` minus the requested Payment Amount, both in the requested
-amount's asset (the **comparison asset**). Modes compare the converted `spend` itself and never
-subtract: it is what the payer gives up for the same obligation, so ordering by spend is ordering by
-cost. Cost can be negative (a route whose quote beats the reference rate); it is only shown, never
-computed for ranking.
+Modes compare spends in one asset, the **comparison asset**:
+
+- **One spend asset.** When every candidate that has a `spend` spends exactly one asset, the same
+  asset for all of them, that asset is the comparison asset and spends compare as they are, with no
+  rate, whether or not it is the requested asset. A `usd` or `usdt` Request that every candidate
+  pays from `btc` compares the candidates' `btc` spends (Example 7.5). Candidates without a `spend`
+  don't count here.
+- **Otherwise** the comparison asset is the requested amount's asset, and each part of a `spend` in
+  another asset converts with the reference rates below.
+
+A candidate's **cost** is its `spend` minus the requested Payment Amount, when the comparison asset
+is the requested amount's. Modes compare the (converted) `spend` itself and never subtract: it is
+what the payer gives up for the same obligation, so ordering by spend is ordering by cost. Cost can
+be negative (a route whose quote beats the reference rate); it is only shown, never computed for
+ranking. The words "cost" and "cheapest" below mean this ordering by spend in the comparison asset.
 
 - **Arithmetic.** Spends are converted, summed and compared as unsigned integers scaled by 10^18,
   as in `wire-format.md` Section 1.2. Intermediate products use 256-bit integers or an equivalent
@@ -81,11 +95,12 @@ computed for ranking.
 - **Unpriced.** A candidate with no `spend`, or with a part no reference rate converts, is
   unpriced. Wherever a mode compares cost, an unpriced candidate counts as costlier than every
   priced one, and two unpriced candidates count as equal, so the mode's later keys decide.
-  `fastest` counts it within the premium only when no candidate of its group is priced
+  `fastest` counts it within the premium only when no candidate it is compared with is priced
   (Section 4.2).
 
-When every candidate spends only the comparison asset, which is the common case (a `btc` Request
-paid from `btc` balances), no rate is needed.
+So no rate is needed in the common cases: a `btc` Request paid from `btc` balances, and any Request
+whose candidates all spend one asset. Rates matter only when candidates spend different assets
+(Example 7.3) or one candidate spends several (gas in `eth` beside its principal).
 
 ### 2.2 Expected Time
 
@@ -107,7 +122,7 @@ Illustrative values: a Lightning payment or an off-chain transfer is `instant`; 
 on-chain payment is `minutes`; a reverse swap waiting on lockup confirmations and a claim is
 `hour`.
 
-## 3. Direct First
+## 3. Direct and Routed
 
 A candidate is **`direct`** when a balance the wallet holds pays the Payee's endpoint over that
 endpoint's own rail, with no provider or service leg in between (for example Lightning to a
@@ -116,13 +131,27 @@ decides which of its balances pay a rail directly. Every other candidate is **`r
 
 In every mode:
 
-1. All `direct` candidates rank before all `routed` candidates. Each mode orders the candidates
-   inside each group with its own keys (Section 4).
-2. `plan` applies Stage B to the `direct` candidates before any RFQ. When at least one passes,
-   `plan` sends no RFQ to any provider and returns only the `direct` candidates that passed: no
-   routed candidate could rank above them, and a direct route has no provider commit to refuse.
-   Nothing about the payment reaches a third party. If the time checks of Section 6 then drop every
-   direct candidate, discovery opens as if none had passed.
+1. Direct and routed candidates rank together, by the mode's keys (Section 4). A direct candidate's
+   atomicity is `direct`, the strongest, so it wins wherever the keys before atomicity tie: at equal
+   cost in `cheapest`, at equal bucket and cost in `fastest`, and at equal privacy facts in
+   `most_private`.
+2. `plan` applies Stage B to the `direct` candidates before any RFQ. When one that passes **ends
+   discovery** in the mode, `plan` sends no RFQ to any provider; nothing about the payment reaches
+   a third party. It still puts the locally quoted routed candidates (Section 4.4) through Stage B,
+   since that tells no one anything, and ranks the ones that pass with the direct candidates that
+   passed. A direct candidate that passed ends discovery:
+   - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
+   - in `fastest`, when its bucket is `instant`: no route is faster. A routed `instant` route might
+     cost less, but asking providers to find out would tell them about the payment; `fastest`
+     takes the direct route instead;
+   - in `most_private`, when its privacy facts are all `false` or zero (not custodial, no new party,
+     no on-chain transaction, a single-use endpoint): no route exposes less, and it wins the tie on
+     atomicity. A direct candidate with other facts still bounds the walk (Section 4.3 item 1).
+
+   Otherwise `plan` sends RFQs as Section 4.4 says, and the direct candidates that passed rank with
+   the routed ones that do. If the time checks of Section 6 then drop every direct candidate that
+   ended discovery, `plan` sends RFQs as if none had ended it, and the direct candidates that still
+   pass rank with the rest.
 3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route pays
    at the rates of Period details (Paykit spec 8.2), whose `expires_at` is `rates_expire_at_ms`; a
    Request's own fixed rates don't expire, and a route that pays the requested asset 1:1 keeps only
@@ -142,16 +171,42 @@ In every mode:
 4. `plan` takes the `route_id`s of routes whose attempts already failed for this payment
    (`excluded_routes`) and leaves them out before Stage A. After a direct payment fails at
    `execute`, the host plans again without it, and discovery opens.
+5. **Own balance only.** A wallet that pays from its own balance whenever it can has two ways to
+   say so:
+   - `direct_first` (Section 5): every direct candidate ranks before every routed one, each group in
+     the mode's order, and any direct candidate that passes Stage B ends discovery, in every mode.
+     Routed candidates stay the fallback: once the direct routes fail at `execute` and are
+     excluded, discovery opens.
+   - an atomicity floor of `direct` (Gate 3): Stage A removes every routed candidate, so `plan`
+     never sends an RFQ, and a direct payment that fails has no routed fallback.
 
-A routed route can be cheaper than a direct one, for example a service withdrawal against a direct
-on-chain payment at a high fee rate. Direct still wins: it trusts no one, tells no one, and keeps
-the user's own balance as the default way to pay, which is how wallets route today. A user who
-wants otherwise pays by hand.
+So a routed route that costs less than a direct one wins in `cheapest`: a reverse swap against a
+direct on-chain payment at a high fee rate, or a withdrawal by a service the wallet holds a balance
+with (Example 7.1). Its atomicity floor (Gate 3) and its trust and `via` labels (Section 3.1) still
+decide whether it may compete at all.
+
+### 3.1 Assumption Labels and Atomicity Floors
+
+These are Gate 3 checks (`capabilities-and-routing.md` Section 3.2), run at Stage A on indicative
+facts and again at Stage B on the binding quote:
+
+- **Labels fail closed.** Every `trust` and `via` label on a candidate must be in the policy's
+  allowlist for its kind (`allowed_trust`, `allowed_via`; Section 5). A label the policy does not
+  list, including one the wallet has never seen, makes the candidate ineligible, as an unknown
+  atomicity class does. A candidate with no labels needs no allowlist.
+- **Amount floors.** Besides `atomicity_min`, the policy may hold `atomicity_floors`: thresholds,
+  each an amount and a class, which the host sets per asset it pays in. When the requested amount
+  is above a threshold in its own asset, the candidate's atomicity must be that threshold's class or
+  stronger; thresholds in other assets don't apply. When the policy holds thresholds but none in
+  the requested amount's asset, the solver can't tell which side of them the payment is, so the
+  strongest of their classes applies. With a floor of `hash` above 100,000 sats, a
+  `provider_trusted` route may pay 50,000 sats and may not pay 200,000.
 
 ## 4. Modes
 
-The default mode is `cheapest`. Each mode orders the candidates of a group by its keys, compared in
-order; a later key decides only when every earlier key is equal.
+The default mode is `cheapest`. Each mode orders the candidates by its keys, compared in order; a
+later key decides only when every earlier key is equal. The candidates a mode **compares** are all
+of them, or, with `direct_first`, each group apart (Section 3 item 5).
 
 ### 4.1 `cheapest`
 
@@ -163,17 +218,20 @@ order; a later key decides only when every earlier key is equal.
 
 ### 4.2 `fastest`
 
-`fastest` pays a bounded premium for speed. Let `cheapest_spend` be the lowest converted spend
-among the group's priced candidates, and `premium` be `mode_premium_bps` of the requested amount,
-rounded **down** to 10^-18:
+`fastest` pays a bounded premium for speed. Let `cheapest_spend` be the lowest spend, in the
+comparison asset, among the priced candidates it compares, and `premium` be `mode_premium_bps` of
+the requested amount when the comparison asset is the requested amount's, else of
+`cheapest_spend`, rounded **down** to 10^-18:
 
 ```text
-premium = floor(requested_amount * mode_premium_bps / 10_000)
+base    = requested_amount  if the comparison asset is the requested amount's
+          cheapest_spend    otherwise (one spend asset, Section 2.1)
+premium = floor(base * mode_premium_bps / 10_000)
 within  = spend <= cheapest_spend + premium
 ```
 
-When no candidate of the group is priced, there is no cost to bound, and every candidate of the
-group counts as `within`.
+A `usdt` Request paid only from `btc` thus bounds the premium in `btc`, with no rate. When no
+candidate it compares is priced, there is no cost to bound, and every one counts as `within`.
 
 Candidates `within` the premium come first, ordered by:
 
@@ -203,7 +261,10 @@ Then atomicity (strongest first), cost (lowest first), ETA bucket (fastest first
 the route wins. So `most_private` decides whom to ask before it ranks anything:
 
 1. It pre-ranks the routed candidates that passed Stage A by the keys above, on indicative values.
-   This list includes locally quoted candidates (Section 4.4).
+   This list includes locally quoted candidates (Section 4.4) and the direct candidates that
+   passed Stage B. A direct candidate ends the walk when the walk reaches it: every routed
+   candidate below it exposes as much or more, so asking its provider could not change the
+   winner.
 2. It walks the list in order. A locally quoted candidate needs no RFQ and goes through Stage B
    when the walk reaches it; any other gets one RFQ, and the walk waits for its answer for at most
    `rfq_timeout_s`.
@@ -215,10 +276,15 @@ the route wins. So `most_private` decides whom to ask before it ranks anything:
    need an RFQ and goes on over the others.
 5. If the time checks of Section 6 then drop the candidate that ended the walk, the walk goes on
    from the next candidate.
+6. The walk sends no further RFQ once `private_wait_s` has passed since it sent its first one. It
+   still checks the locally quoted candidates it has not reached. With both caps full and every
+   provider silent, the walk would otherwise wait `2 * fanout_budget * rfq_timeout_s`, a minute at
+   the defaults.
 
 The walk only decides whom to ask, not who wins. Every locally quoted candidate goes through
 Stage B, wherever it sits in the list, since checking it tells no one anything. `plan` then returns
-every candidate that passed Stage B (the one that ended the walk and the locally quoted ones) in the
+every candidate that passed Stage B (the one that ended the walk, the locally quoted ones and the
+direct ones) in the
 order of the keys above, as Section 6 says; the first of them wins.
 `most_private` applies no premium bound: the fee caps of Gates 5 and 8 still hold.
 
@@ -237,7 +303,8 @@ straight to Stage B.
   is not crowded out by public providers that do.
 - `cheapest` and `fastest` pre-rank the routed candidates that passed Stage A by their own keys on
   indicative values (Section 2.1 places those without indicative pricing) and send RFQs in
-  parallel to the first candidates of each kind that need one, within those caps.
+  parallel to the first candidates of each kind that need one, within those caps: up to
+  `2 * fanout_budget` RFQs at once, `fanout_budget` of each kind.
 - `most_private` sends them one at a time, both kinds in its own order (Section 4.3).
 - A provider that gives no answer within `rfq_timeout_s` of its RFQ is treated as having refused. A
   quote that arrives later is discarded for this `plan`; it was never a candidate, so nothing
@@ -257,18 +324,23 @@ routes it may use is Gate 6's to decide: in this version, a route with a `provid
 | mode | `cheapest` | The user's preference; the host passes it to each `plan`. |
 | `fanout_budget` | 3 | The most RFQs per `plan` to providers that are not new parties, and separately to new parties: in parallel in `cheapest` and `fastest`, one at a time in `most_private` (Section 4.4). |
 | `rfq_timeout_s` | 10 | How long `plan` waits for one RFQ's answer (Section 4.4). |
-| `mode_premium_bps` | 100 | How much more than the cheapest route `fastest` may cost, in basis points of the requested amount. |
+| `private_wait_s` | 30 | How long the `most_private` walk keeps sending RFQs after its first (Section 4.3). |
+| `mode_premium_bps` | 100 | How much more than the cheapest route `fastest` may cost, in basis points of the requested amount, or of the cheapest spend when every candidate spends one other asset (Section 4.2). |
+| `direct_first` | `false` | Rank every direct candidate before every routed one, and end discovery on any direct candidate that passes Stage B (Section 3 item 5). |
+| `atomicity_min` | `provider_trusted` | The weakest atomicity class a route may have (Gate 3). `fiat_attested`, whose evidence is a provider's postback and can be reversed, needs the host to lower it. |
+| `atomicity_floors` | none | Stronger classes above amount thresholds (Section 3.1). |
+| `allowed_trust`, `allowed_via` | none | The `trust` and `via` labels the wallet accepts (Section 3.1). |
 | ETA buckets | 30 s, 900 s, 7,200 s | Section 2.2. |
 
-The fee caps, quote freshness (5 s) and the atomicity floor stay as the gates of
-`capabilities-and-routing.md` Section 3.2 define them.
+The fee caps and quote freshness (5 s) stay as the gates of `capabilities-and-routing.md` Section
+3.2 define them.
 
 ## 6. Output
 
 `plan` returns the candidates that passed Stage B, in the mode's order, with their facts. The first
 is the route the review screen shows; the rest are the "other still-valid ranked quotes" that a new
 `plan` may reuse after a refused commit (`capabilities-and-routing.md` Section 3.3). The review
-screen can show each route's cost, ETA and atomicity from its facts.
+screen can show each route's spend, ETA and atomicity from its facts.
 
 Once quoting ends and before it ranks, `plan` runs Gate 8's time checks again on every candidate
 (`valid_until` at least 5 s ahead, and the deadline fit of Section 3 item 3) and drops the ones
@@ -279,22 +351,34 @@ RFQs were in flight neither comes first nor sets `cheapest_spend` in `fastest`.
 
 Amounts are in satoshis and route IDs are shortened, for readability; the solver computes in `btc`
 scaled by 10^18. The
-requested amount is 50,000 sats in the Bitcoin examples (7.1, 7.2), so `premium` at the default
+requested amount is 50,000 sats in the Bitcoin examples (7.1, 7.2, 7.4), so `premium` at the default
 100 bps is 500 sats.
 Times are illustrative.
 
-### 7.1 Own balance wins
+### 7.1 Own balance against a cheaper swap
 
 The Payee publishes `btc-lightning-bolt11` (an invoice for exactly 50,000 sats) and
-`btc-bitcoin-p2wpkh`. The wallet can spend 30,000 sats over Lightning and 1,000,000 on chain.
+`btc-bitcoin-p2wpkh` (reusable). The wallet can spend 30,000 sats over Lightning and 1,000,000 on
+chain.
 
-| `route_id` | Group | Cost | `eta_s` | Atomicity |
-|---|---|---|---|---|
-| `onchain:p2wpkh` | direct | 1,400 | 600 | `direct` |
-| `swap:sub-1` (on-chain to the invoice through a provider) | routed | 1,100 | 1,800 | `hash` |
+| `route_id` | Group | Cost | `eta_s` (bucket) | Atomicity | `new_party` | `onchain_txs` |
+|---|---|---|---|---|---|---|
+| `onchain:p2wpkh` | direct | 1,400 | 600 (`minutes`) | `direct` | false | 1 |
+| `swap:sub-1` (on-chain to the invoice through a public provider) | routed | 1,100 | 1,800 (`hour`) | `hash` | true | 1 |
 
-Lightning cannot pay (30,000 < 50,000). The swap is cheaper, but `onchain:p2wpkh` is direct, so it
-wins in every mode and no RFQ is sent.
+Lightning cannot pay (30,000 < 50,000). The direct route is neither `instant` nor free of privacy
+facts, so it ends discovery in no mode:
+
+- **`cheapest`:** `plan` asks the provider. `swap:sub-1`, then `onchain:p2wpkh`: the swap costs
+  300 less.
+- **`fastest`:** `plan` asks the provider. Both are within the premium (up to 1,600), and `minutes`
+  beats `hour`: `onchain:p2wpkh` first.
+- **`most_private`:** the swap's provider is a new party, so the swap ranks below the direct route
+  in the walk's list, and the walk ends on the direct route before asking it: `onchain:p2wpkh`,
+  with no RFQ.
+
+With `direct_first`, `onchain:p2wpkh` wins in every mode and no RFQ is sent. With an atomicity
+floor of `direct`, the swap is never a candidate.
 
 ### 7.2 Three modes, three answers
 
@@ -333,4 +417,37 @@ and `btc`. Two routed candidates remain: a bridge spends 20.04 `usdt` from the o
 spends 0.00021 `btc`. The host passes a `btc` reference rate of 0.00001 (`btc` per `usdt`, 100,000
 `usdt` a `btc`). The swap's spend converts to 0.00021 / 0.00001 = 21 `usdt`, a cost of 1 against
 0.04, so `cheapest` picks the bridge. Without a reference rate for `btc`, the swap is unpriced and
-ranks second whatever it spends.
+ranks second whatever it spends: the candidates spend two assets, so Section 2.1's one spend asset
+does not apply.
+
+### 7.4 Direct against routed, by mode
+
+The requested amount is 50,000 sats, so `premium` is 500 sats.
+
+- **`cheapest`**, atomicity floor `hash`: a direct on-chain payment costing 15,000 sats (a fee
+  spike) against a `hash` reverse swap costing 700. The swap wins. Were both to cost 700, the
+  direct route would win on atomicity. With a floor of `direct`, the swap is never a candidate and
+  `plan` sends no RFQ.
+- **`fastest`**, no deadline: a direct on-chain payment (`eta_s` 1,800, `hour`, cost 500) against a
+  routed one (`eta_s` 5, `instant`, cost 700). The cheapest spend is 50,500, so routes up to 51,000
+  are within the premium: the routed `instant` route wins. Had the direct route been `instant`
+  (`eta_s` 5), it would end discovery and `plan` would send no RFQ.
+- **`most_private`**: a direct on-chain payment to a reusable address (`onchain_txs` 1,
+  `reusable_endpoint` true) against a route through a Contact's provider that is not custodial,
+  publishes no on-chain transaction and pays a single-use endpoint. The routed route wins. A
+  direct Lightning payment to a single-use invoice exposes nothing on those facts, so it ends
+  discovery and `plan` sends no RFQ.
+
+### 7.5 One spend asset, no rate
+
+A `usdt` Request for 5, with no reference rates. Every candidate is a withdrawal that spends `btc`
+from a service the wallet holds a balance with, so `btc` is the comparison asset (Section 2.1).
+
+- **`cheapest`:** `a-dear` spends 0.00009 `btc` and `b-cheap` 0.00006. `b-cheap` wins on spend,
+  not on `route_id`.
+- **`fastest`**, `mode_premium_bps` 100: `a-slow` spends 0.0001 `btc` (`eta_s` 1,200) and
+  `b-fast` 0.000105 (`eta_s` 10). The premium is 1% of the cheapest spend, 0.000001 `btc`, so routes
+  up to 0.000101 are within it: `b-fast` is not, and `a-slow` wins.
+
+Likewise a `usd` Request for 20 paid from `btc`, with a direct Lightning payment spending
+0.0002001 `btc` and a direct on-chain one 0.000215: `cheapest` picks Lightning on spend.

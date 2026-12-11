@@ -281,10 +281,13 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    payment still works). On-chain Bitcoin identifiers match the wallet's network (`bitcoin`,
    `testnet`, `signet`, `regtest`), BOLT11 invoices match the network, unexpired expiry, and exact
    or amountless value, and EVM/token identifiers match the exact chain and token contract.
-3. **Atomicity floor:** route atomicity (`min(leg.atomicity)`) meets `policy.atomicity_min` (with
-   stronger floors configurable above user amount thresholds). Ordering from strongest to weakest:
-   `direct` > `point` > `hash` > `escrow` > `attested` > `operator` > `credit_bounded` >
-   `provider_trusted` > `fiat_attested`. Unknown classes are rejected.
+3. **Atomicity floor and assumption labels:** route atomicity (`min(leg.atomicity)`) meets
+   `policy.atomicity_min` and, above each of the policy's amount thresholds, that threshold's
+   stronger floor. Ordering from strongest to weakest: `direct` > `point` > `hash` > `escrow` >
+   `attested` > `operator` > `credit_bounded` > `provider_trusted` > `fiat_attested`. Unknown
+   classes are rejected. Every `trust` and `via` label a leg carries is in the policy's allowlist
+   for its kind: an unknown or unlisted label makes the route ineligible (`solver-modes.md`
+   Section 3.1).
 4. **Liveness fit:** routes requiring background wake-ups (such as reverse HTLC claims) require
    push wake support; background Allowance auto-pay (`BackgroundWake`) excludes routes that require
    interactive foreground multi-step user confirmation. A route whose indicative
@@ -307,6 +310,9 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
 
 #### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
 
+Gate 3 runs again on the binding quote's facts, so a quote whose atomicity or labels differ from
+its indicative offer is held to the same floor and allowlists.
+
 7. **Exact Payee delivery:** the binding quote (or direct rail transfer) delivers the exact
    `PaymentAmount` computed by Paykit spec 7.2 step 1 at the destination Payment Endpoint
    Identifier's precision, net of all provider, network, and claim fees. Any fee bump on a reverse
@@ -325,12 +331,13 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
 ### 3.3 Preference Modes (`#430`, `#449`)
 
 Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct candidates
-first and sends no RFQ when one passes (a route that cannot settle by its deadline
-does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
+first and sends no RFQ when one that passes ends discovery in the user's mode (a route that cannot
+settle by its deadline does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
 `policy.fanout_budget`, applies Stage B gates to the returned binding quotes, and ranks the
 survivors in the user's preference mode. [`solver-modes.md`](../solver/solver-modes.md) (`#449`)
 specifies the three modes,
-`Cheapest`, `Fastest` and `MostPrivate`: the facts each candidate carries, direct-first ranking,
+`Cheapest`, `Fastest` and `MostPrivate`: the facts each candidate carries, how direct and routed
+candidates compare,
 each mode's keys and tie-breakers, how each mode sends RFQs, and the thresholds and their
 defaults.
 
@@ -712,8 +719,8 @@ Work proceeds in separated spec and code slices:
      - Normative `#733` identifier facts table lookup (version 1) enforcing automatic-routing
        eligibility for missing or newer-version entries.
      - Provider adapter traits and staged `plan` / `execute` orchestration (Stage A/B hard gates,
-       direct-first short-circuit, mode-specific RFQ fan-out with `rfq_timeout_s`, and single-route
-       confirmed execution over the `paykit-sdk` handoff seam).
+       mode-aware direct-route short-circuit, mode-specific RFQ fan-out with `rfq_timeout_s`, and
+       single-route confirmed execution over the `paykit-sdk` handoff seam).
    - Wire host provider adapters (Contacts Allowances, Contacts/Public Pubky swaps, Orchestra
      exact-out routes, Spark service legs, and the feature-gated Arkade adapter) in host wallets.
 4. **Code Slice C -- Multi-Protocol FFI Enrollment & Extension Bindings:**
