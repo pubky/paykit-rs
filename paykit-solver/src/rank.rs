@@ -723,9 +723,16 @@ mod tests {
         contact.reusable_endpoint = false;
         let policy = Policy::default();
         assert_eq!(
-            ranked(Mode::MostPrivate, policy, vec![public.clone(), contact]),
+            ranked(
+                Mode::MostPrivate,
+                policy,
+                vec![public.clone(), contact.clone()]
+            ),
             ["b-contact", "a-onchain"]
         );
+        // A routed route with no privacy fact still lets the walk ask others: only a direct one
+        // ends discovery here.
+        assert!(!ends_discovery(Mode::MostPrivate, &policy, &contact));
         assert!(!ends_discovery(Mode::MostPrivate, &policy, &public));
         let single_use = direct("ln", 500, 5, 0, false);
         assert!(ends_discovery(Mode::MostPrivate, &policy, &single_use));
