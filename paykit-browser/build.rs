@@ -1,0 +1,24 @@
+//! Gives this crate's wasm32 test binaries a 2 MiB stack instead of the linker's 1 MiB default.
+//!
+//! The flows in `tests/request_flow/` and `tests/pay_flow/` are the deepest test targets.
+//! Measured with rustc 1.100.1 and `-zstack-size`, in Chromium, Firefox and WebKit, in a page
+//! and in a dedicated worker, in steps of 64 KiB: the debug test build of each passes at
+//! 576 KiB and fails at 512 KiB (`--release`, in steps of 32 KiB: 192 KiB passes, 160 KiB
+//! fails). That fits the default with about 44 percent to spare; 2 MiB is more than three and a
+//! half times the largest need measured, so a test path a little deeper than these does not
+//! trap. The setting is for the test binaries only: a web app that links Paykit into its own
+//! WebAssembly module sets that module's stack size itself.
+//!
+//! This linker argument comes after those of `RUSTFLAGS`, so it wins over them, as the initial
+//! value of `__stack_pointer` in the measurement binaries showed. To measure again, edit the
+//! `TEST_STACK_BYTES` const below to each size and build.
+
+/// The stack size of the wasm32 test binaries, in bytes.
+const TEST_STACK_BYTES: u32 = 2 * 1024 * 1024;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
+        println!("cargo:rustc-link-arg-tests=-zstack-size={TEST_STACK_BYTES}");
+    }
+}
