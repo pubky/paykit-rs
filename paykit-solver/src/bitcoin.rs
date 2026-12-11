@@ -293,8 +293,10 @@ const BOLT12_EVEN: [u64; 11] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22];
 /// Whether a BOLT12 offer can be paid `amount_msat` on `network` at `now_ms` (BOLT 12, offers,
 /// reader requirements): it decodes, has only offer record types and no unknown even one, sets no
 /// even feature bit, names an issuer key or a blinded path, lists the network's chain (Bitcoin
-/// when it lists none) and has not passed its absolute expiry. It names no amount, or exactly
-/// `amount_msat` with a description and no currency.
+/// when it lists none) and has not passed its absolute expiry. It names no amount and no
+/// maximum quantity, or exactly `amount_msat` with a description and no currency. This only
+/// decides whether the offer may be ranked: the wallet's Lightning node checks the rest when it
+/// pays, and an offer it refuses fails that attempt, whose route then goes in `excluded_routes`.
 fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64) -> bool {
     let Some(records) = bolt12_records(payload) else {
         return false;
@@ -324,7 +326,7 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
         (None, Some(offered)) => {
             field(10).is_some() && truncated_u64(offered) == Some(amount_msat) && amount_msat > 0
         }
-        (None, None) => true,
+        (None, None) => field(20).is_none(),
     };
     known && features && issuer && on_chain && unexpired && amount
 }
@@ -979,6 +981,12 @@ mod tests {
         assert!(!at(priced(19_000_000), Network::Regtest));
         assert!(!at(
             offer(&[regtest(), amount(20_000_000)]),
+            Network::Regtest
+        ));
+        // A maximum quantity needs an amount.
+        assert!(!at(offer(&[regtest(), (20, vec![2])]), Network::Regtest));
+        assert!(at(
+            offer(&[regtest(), amount(20_000_000), coffee(), (20, vec![2])]),
             Network::Regtest
         ));
         let usd = (6u8, b"USD".to_vec());
