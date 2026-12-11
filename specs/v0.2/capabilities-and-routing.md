@@ -71,7 +71,7 @@ solving, swap negotiation engines, bridge APIs, and chain or L2 settlement logic
      contracts carry invoices and HTLC lockup terms and require durable recovery records.
    - Following `#302` and `pubky-swap#142`, hash-locked swaps run as their own `swap` Protocol on
      Pubky Dispatch (`swap` and `swap_provide` scopes, `protocols.swap` App record member, `swap.*`
-     message kinds, and an owner-scoped ordinary `swaps` Collection, where commits carry a
+     message kinds, and an owner-scoped permanent `swap.swaps` collection (`../swap/spec.md`), where commits carry a
      `payment_hash` and edges are `atomicity: hash`; point-locked swaps are left for a future
      protocol extension with their own commit and contract fields), while Paykit defines only how
      a Paykit Attempt links to and settles through a swap (Section 4.2).
@@ -94,7 +94,7 @@ solving, swap negotiation engines, bridge APIs, and chain or L2 settlement logic
 | Core payment coordination, Allowances, App record Paykit member, `paykit_ext:<prefix>` transport, SDK routing hooks | `pubky/paykit-rs` (`specs/v0.2/`, `paykit-lib`, `paykit-sdk`) | Scopes, claims, `payer_activity` / `payee_activity` / `allowances` / `allowance_ledgers` / `settlements`, Paying order, `Rail` trait & SDK routing hooks |
 | Normative identifier facts & `routed-fill-v1` leg-binding rules (`#733`) | `pubky/paykit-rs` (`specs/payment-endpoint-identifier.md`) | Versioned table of asset, unit, network, and settling proof profiles for automatic routing |
 | Shared multi-rail route solver (`plan`, `execute`, preference modes `#449`) | `pubky/paykit-rs` (`paykit-solver`, exposed via `paykit-ffi` and browser SDK `#542`) | `cheapest` / `fastest` / `most_private` route planning, hard eligibility gates using `#733` identifier facts, quote ranking, single-route confirmed execution |
-| `swap` Protocol on Pubky Dispatch and HTLC engine | `coreyphillips/pubky-swap` | `protocols.swap` offers, direct RFQ/quote + one-use Invite code, `swap.*` messages, `swaps` Collection, claim/refund execution, seed restore |
+| `swap` Protocol on Pubky Dispatch and HTLC engine | `specs/swap/spec.md`; engine in `coreyphillips/pubky-swap` | `protocols.swap` offers, direct RFQ/quote + one-use Invite code, `swap.*` messages, `swap.swaps` collection, claim/refund execution, seed restore |
 | Wallet rail and provider adapters | Host wallets (for example `synonymdev/bitkit-core`: `pubky_swaps`, `usdt`, `arkade`) | Local balances, rail execution, `swap` / Orchestra / Spark / Arkade provider adapters feeding `paykit-solver` |
 | Seller feature advertisement and Payee-side routed proof verification | `pubky/paykit-server` (and any Payee `Rail`) | Publishing `paykit-features/1` in seller App records, verifying `routed-fill-v1` proofs and extracting delivered-leg settlement IDs via `Rail::verify` / `Rail::settlement_id` |
 
@@ -155,7 +155,7 @@ spec 4):
 2. **Public swap provider offers (`protocols.swap`):**
    - Published on the provider's App record and Homeserver under `protocols.swap` (`pubky-swap#142`
      Section 3): network, direct `quote` endpoint member naming `https`, `iroh`, or both (framed as
-     `{message, sig, cert}` under `swap/frame/v1`), indicative `edges` (`offer_id`, `from` and `to`
+     a signed frame under `swap/v1/frame`, swap spec Section 4.1), indicative `edges` (`from` and `to`
      as exact Payment Endpoint Identifiers, `min`, `max`, optional `indicative` fee formula,
      `lock_profiles`, `atomicity: hash`), and supported features such as `swap-list-v1`. Timing and
      settlement parameters (`fund_within_secs`, `htlc_timeout_blocks`, `required_confirmations`)
@@ -595,12 +595,14 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      Section 7.1); the swap's fees and the claim fee budget fall under the solver's fee cap
      (Section 3.2, Gate 8), not the transfer.
 
-     When the SDK stops before the handoff (a failed `final_payment_check`, `payment_fence` or
-     budget check, or `Rail::pay` returning `RailError::Refused`), the staged call returns
-     without funding and the adapter writes that pre-funding stop into the `swap.swaps` record
-     before anything else (its `unfunded` member), so a restored wallet answers `Failed` rather than `Pending` for a
-     swap nothing funded. A crash between the SDK's `failed` and that write leaves the swap
-     `Pending` until the user resolves it.
+     When the SDK stops before the handoff for good (a failed `final_payment_check`,
+     `payment_fence` or budget check, or `Rail::pay` returning `RailError::Refused`) and has
+     written `failed` for the attempt, the adapter writes that pre-funding stop into the
+     `swap.swaps` record before anything else (its `unfunded` member). A hold or a transient
+     stop, which leaves the attempt open, writes nothing; the adapter funds later or not at all.
+     So a restored wallet answers `Failed` rather than `Pending` for a swap nothing funded. A
+     crash between the SDK's `failed` and that write leaves the swap `Pending` until the user
+     resolves it.
   4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
      and `Rail::payment` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
      pays the request.
@@ -612,11 +614,13 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      within the history's retention as "never started" and writes `failed`, and reads `Pending`
      as "running" and releases the payee's acceptance (Paykit spec 7.2 step 2), so for a swap's
      attempt the adapter answers:
-     - `Failed` when the `swap.swaps` record naming the attempt holds a refusal or a pre-funding
-       stop (item 3), or holds no contract and the service time of a read of it (Pubky Dispatch
+     - `Failed` when the `swap.swaps` record naming the attempt holds no contract and a refusal,
+       or a pre-funding stop (item 3), or holds no contract and the service time of a read of it (Pubky Dispatch
        wire 7.1) is past the quote's `valid_until`: a contract's record write must land before
        `valid_until` by the same clock (item 2), so nothing can fund it any more. That evidence
-       lives on the owner's Dispatch, so a restored wallet reads it again. The adapter never
+       lives on the owner's Dispatch, so a restored wallet reads it again. It trusts these
+       members as written by the wallet's own `swap` apps, a deliberate departure from Pubky
+       Dispatch spec 8.2 that the swap spec states (Section 6, Departures). The adapter never
        answers `Ok(None)` for a swap's attempt.
      - An attempt that neither the adapter's store nor a complete, readable listing of
        `swap.swaps` names isn't a swap's: the wallet's other methods answer for it. While the app
@@ -632,7 +636,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        still confirm.
      - `Err(RailError::Unavailable)` whenever it can't read the record or the funding history now,
        and for every attempt it can't place while the owner's records are being uploaded again
-       after a provider loss (Pubky Dispatch spec 12.6), never `Ok(None)` and never
+       after a provider loss (Pubky Dispatch spec 12.6), or while any record rebuilt from a
+       provider's listing (swap spec Section 9.3) names no Paykit attempt, until the user
+       resolves it, never `Ok(None)` and never
        `RailError::Refused`: the attempt stays open. A resume keeps the entry for later and
        finishes the rest; a reconcile that asks about an attempt outside the journal stops with
        the error and runs again later.
@@ -660,7 +666,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        a restore proves nothing about the payment;
      - `history_retention_ms` with no bound of its own: the record is written before the commit
        and never deleted, under a permanent policy (swap spec Section 6), so it is readable as
-       long as the account is.
+       long as the account is. A compacted record answers as the full one, from its
+       `compacted` member.
   6. **Definitive failure (`#302`; swap spec Section 10):** the adapter answers `Failed`,
      or the SDK writes `failed`, only when:
      - the commit stage returned `Refused`, the quote expired with no contract (item 2), or the
@@ -684,15 +691,15 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      as context. On Bitkit the owner's Lightning payment runs on Spark, whose payment history
      must show a hold-invoice payment failed back for the reverse case to apply; until it does,
      a reverse swap stays open until the refund confirms.
-  7. **Seed restore:** a restored wallet reads its `swaps` Collection, re-derives per-commit keys
+  7. **Seed restore:** a restored wallet reads its `swap.swaps` collection, re-derives per-commit keys
      and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`.
      `fund_staged_attempt` and `fail_staged_attempt` refuse a restored journal entry, so a
      restored wallet never funds a commit staged before its backup: such an attempt resolves
      through `Rail::payment(attempt_id)` at each resume and reconcile (item 5), or by the user.
      For a swap whose record was lost with a Dispatch provider (Pubky Dispatch spec 12.6), or a
-     swap made outside Paykit, the `swap.list_request` listing fallback
-     rebuilds reverse swaps only, since a submarine refund requires the invoice that only the
-     `swaps` record holds (swap spec Sections 9.2 and 9.3).
+     swap made outside Paykit, the `swap.list_request` listing fallback rebuilds swaps in both
+     directions from the listed quote and commit, recording the contract as `recovered`, which
+     nobody funds (swap spec Sections 6 and 9.3).
 
 ### 4.3 Orchestra Swaps
 
@@ -863,7 +870,7 @@ Work proceeds in separated spec and code slices:
      (`#542`).
 5. **Code Slice D -- `pubky-swap` & Host Wallet `swap` Integration (`#302`):**
    - Implement the `swap` Pubky Dispatch `Protocol` (`protocols.swap`, `swap.*` messages, ordinary
-     `swaps` Collection, Invite-code first contact, exact-output reverse claim fee budgeting) and
+     permanent `swap.swaps` collection, Invite-code first contact, exact-output reverse claim fee budgeting) and
      migrate host wallets onto the wallet's real Pubky Identity, including kill/restore tests.
    - **Transition (`pubky-swap#142` Section 12):** swaps already funded on `direct/1` finish there,
      while new swaps move to the Pubky Dispatch `swap` protocol once hosts adopt
