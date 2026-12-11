@@ -313,17 +313,28 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
     on_chain && unexpired && amount
 }
 
+/// A BOLT12 string with its parts joined, or `None` when a `+` is misplaced: each `+` follows a
+/// part directly and is followed by optional whitespace and the next part (BOLT 12, encoding).
+pub(crate) fn bolt12_joined(payload: &str) -> Option<String> {
+    let mut parts = payload.trim().split('+');
+    let mut text = parts.next()?.to_owned();
+    for part in parts {
+        let part = part.trim_start();
+        if part.is_empty() || text.is_empty() || text.ends_with(char::is_whitespace) {
+            return None;
+        }
+        text.push_str(part);
+    }
+    Some(text)
+}
+
 /// The TLV records of a BOLT12 offer, in order, or `None` when it is not one: `lno1` and bech32
-/// data without a checksum, all in one case, whose parts may be joined by `+` and whitespace, and
-/// whose records have strictly increasing types.
+/// data without a checksum, all in one case, whose parts may be joined by `+` and whitespace,
+/// whose padding bits are zero, and whose records have strictly increasing types and minimal
+/// encodings.
 fn bolt12_records(payload: &str) -> Option<Vec<(u64, Vec<u8>)>> {
     const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    let text: String = payload
-        .trim()
-        .split('+')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .concat();
+    let text = bolt12_joined(payload)?;
     let mixed = text.bytes().any(|b| b.is_ascii_lowercase())
         && text.bytes().any(|b| b.is_ascii_uppercase());
     let text = text.to_ascii_lowercase();
@@ -340,6 +351,9 @@ fn bolt12_records(payload: &str) -> Option<Vec<(u64, Vec<u8>)>> {
             bits -= 8;
             bytes.push((acc >> bits) as u8);
         }
+    }
+    if bytes.is_empty() || bits >= 5 || acc & ((1 << bits) - 1) != 0 {
+        return None;
     }
     let mut records = vec![];
     let mut rest = bytes.as_slice();
@@ -360,25 +374,27 @@ fn bolt12_records(payload: &str) -> Option<Vec<(u64, Vec<u8>)>> {
     Some(records)
 }
 
-/// A BigSize integer and the bytes after it (BOLT 1), or `None` when it is cut short.
+/// A BigSize integer and the bytes after it (BOLT 1), or `None` when it is cut short or not in
+/// its shortest form.
 fn big_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
     let (&first, rest) = bytes.split_first()?;
-    let width = match first {
-        0xfd => 2,
-        0xfe => 4,
-        0xff => 8,
+    let (width, min) = match first {
+        0xfd => (2, 0xfd),
+        0xfe => (4, 0x1_0000),
+        0xff => (8, 0x1_0000_0000),
         _ => return Some((u64::from(first), rest)),
     };
     let value = rest
         .get(..width)?
         .iter()
         .fold(0u64, |v, b| v << 8 | u64::from(*b));
-    Some((value, &rest[width..]))
+    (value >= min).then(|| (value, &rest[width..]))
 }
 
-/// A truncated big-endian `u64` (BOLT 1 `tu64`): at most 8 bytes.
+/// A truncated big-endian `u64` (BOLT 1 `tu64`): at most 8 bytes, with no leading zero byte.
 fn truncated_u64(bytes: &[u8]) -> Option<u64> {
-    (bytes.len() <= 8).then(|| bytes.iter().fold(0u64, |v, b| v << 8 | u64::from(*b)))
+    (bytes.len() <= 8 && bytes.first() != Some(&0))
+        .then(|| bytes.iter().fold(0u64, |v, b| v << 8 | u64::from(*b)))
 }
 
 /// The endpoints among `endpoints` with one of `identifiers` that `payable` accepts, best first:
@@ -717,7 +733,6 @@ mod tests {
 
     /// A BOLT12 offer of `records`, each with a one-byte type and length.
     fn offer(records: &[(u8, Vec<u8>)]) -> String {
-        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
         let bytes: Vec<u8> = records
             .iter()
             .flat_map(|(kind, value)| {
@@ -726,8 +741,14 @@ mod tests {
                 record
             })
             .collect();
+        raw_offer(&bytes)
+    }
+
+    /// A BOLT12 offer of `bytes`, encoded as they are.
+    fn raw_offer(bytes: &[u8]) -> String {
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
         let (mut acc, mut bits, mut out) = (0u32, 0u32, String::from("lno1"));
-        for byte in bytes {
+        for &byte in bytes {
             acc = acc << 8 | u32::from(byte);
             bits += 8;
             while bits >= 5 {
@@ -894,6 +915,23 @@ mod tests {
         );
         let (head, tail) = plain.split_at(20);
         assert!(at(format!("{head}+\n {tail}"), Network::Regtest));
+        assert_eq!(
+            destination(&Endpoint {
+                identifier: id("btc-lightning-bolt12"),
+                payload: pl(&format!("{head}+\n {tail}")),
+                reusable: true,
+                app_id: "paykit".into(),
+            }),
+            destination(&endpoint("btc-lightning-bolt12"))
+        );
+        for misplaced in [
+            format!("{head} + {tail}"),
+            format!("{head}++{tail}"),
+            format!("{head}{tail}+"),
+            format!("+{head}{tail}"),
+        ] {
+            assert!(!at(misplaced, Network::Regtest));
+        }
         let mixed = format!("{}{}", head.to_uppercase(), tail);
         assert!(!at(mixed, Network::Regtest));
         // Another network's chain, or none on regtest, is not paid; none means Bitcoin.
@@ -902,7 +940,11 @@ mod tests {
         assert!(!at(described(), Network::Regtest));
         assert!(at(described(), Network::Bitcoin));
         // The exact amount, in msat, or none; a currency price is never paid.
-        let amount = |msat: u64| (8u8, msat.to_be_bytes().to_vec());
+        let tu64 = |v: u64| {
+            let bytes = v.to_be_bytes();
+            bytes[v.leading_zeros() as usize / 8..].to_vec()
+        };
+        let amount = |msat: u64| (8u8, tu64(msat));
         assert!(at(
             offer(&[regtest(), amount(20_000_000)]),
             Network::Regtest
@@ -917,7 +959,7 @@ mod tests {
             Network::Regtest
         ));
         // An absolute expiry in seconds, which must be after now.
-        let expiry = |secs: u64| (14u8, secs.to_be_bytes().to_vec());
+        let expiry = |secs: u64| (14u8, tu64(secs));
         assert!(at(offer(&[regtest(), expiry(NOW + 1)]), Network::Regtest));
         assert!(!at(offer(&[regtest(), expiry(NOW)]), Network::Regtest));
         // An invoice, a bare prefix, a cut record, records out of order and non-bech32 text are
@@ -925,12 +967,22 @@ mod tests {
         let mut cut = offer(&[regtest()]);
         cut.truncate(cut.len() - 8);
         let unordered = offer(&[amount(20_000_000), regtest()]);
+        // A leading zero byte in an amount, or a BigSize longer than it needs, is no offer.
+        let padded = offer(&[regtest(), (8, vec![0, 1])]);
+        // Type 2 written as 0xfd 0x00 0x02, which BigSize forbids.
+        let long_type = raw_offer(&[[0xfd, 0x00, 0x02, 32].as_slice(), &regtest_chain()].concat());
+        // Leftover padding: one more character after a whole offer.
+        let extra = format!("{}q", offer(&[regtest()]));
         for bad in [
             "lnbc1".into(),
             "lno1".into(),
             " ".into(),
             cut,
             unordered,
+            padded,
+            long_type,
+            extra,
+            "lno1q".into(),
             "lno1bio".into(),
         ] {
             assert!(!at(bad, Network::Regtest));
