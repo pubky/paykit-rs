@@ -1,6 +1,7 @@
 //! `JsTimer`: the SDK's timer on `setTimeout`.
 
-use paykit_browser::timer::{next_timeout_ms, JsTimer, MAX_TIMEOUT_MS};
+use paykit_browser::timer::testing::{next_timeout_ms, MAX_TIMEOUT_MS};
+use paykit_browser::timer::JsTimer;
 use paykit_sdk::Timer;
 use wasm_bindgen_test::wasm_bindgen_test;
 
