@@ -1518,15 +1518,35 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
     drop(checked);
 
     let encoded: serde_json::Value = serde_json::from_slice(&backup_bytes).unwrap();
-    let backup = paykit_sdk::PaykitBackup::from_bytes(&backup_bytes).unwrap();
-    assert_eq!(backup.to_bytes().unwrap(), backup_bytes);
+    let service_ms = encoded["taken_service_ms"].as_u64().unwrap();
+    assert_eq!(
+        bound,
+        service_ms + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
+    );
+    let device_ms = service_ms + MINUTE_MS;
+    let mut map = encoded.clone();
+    map["taken_ms"] = serde_json::Value::from(device_ms);
+    let map_bytes = std::str::from_utf8(&backup_bytes)
+        .unwrap()
+        .replacen(
+            &format!("\"taken_ms\":{service_ms}"),
+            &format!("\"taken_ms\":{device_ms}"),
+            1,
+        )
+        .into_bytes();
+    assert_ne!(map_bytes, backup_bytes);
+    let map_backup = paykit_sdk::PaykitBackup::from_bytes(&map_bytes).unwrap();
+    assert_eq!(map_backup.to_bytes().unwrap(), map_bytes);
 
     let wrong = pubky_dispatch_client::app::SCHEMA_VERSION.saturating_add(1);
-    let sequence = backup_sequence(&encoded);
+    let sequence = backup_sequence(&map);
+    assert_eq!(sequence[32], serde_json::Value::from(device_ms));
+    assert_eq!(sequence[33], serde_json::Value::from(service_ms));
+    assert_ne!(sequence[32], sequence[33]);
     let sequence_bytes = serde_json::to_vec(&sequence).unwrap();
     let _: pubky_dispatch_client::app::AppBackup = serde_json::from_slice(&sequence_bytes).unwrap();
-    let backup = paykit_sdk::PaykitBackup::from_bytes(&sequence_bytes).unwrap();
-    assert_eq!(backup.to_bytes().unwrap(), backup_bytes);
+    let positional_backup = paykit_sdk::PaykitBackup::from_bytes(&sequence_bytes).unwrap();
+    assert_eq!(positional_backup.to_bytes().unwrap(), map_bytes);
 
     let mut with_unknown = encoded.clone();
     with_unknown["unknown"] = serde_json::json!({ "future": [1, 2, 3] });
@@ -1580,36 +1600,53 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
     trailing.extend_from_slice(b"null");
     assert_backup_error(&trailing, "the backup doesn't read");
     drop(wallet);
-    let restored = Paykit::restore(
-        w.env(&w.alice, store()),
-        PaykitConfig::default(),
-        &backup,
-        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(pending_unblocks(&restored).await["d"]["to_ms"], bound);
-    let marks = restored
-        .app()
-        .protocol_scan("paykit", b"bd/")
+    for (form, backup) in [
+        ("direct", backup),
+        ("map", map_backup),
+        ("positional", positional_backup),
+    ] {
+        let restored = Paykit::restore(
+            w.env(&w.alice, store()),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
         .await
         .unwrap();
-    assert_eq!(marks.len(), 1);
-    let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
-    assert!(mark["d"]["latest_ms"].as_u64().unwrap() <= bound, "{mark}");
-    for (key, value) in restored
-        .app()
-        .protocol_scan("paykit", b"bw/")
-        .await
-        .unwrap()
-    {
-        let group: serde_json::Value = serde_json::from_slice(&value).unwrap();
-        assert_eq!(String::from_utf8(key).unwrap(), format!("bw/{id}"));
-        let window = &group["d"]["windows"][0];
-        assert_eq!(window["from_ms"], bound);
-        assert_eq!(window["until_ms"], bound);
-        assert_eq!(window["floor_ms"], bound);
+        assert_eq!(
+            pending_unblocks(&restored).await["d"]["to_ms"],
+            bound,
+            "{form}"
+        );
+        let marks = restored
+            .app()
+            .protocol_scan("paykit", b"bd/")
+            .await
+            .unwrap();
+        assert_eq!(marks.len(), 1, "{form}");
+        let mark: serde_json::Value = serde_json::from_slice(&marks[0].1).unwrap();
+        assert!(
+            mark["d"]["latest_ms"].as_u64().unwrap() <= bound,
+            "{form}: {mark}"
+        );
+        for (key, value) in restored
+            .app()
+            .protocol_scan("paykit", b"bw/")
+            .await
+            .unwrap()
+        {
+            let group: serde_json::Value = serde_json::from_slice(&value).unwrap();
+            assert_eq!(
+                String::from_utf8(key).unwrap(),
+                format!("bw/{id}"),
+                "{form}"
+            );
+            let window = &group["d"]["windows"][0];
+            assert_eq!(window["from_ms"], bound, "{form}");
+            assert_eq!(window["until_ms"], bound, "{form}");
+            assert_eq!(window["floor_ms"], bound, "{form}");
+        }
     }
 }
 
