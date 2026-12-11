@@ -5183,8 +5183,8 @@ async fn test_blocked_return_divergent_floor_holds_a_repeat_the_user_started() {
 
 #[tokio::test]
 async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock() {
-    // The backup predates the observed unblock. Restoring it in place must not drop the
-    // installation's owed raise without replacing it with a floor that covers the old request.
+    // The backup predates the observed unblock. Restoring it in place must retain the
+    // installation's owed raise and its exact pending unblock.
     let w = World::new();
     let storage = store();
     let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
@@ -5221,6 +5221,7 @@ async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock
     w.clock.advance_ms(11 * MINUTE_MS);
     let _ = wallet.receive(None).await;
     assert!(unblock_raise_owed(&wallet).await);
+    let cutoff = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
     let _ = wallet
         .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
         .await
@@ -5238,10 +5239,10 @@ async fn test_blocked_return_in_place_restore_keeps_installation_pending_unblock
     ))
     .await
     .unwrap();
-    let covering_floor = shared_floor(&restored)
-        .await
-        .is_some_and(|floor| floor >= created);
-    assert!(unblock_raise_owed(&restored).await || covering_floor);
+    let pending = pending_unblocks(&restored).await;
+    assert_eq!(pending["d"]["to_ms"], cutoff);
+    assert_eq!(pending["d"]["senders"], serde_json::json!([w.bob_id()]));
+    assert!(unblock_raise_owed(&restored).await);
     reconciled(&mut restored).await;
     assert!(restored.request(&request).await.unwrap().manual_only);
     let _ = restored
@@ -5271,11 +5272,12 @@ async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
         let carols = request_from(&mut carol_shop, w.alice_id(), draft("2", created)).await;
         wallet.receive(None).await.unwrap();
         let lower = created + MINUTE_MS;
-        let higher = created + 2 * MINUTE_MS;
-        let (backup_cutoff, installation_cutoff) = if installation_higher {
-            (lower, higher)
+        let backup_bound = created + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+        let higher = backup_bound + MINUTE_MS;
+        let (backup_cutoff, installation_cutoff, expected_cutoff) = if installation_higher {
+            (lower, higher, higher)
         } else {
-            (higher, lower)
+            (higher, lower, backup_bound)
         };
         put_pending_unblocks(&mut wallet, backup_cutoff, &[w.bob_id()]).await;
         let backup = wallet.backup().await.unwrap();
@@ -5299,7 +5301,7 @@ async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
         .unwrap();
         let pending = pending_unblocks(&restored).await;
         assert_eq!(
-            pending["d"]["to_ms"], higher,
+            pending["d"]["to_ms"], expected_cutoff,
             "installation higher: {installation_higher}"
         );
         let mut senders = [w.bob_id(), w.carol_id()];
@@ -5440,6 +5442,8 @@ async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_cloc
     .await
     .unwrap();
     let rebackup = first.backup().await.unwrap();
+    let rebackup_bytes = rebackup.to_bytes().unwrap();
+    let rebackup = paykit_sdk::PaykitBackup::from_bytes(&rebackup_bytes).unwrap();
     drop(first);
 
     let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
