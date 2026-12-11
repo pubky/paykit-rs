@@ -1633,6 +1633,11 @@ impl StoredEntry {
         self.0.obligation
     }
 
+    /// The stage the entry holds before the method's word is laid over it.
+    pub(crate) fn stage(&self) -> crate::journal::Stage {
+        self.0.stage
+    }
+
     /// Whether the entry came back from a backup.
     pub(crate) fn restored(&self) -> bool {
         self.0.restored
