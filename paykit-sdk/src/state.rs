@@ -1633,11 +1633,6 @@ impl StoredEntry {
         self.0.obligation
     }
 
-    /// The stage the entry holds before the method's word is laid over it.
-    pub(crate) fn stage(&self) -> crate::journal::Stage {
-        self.0.stage
-    }
-
     /// Whether the entry came back from a backup.
     pub(crate) fn restored(&self) -> bool {
         self.0.restored
@@ -1686,6 +1681,11 @@ impl StoredEntry {
     /// ([`JournalEntry::with_facts`]).
     pub(crate) fn with_facts(self, facts: Option<&StoredFacts>) -> Result<JournalEntry> {
         self.0.with_facts(facts.map(StoredFacts::facts))
+    }
+
+    /// Keep this copy's proof send record on `entry` when their attempt and proof agree.
+    pub(crate) fn overlay_send_record(&self, entry: JournalEntry) -> Result<JournalEntry> {
+        entry.with_send_record(&self.0)
     }
 }
 

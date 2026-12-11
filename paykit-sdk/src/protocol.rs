@@ -1753,8 +1753,6 @@ pub(crate) fn restore_paykit_layer(
         //   given after the backup was taken: the installation's copy is that later state of
         //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
         //   7.2, 8.4);
-        // - a `Finished` or `Abandoned` copy over one still `Recorded` or `Attempted` in the
-        //   backup, whose later local outcome must not reopen beside its retry;
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").
@@ -1781,31 +1779,15 @@ pub(crate) fn restore_paykit_layer(
             )
         };
         let installed_restored = installed.as_ref().is_some_and(|copy| copy.restored());
-        let prefer_installed = installed.as_ref().is_some_and(|copy| {
-            matches!(
-                copy.stage(),
-                crate::journal::Stage::Finished | crate::journal::Stage::Abandoned
-            )
-        }) && matches!(
-            stored.stage(),
-            crate::journal::Stage::Recorded | crate::journal::Stage::Attempted
-        );
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
-        // The installation's terminal copy wins over the backup's stale pre-handoff copy.
-        // Its copy with the user's `done` the backup's lacks is also kept, unless the
-        // backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
+        // The installation's copy with the user's `done` the backup's lacks is kept, unless
+        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
         // read through the method's word: the method's proof alone doesn't show it sent, so
         // the copy that records the send is the one kept, and no second proof is signed. The
         // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
         let (mut entry, installed) = match installed {
-            Some(copy) if prefer_installed => {
-                let kept = copy
-                    .with_facts(facts.get(&attempt))
-                    .map_err(|_| disagree())?;
-                (kept, None)
-            }
             Some(copy) if copy.user_paid() && !backup.user_paid => {
                 let kept = copy
                     .clone()
@@ -1819,6 +1801,14 @@ pub(crate) fn restore_paykit_layer(
             }
             other => (backup, other),
         };
+        // The selected copy may predate the installation's record of its proof's send, which
+        // a crash before `learn_sent` leaves only on the installation's entry. Keep that send
+        // record, never the entry's stage, once the attempt and its proof agree.
+        if entry.proof_msg_id.is_none() {
+            if let Some(copy) = installed.as_ref() {
+                entry = copy.overlay_send_record(entry).map_err(|_| disagree())?;
+            }
+        }
         // The backup's copy taken over the installation's, holding the proof, keeps the
         // installation's word that the claim showed the attempt `failed` when the payment was
         // found made, so the payee's receipt still tells the user once the claim is gone
