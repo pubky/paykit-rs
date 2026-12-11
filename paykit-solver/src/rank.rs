@@ -269,8 +269,8 @@ impl Policy {
 
 /// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
 /// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
-/// passed Stage B, before any RFQ. It ends discovery in `fastest` when its bucket is `instant`,
-/// direct or locally quoted; when it is direct, always with [`Policy::direct_first`] and in
+/// passed Stage B, before any RFQ. It ends discovery in `fastest` when its bucket is `instant`
+/// and its `spend` is in a single asset, direct or locally quoted; when it is direct, always with [`Policy::direct_first`] and in
 /// `most_private` when its privacy facts are all `false` or zero; and never in `cheapest` on its
 /// own, since a routed route may cost less.
 pub fn ends_discovery(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
@@ -280,7 +280,7 @@ pub fn ends_discovery(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
     }
     match mode {
         Mode::Cheapest => false,
-        Mode::Fastest => EtaBucket::of(first.eta_s) == EtaBucket::Instant,
+        Mode::Fastest => EtaBucket::of(first.eta_s) == EtaBucket::Instant && first.spend.len() == 1,
         Mode::MostPrivate => {
             direct
                 && !first.is_custodial()
@@ -712,6 +712,12 @@ mod tests {
         // So does a locally quoted instant route that ranks first, but in no other mode.
         assert!(ends_discovery(Mode::Fastest, &policy, &quick));
         assert!(!ends_discovery(Mode::Cheapest, &policy, &quick));
+        // One with no price, or a spend in two assets, may be unpriced and keeps it open.
+        let mut unpriced = quick.clone();
+        unpriced.spend = vec![];
+        assert!(!ends_discovery(Mode::Fastest, &policy, &unpriced));
+        unpriced.spend = vec![quick.spend[0].clone(), quick.spend[0].clone()];
+        assert!(!ends_discovery(Mode::Fastest, &policy, &unpriced));
     }
 
     #[test]
