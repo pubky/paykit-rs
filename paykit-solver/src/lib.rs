@@ -29,6 +29,6 @@ mod rank;
 pub mod token;
 
 pub use rank::{
-    fits_deadline, rank, route_id, Atomicity, Candidate, EtaBucket, Group, Mode, Policy,
-    SolverError,
+    ends_discovery, fits_deadline, rank, route_id, Atomicity, Candidate, EtaBucket, Group, Mode,
+    Policy, SolverError,
 };
