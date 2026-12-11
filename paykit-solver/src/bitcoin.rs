@@ -70,7 +70,8 @@ pub struct DirectBalance {
 
 /// A one-leg route through a service the wallet holds a balance on, such as a withdrawal to the
 /// Payee's on-chain address. The wallet quotes it with that service's engine and runs it, and
-/// quotes it only when no direct candidate ends discovery (see [`Request::service_legs`]).
+/// quotes it only when the first candidate without it does not end discovery (see
+/// [`Request::service_legs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -110,9 +111,9 @@ pub struct Request {
     pub lightning: Option<DirectBalance>,
     /// The wallet's on-chain balance.
     pub onchain: Option<DirectBalance>,
-    /// Service legs, each already quoted. Quote them only when no direct candidate of
-    /// [`candidates`] for the request without them ends discovery in the mode
-    /// ([`crate::ends_discovery`]): a quote that carries the Payee's address and amount is a
+    /// Service legs, each already quoted. Quote them only when the first of [`candidates`] for
+    /// the request without them, as [`crate::rank`] orders them, does not end discovery in the
+    /// mode ([`crate::ends_discovery`]): a quote that carries the Payee's address and amount is a
     /// request for quote, which solver-modes Section 3 item 2 sends only then, so quoting early
     /// tells the service about a payment Lightning or on chain would have made directly.
     pub service_legs: Vec<ServiceLeg>,

@@ -9,8 +9,9 @@
 //! - [`bitcoin`] holds the Bitcoin rail checks and the direct and service-leg candidates moved
 //!   from bitkit-core's `paykit_route` module, so a wallet gets the same routing from Paykit.
 //! - [`token`] holds the direct and service-leg candidates for other assets, such as USDT on
-//!   Arbitrum, the rest of that module's routing; a leg's debit in another asset is priced by
-//!   the host's reference rates.
+//!   Arbitrum, the rest of that module's routing. When every candidate compared spends one
+//!   asset, they compare in it with no rate; otherwise a debit in another asset is priced by the
+//!   host's reference rates (solver-modes Section 2.1).
 //!
 //! It does no I/O and reads no clock: every function that depends on time takes it as an
 //! argument. `paykit-lib` and `paykit-sdk` don't depend on it; routing is a layer above them
