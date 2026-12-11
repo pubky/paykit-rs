@@ -375,6 +375,21 @@ pub(crate) struct JournalEntry {
     /// Recording a public payment made without the payer's Dispatch (Paykit spec 8.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offline: Option<OfflineRecording>,
+    /// A staged provider commit ran (or started) after this attempt was verified and left
+    /// the attempt awaiting commit resolution without releasing acceptance or calling the
+    /// payment method yet (Paykit spec 7.2). `resume_payments` keeps the attempt open
+    /// rather than failing it as unsubmitted until the host calls
+    /// [`crate::Paykit::fund_staged_attempt`] or [`crate::Paykit::fail_staged_attempt`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) commit_pending: bool,
+    /// The user explicitly confirmed paying a blocked payee for this staged attempt
+    /// (Paykit spec 8.1); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_blocked_confirmed: bool,
+    /// The user explicitly confirmed paying over an unconfirmed payee identity for this
+    /// staged attempt (Paykit spec 7.2); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_unconfirmed_identity: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
     /// Device time when journaled: the earliest a handoff could start.
@@ -800,6 +815,9 @@ impl JournalEntry {
             && self.rail_proof.is_none()
             && !self.failed_before_call
             && !self.never_dispatched;
+        if self.stage != Stage::Attempted {
+            self.clear_staged_commit();
+        }
         Ok(self)
     }
 
@@ -915,6 +933,13 @@ pub(crate) enum OfflineRecording {
 }
 
 impl JournalEntry {
+    /// Clear the staged-commit pending marker and any staged manual confirmations bound to it.
+    pub(crate) fn clear_staged_commit(&mut self) {
+        self.commit_pending = false;
+        self.staged_blocked_confirmed = false;
+        self.staged_unconfirmed_identity = false;
+    }
+
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
     pub(crate) fn end_before_the_call(&mut self) {
         if self.allowance.is_some()
@@ -1212,6 +1237,20 @@ impl JournalEntry {
                 || self.failed_by_method
                 || self.ask_method
                 || self.rail_proof.is_some())
+        {
+            return bad();
+        }
+        if self.commit_pending
+            && (self.stage != Stage::Attempted
+                || self.acceptance_released
+                || self.failed_by_method
+                || self.failed_before_call
+                || self.rail_proof.is_some())
+        {
+            return bad();
+        }
+        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity)
+            && (!self.commit_pending || !self.user_started)
         {
             return bad();
         }
@@ -1529,6 +1568,9 @@ pub struct PaymentView {
     pub endpoint_id: PaymentEndpointIdentifier,
     /// Where it stands.
     pub stage: Stage,
+    /// Whether this verified attempt is waiting on a staged provider commit before funding
+    /// handoff ([`crate::Paykit::fund_staged_attempt`] / [`crate::Paykit::fail_staged_attempt`]).
+    pub commit_pending: bool,
     /// The entry came back from a backup.
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
@@ -1569,6 +1611,7 @@ impl JournalEntry {
             rate: self.price.as_ref().map(KeptPrice::rate).transpose()?,
             endpoint_id: self.destination.endpoint_id()?,
             stage: self.stage,
+            commit_pending: self.commit_pending,
             restored: self.restored,
             paid_by_method: self.rail_proof.is_some(),
             record_held: self.record_held,
@@ -1638,6 +1681,9 @@ mod tests {
             paid_at_ms: None,
             proof_msg_id: None,
             offline: None,
+            commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,

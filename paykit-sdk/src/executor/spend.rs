@@ -564,6 +564,51 @@ impl AllowanceReservation {
         self.checked.grant
     }
 
+    /// Check the Allowance's asset and active window before inspecting candidate endpoints
+    /// or invoking an Executor pre-execution hook (Paykit spec 8.3).
+    pub(crate) fn check_window_and_asset(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
+        let terms = &self.checked.terms;
+        let at = self.checked.at;
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
+        }
+        if self.expired() || terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
+            return Err(Refusal::AllowanceEnded.into());
+        }
+        if terms
+            .active_from
+            .as_ref()
+            .is_some_and(|from| at < from.ms())
+        {
+            return Err(terms_not_active());
+        }
+        Ok(())
+    }
+
+    /// Check whether a candidate rounded transfer `amount` satisfies the Allowance's asset
+    /// and spending limits before invoking an Executor pre-execution hook (Paykit spec 7.2,
+    /// 8.3). Revalidated with the chosen endpoint and transfer amount in
+    /// [`AllowanceReservation::reserve`].
+    pub(crate) fn check_amount_limits(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
+        let terms = &self.checked.terms;
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
+        }
+        if let Err(limit) = check_limits(terms, &self.checked.usage, &amount.value) {
+            let room = lifetime_room(terms, &self.checked.usage, &amount.value);
+            return Err(limit_refusal(
+                limit,
+                period_never_fits(terms, &amount.value),
+                room,
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn reserve(
         self,
         app: &mut Paykit,
