@@ -66,13 +66,17 @@ eligible, and the difference is part of `spend`.
 
 Modes compare spends in one asset, the **comparison asset**:
 
-- **One spend asset.** When every candidate the mode compares (Section 4) that has a `spend`
-  spends exactly one asset, the same asset for all of them, that asset is their comparison asset and spends compare as they are, with no
+- **One spend asset.** When every candidate ranked together that has a `spend` spends exactly
+  one asset, the same asset for all of them, that asset is their comparison asset and spends compare as they are, with no
   rate, whether or not it is the requested asset. A `usd` or `usdt` Request that every candidate
   pays from `btc` compares the candidates' `btc` spends (Example 7.5). Candidates without a `spend`
   don't count here.
 - **Otherwise** the comparison asset is the requested amount's asset, and each part of a `spend` in
   another asset converts with the reference rates below.
+
+Candidates are **ranked together** in one ranking: the one Section 3 item 2 makes before any RFQ,
+a pre-ranking (Section 4.3 item 1, Section 4.4), or the final one (Section 6). Each finds its
+comparison asset over its own candidates.
 
 A candidate's **cost** is its `spend` minus the requested Payment Amount, when the comparison asset
 is the requested amount's. Modes compare the (converted) `spend` itself and never subtract: it is
@@ -137,16 +141,18 @@ In every mode:
    `most_private`.
 2. `plan` applies Stage B to the `direct` candidates and the locally quoted routed ones (Section
    4.4) before any RFQ, since that tells no one anything, and ranks those that pass in the mode's
-   order. When the first of them is a direct candidate that **ends discovery** in the mode, `plan`
-   sends no RFQ to any provider and returns that ranking; nothing about the payment reaches a third
-   party. A direct candidate ends discovery:
+   order. When the first of them **ends discovery** in the mode, `plan` sends no RFQ to any
+   provider and returns that ranking; nothing about the payment reaches a third party. The first
+   candidate ends discovery:
    - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
-   - in `fastest`, when its bucket is `instant`: no route is faster. Ranking first means it is
-     also within the premium of the candidates already priced. A routed `instant` route might cost
-     less, but asking providers to find out would tell them about the payment;
-   - in `most_private`, when its privacy facts are all `false` or zero (not custodial, no new party,
-     no on-chain transaction, a single-use endpoint): no route exposes less, and it wins the tie on
-     atomicity. A direct candidate with other facts still bounds the walk (Section 4.3 item 1).
+   - in `fastest`, direct or locally quoted, when its bucket is `instant`: no route is faster.
+     Ranking first means it is also within the premium of the candidates already priced. Another
+     `instant` route might cost less, but asking providers to find out would tell them about the
+     payment;
+   - in `most_private`, when it is direct and its privacy facts are all `false` or zero (not
+     custodial, no new party, no on-chain transaction, a single-use endpoint): no route exposes
+     less, and it wins the tie on atomicity. Any other candidate in hand still bounds the walk
+     (Section 4.3 item 2).
 
    Otherwise `plan` sends RFQs as Section 4.4 says, and the direct candidates that passed rank with
    the routed ones that do. If the time checks of Section 6 then drop candidates, `plan` ranks the
@@ -263,16 +269,18 @@ the route wins. So `most_private` decides whom to ask before it ranks anything. 
 that passed are **in hand**, compared on their checked facts. The others that passed Stage A
 compare on their indicative facts.
 
-1. It pre-ranks the routed candidates that need an RFQ by the keys above, and walks them in that
-   order.
-2. Before asking a candidate, the walk compares it, by the keys above, with the best candidate in
-   hand. When the one in hand ranks first, the walk ends: every candidate left exposes as much or
-   more, so asking could not change the winner. A direct route in hand thus bounds the walk, and
+1. It pre-ranks every candidate that passed Stage A, in hand or not, by the keys above, and walks
+   the routed ones that need an RFQ in that order.
+2. Before asking a candidate, the walk compares it with the best candidate in hand on the privacy
+   facts and then atomicity, the keys before cost. When the one in hand is no worse on them, the
+   walk ends: every candidate left exposes as much or more, so asking would tell one more provider
+   about the payment for at most a lower cost. A direct route in hand thus bounds the walk, and
    one whose privacy facts are all `false` or zero means no RFQ is sent at all.
 3. Otherwise the candidate gets one RFQ, and the walk waits for its answer for at most
    `rfq_timeout_s`. A binding quote that passes Stage B is in hand, on its quoted facts. So a quote
-   no worse than its offer ends the walk at the next step, while one that came back worse (a `hash`
-   offer quoted `provider_trusted`) lets the walk go on to the candidates that still rank above it.
+   no worse than its offer ends the walk at the next step, while one that came back worse (a
+   `hash` offer quoted `provider_trusted`) lets the walk go on to the candidates still better on
+   those keys.
    No answer within `rfq_timeout_s`, a refused quote, or one that fails Stage B moves the walk to
    the next candidate.
 4. Once one kind's cap is reached (Section 4.4: `fanout_budget` RFQs to providers that are not new
