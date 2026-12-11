@@ -32,7 +32,7 @@
 //! | `mi/<from>` | entries missed while lagging, a `missed` item's: the counterparties of open requests and unfinished payments are asked to re-send; kept, with those asked already, while a record whose counterparty it may ask is sealed | |
 //! | `off/<attempt_id>` | the original batch ID for an unresolved offline recording, committed with its signed operations before first submission (Paykit spec 8.4) | yes |
 //! | `j/<attempt_id>` | the payment journal: one payment, from before its `attempt` | yes |
-//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, restored unresolved failure provenance, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it grows except where payment or the user's resolution clears restored provenance, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, unresolved restored failure provenance, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
+//! | `jf/<attempt_id>` | what the payment method said of that payment (`AttemptFacts`): its proof and the message it was sent under, its failure, the claim's failure the proof was learned with, and the recheck's flag, and where the payment was first seen made; of the attempt its key names; written only by local commits that read it first, beside the entry by `Paykit::learn`, with or without one by `Paykit::saw_paid`, and by `Paykit::ledger_dropped` in the commit that accepts an Allowance ledger read no longer listing the attempt; no batch carries it; it only grows, and it is laid over every read of the entry; deleted with the entry, except a strong sighting of an attempt under an Allowance, which outlives it until that ledger read, and facts a `ps/` record names, which go no sooner than it; an in-place restore merges both copies | yes |
 //! | `po/<attempt_id>` | a payment outcome kept per attempt until acknowledged by the host, and kept acknowledged while its journal entry stays (`outcomes.rs`, Paykit spec 7.2) | |
 //! | `side/<msg_id>` | the side a cancellation is sent from, kept with the batch that queues it | |
 //! | `ex/<msg_id>` | why an acceptance this app sent may go while sends to its payee are held: a payment handed off, or the user's confirmation of that blocked subscription, bound to its payee and request; kept before or with the batch that queues it (`send_holds.rs`) | |
@@ -1657,16 +1657,6 @@ impl StoredEntry {
     /// ([`JournalEntry::user_paid`]): a mark the method's word never changes.
     pub(crate) fn user_paid(&self) -> bool {
         self.0.user_paid
-    }
-
-    /// The user's explicit resolution, as written.
-    pub(crate) fn user_resolved(&self) -> Option<crate::journal::UserResolution> {
-        self.0.user_resolved
-    }
-
-    /// Whether the entry definitively failed before the payment method's call, as written.
-    pub(crate) fn failed_before_call(&self) -> bool {
-        self.0.failed_before_call
     }
 
     /// Whether the entry, as written, waits for the payee's receipt because the claim showed
@@ -4381,39 +4371,6 @@ mod tests {
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
-    }
-
-    #[test]
-    fn test_attempt_facts_restored_failed_reads_legacy_and_current_v3() {
-        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
-        let facts = crate::journal::AttemptFacts::of(&attempt);
-        let legacy = encode(&facts).unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
-        assert_eq!(value["v"], 3);
-        assert!(value["d"].get("restored_failed").is_none());
-        assert!(
-            !decode::<crate::journal::AttemptFacts>(&legacy)
-                .unwrap()
-                .restored_failed
-        );
-        for restored_failed in [false, true] {
-            let mut current = value.clone();
-            current["d"]["restored_failed"] = serde_json::json!(restored_failed);
-            let bytes = serde_json::to_vec(&current).unwrap();
-            let read = decode::<crate::journal::AttemptFacts>(&bytes).unwrap();
-            assert_eq!(read.restored_failed, restored_failed);
-            let written: serde_json::Value =
-                serde_json::from_slice(&encode(&read).unwrap()).unwrap();
-            assert_eq!(
-                written["d"].get("restored_failed"),
-                restored_failed.then_some(&serde_json::Value::Bool(true))
-            );
-        }
-        let mut unknown = value;
-        unknown["d"]["not_a_fact"] = serde_json::json!(true);
-        assert!(
-            decode::<crate::journal::AttemptFacts>(&serde_json::to_vec(&unknown).unwrap()).is_err()
-        );
     }
 
     #[test]
