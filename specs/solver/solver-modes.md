@@ -144,14 +144,17 @@ In every mode:
    4.4) before any RFQ, since that tells no one anything, and ranks those that pass in the mode's
    order. When the first of them **ends discovery** in the mode, `plan` sends no RFQ to any
    provider and returns that ranking; nothing about the payment reaches a third party. If the time
-   checks of Section 6 then drop candidates from that ranking, `plan` asks the same of the new
-   first; when none is left or it no longer ends discovery, `plan` goes on as below. The first
+   checks of Section 6 then drop candidates from that ranking, `plan` ranks the rest again and asks
+   the same of the new first; when none is left or it no longer ends discovery, `plan` goes on as
+   below. The first
    candidate ends discovery:
    - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
-   - in `fastest`, direct or locally quoted, when its bucket is `instant`: no route is faster.
-     Ranking first means it is also within the premium of the candidates already priced. Another
-     `instant` route might cost less, but asking providers to find out would tell them about the
-     payment;
+   - in `fastest`, direct or locally quoted, when its bucket is `instant` and its `spend` is in a
+     single asset: no route is faster. Ranking first means it is also within the premium of the
+     candidates already priced. Another `instant` route might cost less, but asking providers to
+     find out would tell them about the payment. A first candidate with no `spend`, or one in
+     several assets, may be unpriced (Section 2.1), and a quoted route could then put it outside
+     the premium, so it does not end discovery;
    - in `most_private`, when it is direct and its privacy facts are all `false` or zero (not
      custodial, no new party, no on-chain transaction, a single-use endpoint): no route exposes
      less, and it wins the tie on atomicity. Any other candidate in hand still bounds the walk
@@ -383,9 +386,9 @@ facts, so it ends discovery in no mode:
   300 less.
 - **`fastest`:** `plan` asks the provider. Both are within the premium (up to 1,600), and `minutes`
   beats `hour`: `onchain:p2wpkh` first.
-- **`most_private`:** the swap's provider is a new party, so the swap ranks below the direct route
-  in the walk's list, and the walk ends on the direct route before asking it: `onchain:p2wpkh`,
-  with no RFQ.
+- **`most_private`:** the swap's provider is a new party, so the direct route in hand is no worse
+  on privacy facts and atomicity, and the walk ends before asking it: `onchain:p2wpkh`, with no
+  RFQ.
 
 With `direct_first`, `onchain:p2wpkh` wins in every mode and no RFQ is sent. With an atomicity
 floor of `direct`, the swap is never a candidate.
