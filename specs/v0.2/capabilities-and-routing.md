@@ -638,8 +638,11 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt from a
        provider's listing (swap spec Section 9.3) names no Paykit attempt, final or not, since a
        final one may be the swap that paid or refunded this attempt. The user ends that by
-       marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). It
-       never answers `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume
+       marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). The
+       same answer holds for an uploaded record with no contract past `valid_until` (swap spec
+       Section 6, Several devices), which the user resolves from a payee receipt or by
+       confirming the swap never ran. It never answers `Ok(None)` or `RailError::Refused` there:
+       the attempt stays open. A resume
        keeps the entry for later and finishes the rest; a reconcile that asks about an attempt
        outside the journal stops with the error and runs again later.
      - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
@@ -651,6 +654,12 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        provider's claim on chain, or the `swap.swaps` record. The proof is the ordinary
        `bitcoin-bolt11-preimage` proof. Once a preimage is known, the owner never refunds the
        lockup, even while the provider hasn't claimed it.
+
+     Two gaps stay open until `paykit-sdk` changes (this PR's open questions):
+     - While the app holds no `swap` scope key, its `Unavailable` answers cover other own apps'
+       attempts too, since `Rail::payment` doesn't say who made an attempt.
+     - A restored entry whose device recorded the contract but stopped before `Rail::pay`
+       answers `Pending`, which releases the payee's acceptance though nothing was funded.
 
      The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
      `RailDeclaration`) the values below. The SDK reads one declaration for the wallet's `Rail`,
@@ -682,6 +691,11 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          before revealing), outside any upload after a provider loss (item 5). From then on no app
          claims the lockup, so it can't pay the payee;
        - the provider's refund of a reverse lockup has 6 confirmations, read from the chain.
+     - Past the timeout, nothing can pay the payee: another own app set `unfunded` under swap
+       spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose invoice
+       has expired with no lockup on chain, or a reverse swap whose hold invoice has expired
+       with no lockup and no claim possibly broadcast). The hold invoice may have been paid and
+       be failing back, but no claim can reveal the preimage any more.
 
      A confirmed owner refund of a submarine swap is not failure: the provider may have paid the
      payee's invoice and failed to claim before the timeout, so a refunded submarine swap
@@ -701,7 +715,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      directions from the listed quote and commit, recording the contract as `recovered`, which
      nobody funds (swap spec Sections 6 and 9.3). The listing can't carry the payee's output or
      the Paykit attempt, which only the lost record held: a rebuilt reverse swap claims to the
-     owner, and its Paykit attempt waits for the user (item 5).
+     owner, and its Paykit attempt waits for the user (item 5). Nor can a restored wallet check
+     a claim the lost device already made against the payee's output; a payee receipt resolves
+     that attempt.
 
 ### 4.3 Orchestra Swaps
 
