@@ -74,8 +74,7 @@ solving, swap negotiation engines, bridge APIs, and chain or L2 settlement logic
      message kinds, and an owner-scoped permanent `swap.swaps` collection (`../swap/spec.md`), where
      commits carry a `payment_hash` and edges are `atomicity: hash`; point-locked swaps are left for
      a future protocol extension with their own commit and contract fields), while Paykit defines
-     only how
-     a Paykit Attempt links to and settles through a swap (Section 4.2).
+     only how a Paykit Attempt links to and settles through a swap (Section 4.2).
 3. **Shared Route Solver (`paykit-solver` in `pubky/paykit-rs`) and Wallet Route Adapters:**
    - **Shared solver crate (`paykit-solver`):** a fourth crate in the `pubky/paykit-rs` workspace
      beside `paykit-lib`, `paykit-sdk`, and `paykit-ffi`, shipping in the same release as
@@ -439,9 +438,8 @@ allowance-funded cross-asset/cross-rail routing (`allowance-route/1`).
      request metadata, counterparty, or Allowance context (`paykit-sdk/src/rail.rs`), so Code Slice A
      (landed in `#884`) adds an Executor pre-execution authorization hook that passes the verified
      request hash, `metadata`, counterparty, and Allowance context to the host / `allowance-route/1`
-     adapter
-     before writing a funding attempt. The hook allows automatic payment of a `btc` request from
-     `P` only when:
+     adapter before writing a funding attempt. The hook allows automatic payment of a `btc` request
+     from `P` only when:
      - `metadata.paykit_cap` matches an `allowance_route_flows` reservation record for `P` at the
        exact `quoted_debit` whose state is `open` (or already `bound` to this exact
        `funding_request_hash`);
@@ -577,9 +575,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        funds within `fund_within_secs` of the contract's acceptance, in both directions (swap
        spec Section 5, Funding deadline), which `h` budgets. Past it the adapter never calls
        `fund_staged_attempt`; it sets `unfunded` in the record and fails the attempt.
-     - The adapter calls `Paykit::fail_staged_attempt` only on proof that no swap exists and
-       nothing was funded, after writing that proof into the record and seeing a verified
-       answer, so a restored wallet reads it too: a `swap.refusal` to the commit with code
+     - Besides a refused record write and a passed funding deadline (above), the adapter calls
+       `Paykit::fail_staged_attempt` only on proof that no swap exists and nothing was funded,
+       after writing that proof into the record and seeing a verified answer, so a restored
+       wallet reads it too: a `swap.refusal` to the commit with code
        `liquidity_unavailable`, `rate_limited`, `access_denied` or `busy`; a `swap.refusal` with
        `not_found` to an authenticated `swap.status_request`; or a read whose service time is
        past `valid_until` showing no contract in the record, so none can be written any more.
@@ -639,10 +638,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        again after a provider loss (Pubky Dispatch spec 12.6), or while a record rebuilt from a
        provider's listing (swap spec Section 9.3) names no Paykit attempt, final or not, since a
        final one may be the swap that paid or refunded this attempt. The user ends that by
-       marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). It never answers `Ok(None)` or
-       `RailError::Refused` there: the attempt stays open. A resume keeps the entry for later
-       and finishes the rest; a reconcile that asks about an attempt outside the journal stops
-       with the error and runs again later.
+       marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). It
+       never answers `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume
+       keeps the entry for later and finishes the rest; a reconcile that asks about an attempt
+       outside the journal stops with the error and runs again later.
      - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
        amount has 6 confirmations, the depth at which the swap's own claim writes `done`
        (swap spec Section 6), so a reorg can't undo a settlement Paykit already marked
