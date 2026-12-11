@@ -76,7 +76,8 @@ Modes compare spends in one asset, the **comparison asset**:
 
 Candidates are **ranked together** in one ranking: the one Section 3 item 2 makes before any RFQ,
 a pre-ranking (Section 4.3 item 1, Section 4.4), or the final one (Section 6). Each finds its
-comparison asset over its own candidates.
+comparison asset over the candidates it compares: all of them, or with `direct_first` each group
+apart (Section 4).
 
 A candidate's **cost** is its `spend` minus the requested Payment Amount, when the comparison asset
 is the requested amount's. Modes compare the (converted) `spend` itself and never subtract: it is
@@ -142,7 +143,9 @@ In every mode:
 2. `plan` applies Stage B to the `direct` candidates and the locally quoted routed ones (Section
    4.4) before any RFQ, since that tells no one anything, and ranks those that pass in the mode's
    order. When the first of them **ends discovery** in the mode, `plan` sends no RFQ to any
-   provider and returns that ranking; nothing about the payment reaches a third party. The first
+   provider and returns that ranking; nothing about the payment reaches a third party. If the time
+   checks of Section 6 then drop candidates from that ranking, `plan` asks the same of the new
+   first; when none is left or it no longer ends discovery, `plan` goes on as below. The first
    candidate ends discovery:
    - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
    - in `fastest`, direct or locally quoted, when its bucket is `instant`: no route is faster.
@@ -155,9 +158,7 @@ In every mode:
      (Section 4.3 item 2).
 
    Otherwise `plan` sends RFQs as Section 4.4 says, and the direct candidates that passed rank with
-   the routed ones that do. If the time checks of Section 6 then drop candidates, `plan` ranks the
-   rest again and asks the same of the new first: when it no longer ends discovery, `plan` sends
-   RFQs as Section 4.4 says.
+   the routed ones that do.
 3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route pays
    at the rates of Period details (Paykit spec 8.2), whose `expires_at` is `rates_expire_at_ms`; a
    Request's own fixed rates don't expire, and a route that pays the requested asset 1:1 keeps only
@@ -252,8 +253,9 @@ the stated bound.
 
 ### 4.3 `most_private`
 
-`most_private` minimizes what the route exposes. A candidate's privacy facts are known before it is
-quoted, since they describe the route, not its price. They compare in this order, `false` and
+`most_private` minimizes what the route exposes. A candidate's privacy facts are known from its
+offer before it is quoted, since they describe the route, not its price; a binding quote can still
+change `custodial` through its atomicity (item 3). They compare in this order, `false` and
 fewer first:
 
 1. `custodial`
@@ -269,8 +271,8 @@ the route wins. So `most_private` decides whom to ask before it ranks anything. 
 that passed are **in hand**, compared on their checked facts. The others that passed Stage A
 compare on their indicative facts.
 
-1. It pre-ranks every candidate that passed Stage A, in hand or not, by the keys above, and walks
-   the routed ones that need an RFQ in that order.
+1. It pre-ranks the routed candidates that need an RFQ by the keys above, on their indicative
+   facts, and walks them in that order.
 2. Before asking a candidate, the walk compares it with the best candidate in hand on the privacy
    facts and then atomicity, the keys before cost. When the one in hand is no worse on them, the
    walk ends: every candidate left exposes as much or more, so asking would tell one more provider
@@ -309,7 +311,7 @@ straight to Stage B.
   providers and services the wallet holds a balance with), and caps separately the RFQs to new
   parties: up to `fanout_budget` of each. So a Contact's provider that publishes no indicative price
   is not crowded out by public providers that do.
-- `cheapest` and `fastest` pre-rank the routed candidates that passed Stage A by their own keys on
+- `cheapest` and `fastest` pre-rank the routed candidates that need an RFQ by their own keys on
   indicative values (Section 2.1 places those without indicative pricing) and send RFQs in
   parallel to the first candidates of each kind that need one, within those caps: up to
   `2 * fanout_budget` RFQs at once, `fanout_budget` of each kind.

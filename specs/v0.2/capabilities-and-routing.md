@@ -721,7 +721,7 @@ Work proceeds in separated spec and code slices:
      - Normative `#733` identifier facts table lookup (version 1) enforcing automatic-routing
        eligibility for missing or newer-version entries.
      - Provider adapter traits and staged `plan` / `execute` orchestration (Stage A/B hard gates,
-       mode-aware direct-route short-circuit, mode-specific RFQ fan-out with `rfq_timeout_s`, and
+       mode-aware short-circuit on a direct or locally quoted route, mode-specific RFQ fan-out with `rfq_timeout_s`, and
        single-route confirmed execution over the `paykit-sdk` handoff seam).
    - Wire host provider adapters (Contacts Allowances, Contacts/Public Pubky swaps, Orchestra
      exact-out routes, Spark service legs, and the feature-gated Arkade adapter) in host wallets.
