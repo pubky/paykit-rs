@@ -3979,7 +3979,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::AlreadyPaid`] for a failed or `unknown` attempt known paid. A
-    /// [`RailError`] when the method's history can't be read now for any of them, whoever
+    /// [`RailError`] when a permitted history read can't be made now for any of them, whoever
     /// made it: no attempt is made while it may still report one pending or paid.
     async fn pending_at_method(
         &mut self,
@@ -4011,14 +4011,22 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        let history = self.rail.declaration().history;
+        let declaration = self.rail.declaration();
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
         for (attempt, failed, other_app) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let answer = if history {
-                self.rail.payment(attempt).await?
+            let answer = if declaration.history {
+                let restored = self
+                    .journal_entry(&attempt)
+                    .await?
+                    .is_some_and(|entry| entry.restored);
+                if !restored || declaration.history_survives_restore {
+                    self.rail.payment(attempt).await?
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -7537,8 +7545,8 @@ impl Paykit {
     }
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
-    /// no payer record: a handoff that may have been made asks the method's history alone,
-    /// so a payment made is journaled with its proof (`RailPaid`) and one that failed as such
+    /// no payer record: a handoff that may have been made consults only the method's authoritative
+    /// history, so a payment made is journaled with its proof (`RailPaid`) and one that failed as such
     /// (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is touched. The
     /// host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
     async fn held_without_pay(
@@ -7562,10 +7570,15 @@ impl Paykit {
     /// Ask the method's history about `entry`'s handoff and journal what it says, writing
     /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
     /// (`RailFailed`), each for the entry's report to write; a payment still running, or none
-    /// in the history, leaves the entry as it is. `RailPaid` is the state the proof's journal
+    /// in the history, leaves the entry as it is. A restored entry is asked only when the method
+    /// declares that its history survives a restore. `RailPaid` is the state the proof's journal
     /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
     /// spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        let declaration = self.rail.declaration();
+        if entry.restored && (!declaration.history || !declaration.history_survives_restore) {
+            return Ok(());
+        }
         match self.rail.payment(entry.attempt()?).await? {
             Some(RailOutcome::Paid(RailPaid {
                 proof, paid_at_ms, ..
@@ -7876,8 +7889,9 @@ impl Paykit {
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"): any history record resolves it; an empty history means it
-    /// never started only within the history's retention, and for a restored entry only if
-    /// the history survives a restore; otherwise an idempotent method is asked again within
+    /// never started only within the history's retention. For a restored entry the history is
+    /// authoritative only when the method declares that it survives a restore; otherwise no
+    /// lookup is made. Without an authoritative answer, an idempotent method is asked again within
     /// its retention, while the claim still shows this app's attempt open, and anything else
     /// stays "may be paid". `None` when the claim shows the attempt resolved already, by the
     /// user or by evidence: the entry is finished, with no outcome of its own.
@@ -7888,10 +7902,12 @@ impl Paykit {
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
-        if let Some(outcome) = self.rail.payment(attempt_id).await? {
-            return self.take_outcome(&mut entry, outcome, None).await.map(Some);
-        }
         let declaration = self.rail.declaration();
+        if !entry.restored || (declaration.history && declaration.history_survives_restore) {
+            if let Some(outcome) = self.rail.payment(attempt_id).await? {
+                return self.take_outcome(&mut entry, outcome, None).await.map(Some);
+            }
+        }
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
         if declaration.history

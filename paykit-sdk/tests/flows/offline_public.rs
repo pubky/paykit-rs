@@ -244,6 +244,97 @@ async fn test_offline_public_paid_journal_after_restore_waits_on_silent_claim() 
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
 
+/// A restored offline public payment still open in its backup, with method history available.
+async fn restored_open_attempt_with_failed_history(
+    history_survives_restore: bool,
+) -> (World, paykit_sdk::Paykit, paykit_lib::AttemptId) {
+    use paykit_sdk::{Paykit, Rail};
+    use std::sync::Arc;
+
+    let world = World::new();
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(history_survives_restore),
+    );
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id: id, .. } = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open offline attempt");
+    };
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+
+    let mut restored = Paykit::restore(
+        world.env(&world.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&world.rail) as Arc<dyn Rail>,
+        world.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    (world, restored, id)
+}
+
+#[tokio::test]
+async fn test_offline_public_restored_open_attempt_ignores_failed_history_that_does_not_survive_restore(
+) {
+    let (world, mut restored, id) = restored_open_attempt_with_failed_history(false).await;
+    world.rail.settle(&id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, id);
+    assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_restored_open_attempt_uses_failed_history_that_survives_restore() {
+    let (world, mut restored, id) = restored_open_attempt_with_failed_history(true).await;
+    world.rail.settle(&id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, id);
+    assert_eq!(payments[0].stage, Stage::Finished, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
 #[tokio::test]
 async fn test_offline_public_late_success_records_original_attempt() {
     use paykit_sdk::rail::Behaviour;

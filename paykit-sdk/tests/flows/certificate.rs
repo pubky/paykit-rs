@@ -879,6 +879,120 @@ async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay(
     assert_eq!(w.rail.executions(&attempt_id), 1);
 }
 
+/// A restored open request payment under a certificate whose scopes no longer include paying.
+async fn reduced_scope_restored_open_attempt_with_failed_history(
+    history_survives_restore: bool,
+) -> (World, Paykit, paykit_lib::AttemptId) {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(history_survives_restore),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.app().cert().hash(), reduced.hash());
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    (w, restored, attempt_id)
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_ignores_failed_history_that_does_not_survive_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_failed_history(false).await;
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, attempt_id);
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_uses_failed_history_that_survives_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_failed_history(true).await;
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, attempt_id);
+    assert_eq!(
+        payments[0].stage,
+        paykit_sdk::Stage::RailFailed,
+        "{payments:?}"
+    );
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 #[tokio::test]
 async fn test_certificate_acceptance_kept_under_an_expired_certificate_backs_up() {
     // Paid under the first certificate; renewed (still `paykit_pay`); the clock passes the first
