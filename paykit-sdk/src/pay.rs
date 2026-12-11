@@ -487,9 +487,9 @@ pub struct PaymentDoubt {
     /// The next attempt would be flagged `possibly_duplicate`.
     pub next_possibly_duplicate: bool,
     /// Attempts the claim shows `failed` that this app's payment method still reports
-    /// pending: handed off and neither paid nor failed, so their money may still move
-    /// (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending holds a
-    /// failure).
+    /// pending, or whose paid history does not survive a restore: handed off and neither
+    /// reliably paid nor failed here, so their money may still move (Paykit spec 7.1, No
+    /// automatic payment of doubtful claims; 8.3, Pending holds a failure).
     pub pending_at_method: Vec<AttemptId>,
     /// Attempts the claim shows `failed` that another own app made. Only the app that made
     /// an attempt answers for it from its payment-method history, and no answer of that app
@@ -3934,7 +3934,7 @@ impl Paykit {
             } else if unverified_history {
                 "Paykit spec 7.3: continuity or provider loss boundary is unverified"
             } else if !doubt.pending_at_method.is_empty() {
-                "Paykit spec 7.1: a failed attempt's payment method still reports it pending"
+                "Paykit spec 7.1: a failed attempt's payment-method history remains doubtful"
             } else if !doubt.other_app_failed.is_empty() {
                 "Paykit spec 7.1: another own app's failed attempt has no answer here"
             } else {
@@ -3964,8 +3964,9 @@ impl Paykit {
     /// says of it, not listed, failed or pending. Only a Paid answer counts: the payment was
     /// made, whoever made the attempt. The same Paid answer counts for an attempt the claim
     /// shows `unknown`, which any other answer leaves doubtful as it is (Paykit spec 7.1,
-    /// No new attempt once paid). For a restored journal entry, a Paid answer counts only when
-    /// the method declares that its history survives a restore.
+    /// No new attempt once paid). For a restored journal entry, or an entry-less attempt after
+    /// a restore, a Paid answer counts only when the method declares that its history survives
+    /// a restore. A suppressed Paid answer for a failed attempt leaves it doubtful.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -4023,17 +4024,24 @@ impl Paykit {
             } else {
                 None
             };
+            let mut stale_paid = false;
             if let Some(RailOutcome::Paid(paid)) = answer {
                 let entry = self.journal_entry_on(&attempt, obligation).await?;
-                if declaration.history_survives_restore
-                    || !entry.as_ref().is_some_and(|entry| entry.restored)
-                {
+                let restored = match entry.as_ref() {
+                    Some(entry) => entry.restored,
+                    None => self
+                        .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
+                        .await?
+                        .is_some(),
+                };
+                if declaration.history_survives_restore || !restored {
                     let deadline = view.and_then(|view| view.deadline);
                     self.keep_paid_answer(obligation, attempt, entry, paid, deadline, failed)
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
                 answer = None;
+                stale_paid = true;
             }
             match answer {
                 // An `unknown` attempt keeps its doubt, whatever else the method says.
@@ -4041,6 +4049,7 @@ impl Paykit {
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Some(RailOutcome::Pending) => pending.push(attempt),
+                None if stale_paid => pending.push(attempt),
                 Some(RailOutcome::Paid(_)) | Some(RailOutcome::Failed) | None => {}
             }
         }

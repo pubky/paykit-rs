@@ -242,6 +242,12 @@ async fn test_resume_payable_claim_uses_paid_history_that_survives_restore() {
 /// A payment from the backup, still pending at a method whose history does not survive a
 /// restore, with both the original and restored installations available.
 async fn restored_open_handoff() -> (World, Paykit, Paykit, paykit_sdk::RequestRef, AttemptId) {
+    restored_open_handoff_with_backup(true).await
+}
+
+async fn restored_open_handoff_with_backup(
+    attempt_in_backup: bool,
+) -> (World, Paykit, Paykit, paykit_sdk::RequestRef, AttemptId) {
     let w = World::new();
     w.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(
@@ -255,6 +261,11 @@ async fn restored_open_handoff() -> (World, Paykit, Paykit, paykit_sdk::RequestR
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
+    let backup_before_attempt = if attempt_in_backup {
+        None
+    } else {
+        Some(wallet.backup().await.unwrap())
+    };
     w.rail.next(Behaviour::Hang);
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
@@ -264,7 +275,10 @@ async fn restored_open_handoff() -> (World, Paykit, Paykit, paykit_sdk::RequestR
     else {
         panic!("expected an open attempt");
     };
-    let backup = wallet.backup().await.unwrap();
+    let backup = match backup_before_attempt {
+        Some(backup) => backup,
+        None => wallet.backup().await.unwrap(),
+    };
     let mut restored = Paykit::restore(
         w.env(&w.alice, store()),
         PaykitConfig::default(),
@@ -292,7 +306,7 @@ async fn test_resume_restored_non_surviving_history_preserves_failure_pending_an
     );
     assert_eq!(stage(&restored, &attempt_id).await, Stage::Finished);
 
-    let (_w, _wallet, mut restored, _request, attempt_id) = restored_open_handoff().await;
+    let (w, _wallet, mut restored, _request, attempt_id) = restored_open_handoff().await;
     let outcomes = restored.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -302,6 +316,7 @@ async fn test_resume_restored_non_surviving_history_preserves_failure_pending_an
         "{outcomes:?}"
     );
     assert_eq!(stage(&restored, &attempt_id).await, Stage::Paying);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 
     let (w, _wallet, mut restored, _request, attempt_id) = restored_open_handoff().await;
     w.rail.set_lookup_unavailable(&attempt_id, true);
@@ -321,8 +336,10 @@ async fn test_resume_restored_non_surviving_history_preserves_failure_pending_an
 
 async fn restored_resolved_handoff(
     resolution: paykit_sdk::Resolution,
+    attempt_in_backup: bool,
 ) -> (World, Paykit, paykit_sdk::RequestRef, AttemptId) {
-    let (w, mut wallet, mut restored, request, attempt_id) = restored_open_handoff().await;
+    let (w, mut wallet, mut restored, request, attempt_id) =
+        restored_open_handoff_with_backup(attempt_in_backup).await;
     restored.reconcile().await.unwrap();
     restored
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
@@ -365,7 +382,7 @@ fn confirmed_doubt(error: &paykit_sdk::PaykitError) -> PayOptions {
 #[tokio::test]
 async fn test_resume_restored_failure_ignores_stale_paid_history_and_replaces() {
     let (w, mut restored, request, attempt_id) =
-        restored_resolved_handoff(paykit_sdk::Resolution::Failed).await;
+        restored_resolved_handoff(paykit_sdk::Resolution::Failed, true).await;
     w.rail.settle(&attempt_id, true);
     let refused = restored
         .pay_request(&request, PayOptions::default())
@@ -391,7 +408,7 @@ async fn test_resume_restored_failure_ignores_stale_paid_history_and_replaces() 
 #[tokio::test]
 async fn test_resume_restored_unknown_ignores_stale_paid_history_and_keeps_doubt() {
     let (w, mut restored, request, attempt_id) =
-        restored_resolved_handoff(paykit_sdk::Resolution::Unknown).await;
+        restored_resolved_handoff(paykit_sdk::Resolution::Unknown, true).await;
     w.rail.settle(&attempt_id, true);
     let refused = restored
         .pay_request(&request, PayOptions::default())
@@ -406,12 +423,14 @@ async fn test_resume_restored_unknown_ignores_stale_paid_history_and_keeps_doubt
     };
     assert_eq!(doubt.unknown, vec![attempt_id], "{doubt:?}");
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 
 #[tokio::test]
-async fn test_resume_restored_failure_history_controls_are_unchanged() {
+async fn test_resume_entry_less_restored_failure_keeps_stale_paid_doubt() {
     let (w, mut restored, request, attempt_id) =
-        restored_resolved_handoff(paykit_sdk::Resolution::Failed).await;
+        restored_resolved_handoff(paykit_sdk::Resolution::Failed, false).await;
+    w.rail.settle(&attempt_id, true);
     let refused = restored
         .pay_request(&request, PayOptions::default())
         .await
@@ -425,9 +444,110 @@ async fn test_resume_restored_failure_history_controls_are_unchanged() {
     };
     assert_eq!(doubt.pending_at_method, vec![attempt_id], "{doubt:?}");
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_resume_entry_less_restored_unknown_keeps_stale_paid_doubt() {
+    let (w, mut restored, request, attempt_id) =
+        restored_resolved_handoff(paykit_sdk::Resolution::Unknown, false).await;
+    w.rail.settle(&attempt_id, true);
+    let refused = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = refused.refusal()
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(doubt.unknown, vec![attempt_id], "{doubt:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_resume_current_failure_uses_paid_history_without_restore() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt_id, true);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_resume_restored_failure_history_controls_are_unchanged() {
+    let (w, mut restored, request, attempt_id) =
+        restored_resolved_handoff(paykit_sdk::Resolution::Failed, true).await;
+    let refused = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = refused.refusal()
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(doubt.pending_at_method, vec![attempt_id], "{doubt:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 
     let (w, mut restored, request, attempt_id) =
-        restored_resolved_handoff(paykit_sdk::Resolution::Failed).await;
+        restored_resolved_handoff(paykit_sdk::Resolution::Failed, true).await;
     w.rail.settle(&attempt_id, false);
     let refused = restored
         .pay_request(&request, PayOptions::default())
@@ -449,7 +569,7 @@ async fn test_resume_restored_failure_history_controls_are_unchanged() {
     assert_eq!(w.rail.all_pay_calls().len(), 2);
 
     let (w, mut restored, request, attempt_id) =
-        restored_resolved_handoff(paykit_sdk::Resolution::Failed).await;
+        restored_resolved_handoff(paykit_sdk::Resolution::Failed, true).await;
     w.rail.set_lookup_unavailable(&attempt_id, true);
     let refused = restored
         .pay_request(&request, PayOptions::default())
@@ -461,6 +581,7 @@ async fn test_resume_restored_failure_history_controls_are_unchanged() {
         "{refused:?}"
     );
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 
 async fn restored_attempt_after_backup(paid: bool) -> (World, Paykit, AttemptId) {

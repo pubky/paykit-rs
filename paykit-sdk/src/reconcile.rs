@@ -322,6 +322,8 @@ impl Paykit {
         on_heap(|| self.queue_restore_asks()).await?;
         let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
+        let payer_pass_owed =
+            self.app.restore_held_cursor().is_none() && self.payer_pass_owed().await?;
         let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
             resolved: Vec::new(),
@@ -344,7 +346,7 @@ impl Paykit {
             Vec::new()
         };
         let me = self.app_id();
-        let restored = self.app.restore_held_cursor().is_some();
+        let restored = self.app.restore_held_cursor().is_some() || payer_pass_owed;
         let history_survives_restore = self.rail.declaration().history_survives_restore;
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
