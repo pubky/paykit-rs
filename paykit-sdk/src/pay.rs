@@ -7875,9 +7875,10 @@ impl Paykit {
     }
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
-    /// payment method declares"): any history record resolves it; an empty history means it
-    /// never started only within the history's retention, and for a restored entry only if
-    /// the history survives a restore; otherwise an idempotent method is asked again within
+    /// payment method declares"): an authoritative history record resolves it; an empty history
+    /// means it never started only within the history's retention. For a restored entry, history
+    /// is authoritative only when the method declares that it survives a restore; otherwise no
+    /// lookup is made. Without an authoritative answer, an idempotent method is asked again within
     /// its retention, while the claim still shows this app's attempt open, and anything else
     /// stays "may be paid". `None` when the claim shows the attempt resolved already, by the
     /// user or by evidence: the entry is finished, with no outcome of its own.
@@ -7888,10 +7889,12 @@ impl Paykit {
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
-        if let Some(outcome) = self.rail.payment(attempt_id).await? {
-            return self.take_outcome(&mut entry, outcome, None).await.map(Some);
-        }
         let declaration = self.rail.declaration();
+        if !entry.restored || (declaration.history && declaration.history_survives_restore) {
+            if let Some(outcome) = self.rail.payment(attempt_id).await? {
+                return self.take_outcome(&mut entry, outcome, None).await.map(Some);
+            }
+        }
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
         if declaration.history
