@@ -1212,6 +1212,105 @@ async fn test_restore_in_place_allows_installation_only_open_beside_earlier_rest
 }
 
 #[tokio::test]
+async fn test_restore_in_place_allows_unrestored_backup_beside_restored_installation_only_entry() {
+    // The other ordering of the permitted exception: the backup's A is unrestored, while the
+    // installation-only B came back from an earlier restore. Both remain restored afterwards.
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    let mut entry = entry_of(&wallet, &retry).await.unwrap();
+    assert_eq!(entry["d"]["restored"], false);
+    entry["d"]["restored"] = serde_json::json!(true);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", retry.to_text()).into_bytes(),
+                value: serde_json::to_vec(&entry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the installation-only entry was restored earlier");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(payments.iter().all(|payment| payment.restored));
+    assert!(payments.iter().any(|payment| payment.attempt_id == first));
+    assert!(payments.iter().any(|payment| payment.attempt_id == retry));
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_merges_proof_into_installation_only_open_beside_stale_entry() {
+    // The installation-only B is still open in its raw journal, while its facts hold the
+    // method's proof. The merged proof exempts it from the open-payment check and survives
+    // beside stale open A, with no further handoff (Paykit spec 7.2).
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    let open_retry = entry_of(&wallet, &retry).await.unwrap();
+    assert!(open_retry["d"]["rail_proof"].is_null());
+    w.rail.settle(&retry, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        outcomes.iter().any(|outcome| matches!(
+            outcome,
+            PayOutcome::Paid { attempt_id, .. } if *attempt_id == retry
+        )),
+        "{outcomes:?}"
+    );
+    let facts = entry_of_facts(&wallet, &retry).await;
+    assert!(!facts["d"]["proof"].is_null(), "{facts}");
+    // A replay of the older batch leaves the raw journal open without the proof its facts keep.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", retry.to_text()).into_bytes(),
+                value: serde_json::to_vec(&open_retry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the merged proof resolves the installation-only entry");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(payments.iter().any(|payment| payment.attempt_id == first));
+    assert!(payments.iter().any(|payment| payment.attempt_id == retry));
+    let merged = entry_of(&restored, &retry).await.unwrap();
+    assert!(!merged["d"]["rail_proof"].is_null(), "{merged}");
+    let retained_facts = entry_of_facts(&restored, &retry).await;
+    assert_eq!(retained_facts, facts);
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+#[tokio::test]
 async fn test_restore_two_open_entries_for_one_obligation_refused() {
     let w = World::new();
     let (good, app_id) = backup_with_a_payment(&w).await;

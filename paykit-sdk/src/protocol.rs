@@ -1767,6 +1767,12 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         };
+        let installed_restored = installed
+            .as_ref()
+            .map(|copy| copy.clone().with_facts(None).map(|copy| copy.restored))
+            .transpose()
+            .map_err(|_| disagree())?
+            .unwrap_or(false);
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
@@ -1810,7 +1816,7 @@ pub(crate) fn restore_paykit_layer(
         // its proof, is no second payment in progress.
         if entry.open()
             && entry.rail_proof.is_none()
-            && !entry.restored
+            && !(entry.restored || installed_restored)
             && !open.insert(entry.obligation)
         {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
