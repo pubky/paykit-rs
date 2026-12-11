@@ -66,8 +66,9 @@ pub struct EndpointUnit {
 }
 
 /// A one-leg route through a service the wallet holds a balance on, delivering the requested
-/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only when no
-/// direct candidate ends discovery ([`crate::ends_discovery`], solver-modes Section 3 item 2).
+/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only when the
+/// first candidate without it, as [`crate::rank`] orders them, does not end discovery
+/// ([`crate::ends_discovery`], solver-modes Section 3 item 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
