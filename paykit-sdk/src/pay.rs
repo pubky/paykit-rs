@@ -2062,6 +2062,12 @@ fn unread(copy: DispatchCopy) -> bool {
     )
 }
 
+/// The journal and its facts from one pair of scans, including facts with no entry.
+pub(crate) struct JournalSnapshot {
+    pub(crate) entries: Vec<(JournalEntry, AttemptFacts)>,
+    pub(crate) unmatched: HashMap<AttemptId, AttemptFacts>,
+}
+
 /// An obligation's journal snapshot and the restored attempts that make it doubtful.
 pub(crate) struct RestoredAttempts {
     doubtful: Vec<AttemptId>,
@@ -3271,12 +3277,18 @@ impl Paykit {
     /// [`Paykit::journal`], each entry with the facts laid over it ([`AttemptFacts`]): the
     /// one read of the whole journal.
     pub(crate) async fn journal_with_facts(&self) -> Result<Vec<(JournalEntry, AttemptFacts)>> {
+        Ok(self.journal_snapshot().await?.entries)
+    }
+
+    /// The same journal and facts scans, also returning facts whose entry is absent.
+    pub(crate) async fn journal_snapshot(&self) -> Result<JournalSnapshot> {
         let mut facts: HashMap<String, state::StoredFacts> = self
             .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
             .await?
             .into_iter()
             .collect();
-        self.local_scan::<state::StoredEntry>(key::JOURNAL)
+        let entries = self
+            .local_scan::<state::StoredEntry>(key::JOURNAL)
             .await?
             .into_iter()
             .map(|(_, stored)| {
@@ -3291,7 +3303,17 @@ impl Paykit {
                     ),
                 ))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let unmatched = facts
+            .into_values()
+            .map(|stored| {
+                let facts = stored.into_facts();
+                let attempt =
+                    AttemptId::parse(&facts.attempt_id).map_err(|_| PaykitError::corrupt())?;
+                Ok((attempt, facts))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        Ok(JournalSnapshot { entries, unmatched })
     }
 
     /// Every journal entry of `obligation`, each read with the facts laid over it
@@ -3361,13 +3383,13 @@ impl Paykit {
     ///
     /// A store failure; a corrupt store for facts that don't read or a change that doesn't
     /// grow them.
-    pub(crate) async fn keep_asking_method(&mut self, attempt: &AttemptId) -> Result<()> {
+    pub(crate) async fn keep_asking_method(&mut self, attempt: &AttemptId) -> Result<AttemptFacts> {
         let held = self
             .attempt_facts(attempt)
             .await?
             .unwrap_or_else(|| AttemptFacts::of(attempt));
         if held.proof.is_some() || held.method_failed || held.ask_again {
-            return Ok(());
+            return Ok(held);
         }
         let next = AttemptFacts {
             ask_again: true,
@@ -3379,7 +3401,8 @@ impl Paykit {
         }
         let mut tx = state::Tx::default();
         tx.put(&key::attempt_facts(attempt), &next)?;
-        self.local_commit(tx).await
+        self.local_commit(tx).await?;
+        Ok(next)
     }
 
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
@@ -3418,27 +3441,27 @@ impl Paykit {
             .await?
             .unwrap_or_else(|| AttemptFacts::of(attempt));
         let mut tx = state::Tx::default();
-        let mut changed = false;
+        let mut next = held.clone();
         match &held.paid_seen {
             Some(seen) if seen.obligation != obligation => return Err(PaykitError::corrupt()),
             Some(seen) if seen.source.standing() >= source.standing() => {}
             _ => {
-                let next = AttemptFacts {
-                    restored_failed: false,
-                    paid_seen: Some(crate::journal::PaidSeen {
-                        source,
-                        obligation,
-                        first_seen_ms: self.now(),
-                    }),
-                    ..held.clone()
-                };
-                next.check()?;
-                if !held.grows_to(&next) {
-                    return Err(PaykitError::corrupt());
-                }
-                tx.put(&key::attempt_facts(attempt), &next)?;
-                changed = true;
+                next.paid_seen = Some(crate::journal::PaidSeen {
+                    source,
+                    obligation,
+                    first_seen_ms: self.now(),
+                });
             }
+        }
+        // Even an equal sighting already held resolves a flag merged from an older backup.
+        next.restored_failed = false;
+        let mut changed = next != held;
+        if changed {
+            next.check()?;
+            if !held.grows_to(&next) {
+                return Err(PaykitError::corrupt());
+            }
+            tx.put(&key::attempt_facts(attempt), &next)?;
         }
         changed |= self
             .name_seen_paid(&mut tx, &obligation, attempt, deadline)
@@ -3542,19 +3565,30 @@ impl Paykit {
         &self,
         attempt: &AttemptId,
     ) -> Result<Option<crate::journal::PaidSeen>> {
-        // One read of the facts serves both: the sighting kept, and the overlay the journal
-        // entry is read through, as [`Paykit::journal_entry`] lays it.
+        Ok(self.paid_seen_and_restored_failure(attempt).await?.0)
+    }
+
+    /// [`Paykit::paid_seen`] and unresolved restored failure provenance from the same facts read.
+    async fn paid_seen_and_restored_failure(
+        &self,
+        attempt: &AttemptId,
+    ) -> Result<(Option<crate::journal::PaidSeen>, bool)> {
+        // One read of the facts serves all three: the sighting kept, the overlay the journal
+        // entry is read through, and restored failure provenance.
         let stored = self
             .local_get::<state::StoredFacts>(&key::attempt_facts(attempt))
             .await?;
+        let restored_failed = stored
+            .as_ref()
+            .is_some_and(|facts| facts.facts().keeps_restored_failure());
         if let Some(seen) = stored
             .as_ref()
             .and_then(|facts| facts.facts().paid_seen)
             .filter(|seen| seen.source.is_strong())
         {
-            return Ok(Some(seen));
+            return Ok((Some(seen), restored_failed));
         }
-        Ok(self
+        let seen = self
             .local_get::<state::StoredEntry>(&key::journal(attempt))
             .await?
             .map(|entry| entry.with_facts(stored.as_ref()))
@@ -3564,7 +3598,8 @@ impl Paykit {
                 source: crate::journal::PaidSource::MethodProof,
                 obligation: entry.obligation,
                 first_seen_ms: entry.paid_at_ms.unwrap_or(entry.journaled_at_ms),
-            }))
+            });
+        Ok((seen, restored_failed))
     }
 
     /// [`Paykit::paid_seen`] for each of `attempts`, those seen paid only.
@@ -3667,6 +3702,18 @@ impl Paykit {
             .attempt_facts(&attempt)
             .await?
             .unwrap_or_else(|| AttemptFacts::of(&attempt));
+        self.learn_with_held(entry, extra, held, change).await
+    }
+
+    /// [`Paykit::learn_with`] with the facts the caller already read.
+    pub(crate) async fn learn_with_held(
+        &mut self,
+        entry: &mut JournalEntry,
+        extra: Option<LocalWrite>,
+        held: AttemptFacts,
+        change: impl FnOnce(&mut AttemptFacts),
+    ) -> Result<()> {
+        let attempt = entry.attempt()?;
         let mut next = held.clone();
         change(&mut next);
         let resolved = entry.user_resolved.is_some() || entry.user_paid;
@@ -3711,6 +3758,77 @@ impl Paykit {
             .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
             .await?;
         Ok(())
+    }
+
+    /// Keep a restore's unresolved method failure with its rebuilt entry, in one commit.
+    pub(crate) async fn learn_restored_failed(
+        &mut self,
+        entry: &mut JournalEntry,
+        held: AttemptFacts,
+    ) -> Result<()> {
+        entry.stage = Stage::RailFailed;
+        self.learn_with_held(entry, None, held, |facts| {
+            facts.restored_failed = true;
+        })
+        .await
+    }
+
+    /// Keep restored failure provenance whose destination permits no journal entry.
+    pub(crate) async fn keep_standalone_restored_failed(
+        &mut self,
+        attempt: &AttemptId,
+        held: AttemptFacts,
+    ) -> Result<()> {
+        if held.restored_failed {
+            return Ok(());
+        }
+        let next = AttemptFacts {
+            restored_failed: true,
+            ..held.clone()
+        };
+        next.check()?;
+        if !held.grows_to(&next) {
+            return Err(PaykitError::corrupt());
+        }
+        let mut tx = state::Tx::default();
+        tx.put(&key::attempt_facts(attempt), &next)?;
+        self.local_commit(tx).await
+    }
+
+    /// Clear restored failure provenance after the user's accepted resolution.
+    pub(crate) async fn clear_restored_failure(
+        &mut self,
+        attempt: &AttemptId,
+        held: AttemptFacts,
+    ) -> Result<()> {
+        if !held.restored_failed {
+            return Ok(());
+        }
+        let next = AttemptFacts {
+            restored_failed: false,
+            ..held.clone()
+        };
+        next.check()?;
+        if !held.grows_to_with_resolution(&next, true) {
+            return Err(PaykitError::corrupt());
+        }
+        let mut tx = state::Tx::default();
+        tx.put(&key::attempt_facts(attempt), &next)?;
+        self.local_commit(tx).await
+    }
+
+    /// Release the restore-wide hold once no standalone restored failure remains.
+    pub(crate) async fn release_payer_pass_without_standalone_failures(&mut self) -> Result<()> {
+        if self
+            .journal_snapshot()
+            .await?
+            .unmatched
+            .values()
+            .any(AttemptFacts::keeps_restored_failure)
+        {
+            return Ok(());
+        }
+        self.payer_pass_ran().await
     }
 
     /// [`Paykit::journal_entry`], bound to `obligation` as well, the claim the caller looks
@@ -4056,17 +4174,8 @@ impl Paykit {
                     .collect()
             })
             .unwrap_or_default();
-        // A payment seen made, whatever the method can answer now.
-        for (attempt, ..) in &asked {
-            if let Some(seen) = self.paid_seen(attempt).await? {
-                if &seen.obligation != obligation {
-                    return Err(PaykitError::corrupt());
-                }
-                return Err(Refusal::AlreadyPaid.into());
-            }
-        }
         let declaration = self.rail.declaration();
-        let restored: HashSet<AttemptId> = if !declaration.history_survives_restore
+        let mut restored: HashSet<AttemptId> = if !declaration.history_survives_restore
             && asked.iter().any(|(_, failed, _)| *failed)
         {
             journal
@@ -4082,6 +4191,20 @@ impl Paykit {
         } else {
             HashSet::new()
         };
+        // A payment seen made, whatever the method can answer now. The same facts read
+        // recognizes standalone restored failure provenance without another store call.
+        for (attempt, failed, other_app) in &asked {
+            let (seen, standalone) = self.paid_seen_and_restored_failure(attempt).await?;
+            if *failed && !*other_app && standalone {
+                restored.insert(*attempt);
+            }
+            if let Some(seen) = seen {
+                if &seen.obligation != obligation {
+                    return Err(PaykitError::corrupt());
+                }
+                return Err(Refusal::AlreadyPaid.into());
+            }
+        }
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
         let mut restored_failed = Vec::new();

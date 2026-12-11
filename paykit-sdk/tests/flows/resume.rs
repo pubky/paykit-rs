@@ -60,6 +60,20 @@ async fn stage(wallet: &Paykit, attempt: &AttemptId) -> Stage {
         .stage
 }
 
+/// The attempt's facts as the local store holds them.
+async fn facts(wallet: &Paykit, attempt: &AttemptId) -> serde_json::Value {
+    let key = format!("jf/{}", attempt.to_text());
+    serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", key.as_bytes())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
 /// The Dispatch answers nothing for the next `n` requests.
 fn dispatch_down(w: &World, n: usize) {
     for _ in 0..n {
@@ -284,6 +298,10 @@ async fn test_reconcile_post_backup_failure_without_surviving_history_stays_doub
     assert_eq!(payments.len(), 1, "{payments:?}");
     assert!(payments[0].restored, "{payments:?}");
     assert_eq!(payments[0].stage, Stage::RailFailed, "{payments:?}");
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
     assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
     let failed = wallet.resume_payments().await.unwrap();
     assert!(
@@ -291,6 +309,31 @@ async fn test_reconcile_post_backup_failure_without_surviving_history_stays_doub
         "{failed:?}"
     );
 
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+
+    // A second byte-roundtrip keeps the provenance, not just the first restore's payer-pass mark.
+    let second = restored.backup().await.unwrap().to_bytes().unwrap();
+    let second = paykit_sdk::PaykitBackup::from_bytes(&second).unwrap();
+    drop(restored);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &second,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    let second_report = restored.reconcile().await.unwrap();
+    assert_eq!(second_report.doubtful[0].attempts, [attempt_id]);
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
     restored
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
         .await
@@ -315,13 +358,8 @@ async fn test_reconcile_post_backup_failure_without_surviving_history_stays_doub
     assert!(held.is_err(), "{held:?}");
     assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
 
+    // Reconcile learns the late payment directly, without a payment call teaching it first.
     w.rail.complete_after_failure(&attempt_id);
-    let paid = restored
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap_err();
-    assert_eq!(paid.refusal(), Some(&Refusal::AlreadyPaid), "{paid:?}");
     let late = restored.reconcile().await.unwrap();
     assert!(
         matches!(
@@ -331,6 +369,16 @@ async fn test_reconcile_post_backup_failure_without_surviving_history_stays_doub
         "{late:?}"
     );
     assert!(late.doubtful.is_empty(), "{late:?}");
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::Value::Null
+    );
+    let paid = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(paid.refusal(), Some(&Refusal::AlreadyPaid), "{paid:?}");
     assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
 }
 
@@ -383,6 +431,40 @@ async fn test_reconcile_unrebuildable_restored_failure_holds_replacement_until_l
     let report = restored.reconcile().await.unwrap();
     assert_eq!(report.doubtful[0].attempts, [attempt_id], "{report:?}");
     assert!(restored.payments().await.unwrap().is_empty());
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+
+    // Standalone facts survive another byte-roundtrip. A vanished claim is no resolution and
+    // cannot release the conservative global hold.
+    let second = restored.backup().await.unwrap().to_bytes().unwrap();
+    let second = paykit_sdk::PaykitBackup::from_bytes(&second).unwrap();
+    drop(restored);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &second,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "claims".into(),
+        code: pubky_dispatch_core::http::ErrorCode::NotFound,
+        current: serde_json::Value::Null,
+    });
+    restored.reconcile().await.unwrap();
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
     restored
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
         .await
@@ -414,6 +496,248 @@ async fn test_reconcile_unrebuildable_restored_failure_holds_replacement_until_l
     assert_eq!(paid.refusal(), Some(&Refusal::AlreadyPaid), "{paid:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
+}
+
+/// A restored failure awaiting the user's resolution, with either a rebuildable entry or
+/// standalone facts when `standalone` is true.
+async fn restored_failure_for_resolution(
+    standalone: bool,
+    deadline: Option<u64>,
+) -> (World, Paykit, RequestRef, AttemptId, [u8; 32]) {
+    restored_failure_on(standalone, deadline, store()).await
+}
+
+async fn restored_failure_on(
+    standalone: bool,
+    deadline: Option<u64>,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (World, Paykit, RequestRef, AttemptId, [u8; 32]) {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut draft = draft("1", w.clock.now_ms());
+    if let Some(deadline) = deadline {
+        draft = draft.with_payment_deadline_ms(deadline);
+    }
+    if standalone {
+        let paykit_lib::bodies::RequestDestination::Endpoints(endpoints) = &mut draft.destination
+        else {
+            panic!("the draft carries its own endpoints");
+        };
+        endpoints.insert(
+            crate::common::endpoint("btc-bitcoin-p2wpkh"),
+            paykit_lib::PaymentEndpointPayload::new("bc1qrequest").unwrap(),
+        );
+    }
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    w.rail.settle(&attempt_id, false);
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    restored.reconcile().await.unwrap();
+    (w, restored, request, attempt_id, obligation)
+}
+
+#[tokio::test]
+async fn test_reconcile_user_resolutions_clear_restored_failure_provenance() {
+    for standalone in [false, true] {
+        for resolution in [Resolution::Failed, Resolution::Done, Resolution::Unknown] {
+            let (w, mut restored, request, attempt_id, obligation) =
+                restored_failure_for_resolution(standalone, None).await;
+            assert_eq!(
+                facts(&restored, &attempt_id).await["d"]["restored_failed"],
+                serde_json::json!(true),
+                "standalone={standalone}, {resolution:?}"
+            );
+            if resolution == Resolution::Unknown {
+                let orphan_after_s = restored
+                    .app_mut()
+                    .read_claim(&obligation)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .view
+                    .attempt(&attempt_id.to_bytes())
+                    .unwrap()
+                    .orphan_after;
+                w.clock.advance_ms((orphan_after_s + 1) * 1000);
+            }
+            restored
+                .resolve_attempt(
+                    &obligation,
+                    attempt_id,
+                    resolution,
+                    pubky_dispatch_client::app::UserConfirmed::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                facts(&restored, &attempt_id).await["d"]["restored_failed"],
+                serde_json::Value::Null,
+                "standalone={standalone}, {resolution:?}"
+            );
+            if !standalone {
+                assert_eq!(stage(&restored, &attempt_id).await, Stage::Finished);
+            }
+            restored
+                .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+                .await
+                .unwrap();
+            match resolution {
+                Resolution::Failed => {
+                    let replacement = restored
+                        .pay_request(&request, PayOptions::default())
+                        .await
+                        .outcome
+                        .unwrap();
+                    assert!(
+                        matches!(replacement, PayOutcome::Paid { attempt_id: id, .. } if id != attempt_id),
+                        "standalone={standalone}: {replacement:?}"
+                    );
+                }
+                Resolution::Done => {
+                    let paid = restored
+                        .pay_request(&request, PayOptions::default())
+                        .await
+                        .outcome
+                        .unwrap_err();
+                    assert_eq!(paid.refusal(), Some(&Refusal::AlreadyPaid));
+                }
+                Resolution::Unknown => {
+                    let held = restored
+                        .pay_request_automatically(&request, PayOptions::default())
+                        .await
+                        .outcome;
+                    assert!(held.is_err(), "standalone={standalone}: {held:?}");
+                }
+                _ => unreachable!("the test covers every current resolution"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_reconcile_refused_user_resolution_keeps_standalone_failure_provenance() {
+    let (w, mut restored, _request, attempt_id, obligation) =
+        restored_failure_for_resolution(true, None).await;
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::Conflict,
+        current: serde_json::Value::Null,
+    });
+    let refused = restored
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Done,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_accepted_standalone_resolution_clears_facts_only_afterward() {
+    use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
+
+    let base = store();
+    let (w, restored, _request, attempt_id, obligation) =
+        restored_failure_on(true, None, Arc::clone(&base)).await;
+    let app_id = restored.app_id();
+    drop(restored);
+    let faulty = Arc::new(FaultStore::new(base, StoreFault::None));
+    let mut restored = Paykit::load(
+        w.env(&w.alice, Arc::clone(&faulty) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    faulty.fail_put_once(format!("p/paykit/jf/{}", attempt_id.to_text()).as_bytes());
+    let crashed = restored
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Done,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await;
+    assert!(crashed.is_err(), "{crashed:?}");
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::json!(true)
+    );
+    let claim = restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.view.attempt(&attempt_id.to_bytes()).unwrap().outcome,
+        pubky_dispatch_core::claims::Outcome::Done
+    );
+}
+
+#[tokio::test]
+async fn test_reconcile_local_user_failure_finishes_entry_and_clears_facts() {
+    let deadline = pubky_dispatch_client::testing::START_MS + crate::common::HOUR_MS;
+    let (w, mut restored, _request, attempt_id, obligation) =
+        restored_failure_for_resolution(false, Some(deadline)).await;
+    // Once the dated claim is gone, the user's failed resolution has no Dispatch operation to
+    // write: the finished entry and its cleared facts commit locally together.
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    restored.app_mut().prune_claim_evidence().await.unwrap();
+    restored
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stage(&restored, &attempt_id).await, Stage::Finished);
+    assert_eq!(
+        facts(&restored, &attempt_id).await["d"]["restored_failed"],
+        serde_json::Value::Null
+    );
 }
 
 #[tokio::test]
@@ -462,12 +786,20 @@ async fn test_reconcile_restored_failure_without_surviving_history_requires_conf
     .await
     .unwrap();
     crate::common::finish_listing(&mut restored).await;
-    restored.reconcile().await.unwrap();
+    let report = restored.reconcile().await.unwrap();
+    assert_eq!(report.doubtful.len(), 1, "{report:?}");
+    assert_eq!(report.doubtful[0].attempts, [attempt_id], "{report:?}");
     restored
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
         .await
         .unwrap();
 
+    let automatic = restored
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(automatic.is_err(), "{automatic:?}");
+    assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
     let held = restored
         .pay_request(&request, PayOptions::default())
         .await
@@ -557,6 +889,53 @@ async fn test_reconcile_current_device_failure_survives_without_a_restore() {
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
+}
+
+#[tokio::test]
+async fn test_reconcile_unflagged_failed_claim_adds_no_history_lookup() {
+    let w = World::new();
+    let store = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let pending @ PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    wallet.acknowledge_payment_outcome(&pending).await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let app_id = wallet.app_id();
+    w.alice
+        .dispatch()
+        .fail_attempt(obligation, attempt_id.to_bytes(), app_id);
+    drop(wallet);
+
+    // With no restored provenance, an already failed claim needs no method answer at all.
+    let ns = pubky_dispatch_client::store::client_namespace(&app_id);
+    let mut batch = WriteBatch::new();
+    for prefix in ["p/paykit/j/", "p/paykit/jf/"] {
+        batch
+            .delete(
+                &ns,
+                format!("{prefix}{}", attempt_id.to_text()).into_bytes(),
+            )
+            .unwrap();
+    }
+    store.commit(batch).unwrap();
+    let mut loaded = w
+        .load_on_clock(&w.alice, store, app_id, Arc::clone(&w.clock))
+        .await;
+    crate::common::finish_listing(&mut loaded).await;
+    w.rail.set_lookup_refused(&attempt_id, true);
+    let report = loaded.reconcile().await.unwrap();
+    assert!(report.resolved.is_empty(), "{report:?}");
+    assert!(report.doubtful.is_empty(), "{report:?}");
 }
 
 #[tokio::test]
