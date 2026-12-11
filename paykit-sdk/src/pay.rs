@@ -478,7 +478,8 @@ pub struct PaymentDoubt {
     pub obligation: [u8; 32],
     /// The claim's step read; `None` for no claim.
     pub step: Option<u64>,
-    /// This app's attempts a restore left unresolved (Dispatch spec 12.4).
+    /// This app's attempts a restore left unresolved, including one the claim shows `failed`
+    /// whose payment-method history does not survive a restore (Dispatch spec 12.4).
     pub restored: Vec<AttemptId>,
     /// Attempts marked `unknown`.
     pub unknown: Vec<AttemptId>,
@@ -2059,6 +2060,12 @@ fn unread(copy: DispatchCopy) -> bool {
         copy,
         DispatchCopy::Unavailable | DispatchCopy::Stale | DispatchCopy::Pending
     )
+}
+
+/// An obligation's journal snapshot and the restored attempts that make it doubtful.
+pub(crate) struct RestoredAttempts {
+    doubtful: Vec<AttemptId>,
+    entries: Vec<JournalEntry>,
 }
 
 impl Paykit {
@@ -3706,7 +3713,7 @@ impl Paykit {
 
     /// Journal `entry`, checked first as [`Paykit::journal_write`] does: only a state a
     /// resume and a restore read back is persisted.
-    async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
+    pub(crate) async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
         entry.check_bound(|input| self.app.blind(input))?;
         self.local_put(&key::journal(&entry.attempt()?), entry)
             .await
@@ -3728,9 +3735,13 @@ impl Paykit {
     /// progress. A restored handoff the user resolved as paid with no claim to write it on,
     /// and one the method reported paid whose outcome isn't written yet, are
     /// [`Refusal::AlreadyPaid`].
-    pub(crate) async fn restored_attempts(&self, obligation: &[u8; 32]) -> Result<Vec<AttemptId>> {
-        let mut restored = Vec::new();
-        for entry in self.journal_for_obligation(obligation).await? {
+    pub(crate) async fn restored_attempts(
+        &self,
+        obligation: &[u8; 32],
+    ) -> Result<RestoredAttempts> {
+        let entries = self.journal_for_obligation(obligation).await?;
+        let mut doubtful = Vec::new();
+        for entry in &entries {
             // The user said a restored handoff no claim showed was paid: its obligation is
             // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
             if entry.user_paid {
@@ -3747,10 +3758,10 @@ impl Paykit {
             if !entry.restored {
                 return Err(Refusal::PaymentInProgress.into());
             }
-            restored.push(entry.attempt()?);
+            doubtful.push(entry.attempt()?);
         }
-        restored.sort();
-        Ok(restored)
+        doubtful.sort();
+        Ok(RestoredAttempts { doubtful, entries })
     }
 
     /// Keep the SETTLED mark of `claim_key` (`so/`) from the evidence the client keeps of
@@ -3797,7 +3808,7 @@ impl Paykit {
         request: &StoredMessage,
         period: Option<PeriodRef>,
         deadline: Option<u64>,
-        restored: Vec<AttemptId>,
+        mut restored: RestoredAttempts,
         options: &PayOptions,
         by: Initiator,
     ) -> Result<Option<ClaimView>> {
@@ -3890,8 +3901,12 @@ impl Paykit {
                     .map(|a| a.attempt_id),
             );
         }
-        let (pending_at_method, other_app_failed) =
-            self.pending_at_method(obligation, view.as_ref()).await?;
+        let (pending_at_method, other_app_failed, restored_failed) = self
+            .pending_at_method(obligation, view.as_ref(), &restored.entries)
+            .await?;
+        restored.doubtful.extend(restored_failed);
+        restored.doubtful.sort();
+        restored.doubtful.dedup();
         // A SETTLED claim is refused above.
         let loss_doubt = self.loss_doubt(obligation, Some(request), period).await?;
         if period.is_some() && loss_doubt.is_doubtful() {
@@ -3908,7 +3923,7 @@ impl Paykit {
         let doubt = PaymentDoubt {
             obligation: *obligation,
             step: view.as_ref().map(|v| v.step),
-            restored,
+            restored: restored.doubtful,
             unknown: ids(unknown),
             orphaned: ids(kept.orphaned),
             next_possibly_duplicate: kept.next_possibly_duplicate
@@ -3950,11 +3965,13 @@ impl Paykit {
     }
 
     /// The attempts `view` shows `failed` that this app's payment method still reports
-    /// pending, and those another own app made (Paykit spec 7.1, No automatic payment of
-    /// doubtful claims; 8.3, Pending holds a failure). The method may have taken the money
-    /// though the attempt was recorded failed, so a new attempt is made only by a user who
-    /// has seen that, never automatically. The history this app's method keeps answers for
-    /// attempts this app made; one of them it doesn't list holds nothing here. A method that
+    /// pending, those another own app made, and restored attempts whose failure cannot be
+    /// trusted when the method's history does not survive a restore (Paykit spec 7.1, No
+    /// automatic payment of doubtful claims; 8.3, Pending holds a failure). The method may
+    /// have taken the money though the attempt was recorded failed, so a new attempt is made
+    /// only by a user who has seen that, never automatically. The history this app's method
+    /// keeps answers for attempts this app made; one of them it doesn't list holds nothing
+    /// here. A method that
     /// declares no history (Paykit spec 7.2, What a payment method declares) reports nothing
     /// pending, so it isn't asked of them.
     ///
@@ -3985,7 +4002,8 @@ impl Paykit {
         &mut self,
         obligation: &[u8; 32],
         view: Option<&ClaimView>,
-    ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
+        journal: &[JournalEntry],
+    ) -> Result<(Vec<AttemptId>, Vec<AttemptId>, Vec<AttemptId>)> {
         let me = self.app_id();
         // The `failed` attempts, each with whether another own app made it, and the
         // `unknown` ones, for which only a Paid answer counts.
@@ -4011,13 +4029,25 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        let history = self.rail.declaration().history;
+        let declaration = self.rail.declaration();
+        let restored: HashSet<AttemptId> = if !declaration.history_survives_restore
+            && asked.iter().any(|(_, failed, _)| *failed)
+        {
+            journal
+                .iter()
+                .filter(|entry| entry.restored)
+                .map(|entry| entry.attempt())
+                .collect::<Result<_>>()?
+        } else {
+            HashSet::new()
+        };
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
+        let mut restored_failed = Vec::new();
         for (attempt, failed, other_app) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let answer = if history {
+            let answer = if declaration.history {
                 self.rail.payment(attempt).await?
             } else {
                 None
@@ -4034,6 +4064,7 @@ impl Paykit {
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Some(RailOutcome::Pending) => pending.push(attempt),
+                _ if restored.contains(&attempt) => restored_failed.push(attempt),
                 Some(RailOutcome::Failed) | None => {}
             }
         }
@@ -4041,7 +4072,9 @@ impl Paykit {
         pending.dedup();
         other_apps.sort();
         other_apps.dedup();
-        Ok((pending, other_apps))
+        restored_failed.sort();
+        restored_failed.dedup();
+        Ok((pending, other_apps, restored_failed))
     }
 
     /// Keep the method's answer that the failed or `unknown` `attempt` was paid, as the
@@ -7418,7 +7451,10 @@ impl Paykit {
                     out.push(self.offline_method_outcome(&mut entry).await?);
                 }
             }
-            Stage::Recorded | Stage::Attempted | Stage::Paying if entry.restored => {
+            Stage::Recorded | Stage::Attempted | Stage::Paying | Stage::RailFailed
+                if entry.restored
+                    && (entry.stage != Stage::RailFailed || !entry.failed_by_method) =>
+            {
                 // Restored, it may have been handed off (Paykit spec 7.2): the backup
                 // can't tell.
                 match self.attempt_state(&entry).await? {

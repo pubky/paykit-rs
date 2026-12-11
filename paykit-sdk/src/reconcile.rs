@@ -321,6 +321,7 @@ impl Paykit {
         on_heap(|| self.queue_restore_asks()).await?;
         let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
+        let restore_payer_pass = payer_pass && self.payer_pass_owed().await?;
         let _ = self.resume_payments().await?;
         let mut report = ReconcileReport {
             resolved: Vec::new(),
@@ -403,20 +404,28 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Some(RailOutcome::Failed)
-                            if self.rail.declaration().history_survives_restore =>
-                        {
-                            // Only surviving history can free the claim for a second payment,
+                        Some(RailOutcome::Failed) => {
+                            // Surviving history, or a current device's history outside the
+                            // first restore pass, can free the claim for a second payment,
                             // and only with an entry that can report the outcome and a late
                             // proof (Paykit spec 7.2). Otherwise the attempt stays doubtful.
                             if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
-                                // Kept first: a report whose write fails leaves it for a
-                                // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
-                                self.learn_failed(&mut entry, true).await?;
-                                let outcome = self.report(&mut entry).await?;
-                                self.record_payment_outcome(&outcome).await?;
-                                resolved_here = true;
-                                continue;
+                                if restore_payer_pass
+                                    && !self.rail.declaration().history_survives_restore
+                                {
+                                    // Keep its post-backup provenance so the replacement check
+                                    // retains the doubt after this claim is read `failed`.
+                                    entry.stage = Stage::RailFailed;
+                                    self.save(&entry).await?;
+                                } else {
+                                    // Kept first: a report whose write fails leaves it for a
+                                    // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
+                                    self.learn_failed(&mut entry, true).await?;
+                                    let outcome = self.report(&mut entry).await?;
+                                    self.record_payment_outcome(&outcome).await?;
+                                    resolved_here = true;
+                                    continue;
+                                }
                             }
                         }
                         _ => {}
@@ -484,7 +493,9 @@ impl Paykit {
         }
         // Every own attempt on the payer's obligations was read: new attempts may follow
         // once reconcile mode ends (`Paykit::payer_pass_owed`).
-        if payer_pass {
+        if restore_payer_pass {
+            self.local_delete(key::PAYER_PASS_OWED).await?;
+        } else if payer_pass {
             self.payer_pass_ran().await?;
         }
         report.resolved = self.payment_outcomes().await?;
