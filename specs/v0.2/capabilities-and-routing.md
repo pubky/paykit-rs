@@ -643,10 +643,18 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        marking the rebuilt record as paying no Paykit request (swap spec Section 6, `paykit`). The
        same answer holds for an uploaded record with no contract past `valid_until` (swap spec
        Section 6, Several devices). The user resolves that from a payee receipt, or by confirming
-       the swap never ran, which writes `user_resolved: true` into the record; the adapter then
-       answers `Failed` while the record still holds no contract. It never answers `Ok(None)` or `RailError::Refused` there: the attempt
-       stays open. A resume keeps the entry for later and finishes the rest; a reconcile that asks about an attempt
-       outside the journal stops with the error and runs again later.
+       the swap never ran, which writes `user_resolved: true` into the record. A confirmation alone
+       is no evidence: the adapter answers `Failed` on it only while the record holds no contract
+       and once the wallet has accounted for earlier funding (Paykit spec 7.3), that is, the tip is
+       past the latest timeout the quote allows and the commit's invoice has expired, and: for a
+       submarine swap, the owner's on-chain history since the quote shows no spend, confirmed or
+       unconfirmed, that it can't place; for a reverse swap, the owner's Lightning history shows no
+       payment of the commit's `payment_hash` that hasn't failed back, and the chain shows no output
+       paying `paykit.pay_to`'s exact address and amount since the quote. A wallet missing either
+       history can't account for it. Until then it answers `Unavailable`. It never answers
+       `Ok(None)` or `RailError::Refused` there: the attempt stays open. A resume keeps the entry
+       for later and finishes the rest; a reconcile that asks about an attempt outside the journal
+       stops with the error and runs again later.
      - **Reverse:** `Paid` once the claim transaction output paying the payee's exact address and
        amount has 6 confirmations, the depth at which the swap's own claim writes `done`
        (swap spec Section 6), so a reorg can't undo a settlement Paykit already marked
@@ -688,7 +696,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        - the adapter failed the attempt on proof that no swap exists, or the quote expired with
          no contract in the record (item 2);
        - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff
-         (item 3), or the contract's funding deadline passed unfunded (item 2).
+         (item 3), or the contract's funding deadline passed unfunded (item 2);
+       - the user confirmed the swap never ran (`user_resolved`), on the wallet evidence item 5
+         requires.
      - The leg was funded, but nothing can pay the payee. These never set `unfunded`:
        - a reverse swap's hold invoice payment failed back: the funder recorded `failed_back`
          (swap spec Section 6), and a fresh read of the swap's claim, after that write committed,
@@ -699,8 +709,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
        under swap spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose
        invoice has expired with no lockup ever seen on chain, or a reverse swap whose hold invoice
-       has expired with no lockup ever seen and no claim possibly broadcast). The hold invoice may
-       have been paid and be failing back, but no claim can reveal the preimage any more.
+       has expired with no lockup ever seen and no claim possibly broadcast; a reverse lockup that a
+       conflicting transaction with 6 confirmations invalidated counts as never seen). The hold
+       invoice may have been paid and be failing back, but no claim can reveal the preimage any
+       more.
 
      A confirmed owner refund of a submarine swap is not failure: the provider may have paid the
      payee's invoice and failed to claim before the timeout, so a refunded submarine swap
