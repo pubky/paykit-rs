@@ -7,7 +7,7 @@ use std::sync::Arc;
 use paykit_sdk::{AppScopes, NoticeKind, Paykit, PaykitConfig};
 use pubky_dispatch_client::app::Initiator;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::StateStore;
+use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
 use pubky_dispatch_client::transport::Transport;
 
 use crate::common::{asked, draft, request_from, store, ListsStore, ReadHook, World};
@@ -5334,6 +5334,94 @@ async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
 }
 
 #[tokio::test]
+async fn test_blocked_return_in_place_restore_refuses_unreadable_retained_unblocks() {
+    // A retained `bf` that can't be scanned or decoded is no absence of pending unblocks:
+    // the restore writes nothing, and the original installation still holds its own bytes.
+    for (case, fail_scan, malformed, expected) in [
+        (
+            "scan",
+            true,
+            false,
+            "the backup layer of `paykit`: the installation's pending unblocks cannot be read",
+        ),
+        (
+            "malformed",
+            false,
+            true,
+            "the backup layer of `paykit`: invalid retained pending unblocks",
+        ),
+    ] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+        let backup = wallet.backup().await.unwrap();
+        let cutoff = w.clock.now_ms() + MINUTE_MS;
+        put_pending_unblocks(&mut wallet, cutoff, &[w.bob_id()]).await;
+        if malformed {
+            wallet
+                .app_mut()
+                .protocol_commit(
+                    "paykit",
+                    &[pubky_dispatch_client::app::LocalWrite::Put {
+                        key: b"bf".to_vec(),
+                        value: b"not a record".to_vec(),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+        let app_id = wallet.app_id();
+        let retained = wallet.app().protocol_get("paykit", b"bf").await.unwrap();
+        drop(wallet);
+
+        let target = Arc::new(FaultStore::new(Arc::clone(&storage), StoreFault::None));
+        if fail_scan {
+            target.fail_scan(b"p/paykit/bf", 0);
+        }
+        let result = Box::pin(Paykit::restore(
+            w.env(&w.alice, Arc::clone(&target) as Arc<dyn StateStore>),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        ))
+        .await;
+        let Err(error) = result else {
+            panic!("an unreadable retained pending unblock refuses restore: {case}")
+        };
+        assert!(
+            matches!(
+                &error,
+                paykit_sdk::PaykitError::Client(
+                    pubky_dispatch_client::app::AppError::InvalidData(message)
+                ) if message == expected
+            ),
+            "{case}: {error:?}"
+        );
+        assert_eq!(target.commits(), 0, "{case}");
+
+        let original = w
+            .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+            .await;
+        assert_eq!(
+            original.app().protocol_get("paykit", b"bf").await.unwrap(),
+            retained,
+            "{case}"
+        );
+        assert!(unblock_raise_owed(&original).await, "{case}");
+        if !malformed {
+            let pending = pending_unblocks(&original).await;
+            assert_eq!(pending["d"]["to_ms"], cutoff, "{case}");
+            assert_eq!(
+                pending["d"]["senders"],
+                serde_json::json!([w.bob_id()]),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_blocked_return_fresh_restore_preserves_backup_unblock_cutoff_with_lagging_clock() {
     // The backup's service-time-derived cutoff must survive a restore onto a fresh device
     // whose clock is behind it, including the delayed request that the cutoff covers.
@@ -5397,7 +5485,8 @@ async fn test_blocked_return_fresh_restore_preserves_backup_unblock_cutoff_with_
 #[tokio::test]
 async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_clock() {
     // A restore clears the app's verified service time. Its immediate backup must not let a
-    // second fresh restore bound the pending unblock by the restoring device's lagging clock.
+    // second fresh restore bound the pending unblock by the restoring device's lagging clock,
+    // whether that absent time is implicit or explicit null in either backup representation.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -5445,6 +5534,35 @@ async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_cloc
     let rebackup_bytes = rebackup.to_bytes().unwrap();
     let rebackup = paykit_sdk::PaykitBackup::from_bytes(&rebackup_bytes).unwrap();
     drop(first);
+
+    let encoded: serde_json::Value = serde_json::from_slice(&rebackup_bytes).unwrap();
+    let mut map = encoded.clone();
+    map["taken_service_ms"] = serde_json::Value::Null;
+    let mut positional = backup_sequence(&encoded);
+    positional[33] = serde_json::Value::Null;
+    for (form, encoded) in [("map", map), ("positional", positional)] {
+        let backup =
+            paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&encoded).unwrap()).unwrap();
+        let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
+        let mut env = w.env(&w.alice, store());
+        env.clock = lagging as Arc<dyn Clock>;
+        let restored = Box::pin(Paykit::restore(
+            env,
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        let pending = pending_unblocks(&restored).await;
+        assert_eq!(pending["d"]["to_ms"], cutoff, "{form}");
+        assert_eq!(
+            pending["d"]["senders"],
+            serde_json::json!([w.bob_id()]),
+            "{form}"
+        );
+    }
 
     let lagging = w.device_clock(w.clock.now_ms() - 2 * crate::common::HOUR_MS);
     let mut env = w.env(&w.alice, store());
