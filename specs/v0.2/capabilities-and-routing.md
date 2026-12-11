@@ -310,8 +310,9 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
 
 #### Stage B — Post-Quote Binding Gates (before ranking in `plan`)
 
-Gate 3 runs again on the binding quote's facts, so a quote whose atomicity or labels differ from
-its indicative offer is held to the same floor and allowlists.
+Gates 3 and 6 run again on the binding quote's facts, so a quote whose atomicity or labels differ
+from its indicative offer is held to the same floor and allowlists, and one that turns out
+`provider_trusted` or `fiat_attested` stays manual-only for `AllowanceAutoPay`.
 
 7. **Exact Payee delivery:** the binding quote (or direct rail transfer) delivers the exact
    `PaymentAmount` computed by Paykit spec 7.2 step 1 at the destination Payment Endpoint

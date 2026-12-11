@@ -66,8 +66,8 @@ eligible, and the difference is part of `spend`.
 
 Modes compare spends in one asset, the **comparison asset**:
 
-- **One spend asset.** When every candidate that has a `spend` spends exactly one asset, the same
-  asset for all of them, that asset is the comparison asset and spends compare as they are, with no
+- **One spend asset.** When every candidate the mode compares (Section 4) that has a `spend`
+  spends exactly one asset, the same asset for all of them, that asset is their comparison asset and spends compare as they are, with no
   rate, whether or not it is the requested asset. A `usd` or `usdt` Request that every candidate
   pays from `btc` compares the candidates' `btc` spends (Example 7.5). Candidates without a `spend`
   don't count here.
@@ -135,15 +135,15 @@ In every mode:
    atomicity is `direct`, the strongest, so it wins wherever the keys before atomicity tie: at equal
    cost in `cheapest`, at equal bucket and cost in `fastest`, and at equal privacy facts in
    `most_private`.
-2. `plan` applies Stage B to the `direct` candidates before any RFQ. When one that passes **ends
-   discovery** in the mode, `plan` sends no RFQ to any provider; nothing about the payment reaches
-   a third party. It still puts the locally quoted routed candidates (Section 4.4) through Stage B,
-   since that tells no one anything, and ranks the ones that pass with the direct candidates that
-   passed. A direct candidate that passed ends discovery:
+2. `plan` applies Stage B to the `direct` candidates and the locally quoted routed ones (Section
+   4.4) before any RFQ, since that tells no one anything, and ranks those that pass in the mode's
+   order. When the first of them is a direct candidate that **ends discovery** in the mode, `plan`
+   sends no RFQ to any provider and returns that ranking; nothing about the payment reaches a third
+   party. A direct candidate ends discovery:
    - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
-   - in `fastest`, when its bucket is `instant`: no route is faster. A routed `instant` route might
-     cost less, but asking providers to find out would tell them about the payment; `fastest`
-     takes the direct route instead;
+   - in `fastest`, when its bucket is `instant`: no route is faster. Ranking first means it is
+     also within the premium of the candidates already priced. A routed `instant` route might cost
+     less, but asking providers to find out would tell them about the payment;
    - in `most_private`, when its privacy facts are all `false` or zero (not custodial, no new party,
      no on-chain transaction, a single-use endpoint): no route exposes less, and it wins the tie on
      atomicity. A direct candidate with other facts still bounds the walk (Section 4.3 item 1).
@@ -195,7 +195,7 @@ facts and again at Stage B on the binding quote:
   list, including one the wallet has never seen, makes the candidate ineligible, as an unknown
   atomicity class does. A candidate with no labels needs no allowlist.
 - **Amount floors.** Besides `atomicity_min`, the policy may hold `atomicity_floors`: thresholds,
-  each an amount and a class, which the host sets per asset it pays in. When the requested amount
+  each an amount and a class, which the host sets per asset its Requests come in. When the requested amount
   is above a threshold in its own asset, the candidate's atomicity must be that threshold's class or
   stronger; thresholds in other assets don't apply. When the policy holds thresholds but none in
   the requested amount's asset, the solver can't tell which side of them the payment is, so the
@@ -268,8 +268,10 @@ the route wins. So `most_private` decides whom to ask before it ranks anything:
 2. It walks the list in order. A locally quoted candidate needs no RFQ and goes through Stage B
    when the walk reaches it; any other gets one RFQ, and the walk waits for its answer for at most
    `rfq_timeout_s`.
-3. The first candidate whose binding quote passes Stage B ends the walk: candidates further down
-   that need an RFQ are never asked. No answer within `rfq_timeout_s`, a refused quote, or one that
+3. The first candidate whose binding quote passes Stage B with the privacy facts and atomicity it
+   was pre-ranked on, or better, ends the walk: candidates further down that need an RFQ are never
+   asked. A binding quote that passes with worse ones (a `hash` offer quoted `provider_trusted`)
+   stays a candidate, and the walk goes on. No answer within `rfq_timeout_s`, a refused quote, or one that
    fails Stage B moves the walk to the next candidate.
 4. Once one kind's cap is reached (Section 4.4: `fanout_budget` RFQs to providers that are not new
    parties, and as many to new parties), the walk skips the remaining candidates of that kind that
