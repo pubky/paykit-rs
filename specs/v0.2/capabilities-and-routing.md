@@ -331,9 +331,10 @@ from its indicative offer is held to the same floor and allowlists, and one that
 
 ### 3.3 Preference Modes (`#430`, `#449`)
 
-Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct candidates
-first and sends no RFQ when one that passes ends discovery in the user's mode (a route that cannot
-settle by its deadline does not pass; `solver-modes.md` Section 3). Otherwise it sends RFQs within
+Once Stage A gates filter the candidate set, `plan` applies Stage B to the direct and locally
+quoted candidates first, ranks those that pass, and sends no RFQ when the first is a direct route
+that ends discovery in the user's mode (a route that cannot settle by its deadline does not pass;
+`solver-modes.md` Section 3). Otherwise it sends RFQs within
 `policy.fanout_budget`, applies Stage B gates to the returned binding quotes, and ranks the
 survivors in the user's preference mode. [`solver-modes.md`](../solver/solver-modes.md) (`#449`)
 specifies the three modes,

@@ -149,9 +149,9 @@ In every mode:
      atomicity. A direct candidate with other facts still bounds the walk (Section 4.3 item 1).
 
    Otherwise `plan` sends RFQs as Section 4.4 says, and the direct candidates that passed rank with
-   the routed ones that do. If the time checks of Section 6 then drop every direct candidate that
-   ended discovery, `plan` sends RFQs as if none had ended it, and the direct candidates that still
-   pass rank with the rest.
+   the routed ones that do. If the time checks of Section 6 then drop candidates, `plan` ranks the
+   rest again and asks the same of the new first: when it no longer ends discovery, `plan` sends
+   RFQs as Section 4.4 says.
 3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route pays
    at the rates of Period details (Paykit spec 8.2), whose `expires_at` is `rates_expire_at_ms`; a
    Request's own fixed rates don't expire, and a route that pays the requested asset 1:1 keeps only
@@ -258,37 +258,35 @@ fewer first:
 Then atomicity (strongest first), cost (lowest first), ETA bucket (fastest first) and `route_id`.
 
 **Discovery.** Asking a provider for a quote already tells it the amount and timing, whether or not
-the route wins. So `most_private` decides whom to ask before it ranks anything:
+the route wins. So `most_private` decides whom to ask before it ranks anything. Before any RFQ,
+`plan` has put the direct and locally quoted candidates through Stage B (Section 3 item 2): those
+that passed are **in hand**, compared on their checked facts. The others that passed Stage A
+compare on their indicative facts.
 
-1. It pre-ranks the routed candidates that passed Stage A by the keys above, on indicative values.
-   This list includes locally quoted candidates (Section 4.4) and the direct candidates that
-   passed Stage B. A direct candidate ends the walk when the walk reaches it: every routed
-   candidate below it exposes as much or more, so asking its provider could not change the
-   winner.
-2. It walks the list in order. A locally quoted candidate needs no RFQ and goes through Stage B
-   when the walk reaches it; any other gets one RFQ, and the walk waits for its answer for at most
-   `rfq_timeout_s`.
-3. The first candidate whose binding quote passes Stage B with the privacy facts and atomicity it
-   was pre-ranked on, or better, ends the walk: candidates further down that need an RFQ are never
-   asked. A binding quote that passes with worse ones (a `hash` offer quoted `provider_trusted`)
-   stays a candidate, and the walk goes on. No answer within `rfq_timeout_s`, a refused quote, or one that
-   fails Stage B moves the walk to the next candidate.
+1. It pre-ranks the routed candidates that need an RFQ by the keys above, and walks them in that
+   order.
+2. Before asking a candidate, the walk compares it, by the keys above, with the best candidate in
+   hand. When the one in hand ranks first, the walk ends: every candidate left exposes as much or
+   more, so asking could not change the winner. A direct route in hand thus bounds the walk, and
+   one whose privacy facts are all `false` or zero means no RFQ is sent at all.
+3. Otherwise the candidate gets one RFQ, and the walk waits for its answer for at most
+   `rfq_timeout_s`. A binding quote that passes Stage B is in hand, on its quoted facts. So a quote
+   no worse than its offer ends the walk at the next step, while one that came back worse (a `hash`
+   offer quoted `provider_trusted`) lets the walk go on to the candidates that still rank above it.
+   No answer within `rfq_timeout_s`, a refused quote, or one that fails Stage B moves the walk to
+   the next candidate.
 4. Once one kind's cap is reached (Section 4.4: `fanout_budget` RFQs to providers that are not new
-   parties, and as many to new parties), the walk skips the remaining candidates of that kind that
-   need an RFQ and goes on over the others.
-5. If the time checks of Section 6 then drop the candidate that ended the walk, the walk goes on
-   from the next candidate.
-6. The walk sends no further RFQ once `private_wait_s` has passed since it sent its first one. It
-   still checks the locally quoted candidates it has not reached. With both caps full and every
-   provider silent, the walk would otherwise wait `2 * fanout_budget * rfq_timeout_s`, a minute at
-   the defaults.
+   parties, and as many to new parties), the walk skips the remaining candidates of that kind and
+   goes on over the others.
+5. If the time checks of Section 6 then drop the candidate in hand that ended the walk, the walk
+   goes on from where it ended, against the best candidate still in hand.
+6. The walk sends no further RFQ once `private_wait_s` has passed since it sent its first one.
+   With both caps full and every provider silent, the walk would otherwise wait
+   `2 * fanout_budget * rfq_timeout_s`, a minute at the defaults.
 
-The walk only decides whom to ask, not who wins. Every locally quoted candidate goes through
-Stage B, wherever it sits in the list, since checking it tells no one anything. `plan` then returns
-every candidate that passed Stage B (the one that ended the walk, the locally quoted ones and the
-direct ones) in the
-order of the keys above, as Section 6 says; the first of them wins.
-`most_private` applies no premium bound: the fee caps of Gates 5 and 8 still hold.
+The walk only decides whom to ask, not who wins. `plan` then returns every candidate in hand in the
+order of the keys above, as Section 6 says; the first of them wins. `most_private` applies no
+premium bound: the fee caps of Gates 5 and 8 still hold.
 
 ### 4.4 Fan-out
 
