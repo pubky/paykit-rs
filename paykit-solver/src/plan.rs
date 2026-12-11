@@ -934,6 +934,14 @@ pub enum ExecuteOutcome {
     /// Step 0 rejected the route before writing any attempt or committing with any provider
     /// because its deadline no longer fits or its quote expired; the host should plan again.
     DeadlineMissed,
+    /// Step 3 rejected the route right before funding handoff because elapsed time during
+    /// attempt verification or provider commit pushed the remaining `eta_s` past the payment
+    /// deadline or period rate expiry; the un-funded attempt was closed as `failed` and no
+    /// funds moved.
+    DeadlineMissedBeforeFunding {
+        /// The failed Paykit attempt ID.
+        attempt_id: AttemptId,
+    },
     /// Payment completed and its proof was queued.
     Paid {
         /// The verified Paykit attempt ID.
@@ -966,27 +974,42 @@ pub enum ExecuteOutcome {
     },
 }
 
+fn passes_pre_funding_time_checks(
+    route: &PlannedRoute,
+    deadlines: PlanDeadlines,
+    now_ms: u64,
+) -> bool {
+    if deadlines.expired_at(now_ms, route.uses_period_rates) {
+        return false;
+    }
+    let effective_deadline = deadlines.effective_for(route.uses_period_rates);
+    fits_deadline(now_ms, route.candidate.eta_s, effective_deadline)
+}
+
 /// Execute ONLY the single confirmed route `route` in strict Paykit paying order
 /// (`capabilities-and-routing.md` Sections 3.1 & 3.3; `specs/solver/solver-modes.md` Section 3
 /// item 3):
 ///
-/// 0. Re-check quote freshness and deadline fit with the route's whole `eta_s` at `now_ms`; if
+/// 0. Re-check quote freshness and deadline fit with the route's whole `eta_s` at `now_ms()`; if
 ///    it no longer fits, run nothing and return [`ExecuteOutcome::DeadlineMissed`].
 /// 1. Write and verify the Paykit `attempt` first ([`RouteExecutor::write_attempt`]).
 /// 2. For `Group::Routed`, commit with the provider ([`RouteExecutor::commit_provider`]):
 ///    - on `Refused`, close the attempt `failed` and return [`ExecuteOutcome::CommitRefused`]
 ///      (never committing another quote under the same attempt);
 ///    - on `Pending`, leave the attempt open and return [`ExecuteOutcome::CommitPending`].
-/// 3. Fund the committed leg ([`RouteExecutor::fund`]).
+/// 3. Re-check deadline and period-rate fit with remaining `eta_s` at `now_ms()` right before
+///    funding handoff: if it no longer fits, close the un-funded attempt `failed` and return
+///    [`ExecuteOutcome::DeadlineMissedBeforeFunding`]; otherwise fund the committed leg
+///    ([`RouteExecutor::fund`]).
 pub fn execute<E: RouteExecutor>(
     route: &PlannedRoute,
     deadlines: PlanDeadlines,
     min_quote_freshness_s: u64,
-    now_ms: u64,
+    now_ms: &dyn Fn() -> u64,
     executor: &mut E,
 ) -> Result<ExecuteOutcome, E::Error> {
     // Step 0: check quote freshness and deadline fit before writing any attempt or committing.
-    if !passes_section_6_time_checks(route, deadlines, min_quote_freshness_s, now_ms) {
+    if !passes_section_6_time_checks(route, deadlines, min_quote_freshness_s, now_ms()) {
         return Ok(ExecuteOutcome::DeadlineMissed);
     }
 
@@ -1014,7 +1037,13 @@ pub fn execute<E: RouteExecutor>(
         }
     }
 
-    // Step 3: run fresh pre-handoff checks and fund the committed leg.
+    // Step 3: re-check deadline and period-rate fit with remaining `eta_s` right before
+    // funding handoff, then run fresh pre-handoff checks and fund the committed leg.
+    if !passes_pre_funding_time_checks(route, deadlines, now_ms()) {
+        executor.fail_attempt(attempt_id, "deadline_missed_before_funding")?;
+        return Ok(ExecuteOutcome::DeadlineMissedBeforeFunding { attempt_id });
+    }
+
     match executor.fund(attempt_id, route)? {
         FundingOutcome::Paid { proof_msg_id } => Ok(ExecuteOutcome::Paid {
             attempt_id,
@@ -1574,7 +1603,7 @@ mod tests {
             &route,
             PlanDeadlines::new(Some(1_500_000), None),
             5,
-            1_000_000, // 1_000 s + 600 s > 1_500 s deadline
+            &|| 1_000_000, // 1_000 s + 600 s > 1_500 s deadline
             &mut exec,
         )
         .unwrap();
@@ -1592,7 +1621,14 @@ mod tests {
             },
             calls: Vec::new(),
         };
-        let out = execute(&route, PlanDeadlines::default(), 5, 1_000_000, &mut exec).unwrap();
+        let out = execute(
+            &route,
+            PlanDeadlines::default(),
+            5,
+            &|| 1_000_000,
+            &mut exec,
+        )
+        .unwrap();
         assert_eq!(
             out,
             ExecuteOutcome::Paid {
@@ -1611,7 +1647,14 @@ mod tests {
             funding: FundingOutcome::Paid { proof_msg_id: None },
             calls: Vec::new(),
         };
-        let out = execute(&route, PlanDeadlines::default(), 5, 1_000_000, &mut exec).unwrap();
+        let out = execute(
+            &route,
+            PlanDeadlines::default(),
+            5,
+            &|| 1_000_000,
+            &mut exec,
+        )
+        .unwrap();
         assert_eq!(
             out,
             ExecuteOutcome::CommitRefused {
@@ -1634,7 +1677,14 @@ mod tests {
             funding: FundingOutcome::Paid { proof_msg_id: None },
             calls: Vec::new(),
         };
-        let out = execute(&route, PlanDeadlines::default(), 5, 1_000_000, &mut exec).unwrap();
+        let out = execute(
+            &route,
+            PlanDeadlines::default(),
+            5,
+            &|| 1_000_000,
+            &mut exec,
+        )
+        .unwrap();
         assert_eq!(
             out,
             ExecuteOutcome::CommitPending {
@@ -1653,8 +1703,131 @@ mod tests {
             funding: FundingOutcome::Paid { proof_msg_id: None },
             calls: Vec::new(),
         };
-        let out = execute(&route, PlanDeadlines::default(), 5, 1_000_000, &mut exec).unwrap();
+        let out = execute(
+            &route,
+            PlanDeadlines::default(),
+            5,
+            &|| 1_000_000,
+            &mut exec,
+        )
+        .unwrap();
         assert!(matches!(out, ExecuteOutcome::Paid { .. }));
         assert_eq!(exec.calls, vec!["write_attempt", "fund"]);
+    }
+
+    #[test]
+    fn test_execute_routed_aborts_before_funding_when_deadline_missed_after_commit() {
+        // 600 s ETA fits a 1_620 s deadline at Step 0 (t = 1_000 s), then 30 s elapse during
+        // attempt verification and provider commit so Step 3 (t = 1_030 s) fails before funding.
+        let route = planned_route(Group::Routed, Some(600), Some(2_000));
+        let clock_calls = Cell::new(0u64);
+        let now = || {
+            let n = clock_calls.get();
+            clock_calls.set(n + 1);
+            if n == 0 {
+                1_000_000
+            } else {
+                1_030_000
+            }
+        };
+        let mut exec = MockExecutor {
+            commit: ProviderCommitOutcome::Proceed,
+            funding: FundingOutcome::Paid { proof_msg_id: None },
+            calls: Vec::new(),
+        };
+        let out = execute(
+            &route,
+            PlanDeadlines::new(Some(1_620_000), None),
+            5,
+            &now,
+            &mut exec,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            ExecuteOutcome::DeadlineMissedBeforeFunding {
+                attempt_id: AttemptId::from_bytes([7; 16]),
+            }
+        );
+        assert_eq!(
+            exec.calls,
+            vec!["write_attempt", "commit_provider", "fail_attempt"]
+        );
+    }
+
+    #[test]
+    fn test_execute_direct_aborts_before_funding_when_deadline_missed_after_attempt() {
+        let route = planned_route(Group::Direct, Some(600), None);
+        let clock_calls = Cell::new(0u64);
+        let now = || {
+            let n = clock_calls.get();
+            clock_calls.set(n + 1);
+            if n == 0 {
+                1_000_000
+            } else {
+                1_030_000
+            }
+        };
+        let mut exec = MockExecutor {
+            commit: ProviderCommitOutcome::Proceed,
+            funding: FundingOutcome::Paid { proof_msg_id: None },
+            calls: Vec::new(),
+        };
+        let out = execute(
+            &route,
+            PlanDeadlines::new(Some(1_620_000), None),
+            5,
+            &now,
+            &mut exec,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            ExecuteOutcome::DeadlineMissedBeforeFunding {
+                attempt_id: AttemptId::from_bytes([7; 16]),
+            }
+        );
+        assert_eq!(exec.calls, vec!["write_attempt", "fail_attempt"]);
+    }
+
+    #[test]
+    fn test_execute_aborts_before_funding_when_period_rates_expire_after_commit() {
+        let mut route = planned_route(Group::Routed, Some(60), Some(2_000));
+        route.uses_period_rates = true;
+        let clock_calls = Cell::new(0u64);
+        let now = || {
+            let n = clock_calls.get();
+            clock_calls.set(n + 1);
+            if n == 0 {
+                1_000_000
+            } else {
+                1_025_000
+            }
+        };
+        let mut exec = MockExecutor {
+            commit: ProviderCommitOutcome::Proceed,
+            funding: FundingOutcome::Paid { proof_msg_id: None },
+            calls: Vec::new(),
+        };
+        // Payment deadline is generous (2_000 s), but period rates expire at 1_080 s:
+        // fits at t = 1_000 s (1_060 <= 1_080), misses at t = 1_025 s (1_085 > 1_080).
+        let out = execute(
+            &route,
+            PlanDeadlines::new(Some(2_000_000), Some(1_080_000)),
+            5,
+            &now,
+            &mut exec,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            ExecuteOutcome::DeadlineMissedBeforeFunding {
+                attempt_id: AttemptId::from_bytes([7; 16]),
+            }
+        );
+        assert_eq!(
+            exec.calls,
+            vec!["write_attempt", "commit_provider", "fail_attempt"]
+        );
     }
 }
