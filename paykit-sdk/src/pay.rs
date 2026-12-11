@@ -3295,11 +3295,12 @@ impl Paykit {
     }
 
     /// Every journal entry of `obligation`, each read with the facts laid over it
-    /// ([`JournalEntry::with_facts`]), reading `jf/` only for matching attempts.
+    /// ([`JournalEntry::with_facts`]) and returned beside those same facts, reading `jf/` only
+    /// for matching attempts.
     pub(crate) async fn journal_for_obligation(
         &self,
         obligation: &[u8; 32],
-    ) -> Result<Vec<JournalEntry>> {
+    ) -> Result<Vec<(JournalEntry, AttemptFacts)>> {
         let mut out = Vec::new();
         for (_, stored) in self.local_scan::<state::StoredEntry>(key::JOURNAL).await? {
             if &stored.obligation() != obligation {
@@ -3309,7 +3310,14 @@ impl Paykit {
             let facts = self
                 .local_get::<state::StoredFacts>(&key::attempt_facts(&attempt))
                 .await?;
-            out.push(stored.with_facts(facts.as_ref())?);
+            let entry = stored.with_facts(facts.as_ref())?;
+            out.push((
+                entry,
+                facts.map_or_else(
+                    || AttemptFacts::of(&attempt),
+                    state::StoredFacts::into_facts,
+                ),
+            ));
         }
         Ok(out)
     }
@@ -3416,6 +3424,7 @@ impl Paykit {
             Some(seen) if seen.source.standing() >= source.standing() => {}
             _ => {
                 let next = AttemptFacts {
+                    restored_failed: false,
                     paid_seen: Some(crate::journal::PaidSeen {
                         source,
                         obligation,
@@ -3603,7 +3612,9 @@ impl Paykit {
             .transpose()?
             .is_some();
         if !journaled && !named {
-            tx.delete(&key);
+            if !stored.facts().keeps_restored_failure() {
+                tx.delete(&key);
+            }
             return Ok(());
         }
         let held = stored.into_facts();
@@ -3625,9 +3636,10 @@ impl Paykit {
     /// ([`AttemptFacts`]): `change` makes the new facts from the ones held. Only the places
     /// that learn the method's word call it: the history pass, a payment's own answer, the
     /// recheck, a reconcile, the outcome that sent the proof, and the outcome that reads the
-    /// claim's failure beside a proof. The facts only grow ([`AttemptFacts::grows_to`]): a
-    /// change that would lose a proof, the `msg_id` it was sent under or the method's failure
-    /// is refused as a corrupt store and writes nothing, in every build.
+    /// claim's failure beside a proof. The facts grow ([`AttemptFacts::grows_to`]), with only
+    /// payment evidence or the entry's explicit user resolution clearing restored failure
+    /// provenance: a change that would lose a proof, the `msg_id` it was sent under or the
+    /// method's failure is refused as a corrupt store and writes nothing, in every build.
     ///
     /// The commit that first gives the facts a proof learned while the claim showed the
     /// attempt `failed` (`failed_on_claim`) also names the obligation paid, by the entry's
@@ -3657,6 +3669,10 @@ impl Paykit {
             .unwrap_or_else(|| AttemptFacts::of(&attempt));
         let mut next = held.clone();
         change(&mut next);
+        let resolved = entry.user_resolved.is_some() || entry.user_paid;
+        if resolved || next.restored_failure_paid() {
+            next.restored_failed = false;
+        }
         let on_failed_claim = |facts: &AttemptFacts| facts.proof.is_some() && facts.failed_on_claim;
         let named = on_failed_claim(&next) && !on_failed_claim(&held);
         if named {
@@ -3675,7 +3691,7 @@ impl Paykit {
             }
         }
         next.check()?;
-        if !held.grows_to(&next) {
+        if !held.grows_to_with_resolution(&next, resolved) {
             return Err(PaykitError::corrupt());
         }
         *entry = entry.clone().with_facts(Some(&next))?;
@@ -3732,10 +3748,10 @@ impl Paykit {
     }
 
     /// The attempts a restore left unresolved for the obligation, which make it "may be
-    /// paid" (Paykit spec 7.2); an open entry of this app's otherwise is a payment in
-    /// progress. A restored handoff the user resolved as paid with no claim to write it on,
-    /// and one the method reported paid whose outcome isn't written yet, are
-    /// [`Refusal::AlreadyPaid`].
+    /// paid" (Paykit spec 7.2), including retained restored failure provenance; an open
+    /// entry of this app's otherwise is a payment in progress. A restored handoff the user
+    /// resolved as paid with no claim to write it on, and one the method reported paid whose
+    /// outcome isn't written yet, are [`Refusal::AlreadyPaid`].
     pub(crate) async fn restored_attempts(
         &self,
         obligation: &[u8; 32],
@@ -3743,16 +3759,13 @@ impl Paykit {
         let entries = self.journal_for_obligation(obligation).await?;
         let mut doubtful = Vec::new();
         let mut method_failed = HashSet::new();
-        for entry in &entries {
-            if entry.restored {
-                let attempt = entry.attempt()?;
-                if self
-                    .attempt_facts(&attempt)
-                    .await?
-                    .is_some_and(|facts| facts.method_failed)
-                {
-                    method_failed.insert(attempt);
-                }
+        for (entry, facts) in &entries {
+            let attempt = entry.attempt()?;
+            if entry.restored && facts.method_failed {
+                method_failed.insert(attempt);
+            }
+            if entry.restored_failure_unresolved(facts) {
+                doubtful.push(attempt);
             }
             // The user said a restored handoff no claim showed was paid: its obligation is
             // paid, as a `done` on its claim would show (Paykit spec 7.2, 8.4).
@@ -3770,12 +3783,13 @@ impl Paykit {
             if !entry.restored {
                 return Err(Refusal::PaymentInProgress.into());
             }
-            doubtful.push(entry.attempt()?);
+            doubtful.push(attempt);
         }
         doubtful.sort();
+        doubtful.dedup();
         Ok(RestoredAttempts {
             doubtful,
-            entries,
+            entries: entries.into_iter().map(|(entry, _)| entry).collect(),
             method_failed,
         })
     }
@@ -4059,7 +4073,7 @@ impl Paykit {
                 .iter()
                 .filter(|entry| {
                     entry.restored
-                        && entry.user_resolved != Some(crate::journal::UserResolution::Failed)
+                        && entry.user_resolved.is_none()
                         && !entry.failed_before_call
                         && !entry.failed_by_method
                 })
@@ -7735,10 +7749,11 @@ impl Paykit {
     /// receipt the user is told about. A bound passes as [`bound_passed`] says. An entry's
     /// acknowledged notices go with it.
     ///
-    /// Three of those have no bound of their own: a payment made after `failed` was written
+    /// Four of those have no bound of their own: a payment made after `failed` was written
     /// waits for its receipt for as long as no receipt comes, a handoff the method
     /// reported failed is asked about for as long as the method's history keeps it, without
-    /// end for a method whose history is kept for good, and a restored handoff the user
+    /// end for a method whose history is kept for good, unresolved restored failure
+    /// provenance waits for payment or resolution evidence, and a restored handoff the user
     /// resolved as paid with no claim to settle, whose obligation has no deadline, is the
     /// only thing that stops it being paid again (Paykit spec 7.2, 8.4). Each is one small
     /// entry.
@@ -7771,7 +7786,11 @@ impl Paykit {
                         .local_get::<state::StoredEntry>(&key::journal(&attempt))
                         .await?
                         .is_some();
-                    if !journaled && held.is_some_and(|facts| !facts.keeps_sighting()) {
+                    if !journaled
+                        && held.is_some_and(|facts| {
+                            !facts.keeps_sighting() && !facts.keeps_restored_failure()
+                        })
+                    {
                         tx.delete(&key::attempt_facts(&attempt));
                     }
                 }
@@ -7783,7 +7802,9 @@ impl Paykit {
             let attempt = entry.attempt()?;
             // A user's `done` that no claim settled: with a deadline, the request is refused
             // past it; without one, nothing else stops a second payment.
-            if entry.user_paid && entry.deadline.is_none() {
+            if entry.user_paid && entry.deadline.is_none()
+                || entry.restored_failure_unresolved(&facts)
+            {
                 kept_attempts.insert(attempt);
                 continue;
             }
@@ -8064,7 +8085,7 @@ impl Paykit {
             .journal_for_obligation(&entry.obligation)
             .await?
             .iter()
-            .any(|other| {
+            .any(|(other, _)| {
                 other.user_paid
                     || other.attempt_id != entry.attempt_id && other.rail_proof.is_some()
             })
@@ -9820,6 +9841,166 @@ mod tests {
         assert!(shown
             .merged(seen(PaidSource::SignedDone, [2; 32], 1))
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_restored_attempts_reuses_facts_and_includes_unresolved_provenance() {
+        use crate::testkit::{object, Dispatches};
+        use crate::{AppScopes, PaykitConfig, RequestRef};
+        use pubky_dispatch_client::store::{
+            AcquireOutcome, CommitOutcome, KeyValue, MemoryStore, StateStore, StoreOwner,
+            WriteBatch,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingStore {
+            inner: MemoryStore,
+            watched: Vec<u8>,
+            reads: AtomicUsize,
+        }
+        impl StateStore for CountingStore {
+            fn get(
+                &self,
+                ns: &str,
+                key: &[u8],
+            ) -> std::result::Result<Option<Vec<u8>>, StoreError> {
+                if key.ends_with(&self.watched) {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.get(ns, key)
+            }
+            fn scan(
+                &self,
+                ns: &str,
+                prefix: &[u8],
+                after: Option<&[u8]>,
+                limit: u32,
+            ) -> std::result::Result<Vec<KeyValue>, StoreError> {
+                self.inner.scan(ns, prefix, after, limit)
+            }
+            fn commit(&self, batch: WriteBatch) -> std::result::Result<(), StoreError> {
+                self.inner.commit(batch)
+            }
+            fn acquire(
+                &self,
+                ns: &str,
+                owner: StoreOwner,
+            ) -> std::result::Result<AcquireOutcome, StoreError> {
+                self.inner.acquire(ns, owner)
+            }
+            fn commit_if(
+                &self,
+                ns: &str,
+                owner: StoreOwner,
+                batch: WriteBatch,
+            ) -> std::result::Result<CommitOutcome, StoreError> {
+                self.inner.commit_if(ns, owner, batch)
+            }
+        }
+
+        let w = Dispatches::new();
+        let mut wallet = w
+            .join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())
+            .await;
+        let shop = w
+            .join(&w.bob, "shop", AppScopes::new().request().build().unwrap())
+            .await;
+        let bob = shop.identity();
+        wallet.app_mut().invite(&bob).await.unwrap();
+        let request = shop
+            .sign(
+                wallet.identity(),
+                Kind::PaymentRequest,
+                vec![],
+                object(serde_json::json!({
+                    "amount": { "asset": "btc", "value": "1" },
+                    "payment_reference": "order-1", "proposal_expires_at": null,
+                    "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+                })),
+            )
+            .unwrap();
+        w.alice
+            .dispatch()
+            .send_plaintext(
+                bob,
+                shop.app.cert(),
+                request.plaintext(),
+                &[wallet.app_id()],
+            )
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        let request = RequestRef {
+            payee: bob,
+            request_hash: request.hash(),
+        };
+        let outcome = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        let attempt = outcome.attempt_id();
+        let mut entry = wallet
+            .journal()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.attempt().unwrap() == attempt)
+            .unwrap();
+        entry.restored = true;
+        entry.stage = Stage::Finished;
+        entry.rail_proof = None;
+        entry.paid_at_ms = None;
+        entry.proof_msg_id = None;
+        entry.failed_by_method = false;
+        entry.failed_on_claim = false;
+        entry.failed_before_call = false;
+        entry.never_dispatched = false;
+        entry.user_resolved = None;
+        entry.user_paid = false;
+        entry.ask_method = false;
+        entry.deadline = Some(0);
+        let facts = AttemptFacts {
+            restored_failed: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        let facts_key = key::attempt_facts(&attempt);
+        let store = Arc::new(CountingStore {
+            inner: MemoryStore::new(),
+            watched: facts_key.as_bytes().to_vec(),
+            reads: AtomicUsize::new(0),
+        });
+        let backup = wallet.backup().await.unwrap();
+        let mut counted = Paykit::restore(
+            w.alice.env(store.clone()),
+            PaykitConfig::default(),
+            &backup,
+            wallet.rail.clone(),
+            wallet.timer.clone(),
+        )
+        .await
+        .unwrap();
+        counted
+            .local_put(&key::journal(&attempt), &entry)
+            .await
+            .unwrap();
+        counted.local_put(&facts_key, &facts).await.unwrap();
+        store.reads.store(0, Ordering::SeqCst);
+
+        let restored = counted.restored_attempts(&entry.obligation).await.unwrap();
+        assert_eq!(restored.doubtful, vec![attempt]);
+        assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+
+        counted.prune_journal().await.unwrap();
+        assert!(counted.journal_entry(&attempt).await.unwrap().is_some());
+        assert!(
+            counted
+                .attempt_facts(&attempt)
+                .await
+                .unwrap()
+                .unwrap()
+                .restored_failed
+        );
     }
 
     #[test]

@@ -577,7 +577,8 @@ impl PaidSeen {
 /// attempt this installation didn't journal can hold too, and which outlives the entry.
 /// Deleted with its entry; holding a strong sighting, once the entry is gone, the
 /// Allowance ledger no longer lists the attempt and no record of its obligation seen paid
-/// names it (Paykit spec 7.1, 7.2, 8.3).
+/// names it. Unresolved restored failure provenance also stands alone until resolved
+/// (Paykit spec 7.1, 7.2, 8.3).
 ///
 /// [`Paykit::learn`]: crate::Paykit
 /// [`Paykit::saw_paid`]: crate::Paykit
@@ -599,6 +600,11 @@ pub(crate) struct AttemptFacts {
     /// The method said the payment failed. Never cleared: a proof that comes later says the
     /// payment was made after all, and the proof decides.
     pub(crate) method_failed: bool,
+    /// A restore left this attempt `failed` without history that could resolve it. Kept until
+    /// a proof or strong sighting shows it paid, or the journal records the user's resolution;
+    /// the method's trusted failure and a failure before its call also stand over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) restored_failed: bool,
     /// The claim showed the attempt `failed` when the method's proof was learned, so the
     /// payee's receipt settles it by evidence, or tells the user once the claim is gone
     /// (Paykit spec 7.2, What a payment method declares). Kept with the proof, and never
@@ -652,17 +658,39 @@ impl AttemptFacts {
             && !self.ledger_dropped
     }
 
+    /// Whether a proof or a strong sighting resolves restored failure provenance as paid.
+    pub(crate) fn restored_failure_paid(&self) -> bool {
+        self.proof.is_some() || self.paid_seen.is_some_and(|seen| seen.source.is_strong())
+    }
+
+    /// Whether standalone restored failure provenance still needs retaining. A journal entry
+    /// can also resolve it by the user's word or a failure before the method's call.
+    pub(crate) fn keeps_restored_failure(&self) -> bool {
+        self.restored_failed && !self.method_failed && !self.restored_failure_paid()
+    }
+
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its
     /// time and the `msg_id` it was sent under once each is held, and the method's failure
     /// once said, and the sighting, which only a strong one may replace where a weak one is
-    /// held ([`PaidSeen`]). Only the recheck's own flag may go. A write that would lose any of
-    /// them is refused.
+    /// held ([`PaidSeen`]). Only the recheck's own flag may go. Restored failure provenance
+    /// may also go once a proof or strong sighting shows the payment made. A write that would
+    /// lose anything else is refused.
     pub(crate) fn grows_to(&self, next: &Self) -> bool {
+        self.grows_to_with_resolution(next, false)
+    }
+
+    /// [`AttemptFacts::grows_to`], also allowing the journal's explicit user resolution to
+    /// clear restored failure provenance.
+    pub(crate) fn grows_to_with_resolution(&self, next: &Self, resolved: bool) -> bool {
         next.attempt_id == self.attempt_id
             && (self.proof.is_none() || next.proof == self.proof)
             && (self.paid_at_ms.is_none() || next.paid_at_ms == self.paid_at_ms)
             && (self.proof_msg_id.is_none() || next.proof_msg_id == self.proof_msg_id)
             && (!self.method_failed || next.method_failed)
+            && (!self.restored_failed
+                || next.restored_failed
+                || next.restored_failure_paid()
+                || resolved)
             && (!self.failed_on_claim || next.failed_on_claim)
             && match (&self.paid_seen, &next.paid_seen) {
                 (None, _) => true,
@@ -712,6 +740,7 @@ impl AttemptFacts {
             paid_at_ms,
             proof_msg_id,
             method_failed: self.method_failed || other.method_failed,
+            restored_failed: self.restored_failed || other.restored_failed,
             failed_on_claim: self.failed_on_claim || other.failed_on_claim,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
@@ -1529,6 +1558,20 @@ impl JournalEntry {
         )
     }
 
+    /// Whether restored failure provenance still leaves this attempt doubtful. Trusted
+    /// method evidence, payment evidence, the user's resolution and a definitive pre-call
+    /// ending stand over a stale flag from an older backup.
+    pub(crate) fn restored_failure_unresolved(&self, facts: &AttemptFacts) -> bool {
+        facts.keeps_restored_failure()
+            && self.rail_proof.is_none()
+            && !self.failed_by_method
+            && !self.failed_before_call
+            && !self.never_dispatched
+            && self.user_resolved.is_none()
+            && !self.user_paid
+            && self.stage != Stage::Abandoned
+    }
+
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).
     pub(crate) fn may_have_handed_off(&self) -> bool {
         handed_off(self.stage, self.restored)
@@ -1718,6 +1761,111 @@ mod tests {
             .remove("ask_method")
             .unwrap();
         assert!(serde_json::from_value::<JournalEntry>(without).is_err());
+    }
+
+    #[test]
+    fn test_restored_failed_grows_conservatively_and_clears_only_on_resolution() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let flagged = AttemptFacts {
+            restored_failed: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        let cleared = AttemptFacts::of(&attempt);
+        assert!(!flagged.grows_to(&cleared));
+        assert!(cleared.grows_to(&flagged));
+        assert!(flagged.grows_to_with_resolution(&cleared, true));
+        for (left, right) in [
+            (flagged.clone(), cleared.clone()),
+            (cleared, flagged.clone()),
+        ] {
+            assert!(left.merged(right).unwrap().restored_failed);
+        }
+        let proof: Map<String, Value> = serde_json::from_str(r#"{"ref":"a"}"#).unwrap();
+        let paid = AttemptFacts {
+            proof: Some(proof),
+            restored_failed: false,
+            ..flagged.clone()
+        };
+        let sighted = AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source: PaidSource::PaidHistory,
+                obligation: [1; 32],
+                first_seen_ms: 5,
+            }),
+            restored_failed: false,
+            ..flagged.clone()
+        };
+        assert!(flagged.grows_to(&paid) && flagged.grows_to(&sighted));
+        assert!(flagged.keeps_restored_failure());
+        assert!(!paid.keeps_restored_failure() && !sighted.keeps_restored_failure());
+        let trusted_failure = AttemptFacts {
+            method_failed: true,
+            ..flagged.clone()
+        };
+        assert!(!trusted_failure.keeps_restored_failure());
+        assert!(!flagged.grows_to(&AttemptFacts {
+            restored_failed: false,
+            ..trusted_failure
+        }));
+    }
+
+    #[test]
+    fn test_restored_failure_resolution_stands_over_stale_provenance() {
+        let facts = AttemptFacts {
+            restored_failed: true,
+            ..AttemptFacts::of(&paykit_lib::AttemptId::from_bytes([7; 16]))
+        };
+        let entry = an_entry(Stage::Finished);
+        assert!(entry.restored_failure_unresolved(&facts));
+        for resolution in [
+            UserResolution::Done,
+            UserResolution::Unknown,
+            UserResolution::Failed,
+        ] {
+            let mut resolved = entry.clone();
+            resolved.user_resolved = Some(resolution);
+            assert!(!resolved.restored_failure_unresolved(&facts));
+        }
+        for resolved in [
+            JournalEntry {
+                failed_before_call: true,
+                ..entry.clone()
+            },
+            JournalEntry {
+                never_dispatched: true,
+                ..entry.clone()
+            },
+            JournalEntry {
+                user_paid: true,
+                ..entry.clone()
+            },
+            JournalEntry {
+                failed_by_method: true,
+                ..entry.clone()
+            },
+            an_entry(Stage::Abandoned),
+        ] {
+            assert!(!resolved.restored_failure_unresolved(&facts));
+        }
+        let method_failed = AttemptFacts {
+            method_failed: true,
+            ..facts.clone()
+        };
+        assert!(!entry.restored_failure_unresolved(&method_failed));
+        let paid = AttemptFacts {
+            proof: Some(serde_json::from_str(r#"{"ref":"a"}"#).unwrap()),
+            ..facts.clone()
+        };
+        assert!(!entry.restored_failure_unresolved(&paid));
+        let sighted = AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source: PaidSource::PaidHistory,
+                obligation: [1; 32],
+                first_seen_ms: 5,
+            }),
+            ..facts
+        };
+        assert!(!entry.restored_failure_unresolved(&sighted));
     }
 
     #[test]

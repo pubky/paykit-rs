@@ -1748,10 +1748,10 @@ pub(crate) fn restore_paykit_layer(
             state::restored::<state::StoredEntry>(&key, &value, &binder).map_err(|_| bad())?;
         // An in-place restore where the installation holds this attempt too keeps what only
         // the installation's journal entry holds, which no facts record carries:
-        // - the user's word that the payment was made with no claim to show it (`user_paid`),
-        //   given after the backup was taken: the installation's copy is that later state of
-        //   the same attempt, and the restore keeps it in place of the backup's (Paykit spec
-        //   7.2, 8.4);
+        // - the user's explicit resolution, including `user_paid` with no claim to show it,
+        //   or a definitive failure before the method's call, given after the backup was
+        //   taken: the installation's copy is that later state of the same attempt, and the
+        //   restore keeps it in place of the backup's (Paykit spec 7.2, 8.4);
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").
@@ -1770,13 +1770,18 @@ pub(crate) fn restore_paykit_layer(
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
-        // The installation's copy with the user's `done` the backup's lacks is kept, unless
-        // the backup's alone records that the attempt's proof was sent (`proof_msg_id`), each
-        // read through the method's word: the method's proof alone doesn't show it sent, so
-        // the copy that records the send is the one kept, and no second proof is signed. The
-        // user's `done` adds nothing to a payment whose proof went (Paykit spec 7.2).
+        // The installation's copy with an explicit resolution or pre-call failure the
+        // backup's lacks is kept, unless the backup's alone records that the attempt's proof
+        // was sent (`proof_msg_id`), each read through the method's word: the method's proof
+        // alone doesn't show it sent, so the copy that records the send is the one kept, and
+        // no second proof is signed. A resolution adds nothing to a payment whose proof went
+        // (Paykit spec 7.2).
         let (mut entry, installed) = match installed {
-            Some(copy) if copy.user_paid() && !backup.user_paid => {
+            Some(copy)
+                if (copy.user_paid() && !backup.user_paid)
+                    || (copy.user_resolved().is_some() && backup.user_resolved.is_none())
+                    || (copy.failed_before_call() && !backup.failed_before_call) =>
+            {
                 let kept = copy
                     .clone()
                     .with_facts(facts.get(&attempt))
@@ -1952,8 +1957,12 @@ pub(crate) fn restore_paykit_layer(
     for (attempt, kept) in facts {
         // Facts go with their entry, as pruning deletes them with it; a strong sighting of
         // the payment goes without one too, as the Allowance ledger may still list the
-        // attempt.
-        if journaled.contains(&attempt) || kept.facts().keeps_sighting() || named.contains(&attempt)
+        // attempt. Unresolved restored failure provenance also stands alone until the claim
+        // or the user's resolution can associate and settle it.
+        if journaled.contains(&attempt)
+            || kept.facts().keeps_sighting()
+            || kept.facts().keeps_restored_failure()
+            || named.contains(&attempt)
         {
             writes.push(
                 state::local_put(&key::attempt_facts(&attempt), kept.facts())
@@ -3866,6 +3875,96 @@ mod receive_tests {
         assert!(p
             .regression(Collection::PayerActivity.name(), &moved, Some(&seen), false)
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_protocol_restore_keeps_standalone_restored_failure() {
+        use crate::testkit::Dispatches;
+        use crate::{AppScopes, Paykit, PaykitConfig};
+        use pubky_dispatch_client::store::MemoryStore;
+        use std::sync::Arc;
+
+        let w = Dispatches::new();
+        let mut original = w
+            .join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())
+            .await;
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let facts_key = key::attempt_facts(&attempt);
+        let before = original.backup().await.unwrap();
+        original
+            .local_put(
+                &facts_key,
+                &crate::journal::AttemptFacts {
+                    restored_failed: true,
+                    ..crate::journal::AttemptFacts::of(&attempt)
+                },
+            )
+            .await
+            .unwrap();
+        let flagged = original.backup().await.unwrap();
+        let rail = original.rail.clone();
+        let timer = original.timer.clone();
+        drop(original);
+
+        let store = Arc::new(MemoryStore::new());
+        let mut restored = Paykit::restore(
+            w.alice.env(store.clone()),
+            PaykitConfig::default(),
+            &flagged,
+            rail.clone(),
+            timer.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            restored
+                .local_get::<state::StoredFacts>(&facts_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts()
+                .restored_failed
+        );
+        let second = restored.backup().await.unwrap();
+        drop(restored);
+        let second = Paykit::restore(
+            w.alice.env(Arc::new(MemoryStore::new())),
+            PaykitConfig::default(),
+            &second,
+            rail.clone(),
+            timer.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            second
+                .local_get::<state::StoredFacts>(&facts_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts()
+                .restored_failed
+        );
+        drop(second);
+
+        let merged = Paykit::restore(
+            w.alice.env(store),
+            PaykitConfig::default(),
+            &before,
+            rail,
+            timer,
+        )
+        .await
+        .unwrap();
+        assert!(
+            merged
+                .local_get::<state::StoredFacts>(&facts_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .facts()
+                .restored_failed
+        );
     }
 
     /// A stand-in naming key for unit-testing restore binding.
