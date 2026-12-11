@@ -3979,7 +3979,7 @@ impl Paykit {
     /// # Errors
     ///
     /// [`Refusal::AlreadyPaid`] for a failed or `unknown` attempt known paid. A
-    /// [`RailError`] when a permitted history read can't be made now for any of them, whoever
+    /// [`RailError`] when the method's history can't be read now for any of them, whoever
     /// made it: no attempt is made while it may still report one pending or paid.
     async fn pending_at_method(
         &mut self,
@@ -4011,22 +4011,14 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        let declaration = self.rail.declaration();
+        let history = self.rail.declaration().history;
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
         for (attempt, failed, other_app) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let answer = if declaration.history {
-                let restored = self
-                    .journal_entry(&attempt)
-                    .await?
-                    .is_some_and(|entry| entry.restored);
-                if !restored || declaration.history_survives_restore {
-                    self.rail.payment(attempt).await?
-                } else {
-                    None
-                }
+            let answer = if history {
+                self.rail.payment(attempt).await?
             } else {
                 None
             };
@@ -7551,10 +7543,10 @@ impl Paykit {
     }
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
-    /// no payer record: a handoff that may have been made consults only the method's authoritative
-    /// history, so a payment made is journaled with its proof (`RailPaid`) and one that failed as such
-    /// (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is touched. The
-    /// host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
+    /// no payer record: a handoff that may have been made asks the method's history alone,
+    /// so a payment made is journaled with its proof (`RailPaid`) and an authoritative failure
+    /// as such (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is
+    /// touched. The host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
     async fn held_without_pay(
         &mut self,
         entry: &mut JournalEntry,
@@ -7575,20 +7567,20 @@ impl Paykit {
 
     /// Ask the method's history about `entry`'s handoff and journal what it says, writing
     /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
-    /// (`RailFailed`), each for the entry's report to write; a payment still running, or none
-    /// in the history, leaves the entry as it is. A restored entry is asked only when the method
-    /// declares that its history survives a restore. `RailPaid` is the state the proof's journal
-    /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
-    /// spec 7.2).
+    /// (`RailFailed`), each for the entry's report to write; a payment still running, none
+    /// in the history, or a restored entry's failure from history that does not survive a
+    /// restore leaves the entry as it is. `RailPaid` is the state the proof's journal write
+    /// leaves before anything else of the outcome, which a crash may leave too (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
-        let declaration = self.rail.declaration();
-        if entry.restored && (!declaration.history || !declaration.history_survives_restore) {
-            return Ok(());
-        }
         match self.rail.payment(entry.attempt()?).await? {
             Some(RailOutcome::Paid(RailPaid {
                 proof, paid_at_ms, ..
             })) => self.learn_paid(entry, proof, paid_at_ms).await,
+            Some(RailOutcome::Failed)
+                if entry.restored && !self.rail.declaration().history_survives_restore =>
+            {
+                Ok(())
+            }
             Some(RailOutcome::Failed) => self.learn_failed(entry, true).await,
             Some(RailOutcome::Pending) | None => Ok(()),
         }
