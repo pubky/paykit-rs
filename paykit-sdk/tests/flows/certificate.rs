@@ -767,6 +767,78 @@ async fn test_certificate_issued_ahead_of_the_apps_clock_keeps_its_acceptance_ba
 }
 
 #[tokio::test]
+async fn test_certificate_restored_non_surviving_paid_history_waits_without_pay() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    w.rail.settle(&attempt_id, true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let resumed = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: pending, .. }] if *pending == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying);
+    assert!(!payments[0].paid_by_method);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay() {
     // In flight, its acceptance released, the payment is backed up while the app holds
     // `paykit_pay`; the app is then renewed to `paykit_contacts`. A restore of that backup on a

@@ -6,6 +6,7 @@
 //! from the payment method's history: a handoff the history shows paid is written `done`
 //! (basis `owner`) with the payer's activity record and the proof, then the proof is sent,
 //! as any payment's outcome (Paykit spec 7.2 steps 3 and 4); one it shows failed `failed`.
+//! A Paid answer from history declared not to survive the restore stays doubtful instead.
 //! An attempt the journal doesn't hold, made after the backup a restore came from, has its
 //! entry rebuilt from the records; one whose destination they can't tell, and so whose proof
 //! can't be written, stays doubtful, a reported failure too, since a payment that completed
@@ -343,6 +344,8 @@ impl Paykit {
             Vec::new()
         };
         let me = self.app_id();
+        let restored = self.app.restore_held_cursor().is_some();
+        let history_survives_restore = self.rail.declaration().history_survives_restore;
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -363,8 +366,10 @@ impl Paykit {
                     // outcome goes the normal way, `done` with the activity record and the
                     // proof in one batch, then the proof to the payee (Paykit spec 7.2 steps 3
                     // and 4). A payment whose destination the records can't tell stays
-                    // doubtful: its proof can't be written.
+                    // doubtful: its proof can't be written. After a restore, so does Paid
+                    // history the method declares does not survive one.
                     match self.rail.payment(id).await? {
+                        Some(RailOutcome::Paid(_)) if restored && !history_survives_restore => {}
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
                         })) => {

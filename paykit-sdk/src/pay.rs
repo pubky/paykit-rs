@@ -3964,7 +3964,8 @@ impl Paykit {
     /// says of it, not listed, failed or pending. Only a Paid answer counts: the payment was
     /// made, whoever made the attempt. The same Paid answer counts for an attempt the claim
     /// shows `unknown`, which any other answer leaves doubtful as it is (Paykit spec 7.1,
-    /// No new attempt once paid).
+    /// No new attempt once paid). For a restored journal entry, a Paid answer counts only when
+    /// the method declares that its history survives a restore.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -4011,30 +4012,36 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        let history = self.rail.declaration().history;
+        let declaration = self.rail.declaration();
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
         for (attempt, failed, other_app) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let answer = if history {
+            let mut answer = if declaration.history {
                 self.rail.payment(attempt).await?
             } else {
                 None
             };
-            match answer {
-                Some(RailOutcome::Paid(paid)) => {
+            if let Some(RailOutcome::Paid(paid)) = answer {
+                let entry = self.journal_entry_on(&attempt, obligation).await?;
+                if declaration.history_survives_restore
+                    || !entry.as_ref().is_some_and(|entry| entry.restored)
+                {
                     let deadline = view.and_then(|view| view.deadline);
-                    self.keep_paid_answer(obligation, attempt, paid, deadline, failed)
+                    self.keep_paid_answer(obligation, attempt, entry, paid, deadline, failed)
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
+                answer = None;
+            }
+            match answer {
                 // An `unknown` attempt keeps its doubt, whatever else the method says.
                 _ if !failed => {}
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
                 Some(RailOutcome::Pending) => pending.push(attempt),
-                Some(RailOutcome::Failed) | None => {}
+                Some(RailOutcome::Paid(_)) | Some(RailOutcome::Failed) | None => {}
             }
         }
         pending.sort();
@@ -4063,11 +4070,12 @@ impl Paykit {
         &mut self,
         obligation: &[u8; 32],
         attempt: AttemptId,
+        entry: Option<JournalEntry>,
         paid: RailPaid,
         deadline: Option<u64>,
         failed_on_claim: bool,
     ) -> Result<()> {
-        let Some(mut entry) = self.journal_entry(&attempt).await? else {
+        let Some(mut entry) = entry else {
             return self
                 .saw_paid(
                     &attempt,
@@ -7562,11 +7570,18 @@ impl Paykit {
     /// Ask the method's history about `entry`'s handoff and journal what it says, writing
     /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
     /// (`RailFailed`), each for the entry's report to write; a payment still running, or none
-    /// in the history, leaves the entry as it is. `RailPaid` is the state the proof's journal
-    /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
-    /// spec 7.2).
+    /// in the history, leaves the entry as it is. So does a Paid answer for a restored entry
+    /// when the method's history does not survive a restore. `RailPaid` is the state the proof's
+    /// journal write leaves before anything else of the outcome, which a crash may leave too
+    /// (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        let declaration = self.rail.declaration();
         match self.rail.payment(entry.attempt()?).await? {
+            Some(RailOutcome::Paid(_))
+                if entry.restored && !declaration.history_survives_restore =>
+            {
+                Ok(())
+            }
             Some(RailOutcome::Paid(RailPaid {
                 proof, paid_at_ms, ..
             })) => self.learn_paid(entry, proof, paid_at_ms).await,
@@ -7876,12 +7891,13 @@ impl Paykit {
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"): an authoritative history record resolves it; an empty history
-    /// means it never started only within the history's retention. For a restored entry, history
-    /// is authoritative only when the method declares that it survives a restore; otherwise no
-    /// lookup is made. Without an authoritative answer, an idempotent method is asked again within
-    /// its retention, while the claim still shows this app's attempt open, and anything else
-    /// stays "may be paid". `None` when the claim shows the attempt resolved already, by the
-    /// user or by evidence: the entry is finished, with no outcome of its own.
+    /// means it never started only within the history's retention. For a restored entry, a Paid
+    /// answer or an empty history is authoritative only when the method declares that its history
+    /// survives a restore; a stale Paid answer alone leaves the entry doubtful. Without an
+    /// authoritative answer, an idempotent method is asked again within its retention, while the
+    /// claim still shows this app's attempt open, and anything else stays "may be paid". `None`
+    /// when the claim shows the attempt resolved already, by the user or by evidence: the entry is
+    /// finished, with no outcome of its own.
     pub(crate) async fn resolve_handed_off(
         &mut self,
         mut entry: JournalEntry,
@@ -7892,8 +7908,11 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let history =
             declaration.history && (!entry.restored || declaration.history_survives_restore);
-        if !entry.restored || history {
-            if let Some(outcome) = self.rail.payment(attempt_id).await? {
+        if let Some(outcome) = self.rail.payment(attempt_id).await? {
+            let stale_paid = entry.restored
+                && !declaration.history_survives_restore
+                && matches!(&outcome, RailOutcome::Paid(_));
+            if !stale_paid {
                 return self.take_outcome(&mut entry, outcome, None).await.map(Some);
             }
         }
