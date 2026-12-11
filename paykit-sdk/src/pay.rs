@@ -7890,17 +7890,16 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
-        if !entry.restored || (declaration.history && declaration.history_survives_restore) {
+        let history =
+            declaration.history && (!entry.restored || declaration.history_survives_restore);
+        if !entry.restored || history {
             if let Some(outcome) = self.rail.payment(attempt_id).await? {
                 return self.take_outcome(&mut entry, outcome, None).await.map(Some);
             }
         }
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
-        if declaration.history
-            && within(declaration.history_retention_ms)
-            && (!entry.restored || declaration.history_survives_restore)
-        {
+        if history && within(declaration.history_retention_ms) {
             entry.stage = Stage::Paying;
             return self
                 .take_outcome(&mut entry, RailOutcome::Failed, None)
