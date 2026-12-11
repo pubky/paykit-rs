@@ -2301,10 +2301,20 @@ fn keep_installation_stops(
                 let LocalWrite::Put { value: kept, .. } = &writes[i] else {
                     continue;
                 };
-                let backup = state::restored::<KeptMessage>(&at, kept, binder)
+                let mut backup = state::restored::<KeptMessage>(&at, kept, binder)
                     .map_err(|_| "the backup's held list doesn't verify")?;
-                if version(&held) > version(&backup) {
+                let held_version = version(&held);
+                let backup_version = version(&backup);
+                if held_version > backup_version {
                     writes[i] = LocalWrite::Put { key: at, value };
+                } else if held_version == backup_version {
+                    let merged = held.missing_history || backup.missing_history;
+                    if merged != backup.missing_history {
+                        backup.missing_history = merged;
+                        let value = state::encode(&backup)
+                            .map_err(|_| "the merged held list cannot be retained")?;
+                        writes[i] = LocalWrite::Put { key: at, value };
+                    }
                 }
             }
         }

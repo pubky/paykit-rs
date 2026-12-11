@@ -1259,6 +1259,175 @@ fn shop_list_at(w: &World, version: paykit_lib::ListVersion) -> Value {
     ))
 }
 
+#[tokio::test]
+async fn test_local_state_receive_same_version_hold_list_merges_missing_history() {
+    use pubky_dispatch_client::app::AppEvent;
+    use pubky_dispatch_client::testing::Retention;
+
+    // A list already held without Missing history meets a different signed list at the same
+    // version while history is unproved. The selected message stays, but the hold takes the
+    // missing-history protection of both copies (Paykit spec 6, "Missing history").
+    let w = World::new();
+    let disk = crate::common::store();
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .recovery()
+                .build()
+                .unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            Arc::clone(&disk),
+        )
+        .await;
+    let mut phone = w
+        .join(
+            &w.alice,
+            "phone",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    w.alice.dispatch().set_retention(Some(Retention {
+        checkpoint_behind: 3,
+        ..Retention::default()
+    }));
+    let _ = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    for n in 1..=5u8 {
+        phone.app_mut().deny(&[n; 32]).await.unwrap();
+    }
+    phone.receive(None).await.unwrap();
+    w.clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    phone.app_mut().deny(&[6u8; 32]).await.unwrap();
+    let mut saw_gap = false;
+    for _ in 0..4 {
+        let report = wallet.app_mut().receive(None).await.unwrap();
+        if report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::ContinuityUnverified { .. }))
+        {
+            saw_gap = true;
+        }
+    }
+    assert!(saw_gap && wallet.app().chain_gap());
+
+    let version = list_version(1, 1);
+    let target = lists_of(&w, &shop.app_id());
+    let record = wallet.app().record_key(&target).unwrap();
+    let held_key = format!("lh/{}", b64(&record));
+    let first = shop_list_at(&w, version);
+    let first_id = crate::restore::kept_msg_id(&first);
+    put(&mut wallet, &held_key, &first).await;
+    assert!(wallet.app().shared_record(&record).await.unwrap().is_none());
+
+    let second_id = w
+        .list_to_alice(&mut shop, &[wallet.app_id()], version)
+        .await;
+    assert_ne!(first_id, second_id, "the merge needs a fresh message");
+    wallet.receive(None).await.unwrap();
+    let merged = held_json(&wallet, &held_key).await;
+    assert_eq!(merged["d"]["missing_history"], json!(true), "{merged}");
+    assert_eq!(crate::restore::kept_msg_id(&merged), first_id);
+    let shown = wallet.held_lists().await.unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].version, version);
+
+    // Clearing the gap makes history continuous. The merged flag alone now prevents an
+    // automatic {0, 0} creation with empty single-use marks.
+    wallet.reconcile().await.unwrap();
+    wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!wallet.app().chain_gap());
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert!(
+        wallet.app().shared_record(&record).await.unwrap().is_none(),
+        "the protected hold must not auto-create an absent payment_lists record"
+    );
+    let after = held_json(&wallet, &held_key).await;
+    assert_eq!(after["d"]["missing_history"], json!(true), "{after}");
+    assert_eq!(crate::restore::kept_msg_id(&after), first_id);
+    assert_eq!(wallet.held_lists().await.unwrap()[0].version, version);
+}
+
+#[tokio::test]
+async fn test_local_state_equal_version_in_place_restore_merges_missing_history() {
+    // The backup and installation selected different signed lists at one version. The equal
+    // version keeps the backup's selected message, but the installation's Missing history
+    // protection survives by logical OR (Paykit spec 6, 7.2).
+    let w = World::new();
+    let storage = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let shop = w.shop().await;
+    let version = list_version(1, 1);
+    let record = wallet
+        .app()
+        .record_key(&lists_of(&w, &shop.app_id()))
+        .unwrap();
+    let held_key = format!("lh/{}", b64(&record));
+
+    let backup_list = shop_list_at(&w, version);
+    let backup_id = crate::restore::kept_msg_id(&backup_list);
+    put(&mut wallet, &held_key, &backup_list).await;
+    let backup = wallet.backup().await.unwrap();
+
+    let mut installed_list = shop_list_at(&w, version);
+    let installed_id = crate::restore::kept_msg_id(&installed_list);
+    assert_ne!(backup_id, installed_id);
+    installed_list["d"]["missing_history"] = json!(true);
+    put(&mut wallet, &held_key, &installed_list).await;
+    assert!(wallet.app().shared_record(&record).await.unwrap().is_none());
+    drop(wallet);
+
+    let mut restored = paykit_sdk::Paykit::restore(
+        w.env(&w.alice, storage),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let merged = held_json(&restored, &held_key).await;
+    assert_eq!(merged["d"]["missing_history"], json!(true), "{merged}");
+    assert_eq!(crate::restore::kept_msg_id(&merged), backup_id);
+    let shown = restored.held_lists().await.unwrap();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!(shown[0].version, version);
+
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    for _ in 0..2 {
+        restored.receive(None).await.unwrap();
+    }
+    assert!(
+        restored
+            .app()
+            .shared_record(&record)
+            .await
+            .unwrap()
+            .is_none(),
+        "the protected hold must not auto-create an absent payment_lists record"
+    );
+    let after = held_json(&restored, &held_key).await;
+    assert_eq!(after["d"]["missing_history"], json!(true), "{after}");
+    assert_eq!(crate::restore::kept_msg_id(&after), backup_id);
+    assert_eq!(restored.held_lists().await.unwrap()[0].version, version);
+}
+
 /// The `msg_id` of the list the `payment_lists` record at `record` holds.
 async fn recorded_list(wallet: &Paykit, record: &[u8; 32]) -> String {
     let held = wallet.app().shared_record(record).await.unwrap().unwrap();
