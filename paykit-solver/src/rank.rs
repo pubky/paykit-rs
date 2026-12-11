@@ -267,11 +267,12 @@ impl Policy {
     }
 }
 
-/// Whether `direct`, a direct candidate that passed Stage B, ends discovery in `mode`, so `plan`
-/// sends no RFQ (solver-modes Section 3 item 2): any direct candidate with
-/// [`Policy::direct_first`]; otherwise in `fastest` one in the `instant` bucket, in `most_private`
-/// one whose privacy facts are all `false` or zero, and in `cheapest` none, since a routed route
-/// may cost less. A routed candidate never ends it.
+/// Whether `direct` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
+/// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
+/// passed Stage B, before any RFQ: a direct one ends it always with [`Policy::direct_first`];
+/// otherwise in `fastest` one in the `instant` bucket, in `most_private` one whose privacy facts
+/// are all `false` or zero, and in `cheapest` none, since a routed route may cost less. A routed
+/// candidate never ends it.
 pub fn ends_discovery(mode: Mode, policy: &Policy, direct: &Candidate) -> bool {
     if direct.group != Group::Direct {
         return false;
@@ -376,9 +377,11 @@ pub(crate) fn comparable_spend(
 /// The one asset every priced candidate spends, when there is one (solver-modes Section 2.1): each
 /// candidate with a spend has exactly one part, all in the same asset. Spends then compare in it
 /// with no rate, whatever the requested asset.
-fn one_spend_asset(candidates: &[Candidate]) -> Option<&paykit_lib::Asset> {
+fn one_spend_asset<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+) -> Option<&'a paykit_lib::Asset> {
     let mut common = None;
-    for candidate in candidates.iter().filter(|c| !c.spend.is_empty()) {
+    for candidate in candidates.filter(|c| !c.spend.is_empty()) {
         let [part] = candidate.spend.as_slice() else {
             return None;
         };
@@ -458,13 +461,26 @@ pub fn rank(
             )));
         }
     }
-    // In one other asset the premium is a share of the cheapest spend, as no rate relates it to
-    // the requested amount (solver-modes Section 4.2).
-    let other_asset = one_spend_asset(&candidates).is_some_and(|asset| *asset != requested.asset);
+    // Whether the candidates a mode compares with those of `group` (all of them, or that group
+    // alone with `direct_first`) spend one asset other than the requested one. Their spends then
+    // compare in it, and the premium is a share of the cheapest, as no rate relates it to the
+    // requested amount (solver-modes Sections 2.1 and 4.2).
+    let other_asset_in = |group: Group| {
+        let compared = candidates
+            .iter()
+            .filter(|c| !policy.direct_first || c.group == group);
+        one_spend_asset(compared).is_some_and(|asset| *asset != requested.asset)
+    };
+    let other_direct = other_asset_in(Group::Direct);
+    let other_routed = other_asset_in(Group::Routed);
+    let other_asset = |group: Group| match group {
+        Group::Direct => other_direct,
+        Group::Routed => other_routed,
+    };
     let mut keyed: Vec<Keyed> = candidates
         .into_iter()
         .map(|candidate| Keyed {
-            spend: if other_asset {
+            spend: if other_asset(candidate.group) {
                 candidate.spend.first().map(|part| part.value.scaled())
             } else {
                 comparable_spend(&candidate.spend, requested, rates)
@@ -496,7 +512,7 @@ pub fn rank(
             };
             // With nothing priced there is no cost to bound: every candidate is within.
             let ceiling = cheapest.map(|cheapest| {
-                let base = if other_asset {
+                let base = if other_asset(group) {
                     cheapest
                 } else {
                     requested.value.scaled()
@@ -787,6 +803,21 @@ mod tests {
         ];
         let ranked = rank(Mode::Cheapest, &usd, &[], &policy, both).unwrap();
         assert_eq!(ids(&ranked), ["direct:z-ln", "direct:onchain"]);
+        // With direct_first each group finds its own comparison asset: a usdt leg beside them
+        // leaves the direct btc spends comparable.
+        let mut usdt_leg = leg("0-usdt", "9", 60);
+        usdt_leg.spend = vec![amount("9", "usdt")];
+        let mut grouped = vec![
+            pays("direct:onchain", "0.000215", 600),
+            pays("direct:z-ln", "0.0002001", 5),
+        ];
+        grouped.push(usdt_leg);
+        let direct_first = Policy {
+            direct_first: true,
+            ..policy
+        };
+        let ranked = rank(Mode::Cheapest, &usd, &[], &direct_first, grouped).unwrap();
+        assert_eq!(ids(&ranked), ["direct:z-ln", "direct:onchain", "0-usdt"]);
         // An unpriced candidate doesn't break the common asset, ranks last and is not within
         // the premium.
         let mut unpriced = leg("0-unpriced", "0.0001", 5);
