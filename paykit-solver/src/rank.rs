@@ -267,27 +267,26 @@ impl Policy {
     }
 }
 
-/// Whether `direct` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
+/// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
 /// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
-/// passed Stage B, before any RFQ: a direct one ends it always with [`Policy::direct_first`];
-/// otherwise in `fastest` one in the `instant` bucket, in `most_private` one whose privacy facts
-/// are all `false` or zero, and in `cheapest` none, since a routed route may cost less. A routed
-/// candidate never ends it.
-pub fn ends_discovery(mode: Mode, policy: &Policy, direct: &Candidate) -> bool {
-    if direct.group != Group::Direct {
-        return false;
-    }
-    if policy.direct_first {
+/// passed Stage B, before any RFQ. It ends discovery in `fastest` when its bucket is `instant`,
+/// direct or locally quoted; when it is direct, always with [`Policy::direct_first`] and in
+/// `most_private` when its privacy facts are all `false` or zero; and never in `cheapest` on its
+/// own, since a routed route may cost less.
+pub fn ends_discovery(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
+    let direct = first.group == Group::Direct;
+    if direct && policy.direct_first {
         return true;
     }
     match mode {
         Mode::Cheapest => false,
-        Mode::Fastest => EtaBucket::of(direct.eta_s) == EtaBucket::Instant,
+        Mode::Fastest => EtaBucket::of(first.eta_s) == EtaBucket::Instant,
         Mode::MostPrivate => {
-            !direct.is_custodial()
-                && !direct.new_party
-                && direct.onchain_txs == 0
-                && !direct.reusable_endpoint
+            direct
+                && !first.is_custodial()
+                && !first.new_party
+                && first.onchain_txs == 0
+                && !first.reusable_endpoint
         }
     }
 }
@@ -710,6 +709,9 @@ mod tests {
             &policy,
             &direct("ln", 500, 5, 0, true)
         ));
+        // So does a locally quoted instant route that ranks first, but in no other mode.
+        assert!(ends_discovery(Mode::Fastest, &policy, &quick));
+        assert!(!ends_discovery(Mode::Cheapest, &policy, &quick));
     }
 
     #[test]
