@@ -20,9 +20,10 @@ use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
 };
 
+use crate::destination::destination;
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError,
+    SolverError, TrustPolicy,
 };
 
 pub use ::bitcoin::Network;
@@ -31,8 +32,13 @@ pub use ::bitcoin::Network;
 /// block interval.
 pub const BITCOIN_CONFIRMATION_S: u64 = 600;
 
-/// Lightning Payment Endpoint Identifiers in the order a wallet pays them when both can.
-const LIGHTNING_PREFERENCE: [&str; 2] = ["btc-lightning-bolt11", "btc-lightning-lnurl"];
+/// Lightning Payment Endpoint Identifiers in the order a wallet pays them when several can: an
+/// invoice for the exact amount first, then an offer, then an LNURL.
+const LIGHTNING_PREFERENCE: [&str; 3] = [
+    "btc-lightning-bolt11",
+    "btc-lightning-bolt12",
+    "btc-lightning-lnurl",
+];
 
 /// On-chain address types in the order a wallet pays them when several are published.
 const ONCHAIN_PREFERENCE: [&str; 4] = ["p2tr", "p2wpkh", "p2sh", "p2pkh"];
@@ -94,6 +100,15 @@ pub struct ServiceLeg {
     pub valid_until_unix: Option<u64>,
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
+    /// Whether the service is a new party: neither one of the payer's Contacts nor a service the
+    /// wallet already holds a balance with (solver-modes Section 2).
+    pub new_party: bool,
+    /// The leg's named trust assumptions beyond its atomicity class; each must be in
+    /// [`TrustPolicy::allowed_trust`].
+    pub trust_labels: Vec<String>,
+    /// The external networks the service uses inside the leg; each must be in
+    /// [`TrustPolicy::allowed_via`].
+    pub via: Vec<String>,
 }
 
 /// What the wallet knows when it pays a Payee's Bitcoin endpoints. Its `Debug` leaves out the
@@ -122,6 +137,9 @@ pub struct Request {
     pub deadline_ms: Option<u64>,
     /// The `route_id`s of routes whose attempts already failed for this payment.
     pub excluded_routes: Vec<String>,
+    /// Gate 3's atomicity floors and the `trust` and `via` labels the wallet accepts
+    /// (solver-modes Section 3.1): a candidate it doesn't admit is left out.
+    pub trust: TrustPolicy,
 }
 
 /// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
@@ -169,6 +187,7 @@ impl fmt::Debug for Request {
             .field("service_legs", &self.service_legs)
             .field("deadline_ms", &self.deadline_ms)
             .field("excluded_routes", &excluded)
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -235,9 +254,10 @@ fn invoice_currency(network: Network) -> Option<Currency> {
 }
 
 /// Whether a Lightning endpoint can be paid `amount_msat` at `now_ms`, in milliseconds since the
-/// Unix epoch. A BOLT11 invoice must be
-/// for the wallet's network, unexpired, and amountless or for exactly the amount. An LNURL is only
-/// checked for a payload, since checking it needs a network call.
+/// Unix epoch. A BOLT11 invoice or a BOLT12 offer must be for the wallet's network, unexpired,
+/// and amountless or for exactly the amount; an offer priced in a currency is not paid, as its
+/// amount can't be checked here. An LNURL is only checked for a payload, since checking it needs a
+/// network call.
 pub fn lightning_payable(
     endpoint: &Endpoint,
     amount_msat: u64,
@@ -249,6 +269,9 @@ pub fn lightning_payable(
     };
     match endpoint.identifier.as_str() {
         "btc-lightning-lnurl" => !endpoint.payload.as_str().trim().is_empty(),
+        "btc-lightning-bolt12" => {
+            bolt12_payable(endpoint.payload.as_str(), amount_msat, network, now_ms)
+        }
         "btc-lightning-bolt11" => {
             let Ok(invoice) = Bolt11Invoice::from_str(endpoint.payload.as_str().trim()) else {
                 return false;
@@ -261,6 +284,101 @@ pub fn lightning_payable(
         }
         _ => false,
     }
+}
+
+/// Whether a BOLT12 offer can be paid `amount_msat` on `network` at `now_ms`: it decodes, it
+/// lists the network's chain (Bitcoin when it lists none), it has not passed its absolute expiry,
+/// and it names no amount, or exactly `amount_msat` with no currency (BOLT 12, offers).
+fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64) -> bool {
+    let Some(records) = bolt12_records(payload) else {
+        return false;
+    };
+    let field = |kind: u64| records.iter().find(|(k, _)| *k == kind).map(|(_, v)| v);
+    let chain = ::bitcoin::constants::ChainHash::using_genesis_block_const(network);
+    let on_chain = match field(2) {
+        Some(chains) => {
+            chains.len() % 32 == 0 && chains.chunks(32).any(|c| c == chain.as_bytes().as_slice())
+        }
+        None => network == Network::Bitcoin,
+    };
+    let unexpired = match field(14) {
+        Some(expiry) => truncated_u64(expiry).is_some_and(|secs| now_ms / 1_000 < secs),
+        None => true,
+    };
+    let amount = match (field(6), field(8)) {
+        (Some(_), _) => false,
+        (None, Some(offered)) => truncated_u64(offered) == Some(amount_msat),
+        (None, None) => true,
+    };
+    on_chain && unexpired && amount
+}
+
+/// The TLV records of a BOLT12 offer, in order, or `None` when it is not one: `lno1` and bech32
+/// data without a checksum, all in one case, whose parts may be joined by `+` and whitespace, and
+/// whose records have strictly increasing types.
+fn bolt12_records(payload: &str) -> Option<Vec<(u64, Vec<u8>)>> {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let text: String = payload
+        .trim()
+        .split('+')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .concat();
+    let mixed = text.bytes().any(|b| b.is_ascii_lowercase())
+        && text.bytes().any(|b| b.is_ascii_uppercase());
+    let text = text.to_ascii_lowercase();
+    let data = text
+        .strip_prefix("lno1")
+        .filter(|data| !mixed && !data.is_empty())?;
+    let mut bytes = vec![];
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in data.bytes() {
+        let value = CHARSET.iter().position(|&x| x == c)?;
+        acc = (acc << 5 | value as u32) & 0xfff;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((acc >> bits) as u8);
+        }
+    }
+    let mut records = vec![];
+    let mut rest = bytes.as_slice();
+    let mut last = None;
+    while !rest.is_empty() {
+        let (kind, after) = big_size(rest)?;
+        let (len, after) = big_size(after)?;
+        let len = usize::try_from(len)
+            .ok()
+            .filter(|len| *len <= after.len())?;
+        if last.is_some_and(|last| kind <= last) {
+            return None;
+        }
+        last = Some(kind);
+        records.push((kind, after[..len].to_vec()));
+        rest = &after[len..];
+    }
+    Some(records)
+}
+
+/// A BigSize integer and the bytes after it (BOLT 1), or `None` when it is cut short.
+fn big_size(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    let width = match first {
+        0xfd => 2,
+        0xfe => 4,
+        0xff => 8,
+        _ => return Some((u64::from(first), rest)),
+    };
+    let value = rest
+        .get(..width)?
+        .iter()
+        .fold(0u64, |v, b| v << 8 | u64::from(*b));
+    Some((value, &rest[width..]))
+}
+
+/// A truncated big-endian `u64` (BOLT 1 `tu64`): at most 8 bytes.
+fn truncated_u64(bytes: &[u8]) -> Option<u64> {
+    (bytes.len() <= 8).then(|| bytes.iter().fold(0u64, |v, b| v << 8 | u64::from(*b)))
 }
 
 /// The endpoints among `endpoints` with one of `identifiers` that `payable` accepts, best first:
@@ -338,7 +456,8 @@ fn taproot_key_valid(address: &::bitcoin::Address) -> bool {
     })
 }
 
-/// The Lightning endpoint the wallet pays: single-use before reusable, then BOLT11 before LNURL.
+/// The Lightning endpoint the wallet pays: single-use before reusable, then BOLT11, BOLT12 and
+/// LNURL in that order.
 pub fn lightning_endpoint(
     endpoints: &[Endpoint],
     amount_msat: u64,
@@ -371,57 +490,6 @@ fn btc() -> Asset {
     Asset::new("btc").expect("btc is a valid asset")
 }
 
-/// The rails whose `address` payloads are EVM addresses, so their case is only a checksum.
-const EVM_RAILS: [&str; 15] = [
-    "arbitrum",
-    "avalanche",
-    "base",
-    "blast",
-    "bsc",
-    "celo",
-    "ethereum",
-    "gnosis",
-    "linea",
-    "mantle",
-    "optimism",
-    "polygon",
-    "scroll",
-    "sonic",
-    "zksync",
-];
-
-/// The `<destination>` part of a `route_id`: the endpoint's identifier and the SHA-256 of its
-/// payload in lowercase hex, so a replacement invoice or address gets its own ID. Bech32 payloads
-/// (BOLT11, LNURL, segwit addresses) and EVM addresses (an `address` payload of `0x` and 40 hex
-/// digits on an EVM rail) are lowercased first, so a change of case keeps the ID.
-pub(crate) fn destination(endpoint: &Endpoint) -> String {
-    use ::bitcoin::hashes::{sha256, Hash as _};
-    let bech32 = ["lightning-bolt11", "lightning-lnurl", "-p2wpkh", "-p2tr"]
-        .iter()
-        .any(|kind| endpoint.identifier.as_str().ends_with(kind));
-    let payload = endpoint.payload.as_str().trim();
-    // An EVM address is an `address` payload of `0x` and 40 hex digits on an EVM rail, whose
-    // case is only a checksum (EIP-55). Other rails and formats keep their case.
-    let mut segments = endpoint.identifier.as_str().split('-');
-    let evm_rail = segments
-        .nth(1)
-        .is_some_and(|rail| EVM_RAILS.contains(&rail))
-        && segments.next() == Some("address")
-        && segments.next().is_none();
-    let evm_hex = evm_rail
-        && payload
-            .strip_prefix("0x")
-            .or_else(|| payload.strip_prefix("0X"))
-            .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
-    let payload = if bech32 || evm_hex {
-        payload.to_lowercase()
-    } else {
-        payload.to_owned()
-    };
-    let digest = sha256::Hash::hash(payload.as_bytes());
-    format!("{}/{digest}", endpoint.identifier)
-}
-
 /// How long a quote must still hold to be used (capabilities-and-routing Gate 8).
 pub(crate) const QUOTE_FRESHNESS_S: u64 = 5;
 
@@ -429,8 +497,8 @@ pub(crate) const QUOTE_FRESHNESS_S: u64 = 5;
 /// balance that covers the amount and reaches a payable endpoint, and a routed one per service leg
 /// that delivers exactly the amount, rounded up to a whole satoshi, to an on-chain endpoint for
 /// `network` the Payee published, with a quote that holds at least 5 s past `now_ms`, in
-/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
-/// `request.excluded_routes` is left out.
+/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms`, is in
+/// `request.excluded_routes` or is not admitted by `request.trust` is left out.
 pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = request.amount_msat;
     // What on chain and service legs deliver: the amount rounded up once to a whole satoshi.
@@ -488,6 +556,8 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
             new_party: false,
             onchain_txs,
             reusable_endpoint: endpoint.reusable,
+            trust_labels: vec![],
+            via: vec![],
         };
         let route = Route::Direct {
             endpoint: endpoint.clone(),
@@ -526,9 +596,11 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
             eta_s: leg.eta_s,
             atomicity: leg.atomicity,
             custodial: leg.custodial,
-            new_party: false,
+            new_party: leg.new_party,
             onchain_txs: 1,
             reusable_endpoint: leg.endpoint.reusable,
+            trust_labels: leg.trust_labels.clone(),
+            via: leg.via.clone(),
         };
         let route = Route::Service {
             leg: leg.clone(),
@@ -536,9 +608,11 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         };
         out.push((candidate, route));
     }
+    let requested = msats(u128::from(amount));
     out.retain(|(c, _)| {
         fits_deadline(now_ms, c.eta_s, request.deadline_ms)
             && !request.excluded_routes.contains(&c.route_id)
+            && request.trust.admits(c, &requested)
     });
     out
 }
@@ -635,6 +709,38 @@ mod tests {
         .to_string()
     }
 
+    fn regtest_chain() -> Vec<u8> {
+        ::bitcoin::constants::ChainHash::using_genesis_block_const(Network::Regtest)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// A BOLT12 offer of `records`, each with a one-byte type and length.
+    fn offer(records: &[(u8, Vec<u8>)]) -> String {
+        const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+        let bytes: Vec<u8> = records
+            .iter()
+            .flat_map(|(kind, value)| {
+                let mut record = vec![*kind, value.len() as u8];
+                record.extend(value);
+                record
+            })
+            .collect();
+        let (mut acc, mut bits, mut out) = (0u32, 0u32, String::from("lno1"));
+        for byte in bytes {
+            acc = acc << 8 | u32::from(byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(CHARSET[((acc >> bits) & 31) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(CHARSET[((acc << (5 - bits)) & 31) as usize] as char);
+        }
+        out
+    }
+
     fn id(identifier: &str) -> PaymentEndpointIdentifier {
         PaymentEndpointIdentifier::new(identifier).unwrap()
     }
@@ -647,6 +753,7 @@ mod tests {
         let payload = match identifier {
             "btc-lightning-bolt11" => bolt11(Currency::Regtest, Some(20_000_000), 3_600),
             "btc-lightning-lnurl" => "lnurl1dp68gurn8ghj7".into(),
+            "btc-lightning-bolt12" => offer(&[(2, regtest_chain())]),
             _ => address(identifier, 0xcd),
         };
         Endpoint {
@@ -676,6 +783,9 @@ mod tests {
             custodial: true,
             valid_until_unix: (until > 0).then_some(until),
             eta_s: None,
+            new_party: false,
+            trust_labels: vec![],
+            via: vec![],
         }
     }
 
@@ -690,6 +800,7 @@ mod tests {
             service_legs: legs,
             deadline_ms: None,
             excluded_routes: vec![],
+            trust: TrustPolicy::default(),
         }
     }
 
@@ -740,6 +851,120 @@ mod tests {
             route(request(&all, 19_999, 20_000, vec![])),
             direct("btc-regtest-p2wpkh", 500)
         );
+    }
+
+    #[test]
+    fn test_route_pays_a_bolt12_offer_between_an_invoice_and_an_lnurl() {
+        let all = [
+            "btc-lightning-lnurl",
+            "btc-lightning-bolt12",
+            "btc-lightning-bolt11",
+        ];
+        assert_eq!(
+            route(request(&all, 20_000, 0, vec![])),
+            direct("btc-lightning-bolt11", 10)
+        );
+        assert_eq!(
+            route(request(&all[..2], 20_000, 0, vec![])),
+            direct("btc-lightning-bolt12", 10)
+        );
+        let at = |payload: String, network| {
+            let endpoint = Endpoint {
+                identifier: id("btc-lightning-bolt12"),
+                payload: pl(&payload),
+                reusable: true,
+                app_id: "paykit".into(),
+            };
+            lightning_payable(&endpoint, 20_000_000, network, NOW_MS)
+        };
+        let regtest = || (2u8, regtest_chain());
+        // Its case is one, either one, and a change of it keeps the route ID; parts may be
+        // joined by `+`.
+        let plain = offer(&[regtest()]);
+        assert!(at(plain.to_uppercase(), Network::Regtest));
+        let upper = Endpoint {
+            identifier: id("btc-lightning-bolt12"),
+            payload: pl(&plain.to_uppercase()),
+            reusable: true,
+            app_id: "paykit".into(),
+        };
+        assert_eq!(
+            destination(&upper),
+            destination(&endpoint("btc-lightning-bolt12"))
+        );
+        let (head, tail) = plain.split_at(20);
+        assert!(at(format!("{head}+\n {tail}"), Network::Regtest));
+        let mixed = format!("{}{}", head.to_uppercase(), tail);
+        assert!(!at(mixed, Network::Regtest));
+        // Another network's chain, or none on regtest, is not paid; none means Bitcoin.
+        assert!(!at(plain.clone(), Network::Signet));
+        let described = || offer(&[(10, b"coffee".to_vec())]);
+        assert!(!at(described(), Network::Regtest));
+        assert!(at(described(), Network::Bitcoin));
+        // The exact amount, in msat, or none; a currency price is never paid.
+        let amount = |msat: u64| (8u8, msat.to_be_bytes().to_vec());
+        assert!(at(
+            offer(&[regtest(), amount(20_000_000)]),
+            Network::Regtest
+        ));
+        assert!(!at(
+            offer(&[regtest(), amount(19_000_000)]),
+            Network::Regtest
+        ));
+        let usd = (6u8, b"USD".to_vec());
+        assert!(!at(
+            offer(&[regtest(), usd, amount(20_000_000)]),
+            Network::Regtest
+        ));
+        // An absolute expiry in seconds, which must be after now.
+        let expiry = |secs: u64| (14u8, secs.to_be_bytes().to_vec());
+        assert!(at(offer(&[regtest(), expiry(NOW + 1)]), Network::Regtest));
+        assert!(!at(offer(&[regtest(), expiry(NOW)]), Network::Regtest));
+        // An invoice, a bare prefix, a cut record, records out of order and non-bech32 text are
+        // no offers.
+        let mut cut = offer(&[regtest()]);
+        cut.truncate(cut.len() - 8);
+        let unordered = offer(&[amount(20_000_000), regtest()]);
+        for bad in [
+            "lnbc1".into(),
+            "lno1".into(),
+            " ".into(),
+            cut,
+            unordered,
+            "lno1bio".into(),
+        ] {
+            assert!(!at(bad, Network::Regtest));
+        }
+        // Testnet4 pays no Lightning endpoint.
+        assert!(!at(plain, Network::Testnet4));
+    }
+
+    #[test]
+    fn test_route_leaves_out_legs_with_unlisted_labels_or_below_a_floor() {
+        let mut bridged = leg("btc-regtest-p2wpkh", 20_000, 20_001, 0);
+        bridged.via = vec!["unknown-bridge".into()];
+        let mut paid = request(&["btc-regtest-p2wpkh"], 0, 0, vec![bridged]);
+        assert!(matches!(route(paid.clone()), Route::None { .. }));
+        paid.trust.allowed_via = vec!["unknown-bridge".into()];
+        assert!(matches!(route(paid.clone()), Route::Service { .. }));
+        // An operator leg is below a floor of hash above 10,000 sats.
+        paid.trust.atomicity_floors = vec![crate::AtomicityFloor {
+            above: msats(10_000_000),
+            atomicity_min: Atomicity::Hash,
+        }];
+        assert!(matches!(route(paid), Route::None { .. }));
+    }
+
+    #[test]
+    fn test_route_carries_a_service_leg_new_party() {
+        let mut public = leg("btc-regtest-p2wpkh", 20_000, 20_001, 0);
+        public.new_party = true;
+        let found = candidates(
+            &request(&["btc-regtest-p2wpkh"], 0, 0, vec![public]),
+            Network::Regtest,
+            NOW_MS,
+        );
+        assert!(found[0].0.new_party);
     }
 
     #[test]
