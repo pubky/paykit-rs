@@ -6389,8 +6389,9 @@ impl Paykit {
         }
     }
 
-    /// The method's outcome of `entry`'s handoff, journaled and reported. `acceptance` is
-    /// the one this handoff signed, released once a payment made is journaled.
+    /// The method's outcome of `entry`'s handoff, journaled and reported. A failure from
+    /// history that does not survive a restore leaves a restored entry uncertain. `acceptance`
+    /// is the one this handoff signed, released once a payment made is journaled.
     async fn take_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -6409,6 +6410,11 @@ impl Paykit {
                 if let Err(error) = on_heap(|| self.release_acceptance(entry, acceptance)).await {
                     unless_stop(error)?;
                 }
+            }
+            RailOutcome::Failed
+                if entry.restored && !self.rail.declaration().history_survives_restore =>
+            {
+                return Ok(PayOutcome::Uncertain { attempt_id });
             }
             RailOutcome::Failed => self.learn_failed(entry, true).await?,
             RailOutcome::Pending => {
@@ -7889,9 +7895,8 @@ impl Paykit {
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"): any history record resolves it; an empty history means it
-    /// never started only within the history's retention. For a restored entry the history is
-    /// authoritative only when the method declares that it survives a restore; otherwise no
-    /// lookup is made. Without an authoritative answer, an idempotent method is asked again within
+    /// never started only within the history's retention, and for a restored entry only if
+    /// the history survives a restore; otherwise an idempotent method is asked again within
     /// its retention, while the claim still shows this app's attempt open, and anything else
     /// stays "may be paid". `None` when the claim shows the attempt resolved already, by the
     /// user or by evidence: the entry is finished, with no outcome of its own.
@@ -7902,12 +7907,10 @@ impl Paykit {
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
-        let declaration = self.rail.declaration();
-        if !entry.restored || (declaration.history && declaration.history_survives_restore) {
-            if let Some(outcome) = self.rail.payment(attempt_id).await? {
-                return self.take_outcome(&mut entry, outcome, None).await.map(Some);
-            }
+        if let Some(outcome) = self.rail.payment(attempt_id).await? {
+            return self.take_outcome(&mut entry, outcome, None).await.map(Some);
         }
+        let declaration = self.rail.declaration();
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
         if declaration.history
