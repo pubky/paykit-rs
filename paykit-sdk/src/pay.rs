@@ -6381,8 +6381,9 @@ impl Paykit {
         }
     }
 
-    /// The method's outcome of `entry`'s handoff, journaled and reported. `acceptance` is
-    /// the one this handoff signed, released once a payment made is journaled.
+    /// The method's outcome of `entry`'s handoff, journaled and reported. A failure from
+    /// history that does not survive a restore leaves a restored entry uncertain. `acceptance`
+    /// is the one this handoff signed, released once a payment made is journaled.
     async fn take_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -6401,6 +6402,11 @@ impl Paykit {
                 if let Err(error) = on_heap(|| self.release_acceptance(entry, acceptance)).await {
                     unless_stop(error)?;
                 }
+            }
+            RailOutcome::Failed
+                if entry.restored && !self.rail.declaration().history_survives_restore =>
+            {
+                return Ok(PayOutcome::Uncertain { attempt_id });
             }
             RailOutcome::Failed => self.learn_failed(entry, true).await?,
             RailOutcome::Pending => {
@@ -7538,9 +7544,9 @@ impl Paykit {
 
     /// An open entry under a certificate without `paykit_pay`, which reads and writes no claim and
     /// no payer record: a handoff that may have been made asks the method's history alone,
-    /// so a payment made is journaled with its proof (`RailPaid`) and one that failed as such
-    /// (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is touched. The
-    /// host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
+    /// so a payment made is journaled with its proof (`RailPaid`) and an authoritative failure
+    /// as such (`RailFailed`), each for an app holding `paykit_pay` to report; nothing else is
+    /// touched. The host is told why the payment waits ([`NoticeKind::HeldWithoutPay`]).
     async fn held_without_pay(
         &mut self,
         entry: &mut JournalEntry,
@@ -7561,15 +7567,20 @@ impl Paykit {
 
     /// Ask the method's history about `entry`'s handoff and journal what it says, writing
     /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
-    /// (`RailFailed`), each for the entry's report to write; a payment still running, or none
-    /// in the history, leaves the entry as it is. `RailPaid` is the state the proof's journal
-    /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
-    /// spec 7.2).
+    /// (`RailFailed`), each for the entry's report to write; a payment still running, none
+    /// in the history, or a restored entry's failure from history that does not survive a
+    /// restore leaves the entry as it is. `RailPaid` is the state the proof's journal write
+    /// leaves before anything else of the outcome, which a crash may leave too (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         match self.rail.payment(entry.attempt()?).await? {
             Some(RailOutcome::Paid(RailPaid {
                 proof, paid_at_ms, ..
             })) => self.learn_paid(entry, proof, paid_at_ms).await,
+            Some(RailOutcome::Failed)
+                if entry.restored && !self.rail.declaration().history_survives_restore =>
+            {
+                Ok(())
+            }
             Some(RailOutcome::Failed) => self.learn_failed(entry, true).await,
             Some(RailOutcome::Pending) | None => Ok(()),
         }
