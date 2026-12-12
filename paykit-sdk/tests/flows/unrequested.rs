@@ -5,7 +5,9 @@ use paykit_sdk::{PayOptions, PayOutcome, PayeeStatus, Paykit, Refusal, Unrequest
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{btc, endpoint, list_version, single_use_payload, World, HOUR_MS};
+use crate::common::{
+    btc, endpoint, inject_raw_value, list_version, single_use_payload, World, HOUR_MS,
+};
 
 /// How many `private_payment_list_request`s `shop` takes at its next receive. It publishes no
 /// list, so each one is taken with no effect (Paykit spec 8.4).
@@ -1656,7 +1658,8 @@ async fn test_unrequested_list_over_another_payee_apps_record_at_its_key_held() 
     phone.receive(None).await.unwrap();
     let (_, foreign) = list_record(&phone, &w).await;
     let target = payment_list_target(&w.bob_id(), &second.app_id());
-    put_list_record(&mut phone, &target, Some(&foreign)).await;
+    let foreign = serde_json::to_vec(&foreign).unwrap();
+    inject_raw_value(&w.alice, "phone", &mut phone, &target, &foreign).await;
     wallet.receive(None).await.unwrap();
     let key = wallet.app().record_key(&target).unwrap();
     let writes = w.record_writes(&w.alice, &key);

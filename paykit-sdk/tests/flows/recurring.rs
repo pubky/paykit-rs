@@ -5,7 +5,7 @@ use paykit_sdk::{PayOptions, Paykit, Refusal, RequestRef, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 use serde_json::json;
 
-use crate::common::{World, HOUR_MS};
+use crate::common::{inject_raw_value, World, HOUR_MS};
 
 /// Bob's shop sends alice's `wallet` a monthly request, entered at her Dispatch directly,
 /// with its proposal open until `expires_at`. Returns it as the wallet holds it.
@@ -366,6 +366,15 @@ async fn rejected_over(w: &World, write: PhoneWrite, heard: bool) -> paykit_sdk:
                 code: pubky_dispatch_core::http::ErrorCode::NotFound,
                 current: serde_json::Value::Null,
             });
+    } else if let PhoneWrite::AnotherRequest = write {
+        inject_raw_value(
+            &w.alice,
+            "phone",
+            &mut phone,
+            &crate::outcome_record::payer_record(&request),
+            value.as_deref().unwrap(),
+        )
+        .await;
     } else {
         crate::outcome_record::phone_writes(&mut phone, &request, value.as_deref()).await;
     }
