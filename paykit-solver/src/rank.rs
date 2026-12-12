@@ -269,21 +269,34 @@ impl Policy {
 
 /// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
 /// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
-/// passed Stage B, before any RFQ. It ends discovery in `fastest` when its bucket is `instant`
-/// and its `spend` is in a single asset, direct or locally quoted; when it is direct, always with [`Policy::direct_first`] and in
-/// `most_private` when its privacy facts are all `false` or zero; and never in `cheapest` on its
-/// own, since a routed route may cost less.
-pub fn ends_discovery(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
-    let direct = first.group == Group::Direct;
-    if direct && policy.direct_first {
+/// passed Stage B, before any RFQ, with the `requested` amount and reference `rates` passed to
+/// [`rank`]. Only a direct candidate ends it: always with [`Policy::direct_first`]; in `fastest`
+/// when its bucket is `instant` and its `spend` converts to the requested asset with `rates`, so a
+/// quote can't leave it unpriced; in `most_private` when its privacy facts are all `false` or
+/// zero; and never in `cheapest` on its own, since a routed route may cost less. A locally quoted
+/// routed candidate never ends it, since a cheaper quoted route could put it outside the premium.
+pub fn ends_discovery(
+    mode: Mode,
+    requested: &PaymentAmount,
+    rates: &[Rate],
+    policy: &Policy,
+    first: &Candidate,
+) -> bool {
+    let direct = first.group == Group::Direct && first.atomicity == Atomicity::Direct;
+    if !direct {
+        return false;
+    }
+    if policy.direct_first {
         return true;
     }
     match mode {
         Mode::Cheapest => false,
-        Mode::Fastest => EtaBucket::of(first.eta_s) == EtaBucket::Instant && first.spend.len() == 1,
+        Mode::Fastest => {
+            EtaBucket::of(first.eta_s) == EtaBucket::Instant
+                && comparable_spend(&first.spend, requested, rates).is_some()
+        }
         Mode::MostPrivate => {
-            direct
-                && !first.is_custodial()
+            !first.is_custodial()
                 && !first.new_party
                 && first.onchain_txs == 0
                 && !first.reusable_endpoint
@@ -583,6 +596,10 @@ mod tests {
         ranked.iter().map(|c| c.route_id.as_str()).collect()
     }
 
+    fn ends(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
+        ends_discovery(mode, &btc(REQUESTED), &[], policy, first)
+    }
+
     fn ranked(mode: Mode, policy: Policy, candidates: Vec<Candidate>) -> Vec<String> {
         rank(mode, &btc(REQUESTED), &[], &policy, candidates)
             .unwrap()
@@ -656,9 +673,9 @@ mod tests {
             ["onchain", "swap"]
         );
         for mode in [Mode::Cheapest, Mode::Fastest, Mode::MostPrivate] {
-            assert!(!ends_discovery(mode, &policy, &onchain), "{mode:?}");
-            assert!(ends_discovery(mode, &DIRECT_FIRST, &onchain), "{mode:?}");
-            assert!(!ends_discovery(mode, &DIRECT_FIRST, &swap), "{mode:?}");
+            assert!(!ends(mode, &policy, &onchain), "{mode:?}");
+            assert!(ends(mode, &DIRECT_FIRST, &onchain), "{mode:?}");
+            assert!(!ends(mode, &DIRECT_FIRST, &swap), "{mode:?}");
             assert_eq!(
                 ranked(mode, DIRECT_FIRST, both.clone()),
                 ["onchain", "swap"],
@@ -683,7 +700,7 @@ mod tests {
             ranked(Mode::Cheapest, policy, vec![swap, tie.clone()]),
             ["z-onchain", "b-swap"]
         );
-        assert!(!ends_discovery(Mode::Cheapest, &policy, &tie));
+        assert!(!ends(Mode::Cheapest, &policy, &tie));
     }
 
     #[test]
@@ -696,7 +713,7 @@ mod tests {
             ranked(Mode::Fastest, policy, vec![slow.clone(), quick.clone()]),
             ["b-routed", "a-onchain"]
         );
-        assert!(!ends_discovery(Mode::Fastest, &policy, &slow));
+        assert!(!ends(Mode::Fastest, &policy, &slow));
         // Past the premium the direct route wins on cost.
         let dear = routed("b-routed", 1_001, 5, Atomicity::Hash, false);
         assert_eq!(
@@ -704,20 +721,71 @@ mod tests {
             ["a-onchain", "b-routed"]
         );
         // An instant direct route ends discovery.
+        assert!(ends(Mode::Fastest, &policy, &direct("ln", 500, 5, 0, true)));
+        // A locally quoted instant route doesn't: a cheaper quoted one could put it outside the
+        // premium.
+        assert!(!ends(Mode::Fastest, &policy, &quick));
+        // Nor does a direct one with no price.
+        let mut unpriced = direct("ln", 500, 5, 0, true);
+        unpriced.spend = vec![];
+        assert!(!ends(Mode::Fastest, &policy, &unpriced));
+    }
+
+    #[test]
+    fn test_ends_discovery_fastest_needs_a_spend_priced_in_the_requested_asset() {
+        // A usdt Request paid from btc and eth, direct and instant.
+        let requested = amount("20", "usdt");
+        let mut from_btc = direct("a-btc", 0, 5, 0, false);
+        from_btc.spend = vec![amount("0.0002", "btc")];
+        let mut from_eth = direct("b-eth", 0, 600, 0, false);
+        from_eth.spend = vec![amount("0.005", "eth")];
+        let policy = Policy::default();
+        // With no rates both are unpriced; the btc route ranks first and keeps discovery open,
+        // alone or beside the eth one, since a quote in usdt would rank before it.
+        let ranked = rank(
+            Mode::Fastest,
+            &requested,
+            &[],
+            &policy,
+            vec![from_btc.clone(), from_eth],
+        )
+        .unwrap();
+        assert_eq!(ranked[0].route_id, "a-btc");
+        assert!(!ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &[],
+            &policy,
+            &ranked[0]
+        ));
+        // A btc rate prices it, and it ends discovery.
+        let btc_rate = Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap());
+        let rates = [btc_rate.unwrap()];
         assert!(ends_discovery(
             Mode::Fastest,
+            &requested,
+            &rates,
             &policy,
-            &direct("ln", 500, 5, 0, true)
+            &from_btc
         ));
-        // So does a locally quoted instant route that ranks first, but in no other mode.
-        assert!(ends_discovery(Mode::Fastest, &policy, &quick));
-        assert!(!ends_discovery(Mode::Cheapest, &policy, &quick));
-        // One with no price, or a spend in two assets, may be unpriced and keeps it open.
-        let mut unpriced = quick.clone();
-        unpriced.spend = vec![];
-        assert!(!ends_discovery(Mode::Fastest, &policy, &unpriced));
-        unpriced.spend = vec![quick.spend[0].clone(), quick.spend[0].clone()];
-        assert!(!ends_discovery(Mode::Fastest, &policy, &unpriced));
+        // A usdt spend with eth gas ends it once eth has a rate, and not before.
+        let mut with_gas = direct("c-usdt", 0, 5, 0, false);
+        with_gas.spend = vec![amount("20", "usdt"), amount("0.0001", "eth")];
+        assert!(!ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &rates,
+            &policy,
+            &with_gas
+        ));
+        let eth_rate = Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.0003").unwrap());
+        assert!(ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &[eth_rate.unwrap()],
+            &policy,
+            &with_gas
+        ));
     }
 
     #[test]
@@ -738,11 +806,16 @@ mod tests {
         );
         // A routed route with no privacy fact still lets the walk ask others: only a direct one
         // ends discovery here.
-        assert!(!ends_discovery(Mode::MostPrivate, &policy, &contact));
-        assert!(!ends_discovery(Mode::MostPrivate, &policy, &public));
+        assert!(!ends(Mode::MostPrivate, &policy, &contact));
+        assert!(!ends(Mode::MostPrivate, &policy, &public));
         let single_use = direct("ln", 500, 5, 0, false);
-        assert!(ends_discovery(Mode::MostPrivate, &policy, &single_use));
-        assert!(!ends_discovery(Mode::Cheapest, &policy, &single_use));
+        assert!(ends(Mode::MostPrivate, &policy, &single_use));
+        // A direct candidate that isn't `direct` never ends discovery.
+        let mut weaker = single_use.clone();
+        weaker.atomicity = Atomicity::Hash;
+        assert!(!ends(Mode::MostPrivate, &policy, &weaker));
+        assert!(!ends(Mode::Fastest, &DIRECT_FIRST, &weaker));
+        assert!(!ends(Mode::Cheapest, &policy, &single_use));
         // Each fact alone keeps discovery open: a single-use address paid on chain, a reusable
         // invoice, a new party, a custodial route.
         let mut exposed = [
@@ -758,7 +831,7 @@ mod tests {
         exposed[3].atomicity = Atomicity::Operator;
         for candidate in &exposed {
             assert!(
-                !ends_discovery(Mode::MostPrivate, &policy, candidate),
+                !ends(Mode::MostPrivate, &policy, candidate),
                 "{candidate:?}"
             );
         }
