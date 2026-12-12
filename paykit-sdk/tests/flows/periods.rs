@@ -21,7 +21,7 @@ use pubky_dispatch_client::app::{
 use pubky_dispatch_client::clock::Clock;
 use serde_json::json;
 
-use crate::common::{btc, draft, endpoint, store, World, HOUR_MS};
+use crate::common::{btc, draft, endpoint, inject_raw_value, store, World, HOUR_MS};
 
 const DAY_MS: u64 = 24 * HOUR_MS;
 
@@ -3671,16 +3671,14 @@ pub(super) fn payer_period_at(request: &RequestRef, period: PeriodRef) -> Record
 }
 
 /// Alice's `phone` reads her period record of `request`'s `period`, adds her proof of
-/// its payment, as an own app that paid it writes it, and writes the value at `at`: the
-/// period's own record, which then shows it paid, or another record's key.
-async fn payer_period_paid(
+/// its payment, as an own app that paid it writes it, and returns the value.
+async fn payer_period_paid_value(
     w: &World,
     phone: &mut Paykit,
     request: &RequestRef,
     payee_app: [u8; 16],
     period: PeriodRef,
-    at: &RecordTarget,
-) {
+) -> Vec<u8> {
     let held = phone
         .app_mut()
         .read_record(&payer_period_at(request, period))
@@ -3712,7 +3710,19 @@ async fn payer_period_paid(
         )
         .unwrap(),
     );
-    let value = record.to_json().unwrap();
+    record.to_json().unwrap()
+}
+
+/// Alice's `phone` writes a paid period value through the SDK at `at`.
+async fn payer_period_paid(
+    w: &World,
+    phone: &mut Paykit,
+    request: &RequestRef,
+    payee_app: [u8; 16],
+    period: PeriodRef,
+    at: &RecordTarget,
+) {
+    let value = payer_period_paid_value(w, phone, request, payee_app, period).await;
     let op = phone
         .app_mut()
         .record_op(at, Some(&value), Vec::new())
@@ -3723,6 +3733,19 @@ async fn payer_period_paid(
         .submit_batch(OpBatch::for_protocol("paykit").entry(op))
         .await
         .unwrap();
+}
+
+/// Alice's `phone` writes a paid period value at `at` with an authenticated raw operation.
+async fn inject_payer_period_paid(
+    w: &World,
+    phone: &mut Paykit,
+    request: &RequestRef,
+    payee_app: [u8; 16],
+    period: PeriodRef,
+    at: &RecordTarget,
+) {
+    let value = payer_period_paid_value(w, phone, request, payee_app, period).await;
+    inject_raw_value(&w.alice, "phone", phone, at, &value).await;
 }
 
 /// Bob's shop's later details for January of the request `hash`, entered at alice's Dispatch
@@ -3844,7 +3867,7 @@ async fn test_periods_details_over_a_period_record_that_doesnt_bind_kept_not_dro
     wallet.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
     let january_record = payer_period(&request);
-    payer_period_paid(
+    inject_payer_period_paid(
         &w,
         &mut phone,
         &request,
@@ -3906,20 +3929,14 @@ async fn test_periods_proof_over_a_payee_period_record_that_doesnt_bind_kept_not
         .unwrap()
         .unwrap();
     let january_record = payee_period(&request);
-    let op = seller_wallet
-        .app_mut()
-        .record_op(
-            &january_record,
-            Some(february.content.value().unwrap()),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    seller_wallet
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
+    inject_raw_value(
+        &w.bob,
+        "seller-wallet",
+        &mut seller_wallet,
+        &january_record,
+        february.content.value().unwrap(),
+    )
+    .await;
     shop.receive(None).await.unwrap();
     let key = shop.app().record_key(&january_record).unwrap();
     let seller_wallets = shop.app().shared_record(&key).await.unwrap().unwrap();
@@ -4093,7 +4110,7 @@ async fn test_periods_details_from_a_flagged_payee_over_a_period_record_that_doe
     wallet.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
     let january_record = payer_period(&request);
-    payer_period_paid(
+    inject_payer_period_paid(
         &w,
         &mut phone,
         &request,
@@ -4178,19 +4195,14 @@ async fn test_periods_proof_from_a_flagged_payer_over_a_payee_period_record_that
         .unwrap()
         .unwrap();
     let january_record = payee_period(&request);
-    let op = shop
-        .app_mut()
-        .record_op(
-            &january_record,
-            Some(february.content.value().unwrap()),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    shop.app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
+    inject_raw_value(
+        &w.bob,
+        "shop",
+        &mut shop,
+        &january_record,
+        february.content.value().unwrap(),
+    )
+    .await;
     seller_wallet.receive(None).await.unwrap();
     let key = seller_wallet.app().record_key(&january_record).unwrap();
     let shops = seller_wallet

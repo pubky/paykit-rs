@@ -18,15 +18,119 @@ use paykit_lib::{
 };
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
+use paykit_sdk::{
+    AppScopes, Paykit, PaykitBackup, PaykitConfig, RequestDraft, RequestRef, RequestedScopes,
+};
+use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
 use pubky_dispatch_client::transport::Transport;
-use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
+use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
+
+/// Write `value` at `target` as `writer`, bypassing the SDK's own record checks while keeping
+/// the operation's key derivation, expected version, certificate and sealing authentic. The
+/// current service version makes this an update; `RecordVersion::NONE` creates the record.
+pub async fn inject_raw_value(
+    signer: &TestSigner,
+    writer_name: &str,
+    writer: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+) {
+    let key = writer.app().record_key(target).unwrap();
+    let expected_version = signer
+        .dispatch()
+        .record(&key)
+        .map_or(RecordVersion::NONE, |record| record.state.version);
+    let collection = writer.app().collection_id(&target.collection.name);
+    let epoch = writer.app().data_epoch();
+    let scope = target.collection.policy.read_scope.as_str();
+    let value_sealed = SealedValue::seal(
+        &writer.app().scope_key(epoch, scope).unwrap(),
+        &writer.identity(),
+        epoch,
+        scope,
+        &key,
+        value,
+    )
+    .unwrap();
+    let blinded_key = writer
+        .app()
+        .naming_key()
+        .record_blind(&collection, &target.natural_key);
+    let op = OpKind::RecordPut(RecordPut {
+        key,
+        collection,
+        policy: target.collection.policy.clone(),
+        expected_version,
+        value_sealed,
+        id_inputs: IdInputs { blinded_key },
+    });
+    signer
+        .dispatch()
+        .app_op(&signer.identity().app_keys(writer_name), op)
+        .unwrap();
+}
+
+/// Replace the mark a backup carries for one physical record key.
+pub fn backup_with_seen_mark(backup: &PaykitBackup, key: &[u8; 32], mark: &[u8]) -> PaykitBackup {
+    let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let carried = value["seen_marks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|carried| {
+            carried["key"].as_str() == Some(pubky_dispatch_core::enc::b64(key).as_str())
+        })
+        .unwrap();
+    carried["mark"]["mark"] = Value::String(pubky_dispatch_core::enc::b64(mark));
+    PaykitBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
+}
+
+/// Deliver two payment requests to `source` and return their references after it receives them.
+pub async fn receive_two_payer_requests(
+    w: &World,
+    source: &mut Paykit,
+) -> (RequestRef, RequestRef) {
+    source.app_mut().invite(&w.bob_id()).await.unwrap();
+    let request = |reference: &str| {
+        let body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": reference,
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+        });
+        w.sign_as(
+            &w.bob,
+            "shop",
+            &w.alice,
+            "paykit.payment_request",
+            Vec::new(),
+            body.as_object().cloned().unwrap(),
+        )
+    };
+    let first = request("order-first");
+    let second = request("order-second");
+    for plaintext in [&first, &second] {
+        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
+    }
+    source.receive(None).await.unwrap();
+    (
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: first.hash(),
+        },
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: second.hash(),
+        },
+    )
+}
 
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {

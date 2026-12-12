@@ -33,7 +33,7 @@ use paykit_lib::kinds::{
 };
 use paykit_lib::records::{
     ActivitySide, AllowanceRecord, BlockFloorRecord, PaymentListRecord, PendingAllowanceRecord,
-    StoredMessage,
+    RecordBinding, StoredMessage,
 };
 use paykit_lib::scopes::{acts_as_payee, check_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
@@ -3010,8 +3010,102 @@ impl Protocol for PaykitProtocol {
         seen: Option<&[u8]>,
         value: &[u8],
     ) -> Option<Result<Vec<u8>, String>> {
-        (input.collection.name == Collection::AllowanceProposals.name())
-            .then(|| self.pending_mark(input, seen, value))
+        if input.collection.name == Collection::AllowanceProposals.name() {
+            return Some(self.pending_mark(input, seen, value));
+        }
+        let own = self.own()?;
+        let family = Collection::from_name(&input.collection.name)?;
+        let label = match family {
+            Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists => {
+                family.policy_label(&input.collection.policy)?
+            }
+            _ => return None,
+        };
+        match family {
+            Collection::PayerActivity | Collection::PayeeActivity => {
+                let side = if family == Collection::PayerActivity {
+                    ActivitySide::Payer
+                } else {
+                    ActivitySide::Payee
+                };
+                let current =
+                    paykit_lib::records::ActivityRecord::read(value, &own.identity, side).ok()?;
+                if current.check_label(label.as_ref()).is_err() {
+                    return Some(Err(
+                        "Paykit wire 5.3: an activity record's label doesn't match its policy"
+                            .into(),
+                    ));
+                }
+                let binding = current.binding().ok()?;
+                let current = match crate::records::bind_read(
+                    current,
+                    &own.identity,
+                    side,
+                    label.as_ref(),
+                    &input.key,
+                    |target| input.record_key(target).ok(),
+                    &|endpoint, proof| self.settlement_id(endpoint, proof),
+                ) {
+                    Ok(current) => current,
+                    Err(crate::records::BindFailure::WrongKey) => {
+                        return Some(Err(
+                            "Paykit wire 5.3: an activity record at another key".into()
+                        ));
+                    }
+                    Err(crate::records::BindFailure::Invalid) => return None,
+                };
+                if seen == Some(value) {
+                    return None;
+                }
+                let seen = seen.and_then(|seen| {
+                    paykit_lib::records::ActivityRecord::read(seen, &own.identity, side).ok()
+                })?;
+                if seen.check_label(label.as_ref()).is_err() {
+                    return Some(Ok(value.to_vec()));
+                }
+                let seen_binding = seen.binding().ok()?;
+                if different_natural_binding(binding, seen_binding) {
+                    return Some(Ok(value.to_vec()));
+                }
+                if same_natural_record(&current, &seen, binding, seen_binding) {
+                    return None;
+                }
+                let natural = seen
+                    .natural_key_with(&own.identity, &|endpoint, proof| {
+                        self.settlement_id(endpoint, proof)
+                    })
+                    .ok()?;
+                let target = pubky_dispatch_client::app::RecordTarget::new(
+                    activity::dispatch_collection(family, label.as_ref()),
+                    &natural,
+                );
+                (input.record_key(&target).is_ok_and(|key| key != input.key))
+                    .then(|| Ok(value.to_vec()))
+            }
+            Collection::PaymentLists => {
+                let current = PaymentListRecord::read(value, &own.identity).ok()?;
+                match crate::records::bind_list_record(current, &input.key, |target| {
+                    input.record_key(target).ok()
+                }) {
+                    Ok(_) => {}
+                    Err(crate::records::BindFailure::WrongKey) => {
+                        return Some(Err(
+                            "Paykit wire 5.4: a payment_lists record at another key".into(),
+                        ));
+                    }
+                    Err(crate::records::BindFailure::Invalid) => return None,
+                }
+                if seen == Some(value) {
+                    return None;
+                }
+                let seen =
+                    seen.and_then(|seen| PaymentListRecord::read(seen, &own.identity).ok())?;
+                let target = crate::records::list_target(&seen.payee, &seen.app_id);
+                (input.record_key(&target).is_ok_and(|key| key != input.key))
+                    .then(|| Ok(value.to_vec()))
+            }
+            _ => None,
+        }
     }
 
     /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4).
@@ -3034,10 +3128,6 @@ impl Protocol for PaykitProtocol {
             (Collection::PayeeActivity, Some(v)) => {
                 activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
             }
-            // The limit: the client gives this mark no record key, so a value is not bound
-            // here to the key its payee and app derive (Paykit wire 5.4), and another payee
-            // app's valid record written at a key becomes the mark there, against which the
-            // real payee app's lists are then refused. Binding needs the key from the client.
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }
@@ -3102,6 +3192,71 @@ impl Protocol for PaykitProtocol {
         }
         // Nothing seen of the record yet, as at its first read: nothing to go back on.
         self.regression(collection, seen?, value, base.held)
+    }
+}
+
+fn different_natural_binding(current: RecordBinding, seen: RecordBinding) -> bool {
+    match (current, seen) {
+        (
+            RecordBinding::Request {
+                request_hash: current,
+            },
+            RecordBinding::Request { request_hash: seen },
+        ) => current != seen,
+        (
+            RecordBinding::Period {
+                request_hash: current_request,
+                billing_period: current_period,
+            },
+            RecordBinding::Period {
+                request_hash: seen_request,
+                billing_period: seen_period,
+            },
+        ) => {
+            current_request != seen_request
+                || current_period.start_secs() != seen_period.start_secs()
+        }
+        (RecordBinding::Unrequested, RecordBinding::Unrequested) => false,
+        _ => true,
+    }
+}
+
+fn same_natural_record(
+    current: &paykit_lib::records::ActivityRecord,
+    seen: &paykit_lib::records::ActivityRecord,
+    current_binding: RecordBinding,
+    seen_binding: RecordBinding,
+) -> bool {
+    match (current_binding, seen_binding) {
+        (
+            RecordBinding::Request {
+                request_hash: current_hash,
+            },
+            RecordBinding::Request {
+                request_hash: seen_hash,
+            },
+        ) => current_hash == seen_hash && current.counterparty == seen.counterparty,
+        (
+            RecordBinding::Period {
+                request_hash: current_request,
+                billing_period: current_period,
+            },
+            RecordBinding::Period {
+                request_hash: seen_request,
+                billing_period: seen_period,
+            },
+        ) => {
+            current_request == seen_request
+                && current_period.start_secs() == seen_period.start_secs()
+                && current.counterparty == seen.counterparty
+        }
+        (RecordBinding::Unrequested, RecordBinding::Unrequested) => {
+            match (&current.proof, &seen.proof) {
+                (Some(current), Some(seen)) => current.hash() == seen.hash(),
+                _ => false,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -3361,6 +3516,41 @@ mod tests {
             Some(&label)
         ));
         assert!(!writes_payee_label(&["paykit_request:shop1".into()], None));
+    }
+
+    #[test]
+    fn test_protocol_period_shortcut_requires_start_and_counterparty() {
+        let period = paykit_lib::periods::PeriodRef {
+            starts_at: 1_000_500,
+            ends_at: 2_000_500,
+        };
+        let mut current = paykit_lib::records::ActivityRecord::new(ActivitySide::Payer, [1; 32]);
+        current.request_hash = Some([7; 32]);
+        current.billing_period = Some(period);
+        current.manual_only = true;
+        let binding = current.binding().unwrap();
+        let mut seen = current.clone();
+        assert!(same_natural_record(&current, &seen, binding, binding));
+        seen.counterparty = [2; 32];
+        assert!(!same_natural_record(&current, &seen, binding, binding));
+        let mut seen = current.clone();
+        seen.billing_period = Some(paykit_lib::periods::PeriodRef {
+            starts_at: period.starts_at + 1,
+            ends_at: period.ends_at + 1,
+        });
+        assert!(same_natural_record(
+            &current,
+            &seen,
+            binding,
+            seen.binding().unwrap()
+        ));
+        seen.billing_period = Some(paykit_lib::periods::PeriodRef {
+            starts_at: period.starts_at + 1_000,
+            ends_at: period.ends_at + 1_000,
+        });
+        let seen_binding = seen.binding().unwrap();
+        assert!(!same_natural_record(&current, &seen, binding, seen_binding));
+        assert!(different_natural_binding(binding, seen_binding));
     }
 
     #[test]
