@@ -624,12 +624,14 @@ mod tests {
     const OBLIGATION: [u8; 32] = [6; 32];
 
     #[tokio::test]
-    async fn test_payer_history_wrong_key_fresh_invalidates_only_expected_record() {
+    async fn test_payer_history_wrong_key_kept_preserves_bound_records() {
         use std::sync::Arc;
 
         use paykit_lib::derive::natural_key;
         use paykit_lib::kinds::Kind;
-        use pubky_dispatch_client::app::RecordRead;
+        use pubky_dispatch_client::app::{KeptReason, RecordRead};
+        use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
+        use pubky_dispatch_core::sealed::SealedValue;
         use serde_json::json;
 
         use crate::activity::ActivityTarget;
@@ -678,21 +680,52 @@ mod tests {
         assert!(bound.iter().any(|(key, _)| *key == expected));
         assert!(bound.iter().any(|(key, _)| *key == unexpected));
 
-        // The first key's fresh read holds the second record's value, which doesn't bind there.
-        wallet
-            .app_mut()
-            .put_record(&targets[0].record_target(), &values[1], Vec::new())
-            .await
+        // The first key's read holds the second record's value, which doesn't bind there.
+        let target = targets[0].record_target();
+        let key = wallet.app().record_key(&target).unwrap();
+        let expected_version = w
+            .alice
+            .dispatch()
+            .record(&key)
+            .map_or(RecordVersion::NONE, |record| record.state.version);
+        let collection = wallet.app().collection_id(&target.collection.name);
+        let epoch = wallet.app().data_epoch();
+        let scope = target.collection.policy.read_scope.as_str();
+        let value_sealed = SealedValue::seal(
+            &wallet.app().scope_key(epoch, scope).unwrap(),
+            &wallet.identity(),
+            epoch,
+            scope,
+            &key,
+            &values[1],
+        )
+        .unwrap();
+        let blinded_key = wallet
+            .app()
+            .naming_key()
+            .record_blind(&collection, &target.natural_key);
+        let op = OpKind::RecordPut(RecordPut {
+            key,
+            collection,
+            policy: target.collection.policy.clone(),
+            expected_version,
+            value_sealed,
+            id_inputs: IdInputs { blinded_key },
+        });
+        w.alice
+            .dispatch()
+            .app_op(&w.alice.identity().app_keys("wallet"), op)
             .unwrap();
         let first = history
             .read(&mut wallet, &targets[0], expected)
             .await
             .unwrap();
-        let RecordRead::Fresh(fresh) = first.as_ref() else {
-            panic!("the first read was not fresh: {first:?}");
+        let RecordRead::Kept { record, reason } = first.as_ref() else {
+            panic!("the first read was not kept: {first:?}");
         };
-        assert_eq!(fresh.key, expected);
-        assert!(history.activity(expected).is_none());
+        assert_eq!(record.as_ref().unwrap().key, expected);
+        assert!(matches!(reason, KeptReason::Refused));
+        assert!(history.activity(expected).is_some());
         assert!(history.activity(unexpected).is_some());
 
         let memo = history
@@ -700,8 +733,8 @@ mod tests {
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&first, &memo));
-        assert!(matches!(memo.as_ref(), RecordRead::Fresh(_)));
-        assert!(history.activity(expected).is_none());
+        assert!(matches!(memo.as_ref(), RecordRead::Kept { .. }));
+        assert!(history.activity(expected).is_some());
         assert!(history.activity(unexpected).is_some());
 
         let second = history
@@ -713,7 +746,7 @@ mod tests {
         };
         assert_eq!(fresh.key, unexpected);
         assert!(!Arc::ptr_eq(&first, &second));
-        assert!(history.activity(expected).is_none());
+        assert!(history.activity(expected).is_some());
         assert!(history.activity(unexpected).is_some());
     }
 
