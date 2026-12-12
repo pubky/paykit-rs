@@ -324,18 +324,28 @@ impl Paykit {
         let payer_pass = self.holds("paykit_pay");
         let payer_pass_owed =
             self.app.restore_held_cursor().is_none() && self.payer_pass_owed().await?;
-        let _ = self.resume_payments().await?;
+        let resumed = self.resume_payments().await?;
         let mut report = ReconcileReport {
             resolved: Vec::new(),
             doubtful: Vec::new(),
             payer_skipped: !payer_pass,
         };
-        let journaled: Vec<[u8; 16]> = self
-            .journal()
-            .await?
+        let journal = self.journal().await?;
+        let journaled: Vec<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
+        let restored_uncertain: Vec<[u8; 16]> = journal
+            .iter()
+            .filter(|e| e.open() && e.restored)
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .filter(|id| {
+                resumed.iter().any(|outcome| {
+                    matches!(outcome, PayOutcome::Uncertain { .. })
+                        && outcome.attempt_id().to_bytes() == *id
+                })
+            })
             .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
         // `claims.read`): the payer records' obligations wait for an app holding it, and
@@ -359,10 +369,17 @@ impl Paykit {
             let mut doubtful = Vec::new();
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
-                if !open || journaled.contains(&attempt.attempt_id) {
+                if !open {
                     continue;
                 }
                 let id = AttemptId::from_bytes(attempt.attempt_id);
+                if journaled.contains(&attempt.attempt_id) {
+                    if !history_survives_restore && restored_uncertain.contains(&attempt.attempt_id)
+                    {
+                        doubtful.push(id);
+                    }
+                    continue;
+                }
                 if attempt.owner == me {
                     // An own attempt the journal doesn't hold, such as one made after the
                     // backup a restore came from: the method's history decides, and the
@@ -371,22 +388,28 @@ impl Paykit {
                     // and 4). A payment whose destination the records can't tell stays
                     // doubtful: its proof can't be written. After a restore, so does Paid
                     // history the method declares does not survive one.
+                    let outcome = self.rail.payment(id).await?;
                     let rebuilt = if restored && !history_survives_restore {
                         let entry = self.rebuilt_entry(&obligation, id).await?;
-                        restore_pass_held |= entry.is_none();
-                        entry
+                        restore_pass_held |=
+                            entry.is_none() && !matches!(&outcome, Some(RailOutcome::Failed));
+                        entry.map(|mut entry| {
+                            // The request bounds it to the amount asked; without the attempt's
+                            // transition proof it is never handed off again.
+                            entry.transfer_bound = Some(crate::journal::TransferBound::Asked {});
+                            entry
+                        })
                     } else {
                         None
                     };
-                    match self.rail.payment(id).await? {
-                        Some(RailOutcome::Paid(_)) if restored && !history_survives_restore => {
-                            if let Some(mut entry) = rebuilt {
-                                // Keep the attempt unresolved and restored: a later payer pass
-                                // must not accept the same stale Paid answer as new evidence.
-                                // The request bounds it to the amount asked; without the attempt's
-                                // transition proof it is never handed off again.
-                                entry.transfer_bound =
-                                    Some(crate::journal::TransferBound::Asked {});
+                    match outcome {
+                        Some(RailOutcome::Paid(_) | RailOutcome::Pending) | None
+                            if restored && !history_survives_restore =>
+                        {
+                            if let Some(entry) = rebuilt {
+                                // RestoreHold ends with this pass. The entry keeps the restored
+                                // provenance so a later reconcile cannot accept stale Paid history
+                                // as new evidence, whatever unresolved answer came first.
                                 let write = self.journal_write(&entry)?;
                                 self.app
                                     .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
