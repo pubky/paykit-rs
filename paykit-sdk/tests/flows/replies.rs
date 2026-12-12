@@ -2545,6 +2545,73 @@ fn send_cross_generation_reply(
         .msg_id
 }
 
+pub(crate) async fn occupy_response(
+    w: &World,
+    wallet: &Paykit,
+    shop: &mut Paykit,
+    request: &SignedMessage,
+    reflected: &[String],
+) {
+    let plaintext = w.sign_as(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        "paykit.payment_request_rejection",
+        vec![request.hash()],
+        json!({ "reason": null, "label": null })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let response = StoredMessage::new(
+        w.alice_id(),
+        wallet.app().cert().signed(),
+        plaintext,
+        Some(w.clock.now_ms()),
+        &w.bob_id(),
+    )
+    .unwrap();
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.policy(None),
+        ),
+        &natural_key::request_record(&w.bob_id(), &request.hash()),
+    );
+    let record_key = shop.app().record_key(&target).unwrap();
+    let held = shop
+        .app()
+        .shared_record(&record_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut record = ActivityRecord::read(
+        held.content.value().unwrap(),
+        &w.bob_id(),
+        ActivitySide::Payee,
+    )
+    .unwrap();
+    for id in reflected
+        .iter()
+        .chain(std::iter::once(&response.message().msg_id))
+    {
+        if !record.msg_ids.contains(id) {
+            record.msg_ids.push(id.clone());
+        }
+    }
+    record.response = Some(response);
+    record.status = Some("rejected".into());
+    let entry = shop
+        .app_mut()
+        .record_op(&target, Some(&record.to_json().unwrap()), Vec::new())
+        .await
+        .unwrap();
+    shop.app_mut()
+        .submit_batch(OpBatch::for_protocol("paykit").entry(entry))
+        .await
+        .unwrap();
+}
+
 fn kept_reply_prefix(w: &World, shop: &Paykit, request: &SignedMessage) -> String {
     let target = RecordTarget::new(
         DispatchCollection::new(
@@ -2828,10 +2895,14 @@ async fn direct_reply_with_unknown_order_after_another_loss() {
     )
     .unwrap();
     assert!(stored.response.is_none());
-    assert_eq!(
-        shop.app().protocol_scan("paykit", b"dw/").await.unwrap(),
-        originals
-    );
+    let retained = shop.app().protocol_scan("paykit", b"dw/").await.unwrap();
+    assert_eq!(retained.len(), 2, "{retained:?}");
+    assert!(retained
+        .iter()
+        .any(|(key, _)| key.ends_with(new.as_bytes())));
+    for original in originals {
+        assert!(retained.contains(&original));
+    }
 }
 
 #[tokio::test]
@@ -2839,7 +2910,7 @@ async fn test_replies_direct_across_generations_with_unknown_order_stay_requeste
     direct_reply_with_unknown_order_after_another_loss().await;
 }
 
-async fn replies_across_loss(another_loss: bool, expire: bool) {
+async fn replies_across_loss(another_loss: bool, expire: bool, occupied: bool) {
     use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
 
     let w = World::new();
@@ -2916,6 +2987,16 @@ async fn replies_across_loss(another_loss: bool, expire: bool) {
     );
 
     record_request(&w, &mut shop, &request).await;
+    if occupied {
+        occupy_response(
+            &w,
+            &wallet,
+            &mut shop,
+            &request,
+            &[old.clone(), new.clone()],
+        )
+        .await;
+    }
     if expire {
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
         let other = request_with_reference(&w, &shop, "order-unrelated");
@@ -2935,7 +3016,14 @@ async fn replies_across_loss(another_loss: bool, expire: bool) {
             .iter()
             .find(|sale| sale.request_hash == Some(other.hash()))
             .unwrap();
-        assert_eq!(original.status, PayeeStatus::Requested);
+        assert_eq!(
+            original.status,
+            if occupied {
+                PayeeStatus::Rejected
+            } else {
+                PayeeStatus::Requested
+            }
+        );
         assert_eq!(unrelated.status, PayeeStatus::Rejected);
         assert!(shop
             .app()
@@ -2944,15 +3032,22 @@ async fn replies_across_loss(another_loss: bool, expire: bool) {
             .unwrap()
             .is_empty());
         for id in [&old, &new] {
-            assert!(shop.notices().await.unwrap().iter().any(|notice| {
-                notice.kind == paykit_sdk::NoticeKind::MessageGivenUp
-                    && notice.msg_id.as_deref() == Some(id.as_str())
-            }));
+            assert_eq!(
+                shop.notices().await.unwrap().iter().any(|notice| {
+                    notice.kind == paykit_sdk::NoticeKind::MessageGivenUp
+                        && notice.msg_id.as_deref() == Some(id.as_str())
+                }),
+                !occupied
+            );
         }
         return;
     }
-    for _ in 0..2 {
+    for _ in 0..8 {
         shop.receive(None).await.unwrap();
+        if !another_loss && shop.payee_activity().await.unwrap()[0].status == PayeeStatus::Rejected
+        {
+            break;
+        }
     }
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -3000,17 +3095,22 @@ async fn replies_across_loss(another_loss: bool, expire: bool) {
 
 #[tokio::test]
 async fn test_replies_kept_across_generations_of_one_millisecond_placed_in_received_order() {
-    replies_across_loss(false, false).await;
+    replies_across_loss(false, false, false).await;
 }
 
 #[tokio::test]
 async fn test_replies_kept_across_generations_with_unknown_order_stay_retained() {
-    replies_across_loss(true, false).await;
+    replies_across_loss(true, false, false).await;
 }
 
 #[tokio::test]
 async fn test_replies_kept_unknown_order_expires_and_unrelated_reply_places() {
-    replies_across_loss(true, true).await;
+    replies_across_loss(true, true, false).await;
+}
+
+#[tokio::test]
+async fn test_replies_kept_occupied_unknown_order_expires_without_notice() {
+    replies_across_loss(true, true, true).await;
 }
 
 async fn follow_stored_reply_generation(shop: &mut Paykit) {
@@ -3029,7 +3129,7 @@ async fn follow_stored_reply_generation(shop: &mut Paykit) {
     assert!(info.steps_done, "{info:?}");
 }
 
-async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
+async fn stored_replies_across_loss(another_loss: bool, expire: bool, occupied: bool) {
     use pubky_dispatch_client::app::FeedPosition;
     use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 
@@ -3158,6 +3258,16 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
     if another_loss {
         record_request(&w, &mut shop, &request).await;
     }
+    if occupied {
+        occupy_response(
+            &w,
+            &wallet,
+            &mut shop,
+            &request,
+            &[old.clone(), new.clone()],
+        )
+        .await;
+    }
     if expire {
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
         let other = request_with_reference(&w, &shop, "order-unrelated");
@@ -3177,7 +3287,14 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
             .iter()
             .find(|sale| sale.request_hash == Some(other.hash()))
             .unwrap();
-        assert_eq!(original.status, PayeeStatus::Requested);
+        assert_eq!(
+            original.status,
+            if occupied {
+                PayeeStatus::Rejected
+            } else {
+                PayeeStatus::Requested
+            }
+        );
         assert_eq!(unrelated.status, PayeeStatus::Rejected);
         assert!(shop
             .app()
@@ -3186,15 +3303,22 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
             .unwrap()
             .is_empty());
         for id in [&old, &new] {
-            assert!(shop.notices().await.unwrap().iter().any(|notice| {
-                notice.kind == paykit_sdk::NoticeKind::MessageGivenUp
-                    && notice.msg_id.as_deref() == Some(id.as_str())
-            }));
+            assert_eq!(
+                shop.notices().await.unwrap().iter().any(|notice| {
+                    notice.kind == paykit_sdk::NoticeKind::MessageGivenUp
+                        && notice.msg_id.as_deref() == Some(id.as_str())
+                }),
+                !occupied
+            );
         }
         return;
     }
-    for _ in 0..2 {
+    for _ in 0..8 {
         shop.receive(None).await.unwrap();
+        if !another_loss && shop.payee_activity().await.unwrap()[0].status == PayeeStatus::Rejected
+        {
+            break;
+        }
     }
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -3239,17 +3363,22 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
 
 #[tokio::test]
 async fn test_replies_stored_across_generations_of_one_millisecond_placed_in_received_order() {
-    stored_replies_across_loss(false, false).await;
+    stored_replies_across_loss(false, false, false).await;
 }
 
 #[tokio::test]
 async fn test_replies_stored_across_generations_with_unknown_order_stay_retained() {
-    stored_replies_across_loss(true, false).await;
+    stored_replies_across_loss(true, false, false).await;
 }
 
 #[tokio::test]
 async fn test_replies_stored_unknown_order_expires_and_unrelated_reply_places() {
-    stored_replies_across_loss(true, true).await;
+    stored_replies_across_loss(true, true, false).await;
+}
+
+#[tokio::test]
+async fn test_replies_stored_occupied_unknown_order_expires_without_notice() {
+    stored_replies_across_loss(true, true, true).await;
 }
 
 #[tokio::test]

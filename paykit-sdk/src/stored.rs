@@ -1097,15 +1097,12 @@ impl Paykit {
             |item| item.2.clone(),
             |a, b| self.app.received_order(a, b),
         );
-        notes.sort_by_key(|item| {
-            (
-                item.0.accepted_at(),
-                crate::activity::response_group(&item.4, item.0),
-                ranks.get(&item.2).copied().unwrap_or(usize::MAX),
-                item.1 .1,
-                item.2.clone(),
-            )
-        });
+        notes.sort_by_key(|item| (item.0.accepted_at(), item.1 .1, item.2.clone()));
+        let notes = crate::activity::order_response_slots(
+            notes,
+            |item| crate::activity::response_group(&item.4, item.0),
+            |item| ranks.get(&item.2).copied(),
+        );
         for (received, order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
@@ -1528,16 +1525,13 @@ impl Paykit {
         // Over a divergent record its user hasn't confirmed, only a stop is written, and while
         // messages kept over it before this one wait to be written, they go first: the
         // message waits, within its own window (Paykit spec 6, 8.1 "Stored entries").
-        if Box::pin(self.divergent_write_waits(&key, &stored, Some(order.order()))).await? {
+        if Box::pin(self.divergent_write_waits(&key, &stored, Some(order))).await? {
             return Ok(Placed::Not);
         }
         // Without the current data epoch's key of the record's scope, nothing can be sealed
         // there yet: the message waits for it, within its window.
         let scope = target.record_target().collection.policy.read_scope;
         if self.app.scope_key(self.app.data_epoch(), &scope).is_none() {
-            return Ok(Placed::Not);
-        }
-        if defer_write {
             return Ok(Placed::Not);
         }
         match content {
@@ -1567,15 +1561,16 @@ impl Paykit {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }
+                if role == Role::Response && record.reflects(&stored.message().msg_id) {
+                    self.local_commit(locals).await?;
+                    return Ok(Placed::Done);
+                }
+                if defer_write && role == Role::Response && record.response.is_none() {
+                    return Ok(Placed::Not);
+                }
                 if role == Role::Receipt {
-                    return Box::pin(self.place_receipt(
-                        target,
-                        &record,
-                        stored,
-                        order.order(),
-                        locals,
-                    ))
-                    .await;
+                    return Box::pin(self.place_receipt(target, &record, stored, order, locals))
+                        .await;
                 }
                 // A payer's reply never takes the response while a different one its inbox
                 // accepted earlier is still kept to write, as at receive: it is only
@@ -1637,7 +1632,7 @@ impl Paykit {
         target: &ActivityTarget,
         record: &ActivityRecord,
         stored: StoredMessage,
-        order: crate::records::KeptOrder,
+        order: crate::records::RetainedAt,
         locals: Tx,
     ) -> Result<Placed> {
         let Body::PaymentReceipt(receipt) = stored.body() else {

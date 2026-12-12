@@ -1100,7 +1100,6 @@ fn place_with(
     settlement: Settlement<'_>,
     manual_only: bool,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     wait_for_key(cx, target)?;
     // A record the copy holds deleted, at an app that saw its messages: what it saw stays
     // seen (Dispatch spec 8.2), so a message that may open it is one for the record it saw,
@@ -1165,12 +1164,15 @@ fn place_with(
         }) {
             activity::ResponsePlacement::Reflect => activity::reflect(&mut record, stored),
             activity::ResponsePlacement::Wait => {
-                return hold_entry_for(
-                    cx,
-                    stored,
-                    crate::notices::GivenUpOrigin::HeldUnread,
-                    "response order unresolved",
-                );
+                let Some(held) = held else {
+                    return hold_entry_for(
+                        cx,
+                        stored,
+                        crate::notices::GivenUpOrigin::HeldUnread,
+                        "response order unresolved",
+                    );
+                };
+                return crate::divergent::step_keep(cx, &held, stored, position, settlement, reads);
             }
             activity::ResponsePlacement::Place => {
                 activity::place(&mut record, role, stored.clone())
@@ -1190,7 +1192,7 @@ fn place_with(
     // messages kept over the record before it wait to be written. The view is taken either
     // way: a stop written over it leaves the record paused.
     if let Some(held) = held {
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
             return crate::divergent::step_keep(cx, &held, stored, position, settlement, reads);
         }
     }
@@ -1613,7 +1615,6 @@ fn period_details_effect(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let Some(request_hash) = stored.message().refs.first().copied() else {
@@ -1654,7 +1655,7 @@ fn period_details_effect(
     // write over them that adds no stop does (Paykit spec 6).
     for over in [&request_target, &target] {
         if let Some(held) = cx.record(&over.record_target())? {
-            if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
+            if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
                 return crate::divergent::step_keep(cx, &held, stored, position, settlement, true);
             }
         }
@@ -1978,7 +1979,6 @@ fn receipt_effect(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let target = receipt_target(stored, &own, &attempt_id);
@@ -2014,7 +2014,7 @@ fn receipt_effect(
         .as_ref()
         .filter(|held| holds_record(Some(&held.content)))
     {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, held, stored, position, settlement)? {
             if record.is_none() && !admits_receipt_over_unread_record(cx, stored)? {
                 return Ok(());
             }
@@ -2061,7 +2061,7 @@ fn receipt_effect(
         let Some(held) = held.filter(|h| !crate::records::activity_base_changed(Some(h))) else {
             return keep_reply(cx, &target, stored, position);
         };
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
             return keep_reply(cx, &target, stored, position);
         }
         let Some(parent) = held_bound(cx, &parent_target, settlement)? else {
@@ -2826,7 +2826,6 @@ fn list_effect(
     position: FeedPosition,
     continuity: crate::loss::Continuity,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     let payee = stored.sender();
     let app_id = stored.message().from.app_id;
     if !matches!(stored.body(), Body::PrivatePaymentList(_)) {
@@ -2838,7 +2837,7 @@ fn list_effect(
     // to be written, the list is kept, and written once the user confirms (Paykit spec 6).
     let existing = cx.record(&target)?;
     if let Some(held) = &existing {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, &|_, _| None)? {
+        if crate::divergent::step_write_waits(cx, held, stored, position, &|_, _| None)? {
             return crate::divergent::step_keep(cx, held, stored, position, &|_, _| None, true);
         }
     }
@@ -3539,7 +3538,13 @@ impl Paykit {
         }
         // A newer list over a divergent record its user hasn't confirmed stays held (Paykit
         // spec 6).
-        if Box::pin(self.divergent_write_waits(&record_key, &list, None)).await? {
+        if Box::pin(self.divergent_write_waits(
+            &record_key,
+            &list,
+            None::<crate::records::KeptOrder>,
+        ))
+        .await?
+        {
             return Ok(());
         }
         let recovery_from = self.app.own_identity().body().recovery_from;
@@ -3675,15 +3680,12 @@ impl Paykit {
             |item| item.2.clone(),
             |a, b| self.app.received_order(a, b),
         );
-        held.sort_by_key(|item| {
-            (
-                item.0.accepted_at(),
-                crate::activity::response_group(&item.3, item.0),
-                ranks.get(&item.2).copied().unwrap_or(usize::MAX),
-                item.1 .1,
-                item.2.clone(),
-            )
-        });
+        held.sort_by_key(|item| (item.0.accepted_at(), item.1 .1, item.2.clone()));
+        let held = crate::activity::order_response_slots(
+            held,
+            |item| crate::activity::response_group(&item.3, item.0),
+            |item| ranks.get(&item.2).copied(),
+        );
         for (received, _, kept_key, reply) in held {
             // Kept Allowance proposals and answers are placed against their own records.
             if crate::allowances::placed_with_allowance(reply.body()) {
@@ -3761,14 +3763,7 @@ impl Paykit {
                 }
                 continue;
             }
-            if deferred.contains(&kept_key) {
-                if crate::stored::later_write(Placed::Not, accepted_at, self.service_time())
-                    == crate::stored::LaterWrite::GiveUp
-                {
-                    self.give_up(&kept_key, &reply).await?;
-                }
-                continue;
-            }
+            let defer_write = deferred.contains(&kept_key);
             let disappeared = match held.as_ref() {
                 Some(h) if h.content.value().is_some() => {
                     let condition = self.app.record_condition(&record_key).await?;
@@ -3832,7 +3827,7 @@ impl Paykit {
                         false,
                         reply.clone(),
                         received,
-                        false,
+                        defer_write,
                         tx,
                     ))
                     .await?
@@ -3858,7 +3853,7 @@ impl Paykit {
                                 creates,
                                 reply.clone(),
                                 received,
-                                false,
+                                defer_write,
                                 tx,
                             ))
                             .await?
@@ -3888,7 +3883,7 @@ impl Paykit {
                         false,
                         reply.clone(),
                         received,
-                        false,
+                        defer_write,
                         tx,
                     ))
                     .await?

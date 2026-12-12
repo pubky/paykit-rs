@@ -114,6 +114,12 @@ pub(crate) struct RetainedAt {
     position: Option<pubky_dispatch_client::app::FeedPosition>,
 }
 
+impl From<KeptOrder> for RetainedAt {
+    fn from(order: KeptOrder) -> Self {
+        Self::parts(order, None)
+    }
+}
+
 impl RetainedAt {
     pub(crate) fn parts(
         order: KeptOrder,
@@ -179,7 +185,7 @@ pub(crate) fn compare_received(
 /// The first item only when every relevant comparison proves it.
 pub(crate) fn first_received<T>(
     items: &[T],
-    compare: impl Fn(&T, &T) -> Option<std::cmp::Ordering>,
+    mut compare: impl FnMut(&T, &T) -> Option<std::cmp::Ordering>,
 ) -> Option<usize> {
     items.first()?;
     let mut first = 0;

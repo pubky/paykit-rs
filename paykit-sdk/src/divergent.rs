@@ -1002,32 +1002,46 @@ fn waits_behind(
     own: &[u8; 32],
     settlement: Settlement<'_>,
     view: Option<&View>,
-    behind: Option<(&StoredMessage, Option<Order>)>,
+    behind: Option<(&StoredMessage, Option<crate::records::RetainedAt>)>,
+    received_order: impl Fn(
+        pubky_dispatch_client::app::FeedPosition,
+        pubky_dispatch_client::app::FeedPosition,
+    ) -> Option<std::cmp::Ordering>,
 ) -> Result<bool> {
     let mut pointing = Vec::new();
     for kept in kept {
+        let received = kept.message.retained_at()?;
         let Some(kept) = kept.kept(own, settlement)? else {
             continue;
         };
         let collection = kept.target.collection().ok_or_else(PaykitError::corrupt)?;
         if points_to(view, collection, kept.seen) {
-            pointing.push(kept);
+            pointing.push((received, kept));
         }
     }
     let Some((behind, order)) = behind else {
         return Ok(!pointing.is_empty());
     };
-    // A message is in its own order, and never waits behind itself; a held list waits behind
-    // every message kept in its millisecond.
+    // A message never waits behind itself; a held list waits behind every message kept in its
+    // millisecond. An unresolved comparison holds the empty role rather than choosing by `seq`.
     let id = kept_id(behind);
     let at = behind.accepted_at().ok_or_else(PaykitError::corrupt)?;
-    let earlier = |kept: &Order| match order {
-        Some(order) => *kept < order,
-        None => kept.0 <= at,
-    };
-    Ok(pointing
-        .iter()
-        .any(|kept| kept_id(&kept.message) != id && earlier(&kept.order)))
+    for (received, kept) in pointing {
+        if kept_id(&kept.message) == id {
+            continue;
+        }
+        let earlier = match order {
+            Some(order) => {
+                crate::records::compare_retained(received, order, &received_order)
+                    != Some(std::cmp::Ordering::Greater)
+            }
+            None => kept.order.0 <= at,
+        };
+        if earlier {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------------
@@ -1087,11 +1101,27 @@ fn responses_of(
 /// ([`Pause::adds_no_stop_waits`]): a stop never waits; any other message waits while the
 /// view is divergent and unconfirmed, and while messages kept over the record before it
 /// wait to be written, and is then kept beside them ([`step_keep`]).
+pub(crate) trait StepPosition {
+    fn retained(self, accepted_at: u64) -> crate::records::RetainedAt;
+}
+
+impl StepPosition for pubky_dispatch_client::app::FeedPosition {
+    fn retained(self, accepted_at: u64) -> crate::records::RetainedAt {
+        crate::records::RetainedAt::of((accepted_at, self))
+    }
+}
+
+impl StepPosition for u64 {
+    fn retained(self, accepted_at: u64) -> crate::records::RetainedAt {
+        crate::records::RetainedAt::parts((accepted_at, self), None)
+    }
+}
+
 pub(crate) fn step_write_waits(
     cx: &mut ReceiveContext<'_>,
     held: &SharedRecord,
     stored: &StoredMessage,
-    seq: u64,
+    position: impl StepPosition,
     settlement: Settlement<'_>,
 ) -> std::result::Result<bool, Fail> {
     let pause = step_pause(cx, held)?;
@@ -1111,7 +1141,8 @@ pub(crate) fn step_write_waits(
         &cx.identity(),
         settlement,
         Some(&view),
-        Some((stored, Some((at, seq)))),
+        Some((stored, Some(position.retained(at)))),
+        |a, b| cx.received_order(a, b),
     )
     .map_err(|_| Fail::corrupt())
 }
@@ -1314,7 +1345,7 @@ impl Paykit {
         &self,
         record: &[u8; 32],
         view: Option<&View>,
-        behind: Option<(&StoredMessage, Option<Order>)>,
+        behind: Option<(&StoredMessage, Option<crate::records::RetainedAt>)>,
     ) -> Result<bool> {
         let kept = self
             .local_scan::<DivergentWrite>(&key::divergent_writes_at(record))
@@ -1325,6 +1356,7 @@ impl Paykit {
             &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             view,
             behind,
+            |a, b| self.app.received_order(a, b),
         )
     }
 
@@ -1484,7 +1516,7 @@ impl Paykit {
         &mut self,
         record: &[u8; 32],
         stored: &StoredMessage,
-        order: Option<Order>,
+        order: Option<impl Into<crate::records::RetainedAt>>,
     ) -> Result<bool> {
         if adds_stop(stored) {
             return Ok(false);
@@ -1494,7 +1526,7 @@ impl Paykit {
         }
         let held = self.app.shared_record(record).await?;
         let view = held.as_ref().and_then(View::of);
-        self.writes_waiting_before(record, view.as_ref(), Some((stored, order)))
+        self.writes_waiting_before(record, view.as_ref(), Some((stored, order.map(Into::into))))
             .await
     }
 
@@ -1685,44 +1717,11 @@ impl Paykit {
         // Keep unrelated writes in their original order; reorder only members of a response
         // group, so an acceptance still precedes the proof that arrived behind it.
         all.sort_by_key(|item| (item.0, item.2));
-        let mut slots = all.into_iter().map(Some).collect::<Vec<_>>();
-        let mut ordered = Vec::with_capacity(slots.len());
-        for index in 0..slots.len() {
-            let Some(item) = slots[index].as_ref() else {
-                continue;
-            };
-            let group = crate::activity::response_group(&item.5, item.1);
-            if let Some(group) = group {
-                let mut members = Vec::new();
-                for (candidate, slot) in slots.iter().enumerate() {
-                    let Some(item) = slot.as_ref() else {
-                        continue;
-                    };
-                    if crate::activity::response_group(&item.5, item.1) == Some(group) {
-                        members.push(candidate);
-                    }
-                }
-                members.sort_by_key(|index| {
-                    let Some(item) = slots[*index].as_ref() else {
-                        return (false, usize::MAX, 0, String::new());
-                    };
-                    (
-                        deferred.contains(&item.4),
-                        ranks.get(&item.4).copied().unwrap_or(usize::MAX),
-                        item.2 .1,
-                        item.4.clone(),
-                    )
-                });
-                for member in members {
-                    if let Some(item) = slots[member].take() {
-                        ordered.push(item);
-                    }
-                }
-            } else if let Some(item) = slots[index].take() {
-                ordered.push(item);
-            }
-        }
-        let all = ordered;
+        let all = crate::activity::order_response_slots(
+            all,
+            |item| crate::activity::response_group(&item.5, item.1),
+            |item| ranks.get(&item.4).copied(),
+        );
         for (record, received, _, role, kept_key, stored, kept) in all {
             let accepted_at = stored.accepted_at().ok_or_else(PaykitError::corrupt)?;
             // What it points to is checked before anything is written: the record held at its
@@ -1781,10 +1780,8 @@ impl Paykit {
                 && self.side_unlisted(role.side()).await?
             {
                 crate::stored::Placed::Waits
-            } else if deferred.contains(&kept_key) {
-                crate::stored::Placed::Not
             } else if let Some(kept) = kept {
-                if self.pause_at(&record).await?.kept_writes_wait() {
+                if self.pause_at(&record).await?.write_waits() {
                     crate::stored::Placed::Not
                 } else {
                     let mut tx = Tx::default();
@@ -1805,7 +1802,7 @@ impl Paykit {
                                 creates,
                                 stored.clone(),
                                 received,
-                                false,
+                                deferred.contains(&kept_key),
                                 tx,
                             )
                             .await?
@@ -2484,6 +2481,102 @@ mod tests {
             ..DivergentMark::paused(&view(true, 3))
         };
         assert!(mark.bind_to(&RECORD).is_err());
+    }
+
+    #[test]
+    fn test_divergent_response_waits_use_received_order_not_raw_sequence() {
+        use pubky_dispatch_client::app::FeedPosition;
+
+        let alice =
+            crate::testkit::Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = crate::testkit::Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let response = |reason: &str| {
+            alice.message(
+                &bob,
+                "paykit.payment_request_acceptance",
+                vec![[1; 32]],
+                crate::testkit::object(serde_json::json!({ "reason": reason, "label": null })),
+            )
+        };
+        let winner = response("winner");
+        let Some(WriteTarget::Activity { target, .. }) =
+            write_target(&winner, &bob.id(), &|_, _| None)
+        else {
+            panic!("a rejection goes into an activity record");
+        };
+        let keys = state::TestKeyDerivation {
+            identity: bob.id(),
+            naming: pubky_dispatch_core::ident::NamingKey::from_bytes([7; 32]),
+        };
+        let binder = state::Binder::with_keys(bob.id(), &bob.cert, &keys);
+        let record = binder.record_key(&target.record_target()).unwrap();
+        let current = View {
+            record,
+            collection: Collection::PayeeActivity,
+            ..view(true, 3)
+        };
+        let write = |message: &StoredMessage, generation, seq| DivergentWrite {
+            record,
+            role: WriteRole::Response,
+            seen: current.version,
+            settlement: None,
+            message: KeptMessage::taken_at(message, FeedPosition { generation, seq }),
+        };
+        let second = response("second");
+        let third = response("third");
+        let kept = vec![write(&second, 3, 31), write(&third, 4, 19)];
+        let received_order = |a: FeedPosition, b: FeedPosition| {
+            let by_generation = a.generation.cmp(&b.generation);
+            let by_seq = a.seq.cmp(&b.seq);
+            (a.generation == b.generation || by_generation == by_seq).then_some(by_seq)
+        };
+        let waits = |behind: &StoredMessage, generation, seq| {
+            waits_behind(
+                kept.clone(),
+                &bob.id(),
+                &|_, _| None,
+                Some(&current),
+                Some((
+                    behind,
+                    Some(crate::records::RetainedAt::of((
+                        behind.accepted_at().unwrap(),
+                        FeedPosition { generation, seq },
+                    ))),
+                )),
+                received_order,
+            )
+            .unwrap()
+        };
+        let winner_at = crate::records::RetainedAt::of((
+            winner.accepted_at().unwrap(),
+            FeedPosition {
+                generation: 2,
+                seq: 7,
+            },
+        ));
+        assert_eq!(
+            crate::records::compare_retained(
+                kept[0].message.retained_at().unwrap(),
+                winner_at,
+                received_order
+            ),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert_eq!(
+            crate::records::compare_retained(
+                kept[1].message.retained_at().unwrap(),
+                winner_at,
+                received_order
+            ),
+            Some(std::cmp::Ordering::Greater)
+        );
+        assert!(!waits(&winner, 2, 7));
+        assert!(waits(&second, 3, 31));
+        assert!(waits(&third, 4, 19));
     }
 
     /// `stored`, read from the feed at `seq`.

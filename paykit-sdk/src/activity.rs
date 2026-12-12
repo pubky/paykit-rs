@@ -219,9 +219,44 @@ pub(crate) fn response_placement<T>(
             groups.entry(group).or_default().push(index);
         }
     }
+    let mut comparisons = BTreeMap::<(usize, usize), Option<std::cmp::Ordering>>::new();
+    let mut compare = |a: usize, b: usize| {
+        if a == b {
+            return Some(std::cmp::Ordering::Equal);
+        }
+        let (first, second, reverse) = if a < b { (a, b, false) } else { (b, a, true) };
+        let compared = *comparisons.entry((first, second)).or_insert_with(|| {
+            let a = received(&items[first]);
+            let b = received(&items[second]);
+            crate::records::compare_retained(a, b, &order)
+        });
+        if reverse {
+            compared.map(std::cmp::Ordering::reverse)
+        } else {
+            compared
+        }
+    };
     let mut ranks = BTreeMap::new();
     let mut deferred = BTreeSet::new();
     for indices in groups.into_values() {
+        let same_generation = indices
+            .first()
+            .and_then(|index| received(&items[*index]).position())
+            .is_some_and(|first| {
+                indices.iter().all(|index| {
+                    received(&items[*index])
+                        .position()
+                        .is_some_and(|position| position.generation == first.generation)
+                })
+            });
+        if same_generation {
+            let mut sorted = indices;
+            sorted.sort_by_key(|index| received(&items[*index]).seq());
+            for (rank, index) in sorted.into_iter().enumerate() {
+                ranks.insert(key(&items[index]), rank);
+            }
+            continue;
+        }
         let mut remaining = indices;
         let mut rank = 0;
         while !remaining.is_empty() {
@@ -229,9 +264,7 @@ pub(crate) fn response_placement<T>(
                 ranks.insert(key(&items[remaining[0]]), rank);
                 break;
             }
-            let first = crate::records::first_received(&remaining, |a, b| {
-                crate::records::compare_retained(received(&items[*a]), received(&items[*b]), &order)
-            });
+            let first = crate::records::first_received(&remaining, |a, b| compare(*a, *b));
             match first {
                 Some(first) => {
                     ranks.insert(key(&items[remaining[first]]), rank);
@@ -246,6 +279,38 @@ pub(crate) fn response_placement<T>(
         }
     }
     (ranks, deferred)
+}
+
+/// Reorder competing responses within the slots they already occupy in inbox order. Deferred
+/// members go first so an unresolved empty role stays empty; a proven winner then proceeds.
+/// Nonresponses and singleton groups never move.
+pub(crate) fn order_response_slots<T>(
+    items: Vec<T>,
+    group: impl Fn(&T) -> Option<ResponseGroup>,
+    rank: impl Fn(&T) -> Option<usize>,
+) -> Vec<T> {
+    let mut groups = BTreeMap::<ResponseGroup, Vec<usize>>::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(group) = group(item) {
+            groups.entry(group).or_default().push(index);
+        }
+    }
+    let mut slots = items.into_iter().map(Some).collect::<Vec<_>>();
+    for indices in groups.into_values().filter(|indices| indices.len() > 1) {
+        let mut members = Vec::with_capacity(indices.len());
+        for index in indices.iter().copied() {
+            let Some(item) = slots[index].take() else {
+                continue;
+            };
+            let rank = rank(&item);
+            members.push((rank.is_some(), rank.unwrap_or(usize::MAX), index, item));
+        }
+        members.sort_by_key(|(ranked, rank, index, _)| (*ranked, *rank, *index));
+        for (index, (_, _, _, item)) in indices.into_iter().zip(members) {
+            slots[index] = Some(item);
+        }
+    }
+    slots.into_iter().flatten().collect()
 }
 
 /// Decide a response against other responses still kept for the same record role, using the
@@ -588,6 +653,32 @@ mod tests {
     }
 
     #[test]
+    fn test_activity_cached_comparison_reverses_on_every_lookup() {
+        let item = |key, generation| {
+            ordered_response(
+                key,
+                crate::records::RetainedAt::parts(
+                    (10, generation),
+                    Some(pubky_dispatch_client::app::FeedPosition {
+                        generation,
+                        seq: generation,
+                    }),
+                ),
+            )
+        };
+        let items = [item("later", 3), item("winner", 2)];
+        let comparisons = std::cell::Cell::new(0);
+        let (ranks, deferred) = response_ranks(&items, |a, b| {
+            comparisons.set(comparisons.get() + 1);
+            Some(a.generation.cmp(&b.generation).then(a.seq.cmp(&b.seq)))
+        });
+        assert!(deferred.is_empty());
+        assert_eq!(ranks.get("winner"), Some(&0));
+        assert_eq!(ranks.get("later"), Some(&1));
+        assert_eq!(comparisons.get(), 1);
+    }
+
+    #[test]
     fn test_activity_unresolved_losers_do_not_block_proven_winner() {
         let item = |key, generation| {
             ordered_response(
@@ -613,6 +704,154 @@ mod tests {
             deferred,
             BTreeSet::from(["second".to_owned(), "third".to_owned()])
         );
+    }
+
+    #[test]
+    fn test_activity_same_generation_backlog_sorts_without_pairwise_scans() {
+        use pubky_dispatch_client::app::FeedPosition;
+
+        struct Item {
+            key: String,
+            group: ResponseGroup,
+            at: crate::records::RetainedAt,
+        }
+        let items: Vec<_> = (0..128)
+            .rev()
+            .map(|seq| {
+                let at = crate::records::RetainedAt::parts(
+                    (10, seq),
+                    Some(FeedPosition { generation: 2, seq }),
+                );
+                Item {
+                    key: format!("response-{seq}"),
+                    group: ResponseGroup {
+                        sender: [7; 32],
+                        request: Some([8; 32]),
+                        accepted_at: 10,
+                    },
+                    at,
+                }
+            })
+            .collect();
+        let comparisons = std::cell::Cell::new(0);
+        let (ranks, deferred) = response_placement(
+            &items,
+            |item| Some(item.group),
+            |item| item.at,
+            |item| item.key.clone(),
+            |a, b| {
+                comparisons.set(comparisons.get() + 1);
+                Some(a.generation.cmp(&b.generation).then(a.seq.cmp(&b.seq)))
+            },
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(comparisons.get(), 0);
+        assert_eq!(ranks.get("response-0"), Some(&0));
+        assert_eq!(ranks.get("response-127"), Some(&127));
+    }
+
+    #[test]
+    fn test_activity_partial_order_memoizes_pairwise_comparisons() {
+        use pubky_dispatch_client::app::FeedPosition;
+
+        let item = |key, generation| {
+            ordered_response(
+                key,
+                crate::records::RetainedAt::parts(
+                    (10, generation),
+                    Some(FeedPosition {
+                        generation,
+                        seq: generation,
+                    }),
+                ),
+            )
+        };
+        let items = [item("third", 3), item("second", 2), item("winner", 1)];
+        let comparisons = std::cell::Cell::new(0);
+        let (ranks, deferred) = response_ranks(&items, |a, b| {
+            comparisons.set(comparisons.get() + 1);
+            match (a.generation, b.generation) {
+                (1, 2 | 3) => Some(std::cmp::Ordering::Less),
+                (2 | 3, 1) => Some(std::cmp::Ordering::Greater),
+                (2, 3) | (3, 2) => None,
+                _ => Some(std::cmp::Ordering::Equal),
+            }
+        });
+        assert_eq!(ranks.get("winner"), Some(&0));
+        assert_eq!(deferred.len(), 2);
+        assert_eq!(comparisons.get(), 3);
+    }
+
+    #[test]
+    fn test_activity_response_reordering_preserves_unrelated_slots() {
+        struct Slot {
+            name: &'static str,
+            group: Option<ResponseGroup>,
+            rank: Option<usize>,
+        }
+        let group = ResponseGroup {
+            sender: [7; 32],
+            request: Some([8; 32]),
+            accepted_at: 10,
+        };
+        let singleton = ResponseGroup {
+            request: Some([9; 32]),
+            ..group
+        };
+        let items = vec![
+            Slot {
+                name: "later",
+                group: Some(group),
+                rank: Some(1),
+            },
+            Slot {
+                name: "nonresponse-a",
+                group: None,
+                rank: None,
+            },
+            Slot {
+                name: "winner",
+                group: Some(group),
+                rank: Some(0),
+            },
+            Slot {
+                name: "singleton",
+                group: Some(singleton),
+                rank: Some(0),
+            },
+            Slot {
+                name: "nonresponse-b",
+                group: None,
+                rank: None,
+            },
+            Slot {
+                name: "deferred",
+                group: Some(group),
+                rank: None,
+            },
+        ];
+        let groups = std::cell::Cell::new(0);
+        let ordered = order_response_slots(
+            items,
+            |item| {
+                groups.set(groups.get() + 1);
+                item.group
+            },
+            |item| item.rank,
+        );
+        let names: Vec<_> = ordered.into_iter().map(|item| item.name).collect();
+        assert_eq!(
+            names,
+            [
+                "deferred",
+                "nonresponse-a",
+                "winner",
+                "singleton",
+                "nonresponse-b",
+                "later"
+            ]
+        );
+        assert_eq!(groups.get(), 6);
     }
 
     #[test]
