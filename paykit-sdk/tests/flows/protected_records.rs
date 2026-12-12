@@ -26,7 +26,8 @@ use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
 use crate::common::{
-    draft, inject_raw_value, receive_two_payer_requests, request_from, store, World,
+    backup_with_seen_mark, draft, inject_raw_value, receive_two_payer_requests, request_from,
+    store, World,
 };
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
@@ -416,11 +417,19 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
     }
 }
 
-#[tokio::test]
-async fn test_protected_payment_list_at_another_natural_key_refused_without_seen_mark() {
+async fn payment_list_fixture() -> (
+    World,
+    Paykit,
+    Paykit,
+    Paykit,
+    RecordTarget,
+    RecordTarget,
+    Vec<u8>,
+    Vec<u8>,
+) {
     let w = World::new();
     let mut source = w.wallet("source").await;
-    let mut writer = w.wallet("writer").await;
+    let writer = w.wallet("writer").await;
     let mut shop = w.shop().await;
     let second = w
         .join(
@@ -476,7 +485,26 @@ async fn test_protected_payment_list_at_another_natural_key_refused_without_seen
     let foreign = record_bytes(&source, &natural).await;
     let legitimate = record_bytes(&source, &wrong).await;
     assert_ne!(foreign, legitimate);
+    (
+        w, source, writer, second, natural, wrong, foreign, legitimate,
+    )
+}
 
+async fn restored_payer(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
+    Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_protected_payment_list_at_another_natural_key_refused_without_seen_mark() {
+    let (w, _, mut writer, _, natural, wrong, foreign, legitimate) = payment_list_fixture().await;
     inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
     let mut reader = w.wallet("reader").await;
     reader.receive(None).await.unwrap();
@@ -486,6 +514,84 @@ async fn test_protected_payment_list_at_another_natural_key_refused_without_seen
     inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
     reader.receive(None).await.unwrap();
     assert_value_accepted(&reader, &wrong, &legitimate).await;
+}
+
+#[tokio::test]
+async fn test_protected_payment_list_restored_foreign_mark_recovers_with_regression_control() {
+    let (w, mut source, mut writer, second, _, wrong, foreign, legitimate) =
+        payment_list_fixture().await;
+    let key = source.app().record_key(&wrong).unwrap();
+    let backup = backup_with_seen_mark(&source.backup().await.unwrap(), &key, &foreign);
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    drop(source);
+    let mut restored = restored_payer(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(foreign.as_slice())
+    );
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    restored.receive(None).await.unwrap();
+    assert_value_accepted(&restored, &wrong, &legitimate).await;
+
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt12"),
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("lno1changed").unwrap(),
+            single_use: false,
+        },
+    );
+    let body = paykit_lib::bodies::PrivatePaymentList {
+        version: paykit_lib::ListVersion::new(1, 1).unwrap(),
+        payment_endpoints: endpoints,
+        expires_at: w.clock.now_ms() + 30 * 24 * crate::common::HOUR_MS,
+    }
+    .to_body()
+    .unwrap();
+    let signed = second
+        .app()
+        .sign_message(pubky_dispatch_client::app::OutgoingMessage::new(
+            w.alice_id(),
+            "paykit.private_payment_list",
+            body,
+        ))
+        .unwrap();
+    let stored = paykit_lib::records::StoredMessage::new(
+        w.bob_id(),
+        second.app().cert().signed(),
+        signed.plaintext().clone(),
+        None,
+        &w.alice_id(),
+    )
+    .unwrap();
+    let mut regression =
+        paykit_lib::records::PaymentListRecord::read(&legitimate, &w.alice_id()).unwrap();
+    regression.list = stored;
+    regression.msg_ids = vec![signed.msg_id().to_owned()];
+    let regression = regression.to_json().unwrap();
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &regression).await;
+    restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(held.flagged, "list regression was not flagged: {held:?}");
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(legitimate.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn test_protected_payment_list_restored_unreadable_mark_uses_ordinary_acceptance() {
+    let (w, mut source, mut writer, _, _, wrong, _, legitimate) = payment_list_fixture().await;
+    let key = source.app().record_key(&wrong).unwrap();
+    let backup = backup_with_seen_mark(&source.backup().await.unwrap(), &key, br#"{"v":1}"#);
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    drop(source);
+    let mut restored = restored_payer(&w, &backup).await;
+    restored.receive(None).await.unwrap();
+    assert_value_accepted(&restored, &wrong, &legitimate).await;
 }
 
 #[tokio::test]

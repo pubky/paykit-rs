@@ -2936,6 +2936,9 @@ impl Protocol for PaykitProtocol {
         if input.collection.name == Collection::AllowanceProposals.name() {
             return Some(self.pending_mark(input, seen, value));
         }
+        if seen == Some(value) {
+            return None;
+        }
         let own = self.own()?;
         let family = Collection::from_name(&input.collection.name)?;
         let label = match family {
@@ -2944,9 +2947,6 @@ impl Protocol for PaykitProtocol {
             }
             _ => return None,
         };
-        let another_key = |target: &pubky_dispatch_client::app::RecordTarget| {
-            input.record_key(target).is_ok_and(|key| key != input.key)
-        };
         match family {
             Collection::PayerActivity | Collection::PayeeActivity => {
                 let side = if family == Collection::PayerActivity {
@@ -2954,29 +2954,31 @@ impl Protocol for PaykitProtocol {
                 } else {
                     ActivitySide::Payee
                 };
-                if paykit_lib::records::ActivityRecord::read(value, &own.identity, side).is_err() {
-                    return None;
-                }
-                if crate::records::bind_activity(
-                    value,
+                let current =
+                    paykit_lib::records::ActivityRecord::read(value, &own.identity, side).ok()?;
+                let binding = current.binding().ok()?;
+                match crate::records::bind_read(
+                    current,
                     &own.identity,
                     side,
                     label.as_ref(),
                     &input.key,
                     |target| input.record_key(target).ok(),
                     &|endpoint, proof| self.settlement_id(endpoint, proof),
-                )
-                .is_none()
-                {
-                    return Some(Err(
-                        "Paykit wire 5.3: an activity record at another key".into()
-                    ));
+                ) {
+                    Ok(_) => {}
+                    Err(crate::records::BindFailure::WrongKey) => {
+                        return Some(Err(
+                            "Paykit wire 5.3: an activity record at another key".into()
+                        ));
+                    }
+                    Err(crate::records::BindFailure::Invalid) => return None,
                 }
                 let seen = seen.and_then(|seen| {
                     paykit_lib::records::ActivityRecord::read(seen, &own.identity, side).ok()
                 })?;
-                if seen.check_label(label.as_ref()).is_err() {
-                    return None;
+                if seen.binding().ok()? != binding {
+                    return Some(Ok(value.to_vec()));
                 }
                 let natural = seen
                     .natural_key_with(&own.identity, &|endpoint, proof| {
@@ -2987,25 +2989,27 @@ impl Protocol for PaykitProtocol {
                     activity::dispatch_collection(family, label.as_ref()),
                     &natural,
                 );
-                another_key(&target).then(|| Ok(value.to_vec()))
+                (input.record_key(&target).is_ok_and(|key| key != input.key))
+                    .then(|| Ok(value.to_vec()))
             }
             Collection::PaymentLists => {
-                if PaymentListRecord::read(value, &own.identity).is_err() {
-                    return None;
-                }
-                if crate::records::bind_list(value, &own.identity, &input.key, |target| {
+                let current = PaymentListRecord::read(value, &own.identity).ok()?;
+                match crate::records::bind_list_record(current, &input.key, |target| {
                     input.record_key(target).ok()
-                })
-                .is_none()
-                {
-                    return Some(Err(
-                        "Paykit wire 5.4: a payment_lists record at another key".into(),
-                    ));
+                }) {
+                    Ok(_) => {}
+                    Err(crate::records::BindFailure::WrongKey) => {
+                        return Some(Err(
+                            "Paykit wire 5.4: a payment_lists record at another key".into(),
+                        ));
+                    }
+                    Err(crate::records::BindFailure::Invalid) => return None,
                 }
                 let seen =
                     seen.and_then(|seen| PaymentListRecord::read(seen, &own.identity).ok())?;
                 let target = crate::records::list_target(&seen.payee, &seen.app_id);
-                another_key(&target).then(|| Ok(value.to_vec()))
+                (input.record_key(&target).is_ok_and(|key| key != input.key))
+                    .then(|| Ok(value.to_vec()))
             }
             _ => None,
         }

@@ -18,10 +18,12 @@ use paykit_lib::{
 };
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
+use paykit_sdk::{
+    AppScopes, Paykit, PaykitBackup, PaykitConfig, RequestDraft, RequestRef, RequestedScopes,
+};
 use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::store::{MemoryStore, StateStore, WriteBatch};
+use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
@@ -75,28 +77,19 @@ pub async fn inject_raw_value(
         .unwrap();
 }
 
-/// Recreate the readable content cache an installation kept before activity-key qualification.
-/// The client has already authenticated and stored the operation; only its refused content
-/// marker changes, leaving its signed operation, certificate, version and sealed value intact.
-pub fn cache_refused_record_value(
-    store: &Arc<dyn StateStore>,
-    app: &Paykit,
-    key: &[u8; 32],
-    value: &[u8],
-) {
-    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
-    let at = format!("rec/{}", pubky_dispatch_core::enc::b64(key));
-    let bytes = store.get(&ns, at.as_bytes()).unwrap().unwrap();
-    let mut held: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(held["d"]["content"], Value::String("Refused".into()));
-    held["d"]["content"] = serde_json::json!({
-        "Value": pubky_dispatch_core::enc::b64(value),
-    });
-    let mut batch = WriteBatch::new();
-    batch
-        .put(&ns, at.into_bytes(), serde_json::to_vec(&held).unwrap())
+/// Replace the mark a backup carries for one physical record key.
+pub fn backup_with_seen_mark(backup: &PaykitBackup, key: &[u8; 32], mark: &[u8]) -> PaykitBackup {
+    let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let carried = value["seen_marks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|carried| {
+            carried["key"].as_str() == Some(pubky_dispatch_core::enc::b64(key).as_str())
+        })
         .unwrap();
-    store.commit(batch).unwrap();
+    carried["mark"]["mark"] = Value::String(pubky_dispatch_core::enc::b64(mark));
+    PaykitBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
 
 /// Deliver two payment requests to `source` and return their references after it receives them.

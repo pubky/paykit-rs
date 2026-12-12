@@ -479,6 +479,7 @@ impl Paykit {
             |t| self.app.record_key(t).ok(),
             &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
         )
+        .ok()
     }
 
     /// The handle's memo of verified certificates ([`CertificateMemo`]), emptied first
@@ -801,11 +802,19 @@ pub(crate) fn bind_activity(
     settlement: Settlement<'_>,
 ) -> Option<ActivityRecord> {
     let record = ActivityRecord::read(value, own, side).ok()?;
-    bind_read(record, own, side, label, key, record_key, settlement)
+    bind_read(record, own, side, label, key, record_key, settlement).ok()
+}
+
+/// Why a parsed value can't be used at a physical key.
+pub(crate) enum BindFailure {
+    /// Its policy, contents or key derivation doesn't qualify it.
+    Invalid,
+    /// Its derived physical key differs from the key where it was written.
+    WrongKey,
 }
 
 /// The binding of [`bind_activity`] for `record`, read already from the value held at `key`.
-fn bind_read(
+pub(crate) fn bind_read(
     record: ActivityRecord,
     own: &[u8; 32],
     side: ActivitySide,
@@ -813,14 +822,22 @@ fn bind_read(
     key: &[u8; 32],
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
     settlement: Settlement<'_>,
-) -> Option<ActivityRecord> {
-    record.check_label(label).ok()?;
-    let natural = record.natural_key_with(own, settlement).ok()?;
+) -> std::result::Result<ActivityRecord, BindFailure> {
+    record
+        .check_label(label)
+        .map_err(|_| BindFailure::Invalid)?;
+    let natural = record
+        .natural_key_with(own, settlement)
+        .map_err(|_| BindFailure::Invalid)?;
     let target = RecordTarget::new(
         activity::dispatch_collection(side.collection(), label),
         &natural,
     );
-    (record_key(&target)? == *key).then_some(record)
+    let derived = record_key(&target).ok_or(BindFailure::Invalid)?;
+    if derived != *key {
+        return Err(BindFailure::WrongKey);
+    }
+    Ok(record)
 }
 
 /// The sending side of Paykit spec 3.4: an app holding `scopes` sends `stored`, its own
@@ -862,7 +879,21 @@ pub(crate) fn bind_list(
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
 ) -> Option<PaymentListRecord> {
     let record = PaymentListRecord::read(value, own).ok()?;
-    (record_key(&list_target(&record.payee, &record.app_id))? == *key).then_some(record)
+    bind_list_record(record, key, record_key).ok()
+}
+
+/// Bind a parsed `payment_lists` value held at `key`.
+pub(crate) fn bind_list_record(
+    record: PaymentListRecord,
+    key: &[u8; 32],
+    record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
+) -> std::result::Result<PaymentListRecord, BindFailure> {
+    let target = list_target(&record.payee, &record.app_id);
+    let derived = record_key(&target).ok_or(BindFailure::Invalid)?;
+    if derived != *key {
+        return Err(BindFailure::WrongKey);
+    }
+    Ok(record)
 }
 
 /// The client's target of the `payment_lists` record of a payee app.
