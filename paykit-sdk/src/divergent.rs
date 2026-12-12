@@ -694,10 +694,6 @@ impl DivergentWrite {
         self.message.order()
     }
 
-    fn retained_at(&self) -> Result<crate::records::RetainedAt> {
-        self.message.retained_at()
-    }
-
     /// The settlement kept, as bytes.
     fn settlement(&self) -> Result<Option<Vec<u8>>> {
         self.settlement
@@ -1081,7 +1077,7 @@ fn responses_of(
 ) -> Result<Vec<(StoredMessage, crate::records::RetainedAt)>> {
     let mut out = Vec::new();
     for value in values.filter(|value| value.role == WriteRole::Response) {
-        out.push((value.message.stored(own)?, value.retained_at()?));
+        out.push((value.message.stored(own)?, value.message.retained_at()?));
     }
     Ok(out)
 }
@@ -1668,7 +1664,7 @@ impl Paykit {
                 self.rail.settlement_id(endpoint, proof)
             })?;
             let order = value.order()?;
-            let received = value.retained_at()?;
+            let received = value.message.retained_at()?;
             all.push((
                 value.record,
                 received,

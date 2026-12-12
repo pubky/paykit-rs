@@ -4255,37 +4255,6 @@ async fn test_divergent_messages_of_one_millisecond_kept_dropped_and_written_in_
     assert!(got.applied.contains(&ids[1]), "{got:?}");
 }
 
-fn lose_divergent_payee_provider(
-    w: &World,
-    lost_origin: &str,
-    secret: [u8; 32],
-) -> Arc<pubky_dispatch_client::testing::ScriptedDispatch> {
-    use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
-    use pubky_dispatch_core::records::Inbox;
-
-    let lost_generation = w.homeserver.identity_doc(&w.bob_id()).unwrap().generation();
-    let next = ScriptedDispatch::recovering(
-        w.bob.identity().key(),
-        secret,
-        Arc::clone(&w.clock),
-        lost_generation + 1,
-        lost_generation,
-    )
-    .unwrap();
-    let doc = w
-        .bob
-        .sign_next(|body| {
-            body.generation = lost_generation + 1;
-            body.inbox = Inbox::new(DISPATCH_ORIGIN, next.service_key());
-            body.recovery_from = Some(lost_generation);
-        })
-        .unwrap();
-    next.deliver_identity(&doc).unwrap();
-    w.router.remove(lost_origin);
-    w.router.add_dispatch(DISPATCH_ORIGIN, &next);
-    next
-}
-
 async fn divergent_replies_across_loss(another_loss: bool) {
     use pubky_dispatch_client::app::FeedPosition;
     use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
@@ -4328,7 +4297,7 @@ async fn divergent_replies_across_loss(another_loss: bool) {
         )
     };
 
-    let first = lose_divergent_payee_provider(&w, crate::common::BOB_ORIGIN, [0x4e; 32]);
+    let first = crate::replies::lose_payee_provider(&w, crate::common::BOB_ORIGIN, [0x4e; 32]);
     Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
     assert_eq!(shop.app().own_identity().generation(), 2);
     crate::replies::record_request(&w, &mut shop, &request).await;
@@ -4364,7 +4333,7 @@ async fn divergent_replies_across_loss(another_loss: bool) {
         shop.divergent_records().await.unwrap()
     );
 
-    let second = lose_divergent_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
+    let second = crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
     Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
     assert_eq!(shop.app().own_identity().generation(), 3);
     crate::replies::record_request(&w, &mut shop, &request).await;
@@ -4402,7 +4371,7 @@ async fn divergent_replies_across_loss(another_loss: bool) {
     );
 
     if another_loss {
-        lose_divergent_payee_provider(&w, DISPATCH_ORIGIN, [0x70; 32]);
+        crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x70; 32]);
         Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
         assert_eq!(shop.app().own_identity().generation(), 4);
         crate::replies::record_request(&w, &mut shop, &request).await;

@@ -2484,7 +2484,7 @@ async fn test_replies_stored_of_one_millisecond_placed_in_acceptance_order() {
 
 /// Bob's signer declares the payee's Dispatch at `lost_origin` lost and replaces it at the
 /// common recovery origin. This must move Bob's feed generation, not Alice's.
-fn lose_payee_provider(
+pub(crate) fn lose_payee_provider(
     w: &World,
     lost_origin: &str,
     secret: [u8; 32],
@@ -2523,7 +2523,7 @@ fn send_cross_generation_reply(
     kind: &str,
     request_hash: [u8; 32],
     body: serde_json::Value,
-) -> (pubky_dispatch_core::message::MessagePlaintext, String) {
+) -> String {
     let plaintext = w.sign_as(
         &w.alice,
         "wallet",
@@ -2540,10 +2540,9 @@ fn send_cross_generation_reply(
             &[shop.app_id()],
         )
         .unwrap();
-    let msg_id = pubky_dispatch_core::message::Message::parse(plaintext.json(), &[])
+    pubky_dispatch_core::message::Message::parse(plaintext.json(), &[])
         .unwrap()
-        .msg_id;
-    (plaintext, msg_id)
+        .msg_id
 }
 
 fn kept_reply_prefix(w: &World, shop: &Paykit, request: &SignedMessage) -> String {
@@ -2599,14 +2598,14 @@ async fn direct_replies_across_loss() {
         send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     }
     let (kind, hash, body) = rejection(request.hash());
-    let (_, old) = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
+    let old = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     shop.receive(None).await.unwrap();
 
     let second = lose_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
     Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
     assert_eq!(shop.app().own_identity().generation(), 3);
     record_request(&w, &mut shop, &request).await;
-    let (_, new) = send_cross_generation_reply(
+    let new = send_cross_generation_reply(
         &w,
         &wallet,
         &shop,
@@ -2722,7 +2721,7 @@ async fn direct_reply_with_unknown_order_after_another_loss() {
         let (kind, hash, body) = rejection([42; 32]);
         send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     }
-    let (_, old) = send_cross_generation_reply(
+    let old = send_cross_generation_reply(
         &w,
         &wallet,
         &shop,
@@ -2771,7 +2770,7 @@ async fn direct_reply_with_unknown_order_after_another_loss() {
         .unwrap();
     let originals = shop.app().protocol_scan("paykit", b"dw/").await.unwrap();
 
-    let (_, new) = send_cross_generation_reply(
+    let new = send_cross_generation_reply(
         &w,
         &wallet,
         &shop,
@@ -2864,13 +2863,13 @@ async fn replies_across_loss(another_loss: bool, expire: bool) {
         send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     }
     let (kind, hash, body) = rejection(request.hash());
-    let (_, old) = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
+    let old = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     shop.receive(None).await.unwrap();
 
     let second = lose_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
     Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
     assert_eq!(shop.app().own_identity().generation(), 3);
-    let (_, new) = send_cross_generation_reply(
+    let new = send_cross_generation_reply(
         &w,
         &wallet,
         &shop,
@@ -3069,7 +3068,7 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
         send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     }
     let (kind, hash, body) = rejection(request.hash());
-    let (_, old) = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
+    let old = send_cross_generation_reply(&w, &wallet, &shop, &first, kind, hash, body);
     // The intake write and the stored note's first retry are refused for good.
     refuse_writes(&first, 2);
     shop.receive(None).await.unwrap();
@@ -3083,7 +3082,7 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool) {
     let notes = shop.app().protocol_scan("paykit", b"se/").await.unwrap();
     assert!(notes.iter().any(|note| note_id(note) == old));
     record_request(&w, &mut shop, &request).await;
-    let (_, new) = send_cross_generation_reply(
+    let new = send_cross_generation_reply(
         &w,
         &wallet,
         &shop,
