@@ -526,6 +526,12 @@ async fn test_protected_payment_list_restored_foreign_mark_recovers_with_regress
     drop(source);
     let mut restored = restored_payer(&w, &backup).await;
     restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(held.authenticated && held.flagged, "{held:?}");
+    assert!(matches!(
+        held.content,
+        RecordContent::Unreadable(pubky_dispatch_client::app::Unopened::Refused)
+    ));
     assert_eq!(
         restored.app().record_seen(&key).await.unwrap().as_deref(),
         Some(foreign.as_slice())

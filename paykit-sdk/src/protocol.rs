@@ -2953,6 +2953,12 @@ impl Protocol for PaykitProtocol {
                 };
                 let current =
                     paykit_lib::records::ActivityRecord::read(value, &own.identity, side).ok()?;
+                if current.check_label(label.as_ref()).is_err() {
+                    return Some(Err(
+                        "Paykit wire 5.3: an activity record's label doesn't match its policy"
+                            .into(),
+                    ));
+                }
                 let binding = current.binding().ok()?;
                 let current = match crate::records::bind_read(
                     current,
@@ -2977,6 +2983,9 @@ impl Protocol for PaykitProtocol {
                 let seen = seen.and_then(|seen| {
                     paykit_lib::records::ActivityRecord::read(seen, &own.identity, side).ok()
                 })?;
+                if seen.check_label(label.as_ref()).is_err() {
+                    return Some(Ok(value.to_vec()));
+                }
                 let seen_binding = seen.binding().ok()?;
                 if different_natural_binding(binding, seen_binding) {
                     return Some(Ok(value.to_vec()));
