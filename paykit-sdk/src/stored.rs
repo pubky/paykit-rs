@@ -747,22 +747,13 @@ impl Paykit {
             hash: stored.hash(),
             sender: entry.sender,
             msg_id: stored.message().msg_id.clone(),
-            message: if matches!(
-                stored.body(),
-                Body::AllowanceProposal(_)
-                    | Body::AllowanceAcceptance(_)
-                    | Body::AllowanceRejection(_)
-            ) {
-                KeptMessage::taken_at(
-                    &stored,
-                    pubky_dispatch_client::app::FeedPosition {
-                        generation: entry.generation,
-                        seq: entry.seq,
-                    },
-                )
-            } else {
-                KeptMessage::taken(&stored, entry.seq)
-            },
+            message: KeptMessage::taken_at(
+                &stored,
+                pubky_dispatch_client::app::FeedPosition {
+                    generation: entry.generation,
+                    seq: entry.seq,
+                },
+            ),
             placed: false,
         };
         tx.put(&note_key, &note)?;
@@ -1074,24 +1065,48 @@ impl Paykit {
     /// place, and drop its note. A write that fails now is tried again at the next receive;
     /// a message not written within [`crate::KEPT_MESSAGE_MS`] of its acceptance, on the
     /// highest service time verified, is given up, its entry left stored for the host. The
-    /// messages are taken in the order their inbox accepted them, by acceptance time and
-    /// then by the feed `seq` their entries were read at, as the kept replies are, never in
-    /// the order of their `msg_id`s nor of their entries' local IDs.
+    /// messages are taken in inbox acceptance order. Competing responses use their retained feed
+    /// positions and wait if their order is unknown; unrelated entries continue.
     pub(crate) async fn place_stored(
         &mut self,
         pending_read: Option<&pubky_dispatch_client::app::ReceiveReport>,
     ) -> Result<()> {
-        // Every note in the order its inbox accepted its message, never in the order of the
-        // keys, which end in a `msg_id` its sender chooses: by acceptance time, then by the
-        // feed `seq` its entry was read at (`records::KeptOrder`, Paykit spec 8.1), the
-        // token the kept replies carry too. Each is read bound to its key first.
+        // Every note is taken in inbox acceptance order, never by storage key. Competing
+        // responses use their full feed positions and wait if those are incomparable.
         let mut notes = Vec::new();
         for (rest, BoundNote { note, message }) in self.local_scan(key::STORED_NOTES).await? {
             let note_key = format!("{}{rest}", key::STORED_NOTES);
-            notes.push((note.message.order()?, note_key, note, message));
+            notes.push((
+                note.message.retained_at()?,
+                note.message.order()?,
+                note_key,
+                note,
+                message,
+            ));
         }
-        notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (order, note_key, mut note, stored) in notes {
+        let (ranks, deferred) = crate::activity::response_placement(
+            &notes,
+            |item| {
+                if item.3.placed {
+                    None
+                } else {
+                    crate::activity::response_group(&item.4, item.0)
+                }
+            },
+            |item| item.0,
+            |item| item.2.clone(),
+            |a, b| self.app.received_order(a, b),
+        );
+        notes.sort_by_key(|item| {
+            (
+                item.0.accepted_at(),
+                crate::activity::response_group(&item.4, item.0),
+                ranks.get(&item.2).copied().unwrap_or(usize::MAX),
+                item.1 .1,
+                item.2.clone(),
+            )
+        });
+        for (received, order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
                 // corrupt store, never a message past its window.
@@ -1124,7 +1139,8 @@ impl Paykit {
                             role,
                             creates,
                             stored.clone(),
-                            order,
+                            received,
+                            deferred.contains(&note_key),
                             Tx::default(),
                         )
                         .await?
@@ -1454,13 +1470,15 @@ impl Paykit {
     /// (Paykit spec 8.1). A record absent while the copy of its side may lack records
     /// ([`Paykit::side_unlisted`]) waits, never given up meanwhile, and the message is placed
     /// once the records are listed. A value that never opens stays as it is.
+    #[allow(clippy::too_many_arguments)] // the message, its retained position and placement state
     pub(crate) async fn place_note(
         &mut self,
         target: &ActivityTarget,
         role: Role,
         creates: bool,
         stored: StoredMessage,
-        order: crate::records::KeptOrder,
+        order: crate::records::RetainedAt,
+        defer_write: bool,
         locals: Tx,
     ) -> Result<Placed> {
         // A batch of this write the client still keeps may land: nothing more is written, and
@@ -1510,13 +1528,16 @@ impl Paykit {
         // Over a divergent record its user hasn't confirmed, only a stop is written, and while
         // messages kept over it before this one wait to be written, they go first: the
         // message waits, within its own window (Paykit spec 6, 8.1 "Stored entries").
-        if Box::pin(self.divergent_write_waits(&key, &stored, Some(order))).await? {
+        if Box::pin(self.divergent_write_waits(&key, &stored, Some(order.order()))).await? {
             return Ok(Placed::Not);
         }
         // Without the current data epoch's key of the record's scope, nothing can be sealed
         // there yet: the message waits for it, within its window.
         let scope = target.record_target().collection.policy.read_scope;
         if self.app.scope_key(self.app.data_epoch(), &scope).is_none() {
+            return Ok(Placed::Not);
+        }
+        if defer_write {
             return Ok(Placed::Not);
         }
         match content {
@@ -1547,22 +1568,29 @@ impl Paykit {
                     return Ok(Placed::Done);
                 }
                 if role == Role::Receipt {
-                    return Box::pin(self.place_receipt(target, &record, stored, order, locals))
-                        .await;
+                    return Box::pin(self.place_receipt(
+                        target,
+                        &record,
+                        stored,
+                        order.order(),
+                        locals,
+                    ))
+                    .await;
                 }
                 // A payer's reply never takes the response while a different one its inbox
                 // accepted earlier is still kept to write, as at receive: it is only
                 // reflected, and the earlier one is the response once written.
-                if role == Role::Response
-                    && record.response.is_none()
-                    && crate::activity::replied_before(
-                        &record,
-                        &stored,
-                        order,
-                        &Box::pin(self.replies_kept(&key, &stored)).await?,
-                    )
-                {
-                    return self.write_placed(target, stored, locals, true).await;
+                if role == Role::Response && record.response.is_none() {
+                    let kept = Box::pin(self.replies_kept(&key, &stored)).await?;
+                    match crate::activity::replied_before(&record, &stored, order, &kept, |a, b| {
+                        self.app.received_order(a, b)
+                    }) {
+                        crate::activity::ResponsePlacement::Reflect => {
+                            return self.write_placed(target, stored, locals, true).await;
+                        }
+                        crate::activity::ResponsePlacement::Wait => return Ok(Placed::Not),
+                        crate::activity::ResponsePlacement::Place => {}
+                    }
                 }
             }
         }
@@ -1577,7 +1605,7 @@ impl Paykit {
         &self,
         record: &[u8; 32],
         stored: &StoredMessage,
-    ) -> Result<Vec<(StoredMessage, crate::records::KeptOrder)>> {
+    ) -> Result<Vec<(StoredMessage, crate::records::RetainedAt)>> {
         let own = self.identity();
         let sender = stored.sender();
         let mut kept = Vec::new();
@@ -1585,12 +1613,12 @@ impl Paykit {
             .local_scan::<KeptMessage>(&key::kept_reply(&sender, record, ""))
             .await?
         {
-            kept.push((message.stored(&own)?, message.order()?));
+            kept.push((message.stored(&own)?, message.retained_at()?));
         }
         let prefix = key::stored_notes_of(&sender);
         for (_, BoundNote { note, message }) in self.local_scan(&prefix).await? {
             if !note.placed {
-                kept.push((message, note.message.order()?));
+                kept.push((message, note.message.retained_at()?));
             }
         }
         kept.extend(Box::pin(self.responses_kept_over(record)).await?);

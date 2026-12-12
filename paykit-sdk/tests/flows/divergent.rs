@@ -4255,6 +4255,207 @@ async fn test_divergent_messages_of_one_millisecond_kept_dropped_and_written_in_
     assert!(got.applied.contains(&ids[1]), "{got:?}");
 }
 
+fn lose_divergent_payee_provider(
+    w: &World,
+    lost_origin: &str,
+    secret: [u8; 32],
+) -> Arc<pubky_dispatch_client::testing::ScriptedDispatch> {
+    use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
+    use pubky_dispatch_core::records::Inbox;
+
+    let lost_generation = w.homeserver.identity_doc(&w.bob_id()).unwrap().generation();
+    let next = ScriptedDispatch::recovering(
+        w.bob.identity().key(),
+        secret,
+        Arc::clone(&w.clock),
+        lost_generation + 1,
+        lost_generation,
+    )
+    .unwrap();
+    let doc = w
+        .bob
+        .sign_next(|body| {
+            body.generation = lost_generation + 1;
+            body.inbox = Inbox::new(DISPATCH_ORIGIN, next.service_key());
+            body.recovery_from = Some(lost_generation);
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    w.router.remove(lost_origin);
+    w.router.add_dispatch(DISPATCH_ORIGIN, &next);
+    next
+}
+
+async fn divergent_replies_across_loss(another_loss: bool) {
+    use pubky_dispatch_client::app::FeedPosition;
+    use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
+
+    let w = World::new();
+    let base = store();
+    let wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = crate::replies::request_with_reference(&w, &shop, "order-1");
+    let shop_app_id = shop.app_id();
+    let send = |service: &ScriptedDispatch,
+                kind: &str,
+                request_hash: [u8; 32],
+                body: serde_json::Value| {
+        let plaintext = w.sign_as(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            kind,
+            vec![request_hash],
+            body.as_object().cloned().unwrap(),
+        );
+        service
+            .send_plaintext(
+                w.alice_id(),
+                wallet.app().cert(),
+                &plaintext,
+                &[shop_app_id],
+            )
+            .unwrap();
+        pubky_dispatch_core::message::Message::parse(plaintext.json(), &[])
+            .unwrap()
+            .msg_id
+    };
+    let rejection = || {
+        (
+            "paykit.payment_request_rejection",
+            serde_json::json!({ "reason": null, "label": null }),
+        )
+    };
+
+    let first = lose_divergent_payee_provider(&w, crate::common::BOB_ORIGIN, [0x4e; 32]);
+    Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+    assert_eq!(shop.app().own_identity().generation(), 2);
+    crate::replies::record_request(&w, &mut shop, &request).await;
+    let request_ref = RequestRef {
+        payee: w.bob_id(),
+        request_hash: request.hash(),
+    };
+    let record = sale(&shop, &request_ref).await.record;
+    set_divergent(&base, &shop, &record, true);
+    shop.receive(None).await.unwrap();
+    for _ in 0..24 {
+        let (kind, body) = rejection();
+        send(&first, kind, [42; 32], body);
+    }
+    let old = send(
+        &first,
+        "paykit.payment_request_acceptance",
+        request.hash(),
+        serde_json::json!({ "label": null }),
+    );
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.app()
+            .protocol_scan("paykit", b"dw/")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "sales={:?} kept={:?} stored={:?} divergent={:?}",
+        shop.payee_activity().await.unwrap(),
+        shop.app().protocol_scan("paykit", b"pr/").await.unwrap(),
+        shop.app().protocol_scan("paykit", b"se/").await.unwrap(),
+        shop.divergent_records().await.unwrap()
+    );
+
+    let second = lose_divergent_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
+    Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+    assert_eq!(shop.app().own_identity().generation(), 3);
+    crate::replies::record_request(&w, &mut shop, &request).await;
+    set_divergent(&base, &shop, &record, true);
+    let new = send(
+        &second,
+        "paykit.payment_request_acceptance",
+        request.hash(),
+        serde_json::json!({ "label": null }),
+    );
+    shop.receive(None).await.unwrap();
+    let originals = shop.app().protocol_scan("paykit", b"dw/").await.unwrap();
+    assert_eq!(originals.len(), 2, "{originals:?}");
+    let received = |id: &str| {
+        let (_, raw) = originals
+            .iter()
+            .find(|(key, _)| key.ends_with(id.as_bytes()))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        let data = &value["d"]["message"];
+        (
+            data["accepted_at"].as_u64().unwrap(),
+            FeedPosition {
+                generation: value["d"]["seen"]["generation"].as_u64().unwrap(),
+                seq: data["seq"].as_u64().unwrap(),
+            },
+        )
+    };
+    let (old_ms, old_position) = received(&old);
+    let (new_ms, new_position) = received(&new);
+    assert_eq!(old_ms, new_ms);
+    assert!(
+        old_position.generation < new_position.generation && old_position.seq > new_position.seq,
+        "{old_position:?} {new_position:?}"
+    );
+
+    if another_loss {
+        lose_divergent_payee_provider(&w, DISPATCH_ORIGIN, [0x70; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        assert_eq!(shop.app().own_identity().generation(), 4);
+        crate::replies::record_request(&w, &mut shop, &request).await;
+        set_divergent(&base, &shop, &record, true);
+    }
+    assert_eq!(
+        shop.app().received_order(old_position, new_position),
+        (!another_loss).then_some(std::cmp::Ordering::Less)
+    );
+
+    confirm(&mut shop, &record).await.unwrap();
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    let activity = sale(&shop, &request_ref).await;
+    if another_loss {
+        assert_eq!(activity.status, PayeeStatus::Requested);
+        assert_eq!(in_role(&shop, &record, "response").await, None);
+        assert_eq!(
+            shop.app().protocol_scan("paykit", b"dw/").await.unwrap(),
+            originals,
+            "raw sequence fallback retired an incomparable original"
+        );
+    } else {
+        assert_eq!(activity.status, PayeeStatus::Accepted);
+        assert_eq!(in_role(&shop, &record, "response").await, Some(old));
+        let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(held.content.value().unwrap()).unwrap();
+        assert!(value["msg_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == Some(new.as_str())));
+        assert!(shop
+            .app()
+            .protocol_scan("paykit", b"dw/")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_divergent_replies_across_generations_of_one_millisecond_placed_in_received_order() {
+    divergent_replies_across_loss(false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_replies_across_generations_with_unknown_order_stay_retained() {
+    divergent_replies_across_loss(true).await;
+}
+
 #[tokio::test]
 async fn test_divergent_paused_list_above_the_payees_generation_pauses_nothing() {
     // Bob's shop's list is of a generation his identity hasn't reached, and its record is

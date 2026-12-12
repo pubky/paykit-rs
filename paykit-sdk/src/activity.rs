@@ -7,6 +7,8 @@
 //! message for a role already held is still processed, but not stored: its `msg_id` joins
 //! the bounded list of others the record reflects (Paykit wire 5.3).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use paykit_lib::bodies::period_details_order;
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{
@@ -168,32 +170,123 @@ fn stored_ids(record: &ActivityRecord) -> Vec<String> {
         .collect()
 }
 
-/// Whether `message`, a payer's reply to a request (the response role), would take the
-/// empty response of `record` while a different reply from its sender to the same request,
-/// which its inbox accepted before it, at `order` ([`crate::records::KeptOrder`]), is still
-/// kept to write: one of `kept` the record doesn't reflect yet. The earlier of two
-/// different replies is the record's response (Paykit spec 6, 8.1), so the later one is
-/// then only reflected ([`reflect`]).
+/// The decision for a response whose record role is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponsePlacement {
+    /// This response is the proven earliest and takes the role.
+    Place,
+    /// An earlier different response is still kept; only reflect this one.
+    Reflect,
+    /// Competing responses cannot be ordered; retain this one without writing it.
+    Wait,
+}
+
+/// The responses that compete for one role at one acceptance millisecond.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ResponseGroup {
+    sender: [u8; 32],
+    request: Option<[u8; 32]>,
+    accepted_at: u64,
+}
+
+pub(crate) fn response_group(
+    message: &StoredMessage,
+    received: crate::records::RetainedAt,
+) -> Option<ResponseGroup> {
+    (Role::of(message.body()) == Some(Role::Response)).then_some(ResponseGroup {
+        sender: message.sender(),
+        request: message.message().refs.first().copied(),
+        accepted_at: received.accepted_at(),
+    })
+}
+
+/// Return each response's proven order rank within its group, and the keys left unresolved.
+/// A proven winner and any proven losers keep their ranks even when later losers cannot be
+/// ordered. Unrelated groups are decided independently.
+pub(crate) fn response_placement<T>(
+    items: &[T],
+    group: impl Fn(&T) -> Option<ResponseGroup>,
+    received: impl Fn(&T) -> crate::records::RetainedAt,
+    key: impl Fn(&T) -> String,
+    order: impl Fn(
+        pubky_dispatch_client::app::FeedPosition,
+        pubky_dispatch_client::app::FeedPosition,
+    ) -> Option<std::cmp::Ordering>,
+) -> (BTreeMap<String, usize>, BTreeSet<String>) {
+    let mut groups = BTreeMap::<ResponseGroup, Vec<usize>>::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(group) = group(item) {
+            groups.entry(group).or_default().push(index);
+        }
+    }
+    let mut ranks = BTreeMap::new();
+    let mut deferred = BTreeSet::new();
+    for indices in groups.into_values() {
+        let mut remaining = indices;
+        let mut rank = 0;
+        while !remaining.is_empty() {
+            if remaining.len() == 1 {
+                ranks.insert(key(&items[remaining[0]]), rank);
+                break;
+            }
+            let first = crate::records::first_received(&remaining, |a, b| {
+                crate::records::compare_retained(received(&items[*a]), received(&items[*b]), &order)
+            });
+            match first {
+                Some(first) => {
+                    ranks.insert(key(&items[remaining[first]]), rank);
+                    remaining.remove(first);
+                    rank += 1;
+                }
+                None => {
+                    deferred.extend(remaining.into_iter().map(|index| key(&items[index])));
+                    break;
+                }
+            }
+        }
+    }
+    (ranks, deferred)
+}
+
+/// Decide a response against other responses still kept for the same record role, using the
+/// original feed order at equal acceptance times. No sequence or storage-key fallback is
+/// allowed when the feed positions are incomparable.
 pub(crate) fn replied_before(
     record: &ActivityRecord,
     message: &StoredMessage,
-    order: crate::records::KeptOrder,
-    kept: &[(StoredMessage, crate::records::KeptOrder)],
-) -> bool {
+    order: crate::records::RetainedAt,
+    kept: &[(StoredMessage, crate::records::RetainedAt)],
+    received_order: impl Fn(
+        pubky_dispatch_client::app::FeedPosition,
+        pubky_dispatch_client::app::FeedPosition,
+    ) -> Option<std::cmp::Ordering>,
+) -> ResponsePlacement {
     let reply_to = |m: &StoredMessage| {
         Role::of(m.body()) == Some(Role::Response)
             && m.sender() == message.sender()
             && m.message().refs.first() == message.message().refs.first()
     };
-    reply_to(message)
-        && record.response.is_none()
-        && !record.reflects(&message.message().msg_id)
-        && kept.iter().any(|(other, at)| {
-            *at < order
-                && other.hash() != message.hash()
-                && reply_to(other)
-                && !record.reflects(&other.message().msg_id)
-        })
+    if !reply_to(message) || record.response.is_some() || record.reflects(&message.message().msg_id)
+    {
+        return ResponsePlacement::Place;
+    }
+    let mut responses = vec![(message, order)];
+    responses.extend(kept.iter().filter_map(|(other, at)| {
+        (other.hash() != message.hash()
+            && reply_to(other)
+            && !record.reflects(&other.message().msg_id))
+        .then_some((other, *at))
+    }));
+    if responses.len() == 1 {
+        return ResponsePlacement::Place;
+    }
+    match crate::records::first_received(&responses, |a, b| {
+        crate::records::compare_retained(a.1, b.1, &received_order)
+    }) {
+        Some(0) => ResponsePlacement::Place,
+        Some(_) => ResponsePlacement::Reflect,
+        None => ResponsePlacement::Wait,
+    }
 }
 
 /// Reflect `message` in `record` by its `msg_id` only, leaving every role as it is: a
@@ -367,6 +460,160 @@ pub(crate) fn read(
 mod tests {
     use super::*;
     use paykit_lib::derive::natural_key;
+
+    struct OrderedResponse {
+        key: &'static str,
+        group: ResponseGroup,
+        at: crate::records::RetainedAt,
+    }
+
+    fn ordered_response(key: &'static str, at: crate::records::RetainedAt) -> OrderedResponse {
+        OrderedResponse {
+            key,
+            group: ResponseGroup {
+                sender: [7; 32],
+                request: Some([8; 32]),
+                accepted_at: at.accepted_at(),
+            },
+            at,
+        }
+    }
+
+    fn response_ranks(
+        items: &[OrderedResponse],
+        order: impl Fn(
+            pubky_dispatch_client::app::FeedPosition,
+            pubky_dispatch_client::app::FeedPosition,
+        ) -> Option<std::cmp::Ordering>,
+    ) -> (BTreeMap<String, usize>, BTreeSet<String>) {
+        response_placement(
+            items,
+            |item| Some(item.group),
+            |item| item.at,
+            |item| item.key.into(),
+            order,
+        )
+    }
+
+    #[test]
+    fn test_activity_legacy_order_needs_generation_only_at_equal_times() {
+        let legacy = crate::records::RetainedAt::parts((10, 9), None);
+        let later = crate::records::RetainedAt::parts(
+            (11, 1),
+            Some(pubky_dispatch_client::app::FeedPosition {
+                generation: 2,
+                seq: 1,
+            }),
+        );
+        assert_eq!(
+            crate::records::compare_retained(legacy, later, |_, _| unreachable!()),
+            Some(std::cmp::Ordering::Less)
+        );
+        let different_times = [legacy, later];
+        assert_eq!(
+            crate::records::first_received(&different_times, |a, b| {
+                crate::records::compare_retained(*a, *b, |_, _| unreachable!())
+            }),
+            Some(0)
+        );
+        let same_time = crate::records::RetainedAt::parts(
+            (10, 1),
+            Some(pubky_dispatch_client::app::FeedPosition {
+                generation: 2,
+                seq: 1,
+            }),
+        );
+        assert_eq!(
+            crate::records::compare_retained(legacy, same_time, |a, b| {
+                Some(a.generation.cmp(&b.generation))
+            }),
+            None
+        );
+        let items = [
+            ordered_response("legacy", legacy),
+            ordered_response("current", same_time),
+        ];
+        let (ranks, deferred) = response_ranks(&items, |_, _| unreachable!());
+        assert!(ranks.is_empty());
+        assert_eq!(
+            deferred,
+            BTreeSet::from(["legacy".to_owned(), "current".to_owned()])
+        );
+    }
+
+    #[test]
+    fn test_activity_legacy_and_current_unrelated_groups_both_proceed() {
+        let items = [
+            ordered_response("legacy", crate::records::RetainedAt::parts((10, 9), None)),
+            ordered_response(
+                "current",
+                crate::records::RetainedAt::parts(
+                    (11, 1),
+                    Some(pubky_dispatch_client::app::FeedPosition {
+                        generation: 2,
+                        seq: 1,
+                    }),
+                ),
+            ),
+        ];
+        let (ranks, deferred) = response_ranks(&items, |_, _| unreachable!());
+        assert_eq!(deferred, BTreeSet::new());
+        assert_eq!(ranks.get("legacy"), Some(&0));
+        assert_eq!(ranks.get("current"), Some(&0));
+    }
+
+    #[test]
+    fn test_activity_cross_generation_losers_follow_received_order() {
+        let at = |generation, seq| {
+            ordered_response(
+                match generation {
+                    2 => "winner",
+                    3 => "second",
+                    _ => "third",
+                },
+                crate::records::RetainedAt::parts(
+                    (10, seq),
+                    Some(pubky_dispatch_client::app::FeedPosition { generation, seq }),
+                ),
+            )
+        };
+        let items = [at(4, 1), at(3, 20), at(2, 30)];
+        let (ranks, deferred) = response_ranks(&items, |a, b| {
+            Some(a.generation.cmp(&b.generation).then(a.seq.cmp(&b.seq)))
+        });
+        assert!(deferred.is_empty());
+        assert_eq!(ranks.get("winner"), Some(&0));
+        assert_eq!(ranks.get("second"), Some(&1));
+        assert_eq!(ranks.get("third"), Some(&2));
+    }
+
+    #[test]
+    fn test_activity_unresolved_losers_do_not_block_proven_winner() {
+        let item = |key, generation| {
+            ordered_response(
+                key,
+                crate::records::RetainedAt::parts(
+                    (10, generation),
+                    Some(pubky_dispatch_client::app::FeedPosition {
+                        generation,
+                        seq: generation,
+                    }),
+                ),
+            )
+        };
+        let items = [item("third", 3), item("second", 2), item("winner", 1)];
+        let (ranks, deferred) = response_ranks(&items, |a, b| match (a.generation, b.generation) {
+            (1, 2 | 3) => Some(std::cmp::Ordering::Less),
+            (2 | 3, 1) => Some(std::cmp::Ordering::Greater),
+            (2, 3) | (3, 2) => None,
+            _ => Some(std::cmp::Ordering::Equal),
+        });
+        assert_eq!(ranks.get("winner"), Some(&0));
+        assert_eq!(
+            deferred,
+            BTreeSet::from(["second".to_owned(), "third".to_owned()])
+        );
+    }
 
     #[test]
     fn test_answer_state_side_unknown_member() {
