@@ -161,13 +161,16 @@ impl Kind {
         }
     }
 
-    /// Whether the sender meets the contacts requirement for proposing, accepting or
-    /// rejecting an Allowance (Paykit spec 3.3). An Allowance-only app can receive all
-    /// three, and a user's end does not require contacts.
+    /// Whether the sender meets the extra contacts requirement for proposing, accepting or
+    /// rejecting an Allowance, or sending a resend request (Paykit spec 3.3). An Allowance-only
+    /// app can receive all three, and a user's end does not require contacts.
     pub fn has_allowance_sender_contacts(self, sender: &[String]) -> bool {
         !matches!(
             self,
-            Self::AllowanceProposal | Self::AllowanceAcceptance | Self::AllowanceRejection
+            Self::AllowanceProposal
+                | Self::AllowanceAcceptance
+                | Self::AllowanceRejection
+                | Self::ResendRequest
         ) || sender.iter().any(|scope| scope == scopes::CONTACTS)
     }
 
@@ -384,8 +387,8 @@ fn body_label(message: &Message) -> Result<Option<&str>> {
 ///   the payee's other messages about a request are narrowed by its label where the request is
 ///   read ([`check_sender_for_request`]);
 /// - an extension kind `<prefix>.<name>` needs `paykit_ext:<prefix>` in the sender's certificate;
-/// - a `resend_request` names no kinds: any Paykit App may send it, one holding at least one
-///   of Paykit's scopes.
+/// - a `resend_request` names no kinds: any Paykit App holding at least one of Paykit's scopes
+///   and `paykit_contacts` may send it.
 ///
 /// Security: a stored message is checked here when it is read (Paykit wire 5.2), as at the
 /// inbox, so no own app can put in a shared record a message its sender wasn't allowed to
@@ -410,14 +413,14 @@ pub fn check_sender_scopes(message: &Message, sender: &[String]) -> Result<()> {
         }
         MessageKind::Paykit(kind) => kind,
     };
-    if !kind.has_allowance_sender_contacts(sender) {
-        return invalid(
-            "Paykit spec 3.3: an Allowance proposal or answer requires paykit_contacts to send",
-        );
-    }
     if !holds_role(sender, kind.senders()) {
         return invalid(
             "Paykit spec 3.3: the sender's certificate holds no scope that sends the kind",
+        );
+    }
+    if !kind.has_allowance_sender_contacts(sender) {
+        return invalid(
+            "Paykit spec 3.3: an Allowance proposal or answer, or a resend_request, requires paykit_contacts to send",
         );
     }
     let label = body_label(message)?;
@@ -1074,6 +1077,47 @@ mod tests {
         wallet.check_scopes(&resend, &shop).unwrap();
         // An own app of another protocol only takes no Paykit kind either.
         assert!(check_kind_scopes(&resend, &owned(&["paykit_pay"]), &owned(&["chat"])).is_err());
+    }
+
+    #[test]
+    fn test_kinds_rules_resend_request_requires_sender_contacts() {
+        let identity = IdentityKey::from_secret([6; 32]);
+        let rules = PaykitKindRules::new(owned(&["paykit_pay", "paykit_contacts"]));
+        let resend = message(Kind::ResendRequest.as_str(), json!({ "msg_ids": [] }));
+        for scopes in [&["paykit_pay"][..], &["paykit_allowance"][..]] {
+            let error = check_sender_scopes(&resend, &owned(scopes))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Paykit spec 3.3: an Allowance proposal or answer, or a resend_request, requires paykit_contacts to send"),
+                "{scopes:?}: {error}"
+            );
+        }
+
+        let allowance_only = issued(
+            &identity,
+            &["paykit_allowance"],
+            &[Permission::ClaimsRead, Permission::ReplyAdd],
+        );
+        crate::scopes::check_certificate(&allowance_only).unwrap();
+        let error = rules
+            .check_scopes(&resend, &allowance_only)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("paykit_contacts"), "{error}");
+
+        let with_contacts = issued(
+            &identity,
+            &["paykit_pay", "paykit_contacts"],
+            &[
+                Permission::ClaimsRead,
+                Permission::ClaimsWrite,
+                Permission::ListsRead,
+                Permission::ReplyAdd,
+            ],
+        );
+        crate::scopes::check_certificate(&with_contacts).unwrap();
+        rules.check_scopes(&resend, &with_contacts).unwrap();
     }
 
     #[test]
