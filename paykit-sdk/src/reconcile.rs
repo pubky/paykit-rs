@@ -131,7 +131,7 @@ struct Obligation {
 
 enum RebuiltEntry {
     Unrebuildable,
-    Entry(JournalEntry),
+    Entry(Box<JournalEntry>),
 }
 
 impl Paykit {
@@ -728,7 +728,7 @@ impl Paykit {
                 .map(|period| KeptPeriod::of(&PeriodRef::from(period))),
         };
         entry.keep_carrier(&carrier);
-        Ok(RebuiltEntry::Entry(entry))
+        Ok(RebuiltEntry::Entry(Box::new(entry)))
     }
 
     /// Write the user's resolution of a doubtful attempt (Paykit spec 7.3): `done` with basis
