@@ -12,7 +12,9 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, inject_raw_value, list_version, request_from, store, World};
+use crate::common::{
+    draft, inject_raw_value, list_version, receive_two_payer_requests, request_from, store, World,
+};
 
 async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
@@ -34,37 +36,7 @@ async fn test_restore_foreign_seen_mark_recovers_only_at_valid_successor() {
     let _shop = w.shop().await;
     let mut source = w.wallet("source").await;
     let mut writer = w.wallet("writer").await;
-    source.app_mut().invite(&w.bob_id()).await.unwrap();
-    let request = |reference: &str| {
-        let body = serde_json::json!({
-            "amount": { "asset": "btc", "value": "1" },
-            "payment_reference": reference,
-            "proposal_expires_at": null,
-            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
-        });
-        w.sign_as(
-            &w.bob,
-            "shop",
-            &w.alice,
-            "paykit.payment_request",
-            Vec::new(),
-            body.as_object().cloned().unwrap(),
-        )
-    };
-    let first = request("order-first");
-    let second = request("order-second");
-    for plaintext in [&first, &second] {
-        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
-    }
-    source.receive(None).await.unwrap();
-    let first_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: first.hash(),
-    };
-    let second_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: second.hash(),
-    };
+    let (first_ref, second_ref) = receive_two_payer_requests(&w, &mut source).await;
     let natural = crate::outcome_record::payer_record(&first_ref);
     let wrong = crate::outcome_record::payer_record(&second_ref);
 

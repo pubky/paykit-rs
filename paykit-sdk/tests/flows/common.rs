@@ -99,6 +99,46 @@ pub fn cache_refused_record_value(
     store.commit(batch).unwrap();
 }
 
+/// Deliver two payment requests to `source` and return their references after it receives them.
+pub async fn receive_two_payer_requests(
+    w: &World,
+    source: &mut Paykit,
+) -> (RequestRef, RequestRef) {
+    source.app_mut().invite(&w.bob_id()).await.unwrap();
+    let request = |reference: &str| {
+        let body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": reference,
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+        });
+        w.sign_as(
+            &w.bob,
+            "shop",
+            &w.alice,
+            "paykit.payment_request",
+            Vec::new(),
+            body.as_object().cloned().unwrap(),
+        )
+    };
+    let first = request("order-first");
+    let second = request("order-second");
+    for plaintext in [&first, &second] {
+        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
+    }
+    source.receive(None).await.unwrap();
+    (
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: first.hash(),
+        },
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: second.hash(),
+        },
+    )
+}
+
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
     use pubky_dispatch_client::app::{Protocol, LISTING_PAGES_PER_READ};

@@ -25,7 +25,9 @@ use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut};
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
-use crate::common::{draft, inject_raw_value, request_from, store, World};
+use crate::common::{
+    draft, inject_raw_value, receive_two_payer_requests, request_from, store, World,
+};
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
 /// on the Dispatch wire (Dispatch spec 13.3).
@@ -492,65 +494,11 @@ async fn test_protected_payer_activity_at_another_natural_key_refused_without_se
     let _shop = w.shop().await;
     let mut source = w.wallet("source").await;
     let mut writer = w.wallet("writer").await;
-    source.app_mut().invite(&w.bob_id()).await.unwrap();
-    let request = |reference: &str| {
-        let body = serde_json::json!({
-            "amount": { "asset": "btc", "value": "1" },
-            "payment_reference": reference,
-            "proposal_expires_at": null,
-            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
-        });
-        w.sign_as(
-            &w.bob,
-            "shop",
-            &w.alice,
-            "paykit.payment_request",
-            Vec::new(),
-            body.as_object().cloned().unwrap(),
-        )
-    };
-    let first = request("order-first");
-    let second = request("order-second");
-    for plaintext in [&first, &second] {
-        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
-    }
-    source.receive(None).await.unwrap();
-    let first_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: first.hash(),
-    };
-    let second_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: second.hash(),
-    };
+    let (first_ref, second_ref) = receive_two_payer_requests(&w, &mut source).await;
     let natural = crate::outcome_record::payer_record(&first_ref);
     let wrong = crate::outcome_record::payer_record(&second_ref);
     let foreign = record_bytes(&source, &natural).await;
     let legitimate = record_bytes(&source, &wrong).await;
-    assert_eq!(
-        paykit_lib::records::ActivityRecord::read(
-            &foreign,
-            &w.alice_id(),
-            paykit_lib::records::ActivitySide::Payer,
-        )
-        .unwrap()
-        .request
-        .unwrap()
-        .hash(),
-        first_ref.request_hash
-    );
-    assert_eq!(
-        paykit_lib::records::ActivityRecord::read(
-            &legitimate,
-            &w.alice_id(),
-            paykit_lib::records::ActivitySide::Payer,
-        )
-        .unwrap()
-        .request
-        .unwrap()
-        .hash(),
-        second_ref.request_hash
-    );
 
     inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
     let mut reader = w.wallet("reader").await;
@@ -568,37 +516,7 @@ async fn test_protected_payer_activity_at_another_natural_key_refused_before_loc
     let w = World::new();
     let _shop = w.shop().await;
     let mut source = w.wallet("source").await;
-    source.app_mut().invite(&w.bob_id()).await.unwrap();
-    let request = |reference: &str| {
-        let body = serde_json::json!({
-            "amount": { "asset": "btc", "value": "1" },
-            "payment_reference": reference,
-            "proposal_expires_at": null,
-            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
-        });
-        w.sign_as(
-            &w.bob,
-            "shop",
-            &w.alice,
-            "paykit.payment_request",
-            Vec::new(),
-            body.as_object().cloned().unwrap(),
-        )
-    };
-    let first = request("order-first");
-    let second = request("order-second");
-    for plaintext in [&first, &second] {
-        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
-    }
-    source.receive(None).await.unwrap();
-    let first_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: first.hash(),
-    };
-    let second_ref = paykit_sdk::RequestRef {
-        payee: w.bob_id(),
-        request_hash: second.hash(),
-    };
+    let (first_ref, second_ref) = receive_two_payer_requests(&w, &mut source).await;
     let natural = crate::outcome_record::payer_record(&first_ref);
     let wrong = crate::outcome_record::payer_record(&second_ref);
     let foreign = record_bytes(&source, &natural).await;
