@@ -1060,6 +1060,93 @@ impl Paykit {
         })
     }
 
+    /// Give up every unresolved response past its window before any pool drops a competitor.
+    /// The same response group may span stored entries, kept replies and divergent writes;
+    /// retiring one member must never leave another looking like a proven singleton.
+    async fn expire_unordered_responses(&mut self) -> Result<()> {
+        enum Pool {
+            Stored(Box<StoredNote>),
+            Kept,
+            Divergent,
+        }
+
+        let own = self.identity();
+        let mut pending = Vec::new();
+        for (rest, BoundNote { note, message }) in self.local_scan(key::STORED_NOTES).await? {
+            if note.placed {
+                continue;
+            }
+            let received = note.message.retained_at()?;
+            let note_key = format!("{}{rest}", key::STORED_NOTES);
+            pending.push((received, note_key, message, Pool::Stored(Box::new(note))));
+        }
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+            let received = kept.retained_at()?;
+            let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+            pending.push((received, kept_key, kept.stored(&own)?, Pool::Kept));
+        }
+        for (rest, kept) in self
+            .local_scan::<crate::divergent::DivergentWrite>(key::DIVERGENT_WRITES)
+            .await?
+        {
+            let (stored, received) = kept.pending_message(&own)?;
+            let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
+            pending.push((received, kept_key, stored, Pool::Divergent));
+        }
+        let (_, deferred) = crate::activity::response_placement(
+            &pending,
+            |item| crate::activity::response_group(&item.2, item.0),
+            |item| item.0,
+            |item| item.1.clone(),
+            |a, b| self.app.received_order(a, b),
+        );
+        let service = self.service_time();
+        let mut blocked = std::collections::BTreeSet::new();
+        for (received, key, stored, _) in &pending {
+            if !deferred.contains(key) || !past_window(received.accepted_at(), service) {
+                continue;
+            }
+            let Some(group) = crate::activity::response_group(stored, *received) else {
+                continue;
+            };
+            if self.held_write_kept(stored).await? {
+                blocked.insert(group);
+            }
+        }
+        for (received, kept_key, stored, pool) in pending {
+            if !deferred.contains(&kept_key)
+                || !past_window(received.accepted_at(), service)
+                || crate::activity::response_group(&stored, received)
+                    .is_some_and(|group| blocked.contains(&group))
+            {
+                continue;
+            }
+            let request = stored
+                .message()
+                .refs
+                .first()
+                .ok_or_else(PaykitError::corrupt)?;
+            let target = crate::receive::kept_request_target(&own, &stored, request);
+            let Some(record) = self.held_activity(&target).await? else {
+                continue;
+            };
+            if record.counterparty != stored.sender()
+                || record.response.is_some()
+                || record.reflects(&stored.message().msg_id)
+            {
+                continue;
+            }
+            match pool {
+                Pool::Stored(note) => {
+                    self.give_up_stored(&kept_key, &note, &stored).await?;
+                }
+                Pool::Kept => self.give_up(&kept_key, &stored).await?,
+                Pool::Divergent => self.give_up_divergent(&kept_key, &stored).await?,
+            }
+        }
+        Ok(())
+    }
+
     /// Write every kept message whose record can take it now, each as a later write of the
     /// app's own, built on the version held; then forget the stored entry of each one in
     /// place, and drop its note. A write that fails now is tried again at the next receive;
@@ -1071,6 +1158,7 @@ impl Paykit {
         &mut self,
         pending_read: Option<&pubky_dispatch_client::app::ReceiveReport>,
     ) -> Result<()> {
+        self.expire_unordered_responses().await?;
         // Every note is taken in inbox acceptance order, never by storage key. Competing
         // responses use their full feed positions and wait if those are incomparable.
         let mut notes = Vec::new();
@@ -1522,16 +1610,41 @@ impl Paykit {
         if disputed {
             return Ok(Placed::Not);
         }
-        // Over a divergent record its user hasn't confirmed, only a stop is written, and while
-        // messages kept over it before this one wait to be written, they go first: the
-        // message waits, within its own window (Paykit spec 6, 8.1 "Stored entries").
-        if Box::pin(self.divergent_write_waits(&key, &stored, Some(order))).await? {
-            return Ok(Placed::Not);
-        }
         // Without the current data epoch's key of the record's scope, nothing can be sealed
         // there yet: the message waits for it, within its window.
         let scope = target.record_target().collection.policy.read_scope;
         if self.app.scope_key(self.app.data_epoch(), &scope).is_none() {
+            return Ok(Placed::Not);
+        }
+        let response_record = match &content {
+            Some(RecordContent::Value(_)) if role == Role::Response => {
+                self.held_activity(target).await?
+            }
+            _ => None,
+        };
+        if let Some(record) = response_record
+            .as_ref()
+            .filter(|record| record.counterparty == stored.sender())
+        {
+            // An already-reflected response is a verified no-op, not a competitor for an empty
+            // role. Finish its custody without asking unresolved responses to order themselves.
+            if record.reflects(&stored.message().msg_id) {
+                self.local_commit(locals).await?;
+                return Ok(Placed::Done);
+            }
+        }
+        // Over a divergent record its user hasn't confirmed, only a stop is written, and while
+        // messages kept over it before this one wait to be written, they go first: the
+        // message waits, within its own window (Paykit spec 6, 8.1 "Stored entries").
+        let occupied_response = response_record.as_ref().is_some_and(|record| {
+            record.counterparty == stored.sender() && record.response.is_some()
+        });
+        let waits = if occupied_response {
+            Box::pin(self.occupied_response_write_waits(&key, &stored, Some(order))).await?
+        } else {
+            Box::pin(self.divergent_write_waits(&key, &stored, Some(order))).await?
+        };
+        if waits {
             return Ok(Placed::Not);
         }
         match content {
@@ -1551,17 +1664,17 @@ impl Paykit {
             Some(content) if crate::hold::awaits_key(&content) => return Ok(Placed::Not),
             Some(RecordContent::Unreadable(_)) => return Ok(Placed::Not),
             Some(RecordContent::Value(_)) => {
-                let Some(record) = self.held_activity(target).await? else {
+                let record = match response_record {
+                    Some(record) => Some(record),
+                    None => self.held_activity(target).await?,
+                };
+                let Some(record) = record else {
                     return Ok(Placed::Not);
                 };
                 // A record that reads names its counterparty: a message about it from anyone
                 // else is never placed, its role held or not (Paykit spec 8.1), and is done
                 // with, nothing written. A receipt finds the same in `place_receipt`.
                 if role != Role::Receipt && record.counterparty != stored.sender() {
-                    self.local_commit(locals).await?;
-                    return Ok(Placed::Done);
-                }
-                if role == Role::Response && record.reflects(&stored.message().msg_id) {
                     self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }

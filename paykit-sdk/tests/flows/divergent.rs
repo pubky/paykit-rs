@@ -4260,6 +4260,7 @@ async fn divergent_replies_across_loss(
     expire: bool,
     proven_winner: bool,
     occupied: bool,
+    mixed_kept: bool,
 ) {
     use pubky_dispatch_client::app::FeedPosition;
     use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
@@ -4564,6 +4565,9 @@ async fn divergent_replies_across_loss(
         set_divergent(&base, &shop, &record, true);
         shop.receive(None).await.unwrap();
     }
+    if mixed_kept {
+        crate::replies::move_divergent_response_to_kept(&w, &mut shop, &request, &new).await;
+    }
     confirm(&mut shop, &record).await.unwrap();
     if expire {
         w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
@@ -4669,27 +4673,32 @@ async fn divergent_replies_across_loss(
 
 #[tokio::test]
 async fn test_divergent_replies_across_generations_of_one_millisecond_placed_in_received_order() {
-    divergent_replies_across_loss(false, false, false, false).await;
+    divergent_replies_across_loss(false, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn test_divergent_replies_across_generations_with_unknown_order_stay_retained() {
-    divergent_replies_across_loss(true, false, false, false).await;
+    divergent_replies_across_loss(true, false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn test_divergent_replies_unknown_order_expires_and_unrelated_reply_places() {
-    divergent_replies_across_loss(true, true, false, false).await;
+    divergent_replies_across_loss(true, true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn test_divergent_replies_occupied_unknown_order_expires_without_notice() {
-    divergent_replies_across_loss(true, true, false, true).await;
+    divergent_replies_across_loss(true, true, false, true, false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_mixed_response_pools_kept_and_divergent_expire_together() {
+    divergent_replies_across_loss(true, true, false, false, true).await;
 }
 
 #[tokio::test]
 async fn test_divergent_replies_proven_winner_ignores_incomparable_later_replies() {
-    divergent_replies_across_loss(true, false, true, false).await;
+    divergent_replies_across_loss(true, false, true, false, false).await;
 }
 
 #[tokio::test]

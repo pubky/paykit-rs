@@ -606,7 +606,7 @@ pub(crate) fn adds_stop(stored: &StoredMessage) -> bool {
 pub(crate) enum WriteRole {
     /// A request, in the payer's request record.
     Request,
-    /// A payer's acceptance, in the payee's request record.
+    /// A payer's acceptance or rejection, in the payee's request record.
     Response,
     /// A payer's proof, in the payee's record of the request or of the settlement.
     Proof,
@@ -629,7 +629,7 @@ impl WriteRole {
     }
 
     /// The side of the records a message of this role goes into: a request, a receipt and a
-    /// list are the payer's, an acceptance and a proof the payee's.
+    /// list are the payer's, an acceptance or rejection and a proof the payee's.
     fn side(self) -> crate::hold::RecordSide {
         match self {
             Self::Request | Self::Receipt | Self::List => crate::hold::RecordSide::Payer,
@@ -649,12 +649,12 @@ impl WriteRole {
         })
     }
 
-    /// The role of a kept message; `None` for a stop, which is written over a divergent
-    /// view and never kept, and for a kind no record of the SDK holds.
+    /// The role of a kept message; `None` for a cancellation or Allowance stop, which is
+    /// written over a divergent view and never kept, and for a kind no record of the SDK holds.
     pub(crate) fn of(stored: &StoredMessage) -> Option<Self> {
         Some(match stored.body() {
             Body::PaymentRequest(_) => Self::Request,
-            Body::PaymentRequestAcceptance(_) => Self::Response,
+            Body::PaymentRequestAcceptance(_) | Body::PaymentRequestRejection(_) => Self::Response,
             Body::PaymentProof(_) => Self::Proof,
             Body::PaymentReceipt(_) => Self::Receipt,
             Body::PrivatePaymentList(_) => Self::List,
@@ -692,6 +692,14 @@ impl DivergentWrite {
     /// The order the inbox accepted this value's message in ([`Order`]).
     fn order(&self) -> Result<Order> {
         self.message.order()
+    }
+
+    /// The verified message and complete retained position for cross-pool response arbitration.
+    pub(crate) fn pending_message(
+        &self,
+        own: &[u8; 32],
+    ) -> Result<(StoredMessage, crate::records::RetainedAt)> {
+        Ok((self.message.stored(own)?, self.message.retained_at()?))
     }
 
     /// The settlement kept, as bytes.
@@ -816,7 +824,7 @@ impl WriteTarget {
 }
 
 /// The record `stored`, a kept message, goes into, as the receive step places it: a request
-/// into the payer's request record, an acceptance or a proof into the payee's record of the
+/// into the payer's request record, an acceptance, rejection or proof into the payee's record of the
 /// request it names, a proof of a payment without a request into the payee's record of its
 /// settlement, a receipt into the payer's record, a list into its `payment_lists` record.
 pub(crate) fn write_target(
@@ -853,7 +861,9 @@ pub(crate) fn write_target(
                 true,
             )
         }
-        Body::PaymentRequestAcceptance(_) | Body::PaymentProof(_) => {
+        Body::PaymentRequestAcceptance(_)
+        | Body::PaymentRequestRejection(_)
+        | Body::PaymentProof(_) => {
             let role = Role::of(stored.body())?;
             activity(
                 ActivityTarget::payee(
@@ -1003,6 +1013,7 @@ fn waits_behind(
     settlement: Settlement<'_>,
     view: Option<&View>,
     behind: Option<(&StoredMessage, Option<crate::records::RetainedAt>)>,
+    ignore_response_group: Option<crate::activity::ResponseGroup>,
     received_order: impl Fn(
         pubky_dispatch_client::app::FeedPosition,
         pubky_dispatch_client::app::FeedPosition,
@@ -1027,7 +1038,11 @@ fn waits_behind(
     let id = kept_id(behind);
     let at = behind.accepted_at().ok_or_else(PaykitError::corrupt)?;
     for (received, kept) in pointing {
-        if kept_id(&kept.message) == id {
+        if kept_id(&kept.message) == id
+            || ignore_response_group.is_some_and(|group| {
+                crate::activity::response_group(&kept.message, received) == Some(group)
+            })
+        {
             continue;
         }
         let earlier = match order {
@@ -1142,6 +1157,7 @@ pub(crate) fn step_write_waits(
         settlement,
         Some(&view),
         Some((stored, Some(position.retained(at)))),
+        None,
         |a, b| cx.received_order(a, b),
     )
     .map_err(|_| Fail::corrupt())
@@ -1336,7 +1352,7 @@ impl Paykit {
     /// written: each read bound and checked against the record, one that doesn't point to
     /// it holding nothing back ([`waits_behind`]).
     async fn writes_waiting(&self, record: &[u8; 32], view: Option<&View>) -> Result<bool> {
-        self.writes_waiting_before(record, view, None).await
+        self.writes_waiting_before(record, view, None, None).await
     }
 
     /// [`Paykit::writes_waiting`], of the messages the inbox accepted before `behind`, with
@@ -1346,6 +1362,7 @@ impl Paykit {
         record: &[u8; 32],
         view: Option<&View>,
         behind: Option<(&StoredMessage, Option<crate::records::RetainedAt>)>,
+        ignore_response_group: Option<crate::activity::ResponseGroup>,
     ) -> Result<bool> {
         let kept = self
             .local_scan::<DivergentWrite>(&key::divergent_writes_at(record))
@@ -1356,6 +1373,7 @@ impl Paykit {
             &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             view,
             behind,
+            ignore_response_group,
             |a, b| self.app.received_order(a, b),
         )
     }
@@ -1518,16 +1536,50 @@ impl Paykit {
         stored: &StoredMessage,
         order: Option<impl Into<crate::records::RetainedAt>>,
     ) -> Result<bool> {
+        self.divergent_write_waits_inner(record, stored, order, false)
+            .await
+    }
+
+    /// The same gate with an occupied response role's own competitors excluded. Other earlier
+    /// writes and every confirmation gate still hold.
+    pub(crate) async fn occupied_response_write_waits(
+        &mut self,
+        record: &[u8; 32],
+        stored: &StoredMessage,
+        order: Option<impl Into<crate::records::RetainedAt>>,
+    ) -> Result<bool> {
+        self.divergent_write_waits_inner(record, stored, order, true)
+            .await
+    }
+
+    async fn divergent_write_waits_inner(
+        &mut self,
+        record: &[u8; 32],
+        stored: &StoredMessage,
+        order: Option<impl Into<crate::records::RetainedAt>>,
+        occupied_response: bool,
+    ) -> Result<bool> {
         if adds_stop(stored) {
             return Ok(false);
         }
         if self.pause_at(record).await?.write_waits() {
             return Ok(true);
         }
+        let order = order.map(Into::into);
+        let ignore_response_group = if occupied_response {
+            order.and_then(|order| crate::activity::response_group(stored, order))
+        } else {
+            None
+        };
         let held = self.app.shared_record(record).await?;
         let view = held.as_ref().and_then(View::of);
-        self.writes_waiting_before(record, view.as_ref(), Some((stored, order.map(Into::into))))
-            .await
+        self.writes_waiting_before(
+            record,
+            view.as_ref(),
+            Some((stored, order)),
+            ignore_response_group,
+        )
+        .await
     }
 
     /// A payee app's credit of a proof in `record`, from `counterparty`, waits for the user
@@ -1781,7 +1833,7 @@ impl Paykit {
             {
                 crate::stored::Placed::Waits
             } else if let Some(kept) = kept {
-                if self.pause_at(&record).await?.write_waits() {
+                if self.pause_at(&record).await?.kept_writes_wait() {
                     crate::stored::Placed::Not
                 } else {
                     let mut tx = Tx::default();
@@ -2547,6 +2599,7 @@ mod tests {
                         FeedPosition { generation, seq },
                     ))),
                 )),
+                None,
                 received_order,
             )
             .unwrap()
@@ -2792,10 +2845,13 @@ mod tests {
     }
 
     #[test]
-    fn test_divergent_write_role_never_keeps_a_stop() {
+    fn test_divergent_write_role_keeps_a_response_rejection_but_not_a_cancellation() {
         for (kind, role) in [
             ("paykit.payment_request_cancellation", None),
-            ("paykit.payment_request_rejection", None),
+            (
+                "paykit.payment_request_rejection",
+                Some(WriteRole::Response),
+            ),
         ] {
             let alice =
                 crate::testkit::Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);

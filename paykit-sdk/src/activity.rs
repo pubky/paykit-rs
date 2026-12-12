@@ -628,6 +628,34 @@ mod tests {
     }
 
     #[test]
+    fn test_activity_unresolved_group_does_not_hold_another_request_at_one_millisecond() {
+        let item = |key, generation| {
+            ordered_response(
+                key,
+                crate::records::RetainedAt::parts(
+                    (10, generation),
+                    Some(pubky_dispatch_client::app::FeedPosition {
+                        generation,
+                        seq: generation,
+                    }),
+                ),
+            )
+        };
+        let mut singleton = item("singleton", 3);
+        singleton.group.request = Some([9; 32]);
+        let items = [item("first", 2), singleton, item("second", 4)];
+        let (ranks, deferred) = response_ranks(&items, |a, b| match (a.generation, b.generation) {
+            (2, 4) | (4, 2) => None,
+            _ => unreachable!("different request groups are never compared"),
+        });
+        assert_eq!(ranks.get("singleton"), Some(&0));
+        assert_eq!(
+            deferred,
+            BTreeSet::from(["first".to_owned(), "second".to_owned()])
+        );
+    }
+
+    #[test]
     fn test_activity_cross_generation_losers_follow_received_order() {
         let at = |generation, seq| {
             ordered_response(

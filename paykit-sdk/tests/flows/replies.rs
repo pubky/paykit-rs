@@ -2640,6 +2640,113 @@ fn kept_reply_position(raw: &[u8]) -> (u64, pubky_dispatch_client::app::FeedPosi
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MixedResponsePool {
+    Kept,
+    Divergent,
+}
+
+async fn move_stored_response(
+    w: &World,
+    shop: &mut Paykit,
+    request: &SignedMessage,
+    msg_id: &str,
+    pool: MixedResponsePool,
+) {
+    let (from, raw) = shop
+        .app()
+        .protocol_scan("paykit", b"se/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(_, raw)| {
+            serde_json::from_slice::<serde_json::Value>(raw).unwrap()["d"]["msg_id"] == msg_id
+        })
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let version = value["v"].take();
+    let message = value["d"]["message"].take();
+    let prefix = kept_reply_prefix(w, shop, request);
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let to = match pool {
+        MixedResponsePool::Kept => format!("{prefix}{msg_id}"),
+        MixedResponsePool::Divergent => format!(
+            "dw/{}/response/{}/{msg_id}",
+            pubky_dispatch_core::enc::b64(&record),
+            pubky_dispatch_core::enc::b64(&w.alice_id())
+        ),
+    };
+    let data = match pool {
+        MixedResponsePool::Kept => message,
+        MixedResponsePool::Divergent => {
+            let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+            json!({
+                "record": pubky_dispatch_core::enc::b64(&record),
+                "role": "response",
+                "seen": {
+                    "generation": held.version.generation,
+                    "version": held.version.version,
+                },
+                "message": message,
+            })
+        }
+    };
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                pubky_dispatch_client::app::LocalWrite::Delete { key: from },
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: to.into_bytes(),
+                    value: serde_json::to_vec(&json!({"v": version, "d": data})).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+pub(crate) async fn move_divergent_response_to_kept(
+    w: &World,
+    shop: &mut Paykit,
+    request: &SignedMessage,
+    msg_id: &str,
+) {
+    let from = shop
+        .app()
+        .protocol_scan("paykit", b"dw/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| key.ends_with(msg_id.as_bytes()));
+    let to = format!("{}{msg_id}", kept_reply_prefix(w, shop, request));
+    let Some((from, raw)) = from else {
+        assert!(shop
+            .app()
+            .protocol_scan("paykit", to.as_bytes())
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|(key, _)| key == to.as_bytes()));
+        return;
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let kept = json!({"v": value["v"].take(), "d": value["d"]["message"].take()});
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                pubky_dispatch_client::app::LocalWrite::Delete { key: from },
+                pubky_dispatch_client::app::LocalWrite::Put {
+                    key: to.into_bytes(),
+                    value: serde_json::to_vec(&kept).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+}
+
 async fn direct_replies_across_loss() {
     use pubky_dispatch_client::app::FeedPosition;
     use pubky_dispatch_client::testing::DISPATCH_ORIGIN;
@@ -2837,15 +2944,8 @@ async fn direct_reply_with_unknown_order_after_another_loss() {
         .unwrap();
     let originals = shop.app().protocol_scan("paykit", b"dw/").await.unwrap();
 
-    let new = send_cross_generation_reply(
-        &w,
-        &wallet,
-        &shop,
-        &current,
-        "paykit.payment_request_acceptance",
-        request.hash(),
-        json!({ "label": null }),
-    );
+    let (kind, hash, body) = rejection(request.hash());
+    let new = send_cross_generation_reply(&w, &wallet, &shop, &current, kind, hash, body);
     let received = shop.receive(None).await.unwrap();
     let new_seq = received
         .report
@@ -2876,6 +2976,7 @@ async fn direct_reply_with_unknown_order_after_another_loss() {
         "{old_position:?} {new_position:?}"
     );
 
+    crate::divergent::confirm(&mut shop, &record).await.unwrap();
     for _ in 0..2 {
         shop.receive(None).await.unwrap();
     }
@@ -3129,7 +3230,12 @@ async fn follow_stored_reply_generation(shop: &mut Paykit) {
     assert!(info.steps_done, "{info:?}");
 }
 
-async fn stored_replies_across_loss(another_loss: bool, expire: bool, occupied: bool) {
+async fn stored_replies_across_loss(
+    another_loss: bool,
+    expire: bool,
+    occupied: bool,
+    mixed: Option<MixedResponsePool>,
+) {
     use pubky_dispatch_client::app::FeedPosition;
     use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
 
@@ -3258,6 +3364,9 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool, occupied: 
     if another_loss {
         record_request(&w, &mut shop, &request).await;
     }
+    if let Some(pool) = mixed {
+        move_stored_response(&w, &mut shop, &request, &new, pool).await;
+    }
     if occupied {
         occupy_response(
             &w,
@@ -3302,6 +3411,32 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool, occupied: 
             .await
             .unwrap()
             .is_empty());
+        if mixed.is_some() {
+            for prefix in [b"dw/".as_slice(), b"pr/", b"se/"] {
+                assert!(shop
+                    .app()
+                    .protocol_scan("paykit", prefix)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .all(|(key, _)| {
+                        [&old, &new].iter().all(|id| !key.ends_with(id.as_bytes()))
+                    }));
+            }
+            let held = shop
+                .app()
+                .shared_record(&original.record)
+                .await
+                .unwrap()
+                .unwrap();
+            let record = ActivityRecord::read(
+                held.content.value().unwrap(),
+                &w.bob_id(),
+                ActivitySide::Payee,
+            )
+            .unwrap();
+            assert!(record.response.is_none());
+        }
         for id in [&old, &new] {
             assert_eq!(
                 shop.notices().await.unwrap().iter().any(|notice| {
@@ -3363,22 +3498,32 @@ async fn stored_replies_across_loss(another_loss: bool, expire: bool, occupied: 
 
 #[tokio::test]
 async fn test_replies_stored_across_generations_of_one_millisecond_placed_in_received_order() {
-    stored_replies_across_loss(false, false, false).await;
+    stored_replies_across_loss(false, false, false, None).await;
 }
 
 #[tokio::test]
 async fn test_replies_stored_across_generations_with_unknown_order_stay_retained() {
-    stored_replies_across_loss(true, false, false).await;
+    stored_replies_across_loss(true, false, false, None).await;
 }
 
 #[tokio::test]
 async fn test_replies_stored_unknown_order_expires_and_unrelated_reply_places() {
-    stored_replies_across_loss(true, true, false).await;
+    stored_replies_across_loss(true, true, false, None).await;
 }
 
 #[tokio::test]
 async fn test_replies_stored_occupied_unknown_order_expires_without_notice() {
-    stored_replies_across_loss(true, true, true).await;
+    stored_replies_across_loss(true, true, true, None).await;
+}
+
+#[tokio::test]
+async fn test_replies_mixed_response_pools_stored_and_kept_expire_together() {
+    stored_replies_across_loss(true, true, false, Some(MixedResponsePool::Kept)).await;
+}
+
+#[tokio::test]
+async fn test_replies_mixed_response_pools_stored_and_divergent_expire_together() {
+    stored_replies_across_loss(true, true, false, Some(MixedResponsePool::Divergent)).await;
 }
 
 #[tokio::test]
