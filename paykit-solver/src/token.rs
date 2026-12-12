@@ -1043,6 +1043,9 @@ mod tests {
         assert!(matches!(route(&paid), Route::None { .. }));
         paid.trust.atomicity_floors[0].above = amount("5", "usdt");
         assert_eq!(service_offer(route(&paid)), "assumed");
+        // A leg that claims direct atomicity is left out.
+        paid.service_legs[0].atomicity = Atomicity::Direct;
+        assert!(matches!(route(&paid), Route::None { .. }));
         // The default floor leaves out a fiat_attested leg.
         paid.service_legs[0].atomicity = Atomicity::FiatAttested;
         assert!(matches!(route(&paid), Route::None { .. }));
