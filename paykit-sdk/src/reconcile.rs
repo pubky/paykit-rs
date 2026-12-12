@@ -131,7 +131,6 @@ struct Obligation {
 
 enum RebuiltEntry {
     Unrebuildable,
-    Rebuildable,
     Entry(JournalEntry),
 }
 
@@ -349,7 +348,7 @@ impl Paykit {
             .collect();
         let restored_uncertain: HashSet<[u8; 16]> = journal
             .iter()
-            .filter(|e| e.open() && e.restored)
+            .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
@@ -365,7 +364,6 @@ impl Paykit {
             || self.app.restore_held_cursor().is_some()
             || self.payer_pass_owed().await?;
         let history_survives_restore = self.rail.declaration().history_survives_restore;
-        let mut restore_pass_held = false;
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -401,12 +399,7 @@ impl Paykit {
                             if restored && !history_survives_restore =>
                         {
                             // The durable restore hold keeps this answer doubtful on later
-                            // passes too. Only an attempt that cannot be rebuilt holds the
-                            // payer pass; unresolved history itself writes no journal entry.
-                            restore_pass_held |= matches!(
-                                self.rebuilt_entry(&obligation, id, false).await?,
-                                RebuiltEntry::Unrebuildable
-                            );
+                            // passes too; unresolved history itself writes no journal entry.
                         }
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
@@ -437,7 +430,7 @@ impl Paykit {
                             )
                             .await?;
                             if let RebuiltEntry::Entry(mut entry) =
-                                self.rebuilt_entry(&obligation, id, true).await?
+                                self.rebuilt_entry(&obligation, id).await?
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
@@ -456,7 +449,7 @@ impl Paykit {
                             // payment while a late success could never be reported: the
                             // attempt stays doubtful, for a receipt or the user.
                             if let RebuiltEntry::Entry(mut entry) =
-                                self.rebuilt_entry(&obligation, id, true).await?
+                                self.rebuilt_entry(&obligation, id).await?
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
@@ -531,9 +524,8 @@ impl Paykit {
             });
         }
         // Every own attempt on the payer's obligations was read: new attempts may follow
-        // once reconcile mode ends, unless an attempt whose entry can't be rebuilt still
-        // needs an authoritative answer or the user's resolution (`Paykit::payer_pass_owed`).
-        if payer_pass && !restore_pass_held {
+        // once reconcile mode ends.
+        if payer_pass {
             self.payer_pass_ran().await?;
         }
         report.resolved = self.payment_outcomes().await?;
@@ -543,9 +535,8 @@ impl Paykit {
     /// The journal entry of an own attempt on `obligation` the journal doesn't hold, rebuilt
     /// from the payer's request record and the payee's lists, enough for its outcome and its
     /// proof (Paykit spec 7.2, Paykit wire 4.10): the request's amount, label and deadline,
-    /// the Billing Period's for a period, and the destination paid. With `build` false, only
-    /// whether those records can rebuild it is returned and no entry is constructed. They
-    /// can't when a request's own endpoints leave more than one usable, a list endpoint was
+    /// the Billing Period's for a period, and the destination paid. They can't when a
+    /// request's own endpoints leave more than one usable, a list endpoint was
     /// not marked used by this attempt at the version held, a later Billing Period of a
     /// request with `per_period_endpoints` paid to its period details' destination, or a
     /// payment without a request has no record of the amount its proof states.
@@ -553,7 +544,6 @@ impl Paykit {
         &mut self,
         obligation: &Obligation,
         attempt: AttemptId,
-        build: bool,
     ) -> Result<RebuiltEntry> {
         let (Some(request_hash), Some((stored, body))) =
             (obligation.request_hash, request_of(&obligation.record))
@@ -684,9 +674,6 @@ impl Paykit {
         } else {
             None
         };
-        if !build {
-            return Ok(RebuiltEntry::Rebuildable);
-        }
         let mut entry = JournalEntry {
             // The claim alone cannot establish that the user started this payment.
             user_started: false,

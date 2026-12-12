@@ -830,13 +830,7 @@ async fn test_resume_reconcile_acknowledged_uncertain_stays_doubtful() {
         .await
         .unwrap();
     let second = restored.reconcile().await.unwrap();
-    assert!(
-        !second.resolved.iter().any(|outcome| matches!(
-            outcome,
-            PayOutcome::Paid { .. } | PayOutcome::PaidOutcomeUnwritten { .. }
-        )),
-        "{second:?}"
-    );
+    assert!(second.resolved.is_empty(), "{second:?}");
     assert_eq!(second.doubtful.len(), 1, "{second:?}");
     assert_eq!(second.doubtful[0].attempts, vec![attempt_id]);
     let payments = restored.payments().await.unwrap();
@@ -850,6 +844,82 @@ async fn test_resume_reconcile_acknowledged_uncertain_stays_doubtful() {
     assert!(entry["d"]["rail_proof"].is_null(), "{entry}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resume_reconcile_known_paid_restored_open_entry_is_not_doubtful() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let unanswered = || {
+        for _ in 0..4 {
+            w.alice.dispatch().fail_next(Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+        }
+    };
+    w.rail.settle(&attempt_id, true);
+    unanswered();
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::RailPaid);
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    unanswered();
+
+    let report = restored.reconcile().await.unwrap();
+    assert!(
+        matches!(
+            report.resolved.as_slice(),
+            [PayOutcome::PaidOutcomeUnwritten { attempt_id: paid, .. }] if *paid == attempt_id
+        ),
+        "{report:?}"
+    );
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, attempt_id);
+    assert_eq!(payments[0].stage, Stage::RailPaid, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert!(payments[0].paid_by_method, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 
 #[tokio::test]
@@ -941,6 +1011,54 @@ async fn test_resume_reconcile_pending_then_paid_history_stays_doubtful() {
 #[tokio::test]
 async fn test_resume_reconcile_none_then_paid_history_stays_doubtful() {
     stale_paid_after_unresolved_history(false).await;
+}
+
+async fn unrebuildable_unresolved_history_allows_unrelated_payment(history: bool) {
+    let (w, mut restored, attempt_id) = restored_attempt_after_backup(None, false).await;
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(history)
+        .with_history_survives_restore(false),
+    );
+    let report = restored.reconcile().await.unwrap();
+    assert_entry_less_doubtful(&w, &restored, &report, attempt_id).await;
+    assert!(crate::local_state::held(&restored, "pp").await.is_none());
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+
+    let mut shop = w
+        .join(
+            &w.bob,
+            "second-shop",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let request = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    restored.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Succeed);
+    let paid = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_ne!(paid.attempt_id(), attempt_id);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_resume_reconcile_unrebuildable_pending_allows_unrelated_payment() {
+    unrebuildable_unresolved_history_allows_unrelated_payment(true).await;
+}
+
+#[tokio::test]
+async fn test_resume_reconcile_unrebuildable_none_allows_unrelated_payment() {
+    unrebuildable_unresolved_history_allows_unrelated_payment(false).await;
 }
 
 #[tokio::test]
