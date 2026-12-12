@@ -155,9 +155,10 @@ In every mode:
      route might cost less, but asking providers to find out would tell them about the payment. A
      first candidate whose `spend` doesn't convert, even one priced against the others in one
      spend asset, may be unpriced once a quote in the requested asset arrives, and that quote
-     could put it outside the premium. A locally quoted routed candidate, whose fee may sit near
-     the caps, could likewise fall outside the premium of a cheaper quoted route. Neither ends
-     discovery;
+     could put it outside the premium, so it does not end discovery. Nor does a locally quoted
+     routed candidate: paying it tells its provider about the payment anyway, so skipping RFQs
+     can't keep the payment free of third parties, while a cheaper quoted route could put it
+     outside the premium;
    - in `most_private`, when it is direct and its privacy facts are all `false` or zero (not
      custodial, no new party, no on-chain transaction, a single-use endpoint): no route exposes
      less, and it wins the tie on atomicity. Any other candidate in hand still bounds the walk
