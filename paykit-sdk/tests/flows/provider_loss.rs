@@ -3445,6 +3445,22 @@ async fn test_provider_loss_floor_upload_seen_only_in_a_listing_shows_no_generat
 async fn restored_handoff_without_a_claim(
     paid: bool,
 ) -> (World, Paykit, Paykit, RequestRef, paykit_sdk::AttemptId) {
+    let (w, app, shop, request, attempt_id, _) =
+        restored_handoff_without_a_claim_on(paid, store()).await;
+    (w, app, shop, request, attempt_id)
+}
+
+async fn restored_handoff_without_a_claim_on(
+    paid: bool,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (
+    World,
+    Paykit,
+    Paykit,
+    RequestRef,
+    paykit_sdk::AttemptId,
+    PaykitBackup,
+) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut laptop = w.wallet("laptop").await;
@@ -3479,7 +3495,15 @@ async fn restored_handoff_without_a_claim(
     declare_loss(&w);
     // The laptop follows the loss first: the request's record reaches the new service.
     follow_loss(&mut laptop).await;
-    let mut app = restored(&w, &backup).await;
+    let mut app = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
     follow_loss(&mut app).await;
     app.receive(None).await.unwrap();
     let obligation = app.payments().await.unwrap()[0].obligation;
@@ -3491,7 +3515,7 @@ async fn restored_handoff_without_a_claim(
             .is_none(),
         "the new service holds no claim for it"
     );
-    (w, app, shop, request, attempt_id)
+    (w, app, shop, request, attempt_id, backup)
 }
 
 /// The stage of `attempt_id`'s journal entry.
@@ -3706,6 +3730,55 @@ async fn test_provider_loss_restored_handoff_left_open_beside_a_new_one_restores
         .collect();
     restored_open.sort();
     assert_eq!(restored_open, both);
+}
+
+#[tokio::test]
+async fn test_provider_loss_older_backup_keeps_restored_doubt_beside_installation_retry() {
+    // The older backup holds the restored handoff open, but not the retry the user made over
+    // its doubt. Restoring it in place keeps both the installed copy's restored marker and
+    // the installation-only retry, without another handoff (Paykit spec 7.2, 12.4).
+    let storage = store();
+    let (w, mut app, _shop, request, attempt_id, older) =
+        restored_handoff_without_a_claim_on(false, Arc::clone(&storage)).await;
+    app.resume_payments().await.unwrap();
+    let options = crate::common::over_hold(&app, &request).await;
+    let refused = app.pay_request(&request, options.clone()).await.outcome;
+    w.rail.next(Behaviour::Hang);
+    let pending = app
+        .pay_request(
+            &request,
+            options.with_may_be_paid_confirmed(doubt_of(&refused)),
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending {
+        attempt_id: newer, ..
+    } = pending
+    else {
+        panic!("pending: {pending:?}")
+    };
+    drop(app);
+
+    let again = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &older,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the installed copy preserves the restored handoff's doubt");
+    let payments = again.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(payments.iter().all(|payment| payment.restored));
+    assert!(payments
+        .iter()
+        .any(|payment| payment.attempt_id == attempt_id));
+    assert!(payments.iter().any(|payment| payment.attempt_id == newer));
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.pay_calls(&newer), 1);
+    assert_eq!(executions(&w), 2);
 }
 
 #[tokio::test]

@@ -783,15 +783,7 @@ impl JournalEntry {
                     Stage::Finished
                 };
             } else if !had_msg_id && self.proof_msg_id.is_some() && self.stage == Stage::RailPaid {
-                // A copy from before its outcome was written, which the record says sent its
-                // proof: finished as that outcome left it, nothing held for it any more.
-                self.step = None;
-                self.record_held = false;
-                self.stage = if self.owes_acceptance()? {
-                    Stage::AcceptanceOwed
-                } else {
-                    Stage::Finished
-                };
+                self.record_sent()?;
             }
         } else if facts.method_failed
             && matches!(
@@ -836,6 +828,37 @@ impl JournalEntry {
             user_paid: self.user_paid,
             restored: self.restored,
         }
+    }
+
+    /// Keep another copy's record of the proof's send when this copy lacks it. The entries
+    /// must name one attempt and hold compatible proofs and payment times; no stage or other
+    /// member of the other entry is adopted (Paykit spec 7.2).
+    pub(crate) fn with_send_record(mut self, other: &Self) -> Result<Self> {
+        if self.proof_msg_id.is_some() || other.proof_msg_id.is_none() {
+            return Ok(self);
+        }
+        if self.attempt_id != other.attempt_id {
+            return Err(PaykitError::corrupt());
+        }
+        merge_immutable(self.rail_proof.as_ref(), other.rail_proof.as_ref())?;
+        merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
+        self.proof_msg_id = other.proof_msg_id.clone();
+        if self.stage == Stage::RailPaid {
+            self.record_sent()?;
+        }
+        Ok(self)
+    }
+
+    /// Finish a copy whose proof's send is now recorded, as its outcome left it.
+    fn record_sent(&mut self) -> Result<()> {
+        self.step = None;
+        self.record_held = false;
+        self.stage = if self.owes_acceptance()? {
+            Stage::AcceptanceOwed
+        } else {
+            Stage::Finished
+        };
+        Ok(())
     }
 }
 
@@ -1527,6 +1550,12 @@ impl JournalEntry {
             self.stage,
             Stage::AcceptanceOwed | Stage::Finished | Stage::Abandoned
         )
+    }
+
+    /// Whether the entry is an active payment that blocks another attempt. A definitive
+    /// failure stays open only for outcome follow-up (Paykit spec 7.2).
+    pub(crate) fn payment_in_progress(&self) -> bool {
+        self.open() && self.stage != Stage::RailFailed && self.rail_proof.is_none()
     }
 
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).

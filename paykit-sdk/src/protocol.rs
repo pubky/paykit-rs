@@ -578,8 +578,9 @@ fn previous_floor_kept(
 /// its entries marked restored (Paykit spec 7.2). The journal's checks are
 /// [`JournalEntry::check_restored`]'s, as every runtime read checks an entry, its claim
 /// keys blinded under the backup's naming key, each entry at its own attempt's key, and at
-/// most one open entry holding no proof not restored before for one obligation, since a
-/// payment in progress blocks any other; an entry an earlier restore left open beside it is
+/// most one active payment entry holding no proof not restored before for one obligation,
+/// since a payment in progress blocks any other; a definitive failure remains open only for
+/// outcome follow-up, and an entry an earlier restore left open beside an active payment is
 /// that payment's doubt, never handed off again. `Err` names the rule,
 /// without content: nothing is written. Pure: it is called at backup time too.
 ///
@@ -1799,6 +1800,16 @@ pub(crate) fn restore_paykit_layer(
         // - an offline payment this installation never submitted a recording batch for,
         //   whose uninterrupted history still lets it record its first attempt (Paykit spec
         //   8.4, "Without the dispatch").
+        if installed_journal
+            .get(&attempt)
+            .is_some_and(|(_, copy)| copy.obligation() != stored.obligation())
+        {
+            return Err(format!(
+                "Paykit spec 7.2: attempt {} names different obligations in the backup and \
+                 installation (restore into an empty store, or from another backup)",
+                attempt.to_text()
+            ));
+        }
         let installed = installed_journal.remove(&attempt).map(|(_, copy)| copy);
         let uninterrupted = installed
             .as_ref()
@@ -1811,6 +1822,7 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         };
+        let installed_restored = installed.as_ref().is_some_and(|copy| copy.restored());
         let backup = stored
             .with_facts(facts.get(&attempt))
             .map_err(|_| disagree())?;
@@ -1833,6 +1845,14 @@ pub(crate) fn restore_paykit_layer(
             }
             other => (backup, other),
         };
+        // The selected copy may predate the installation's record of its proof's send, which
+        // a crash before `learn_sent` leaves only on the installation's entry. Keep that send
+        // record, never the entry's stage, once the attempt and its proof agree.
+        if entry.proof_msg_id.is_none() {
+            if let Some(copy) = installed.as_ref() {
+                entry = copy.overlay_send_record(entry).map_err(|_| disagree())?;
+            }
+        }
         // The backup's copy taken over the installation's, holding the proof, keeps the
         // installation's word that the claim showed the attempt `failed` when the payment was
         // found made, so the payee's receipt still tells the user once the claim is gone
@@ -1849,12 +1869,12 @@ pub(crate) fn restore_paykit_layer(
         // An app has one payment of an obligation in progress at a time; an entry an earlier
         // restore left open beside it is that payment's doubt, which the user paid over, and
         // is never handed off again (Paykit spec 7.2, 12.4). Judged after laying the merged
-        // method facts over each entry, counting only entries still open and holding no proof:
-        // a paid attempt, even if a replayed batch left raw `j/` at `Paying` while `jf/` holds
-        // its proof, is no second payment in progress.
-        if entry.open()
-            && entry.rail_proof.is_none()
-            && !entry.restored
+        // method facts over each entry, counting only unresolved entries still open and holding
+        // no proof: a definitive failure waits only for outcome follow-up, and a paid attempt,
+        // even if a replayed batch left raw `j/` at `Paying` while `jf/` holds its proof, is no
+        // second payment in progress.
+        if entry.payment_in_progress()
+            && !(entry.restored || installed_restored)
             && !open.insert(entry.obligation)
         {
             return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
@@ -1942,6 +1962,9 @@ pub(crate) fn restore_paykit_layer(
                 attempt.to_text()
             )
         })?;
+        if entry.payment_in_progress() && !entry.restored && !open.insert(entry.obligation) {
+            return Err("Paykit spec 7.2: two payments in progress for one obligation".into());
+        }
         match entry.offline {
             Some(crate::journal::OfflineRecording::AwaitingRecording) if uninterrupted => {
                 // This uninterrupted installation never submitted a recording batch for this
