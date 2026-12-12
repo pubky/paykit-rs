@@ -348,6 +348,7 @@ impl Paykit {
         let me = self.app_id();
         let restored = self.app.restore_held_cursor().is_some() || payer_pass_owed;
         let history_survives_restore = self.rail.declaration().history_survives_restore;
+        let mut restore_pass_held = false;
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -370,8 +371,28 @@ impl Paykit {
                     // and 4). A payment whose destination the records can't tell stays
                     // doubtful: its proof can't be written. After a restore, so does Paid
                     // history the method declares does not survive one.
+                    let rebuilt = if restored && !history_survives_restore {
+                        let entry = self.rebuilt_entry(&obligation, id).await?;
+                        restore_pass_held |= entry.is_none();
+                        entry
+                    } else {
+                        None
+                    };
                     match self.rail.payment(id).await? {
-                        Some(RailOutcome::Paid(_)) if restored && !history_survives_restore => {}
+                        Some(RailOutcome::Paid(_)) if restored && !history_survives_restore => {
+                            if let Some(mut entry) = rebuilt {
+                                // Keep the attempt unresolved and restored: a later payer pass
+                                // must not accept the same stale Paid answer as new evidence.
+                                // The request bounds it to the amount asked; without the attempt's
+                                // transition proof it is never handed off again.
+                                entry.transfer_bound =
+                                    Some(crate::journal::TransferBound::Asked {});
+                                let write = self.journal_write(&entry)?;
+                                self.app
+                                    .protocol_commit(crate::protocol::BACKUP_NAME, &[write])
+                                    .await?;
+                            }
+                        }
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
                         })) => {
@@ -417,7 +438,12 @@ impl Paykit {
                             // Without one, writing `failed` would free the claim for a second
                             // payment while a late success could never be reported: the
                             // attempt stays doubtful, for a receipt or the user.
-                            if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
+                            let rebuilt = if restored && !history_survives_restore {
+                                rebuilt
+                            } else {
+                                self.rebuilt_entry(&obligation, id).await?
+                            };
+                            if let Some(mut entry) = rebuilt {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_failed(&mut entry, true).await?;
@@ -491,8 +517,9 @@ impl Paykit {
             });
         }
         // Every own attempt on the payer's obligations was read: new attempts may follow
-        // once reconcile mode ends (`Paykit::payer_pass_owed`).
-        if payer_pass {
+        // once reconcile mode ends, unless an attempt whose entry can't be rebuilt still
+        // needs an authoritative answer or the user's resolution (`Paykit::payer_pass_owed`).
+        if payer_pass && !restore_pass_held {
             self.payer_pass_ran().await?;
         }
         report.resolved = self.payment_outcomes().await?;

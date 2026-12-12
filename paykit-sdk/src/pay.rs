@@ -3964,9 +3964,10 @@ impl Paykit {
     /// says of it, not listed, failed or pending. Only a Paid answer counts: the payment was
     /// made, whoever made the attempt. The same Paid answer counts for an attempt the claim
     /// shows `unknown`, which any other answer leaves doubtful as it is (Paykit spec 7.1,
-    /// No new attempt once paid). For a restored journal entry, or an entry-less attempt after
-    /// a restore, a Paid answer counts only when the method declares that its history survives
-    /// a restore. A suppressed Paid answer for a failed attempt leaves it doubtful.
+    /// No new attempt once paid). For this app's restored journal entry, or its entry-less
+    /// attempt after a restore, a Paid answer counts only when the method declares that its
+    /// history survives a restore. Another own app's Paid answer always counts. A suppressed
+    /// Paid answer for a failed attempt leaves it doubtful.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -4027,13 +4028,14 @@ impl Paykit {
             let mut stale_paid = false;
             if let Some(RailOutcome::Paid(paid)) = answer {
                 let entry = self.journal_entry_on(&attempt, obligation).await?;
-                let restored = match entry.as_ref() {
-                    Some(entry) => entry.restored,
-                    None => self
-                        .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
-                        .await?
-                        .is_some(),
-                };
+                let restored = !other_app
+                    && match entry.as_ref() {
+                        Some(entry) => entry.restored,
+                        None => self
+                            .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
+                            .await?
+                            .is_some(),
+                    };
                 if declaration.history_survives_restore || !restored {
                     let deadline = view.and_then(|view| view.deadline);
                     self.keep_paid_answer(obligation, attempt, entry, paid, deadline, failed)

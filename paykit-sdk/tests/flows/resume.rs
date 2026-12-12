@@ -468,8 +468,7 @@ async fn test_resume_entry_less_restored_unknown_keeps_stale_paid_doubt() {
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 
-#[tokio::test]
-async fn test_resume_current_failure_uses_paid_history_without_restore() {
+async fn current_failure_uses_paid_history(after_restore: bool) {
     let w = World::new();
     w.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(
@@ -483,6 +482,26 @@ async fn test_resume_current_failure_uses_paid_history_without_restore() {
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
+    if after_restore {
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        let mut restored = Paykit::restore(
+            w.env(&w.alice, store()),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        restored.receive(None).await.unwrap();
+        restored.reconcile().await.unwrap();
+        restored
+            .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+            .await
+            .unwrap();
+        wallet = restored;
+    }
     w.rail.next(Behaviour::Hang);
     let PayOutcome::Pending { attempt_id, .. } = wallet
         .pay_request(&request, PayOptions::default())
@@ -525,6 +544,112 @@ async fn test_resume_current_failure_uses_paid_history_without_restore() {
         "{refused:?}"
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resume_current_failure_uses_paid_history_without_restore() {
+    current_failure_uses_paid_history(false).await;
+}
+
+#[tokio::test]
+async fn test_resume_unmarked_current_entry_after_restore_uses_paid_history() {
+    current_failure_uses_paid_history(true).await;
+}
+
+#[tokio::test]
+async fn test_resume_other_app_current_failure_uses_paid_history_after_restore() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut other = w.wallet("other").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    other.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = other
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = other.payments().await.unwrap()[0].obligation;
+    let orphan_after_s = other
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    other
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+
+    let refused = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    let Some(paykit_sdk::Refusal::MayBePaid {
+        doubt: Some(doubt), ..
+    }) = refused.refusal()
+    else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(doubt.other_app_failed, vec![attempt_id], "{doubt:?}");
+    let options = confirmed_doubt(&refused);
+    w.rail.settle(&attempt_id, true);
+    w.rail.next(Behaviour::Succeed);
+    let refused = restored
+        .pay_request(&request, options)
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]
@@ -630,8 +755,42 @@ async fn test_resume_reconcile_ignores_stale_paid_history_after_backup() {
     assert!(report.resolved.is_empty(), "{report:?}");
     assert_eq!(report.doubtful.len(), 1, "{report:?}");
     assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
-    assert!(restored.payments().await.unwrap().is_empty());
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
+    assert!(!payments[0].paid_by_method, "{payments:?}");
+    let obligation = payments[0].obligation;
+    let entry =
+        crate::local_state::held_json(&restored, &format!("j/{}", attempt_id.to_text())).await;
+    assert_eq!(entry["d"]["restored"], serde_json::json!(true), "{entry}");
+    assert!(entry["d"]["rail_proof"].is_null(), "{entry}");
+    let facts = crate::local_state::held(&restored, &format!("jf/{}", attempt_id.to_text())).await;
+    if let Some(facts) = facts {
+        let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+        assert!(facts["d"]["paid_seen"].is_null(), "{facts}");
+    }
+
+    restored
+        .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
+        .await
+        .unwrap();
+    let report = restored.reconcile().await.unwrap();
+    assert!(
+        !report.resolved.iter().any(|outcome| matches!(
+            outcome,
+            PayOutcome::Paid { .. } | PayOutcome::PaidOutcomeUnwritten { .. }
+        )),
+        "{report:?}"
+    );
+    let facts = crate::local_state::held(&restored, &format!("jf/{}", attempt_id.to_text())).await;
+    if let Some(facts) = facts {
+        let facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+        assert!(facts["d"]["paid_seen"].is_null(), "{facts}");
+    }
+    let named = format!("ps/{}", pubky_dispatch_core::enc::b64(&obligation));
+    assert!(crate::local_state::held(&restored, &named).await.is_none());
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]
