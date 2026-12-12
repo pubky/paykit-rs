@@ -16,6 +16,7 @@ use super::approval::ApprovedOpening;
 use super::checkpoint::{ledger_target, ExecutorCheckpoint};
 use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
+use super::outcomes::PayerHistory;
 use super::ExecutorHistory;
 use super::{reconciled_usage, wallet_inventory, Accounting};
 use crate::allowances::allowance_target;
@@ -603,6 +604,7 @@ impl Paykit {
         approval: &ApprovedOpening,
         source: LedgerRead,
     ) -> Result<Option<ReconciledLedger>> {
+        let mut payer_history = PayerHistory::default();
         let Some(accepted) = checkpoint.accepted(&self.app, permanent_key, approval) else {
             return Ok(None);
         };
@@ -806,6 +808,7 @@ impl Paykit {
                             &current,
                             &ledger,
                             &exact_grant,
+                            &mut payer_history,
                         ))
                         .await?)
                 {
@@ -1070,7 +1073,8 @@ impl Paykit {
             }
         }
         let (facts, undated) =
-            Box::pin(self.allowance_outcomes(&ledger, &claims, &handed_off)).await?;
+            Box::pin(self.allowance_outcomes(&ledger, &claims, &handed_off, &mut payer_history))
+                .await?;
         let undated: std::collections::HashSet<_> = undated.into_iter().collect();
         // Every payment seen made by a strong source is kept the moment it is seen, and the
         // count reads first what was ever seen: a later read, an expired claim or a deleted
@@ -1164,7 +1168,12 @@ impl Paykit {
             return Ok(None);
         };
         if !unclassified.is_empty() || !settled_payments.is_empty() {
-            let records = self.payer_records().await?;
+            let records: Vec<_> = payer_history
+                .activities(self)
+                .await?
+                .into_iter()
+                .map(|(_, activity)| activity)
+                .collect();
             for handoff in unclassified.into_iter().chain(settled_payments) {
                 let crate::rail::RailOutcome::Paid(method) = &handoff.outcome else {
                     return Ok(None);
@@ -1188,15 +1197,18 @@ impl Paykit {
                 let natural = activity.natural_key_with(&self.identity(), &|endpoint, proof| {
                     self.rail.settlement_id(endpoint, proof)
                 })?;
-                let target = crate::activity::ActivityTarget::payer(natural).record_target();
-                if let RecordRead::Kept { reason, .. } = self.app.read_record_fresh(&target).await?
+                let target = crate::activity::ActivityTarget::payer(natural);
+                let expected = self.activity_key(&target)?;
+                let record = target.record_target();
+                if let RecordRead::Kept { reason, .. } =
+                    payer_history.read(self, &target, expected).await?
                 {
                     if let Some(stop) = crate::pay::kept_read_stop(&reason) {
                         return Err(stop);
                     }
                 }
                 let dated = self.app.shared_evidence().await?.ops.iter().any(|op| {
-                    AppliedRecord::retained(&self.app, &target, op)
+                    AppliedRecord::retained(&self.app, &record, op)
                         .is_some_and(|write| write.dates_payment_proof(&self.app, proof))
                 });
                 if !dated {

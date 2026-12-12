@@ -261,6 +261,15 @@ impl Paykit {
     }
 
     pub(crate) async fn payer_records(&self) -> Result<Vec<ActivityRecord>> {
+        Ok(self
+            .payer_records_with_keys()
+            .await?
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect())
+    }
+
+    pub(crate) async fn payer_records_with_keys(&self) -> Result<Vec<([u8; 32], ActivityRecord)>> {
         let own = self.identity();
         let mut out = Vec::new();
         for held in self
@@ -280,7 +289,7 @@ impl Paykit {
                 |t| self.app.record_key(t).ok(),
                 &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             ) {
-                out.push(record);
+                out.push((held.key, record));
             }
         }
         Ok(out)

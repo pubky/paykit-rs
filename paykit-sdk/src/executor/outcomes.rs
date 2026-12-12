@@ -14,6 +14,88 @@ use super::ReservationClaim;
 use crate::activity::ActivityTarget;
 use crate::{Paykit, Result};
 
+/// The payer history read by one ledger reconciliation, bound at the expected record keys.
+#[derive(Default)]
+pub(super) struct PayerHistory {
+    records: Option<Vec<BoundPayerRecord>>,
+    reads: HashMap<[u8; 32], RecordRead>,
+}
+
+struct BoundPayerRecord {
+    key: [u8; 32],
+    activity: Option<ActivityRecord>,
+}
+
+impl PayerHistory {
+    pub(super) async fn activities(
+        &mut self,
+        paykit: &Paykit,
+    ) -> Result<Vec<([u8; 32], ActivityRecord)>> {
+        if self.records.is_none() {
+            self.records = Some(
+                paykit
+                    .payer_records_with_keys()
+                    .await?
+                    .into_iter()
+                    .map(|(key, activity)| BoundPayerRecord {
+                        key,
+                        activity: Some(activity),
+                    })
+                    .collect(),
+            );
+        }
+        Ok(self
+            .records
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|bound| bound.activity.clone().map(|activity| (bound.key, activity)))
+            .collect())
+    }
+
+    fn activity(&self, expected: [u8; 32]) -> Option<ActivityRecord> {
+        self.records
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|bound| bound.key == expected)
+            .and_then(|bound| bound.activity.clone())
+    }
+
+    fn replace(&mut self, expected: [u8; 32], activity: Option<ActivityRecord>) {
+        if let Some(bound) = self
+            .records
+            .as_deref_mut()
+            .unwrap_or_default()
+            .iter_mut()
+            .find(|bound| bound.key == expected)
+        {
+            bound.activity = activity;
+        }
+    }
+
+    pub(super) async fn read(
+        &mut self,
+        paykit: &mut Paykit,
+        target: &ActivityTarget,
+        expected: [u8; 32],
+    ) -> Result<RecordRead> {
+        if let Some(read) = self.reads.get(&expected) {
+            return Ok(read.clone());
+        }
+        let read = paykit
+            .app
+            .read_record_fresh(&target.record_target())
+            .await?;
+        if let RecordRead::Fresh(fresh) = &read {
+            let activity = paykit.read_activity(target, Some(fresh));
+            self.replace(expected, activity);
+        }
+        self.reads.insert(expected, read.clone());
+        Ok(read)
+    }
+}
+
 impl Paykit {
     async fn submit_outcomes(
         &mut self,
@@ -178,6 +260,7 @@ impl Paykit {
         attempts: &HashMap<AttemptId, ([u8; 32], &Decimal)>,
         handed_off: &HashMap<AttemptId, &crate::rail::AllowanceHandoff>,
         before: Option<&AppliedRecord>,
+        history: &mut PayerHistory,
     ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
         let mut paid_attempts = Vec::new();
         let mut undated = Vec::new();
@@ -186,7 +269,7 @@ impl Paykit {
                 attempts.get(id).is_some_and(|(key, _)| key == obligation)
             })
         };
-        for activity in self.payer_records().await? {
+        for (expected, activity) in history.activities(self).await? {
             // Every record of an obligation the ledger still counts is read again, also one
             // whose copy here holds no proof yet: the proof may have reached the record since
             // (Paykit spec 8.3, `failed` releases).
@@ -205,10 +288,10 @@ impl Paykit {
                 })?,
             );
             let record = target.record_target();
-            let RecordRead::Fresh(fresh) = self.app.read_record_fresh(&record).await? else {
+            let RecordRead::Fresh(fresh) = history.read(self, &target, expected).await? else {
                 continue;
             };
-            let Some(current) = self.read_activity(&target, Some(&fresh)) else {
+            let Some(current) = history.activity(expected) else {
                 continue;
             };
             let Some((id, _)) = held_by(self.allowance_proof(&current, ledger)?) else {
@@ -264,6 +347,7 @@ impl Paykit {
         current: &AppliedRecord,
         ledger: &Ledger,
         grant: &Condition,
+        history: &mut PayerHistory,
     ) -> Result<bool> {
         let before = &accepted.ledger;
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
@@ -291,6 +375,7 @@ impl Paykit {
                 &payments,
                 &HashMap::new(),
                 Some(current),
+                history,
             ))
             .await?
             .0
@@ -343,6 +428,7 @@ impl Paykit {
         ledger: &Ledger,
         claims: &HashMap<AttemptId, ReservationClaim>,
         handed_off: &HashMap<AttemptId, &crate::rail::AllowanceHandoff>,
+        history: &mut PayerHistory,
     ) -> Result<(HashMap<AttemptId, AttemptEvidence>, Vec<AttemptId>)> {
         let mut facts: HashMap<_, _> = claims
             .iter()
@@ -367,7 +453,8 @@ impl Paykit {
             return Ok((facts, Vec::new()));
         }
         let (dated, undated) =
-            Box::pin(self.dated_allowance_payments(ledger, &attempts, handed_off, None)).await?;
+            Box::pin(self.dated_allowance_payments(ledger, &attempts, handed_off, None, history))
+                .await?;
         for id in dated {
             facts.entry(id).or_default().paid = true;
         }
@@ -515,14 +602,36 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use paykit_lib::allowances::{AllowanceTerms, ClaimState, EntryOutcome, Ledger, LedgerEntry};
+    use paykit_lib::records::{ActivityRecord, ActivitySide};
     use paykit_lib::{AllowanceId, AttemptId, Decimal};
     use pubky_dispatch_client::app::ClaimRead;
     use pubky_dispatch_core::claims::{AttemptView, ClaimStatus, ClaimView, Outcome};
 
-    use super::{successor_from_reads, Copied, SuccessorReads};
+    use super::{successor_from_reads, Copied, PayerHistory, SuccessorReads};
 
     const ATTEMPT: [u8; 16] = [4; 16];
     const OBLIGATION: [u8; 32] = [6; 32];
+
+    #[test]
+    fn test_payer_history_wrong_key_fresh_invalidates_only_expected_record() {
+        let expected = [1; 32];
+        let unexpected = [2; 32];
+        let mut history = PayerHistory {
+            records: Some(
+                [expected, unexpected]
+                    .map(|key| super::BoundPayerRecord {
+                        key,
+                        activity: Some(ActivityRecord::new(ActivitySide::Payer, [3; 32])),
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        history.replace(expected, None);
+        assert!(history.activity(expected).is_none());
+        assert!(history.activity(unexpected).is_some());
+    }
 
     fn read(outcome: Outcome) -> ClaimRead {
         ClaimRead {

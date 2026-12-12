@@ -67,14 +67,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use paykit_sdk::{AppScopes, MessageDelivery, Paykit};
+use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
+use paykit_lib::Collection;
+use paykit_sdk::rail::Behaviour;
+use paykit_sdk::{AppScopes, MessageDelivery, PayOutcome, Paykit, PaykitConfig};
+use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_core::enc::b64;
 
 use crate::cache_states::warm_up;
 use crate::calls::{ActionSpan, Call, CallKind, StoreMethod};
-use crate::lab::{admit_each_other, not_written, on_scripted_backend, Lab};
+use crate::lab::{admit_each_other, not_written, on_scripted_backend, Lab, Parties};
 use crate::observed;
 use crate::report::{marks, rounds, Action};
-use crate::scenarios::{invoice, paid, request_received};
+use crate::scenarios::{invoice, paid, read_all, request_received};
 use crate::TestResult;
 
 /// The smaller history, in items; the larger is 8 times as many.
@@ -375,6 +380,234 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
 #[tokio::test]
 async fn test_request_counts_growth_with_history_matches_observed() -> TestResult {
     on_scripted_backend(growth).await
+}
+
+#[tokio::test]
+async fn test_request_counts_restored_allowance_reads_payer_history_once_per_reconciliation(
+) -> TestResult {
+    on_scripted_backend(restored_allowance_payer_history).await
+}
+
+async fn restored_allowance_payer_history(lab: &Lab) -> TestResult {
+    let elapsed = 32 * pubky_dispatch_core::records::DAY_MS;
+    let present = lab.world.now_ms();
+    lab.world.clock().set_ms(
+        present
+            .checked_sub(elapsed)
+            .ok_or("the test clock cannot hold the failed predecessor")?,
+    );
+    lab.world.advance_ms(0);
+    let parties = Parties {
+        admit: true,
+        wallet: AppScopes::new()
+            .pay()
+            .allowance_execute()
+            .manage_contacts()
+            .build()?,
+        shop: AppScopes::new()
+            .request()
+            .allowance()
+            .manage_contacts()
+            .build()?,
+        shop_config: PaykitConfig::default(),
+    };
+    let mut checkout = Box::pin(lab.checkout_with(parties)).await?;
+    let (wallet, shop) = (&mut checkout.wallet, &mut checkout.shop);
+    lab.fake_rail.set_history_payer(wallet.identity());
+    let proposed = Box::pin(wallet.propose_executable_allowance(
+        shop.identity(),
+        AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+            "per_payment_amount": null, "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))?,
+        UserConfirmed::new(),
+    ))
+    .await?;
+    Box::pin(read_all(shop)).await?;
+    let offer = Box::pin(shop.allowances())
+        .await?
+        .into_iter()
+        .find(|view| view.allowance_id == proposed.allowance_id)
+        .ok_or("the Allowance proposal never reached the shop")?;
+    Box::pin(shop.accept_allowance(&offer.record)).await?;
+    Box::pin(read_all(wallet)).await?;
+    let allowance = proposed.record;
+    Box::pin(wallet.resume_allowance_executor(&allowance)).await?;
+
+    let draft = invoice("0.0003", "restored-late-proof", "lnbc-restored-late-proof")?
+        .with_proposal_expires_at_ms(lab.world.now_ms() + pubky_dispatch_core::records::DAY_MS);
+    let sent = Box::pin(shop.send_request(wallet.identity(), draft)).await?;
+    let read = Box::pin(wallet.receive(None)).await?;
+    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    let request = sent.request.ok_or("the request was not recorded")?;
+    lab.fake_rail.next(Behaviour::Fail);
+    let outcome = Box::pin(wallet.pay_under_allowance(&request, &allowance))
+        .await
+        .outcome?;
+    let PayOutcome::Failed { attempt_id, .. } = outcome else {
+        return Err(format!("the attempt did not fail: {outcome:?}").into());
+    };
+    let records = Box::pin(wallet.app().records_of(Collection::AllowanceLedgers.name())).await?;
+    assert_eq!(records.len(), 1, "the fixture must hold one ledger");
+    let ledger_key = records[0].key;
+    let failed = Ledger::from_json(
+        records[0]
+            .content
+            .value()
+            .ok_or("the failed ledger has no value")?,
+    )?;
+    assert_eq!(failed.entries[0].outcome, Some(EntryOutcome::Failed));
+    let failed_backup = Box::pin(wallet.backup()).await?;
+
+    assert!(lab.fake_rail.hold_history_outcome(&attempt_id));
+    lab.world.advance_ms(elapsed);
+    Box::pin(read_all(wallet)).await?;
+    let expired = Box::pin(wallet.app_mut().read_claim(&failed.entries[0].obligation)).await?;
+    assert!(
+        expired.is_none(),
+        "the failed attempt's claim did not expire at {}: {expired:?}",
+        lab.world.now_ms()
+    );
+    lab.fake_rail.complete_after_failure(&attempt_id);
+    Box::pin(wallet.resume_payments()).await?;
+    let current = wallet
+        .app()
+        .shared_record(&ledger_key)
+        .await?
+        .ok_or("the current ledger is missing")?;
+    let done = Ledger::from_json(
+        current
+            .content
+            .value()
+            .ok_or("the current ledger has no value")?,
+    )?;
+    assert_eq!(done.entries[0].outcome, Some(EntryOutcome::Done));
+    assert_eq!(done.entries[0].attempt_id, attempt_id);
+    assert!(
+        Box::pin(wallet.app_mut().read_claim(&failed.entries[0].obligation))
+            .await?
+            .is_none(),
+        "the late proof recreated the expired claim"
+    );
+    lab.fake_rail.refresh_history_outcome(&attempt_id);
+    let history = paykit_sdk::Rail::allowance_history(lab.fake_rail.as_ref(), wallet.identity())
+        .await?
+        .ok_or("the method history is not complete")?;
+    assert!(
+        history.iter().any(|handoff| {
+            handoff.attempt_id == attempt_id
+                && matches!(handoff.outcome, paykit_sdk::rail::RailOutcome::Paid(_))
+        }),
+        "the method history does not show the failed attempt paid"
+    );
+
+    let payer = &checkout.payer;
+    let mut restored = Box::pin(lab.restore(payer, "wallet", &failed_backup)).await?;
+    for _ in 0..8 {
+        if !Box::pin(restored.app_mut().list_collections()).await? {
+            break;
+        }
+    }
+    assert!(
+        !restored.app().listing_owed().await?,
+        "the restored fixture's listing did not finish"
+    );
+    let payer_records =
+        Box::pin(restored.app().records_of(Collection::PayerActivity.name())).await?;
+    assert_eq!(
+        payer_records.len(),
+        1,
+        "the restored fixture must hold one payer record"
+    );
+    let payer_path = format!("/records/{}", b64(&payer_records[0].key));
+    let revision = restored
+        .app()
+        .shared_record(&ledger_key)
+        .await?
+        .ok_or("the restored ledger is missing")?
+        .version;
+    let action = Action {
+        name: "reconcile_restored_allowance",
+        what: "a restored executor reconciles a failed predecessor whose current ledger is done",
+        window: false,
+        store_bytes_vary: true,
+    };
+    let first = Box::pin(measure_restored_allowance(
+        lab,
+        &mut restored,
+        &allowance,
+        &action,
+        &payer_path,
+    ))
+    .await?;
+    assert_eq!(
+        restored
+            .app()
+            .shared_record(&ledger_key)
+            .await?
+            .ok_or("the reconciled ledger is missing")?
+            .version,
+        revision,
+        "reconciliation rewrote the current ledger"
+    );
+    let second = Box::pin(measure_restored_allowance(
+        lab,
+        &mut restored,
+        &allowance,
+        &action,
+        &payer_path,
+    ))
+    .await?;
+    assert_eq!(
+        restored
+            .app()
+            .shared_record(&ledger_key)
+            .await?
+            .ok_or("the independently reconciled ledger is missing")?
+            .version,
+        revision,
+        "independent reconciliation rewrote the current ledger"
+    );
+    assert_eq!(
+        (&first.1, first.2, first.3),
+        (&second.1, second.2, second.3),
+        "independent reconciliations disagreed"
+    );
+    assert_eq!(
+        (first.0, second.0),
+        (1, 1),
+        "each reconciliation must freshly read the payer record exactly once"
+    );
+    Ok(())
+}
+
+async fn measure_restored_allowance(
+    lab: &Lab,
+    restored: &mut Paykit,
+    allowance: &[u8; 32],
+    action: &Action,
+    payer_path: &str,
+) -> TestResult<(usize, String, u64, u64)> {
+    let (usage, _, calls) = Box::pin(lab.measure_unfiled(action, async {
+        Ok(Box::pin(restored.reconcile_allowance(allowance))
+            .await?
+            .ok_or("the restored Allowance did not reconcile")?)
+    }))
+    .await?;
+    let reads = calls
+        .iter()
+        .filter(|call| {
+            matches!(&call.kind, CallKind::Net(net)
+                if net.method == "GET" && net.path.ends_with(payer_path))
+        })
+        .count();
+    Ok((
+        reads,
+        usage.lifetime().as_str().to_owned(),
+        usage.spent(),
+        usage.released(),
+    ))
 }
 
 /// Count every subject on every axis at both sizes, then check each subject's file and its
