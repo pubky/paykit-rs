@@ -46,18 +46,16 @@ impl PayerHistory {
         }
         Ok(self
             .records
-            .as_deref()
-            .unwrap_or_default()
             .iter()
+            .flatten()
             .filter_map(|bound| bound.activity.clone().map(|activity| (bound.key, activity)))
             .collect())
     }
 
     fn activity(&self, expected: [u8; 32]) -> Option<ActivityRecord> {
         self.records
-            .as_deref()
-            .unwrap_or_default()
             .iter()
+            .flatten()
             .find(|bound| bound.key == expected)
             .and_then(|bound| bound.activity.clone())
     }
@@ -65,9 +63,8 @@ impl PayerHistory {
     fn replace(&mut self, expected: [u8; 32], activity: Option<ActivityRecord>) {
         if let Some(bound) = self
             .records
-            .as_deref_mut()
-            .unwrap_or_default()
             .iter_mut()
+            .flatten()
             .find(|bound| bound.key == expected)
         {
             bound.activity = activity;
