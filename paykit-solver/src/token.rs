@@ -26,10 +26,11 @@ use paykit_lib::{
     amount_for_endpoint, EndpointAmount, PaymentAmount, PaymentEndpointIdentifier, Rate,
 };
 
-use crate::bitcoin::{destination, Endpoint, QUOTE_FRESHNESS_S};
+use crate::bitcoin::{Endpoint, QUOTE_FRESHNESS_S};
+use crate::destination::destination;
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError,
+    SolverError, TrustPolicy,
 };
 
 /// A balance the wallet pays a token rail from directly.
@@ -97,6 +98,15 @@ pub struct ServiceLeg {
     pub valid_until_unix: Option<u64>,
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
+    /// Whether the service is a new party: neither one of the payer's Contacts nor a service the
+    /// wallet already holds a balance with (solver-modes Section 2).
+    pub new_party: bool,
+    /// The leg's named trust assumptions beyond its atomicity class; each must be in
+    /// [`TrustPolicy::allowed_trust`].
+    pub trust_labels: Vec<String>,
+    /// The external networks the service uses inside the leg; each must be in
+    /// [`TrustPolicy::allowed_via`].
+    pub via: Vec<String>,
 }
 
 /// What the wallet knows when it pays a Payee's token endpoints. Its `Debug` leaves out the
@@ -124,6 +134,9 @@ pub struct Request {
     pub deadline_ms: Option<u64>,
     /// The `route_id`s of routes whose attempts already failed for this payment.
     pub excluded_routes: Vec<String>,
+    /// Gate 3's atomicity floors and the `trust` and `via` labels the wallet accepts
+    /// (solver-modes Section 3.1): a candidate it doesn't admit is left out.
+    pub trust: TrustPolicy,
 }
 
 /// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
@@ -172,6 +185,7 @@ impl fmt::Debug for Request {
             .field("units", &self.units)
             .field("deadline_ms", &self.deadline_ms)
             .field("excluded_routes", &excluded)
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -295,8 +309,9 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
 /// dearer, one to its cheapest single-use one, and a routed one per service leg that delivers
 /// exactly the amount, rounded up to the endpoint's smallest unit in `request.units`, to a
 /// published endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in
-/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
-/// `request.excluded_routes` is left out. A zero or `btc` amount has none.
+/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms`, is in
+/// `request.excluded_routes` or is not admitted by `request.trust` is left out. A zero or `btc`
+/// amount has none.
 pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = &request.amount;
     let asset = amount.asset.as_str();
@@ -365,6 +380,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 new_party: false,
                 onchain_txs: 1,
                 reusable_endpoint: endpoint.reusable,
+                trust_labels: vec![],
+                via: vec![],
             };
             let route = Route::Direct {
                 endpoint: (*endpoint).clone(),
@@ -407,9 +424,11 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
             eta_s: leg.eta_s,
             atomicity: leg.atomicity,
             custodial: leg.custodial,
-            new_party: false,
+            new_party: leg.new_party,
             onchain_txs: 1,
             reusable_endpoint: leg.endpoint.reusable,
+            trust_labels: leg.trust_labels.clone(),
+            via: leg.via.clone(),
         };
         let route = Route::Service {
             leg: leg.clone(),
@@ -420,6 +439,7 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
     out.retain(|(c, _)| {
         fits_deadline(now_ms, c.eta_s, request.deadline_ms)
             && !request.excluded_routes.contains(&c.route_id)
+            && request.trust.admits(c, amount)
     });
     out
 }
@@ -520,6 +540,9 @@ mod tests {
             custodial: true,
             valid_until_unix: until,
             eta_s: None,
+            new_party: false,
+            trust_labels: vec![],
+            via: vec![],
         }
     }
 
@@ -538,6 +561,7 @@ mod tests {
             rates: vec![],
             deadline_ms: None,
             excluded_routes: vec![],
+            trust: TrustPolicy::default(),
         }
     }
 
@@ -977,10 +1001,10 @@ mod tests {
         };
         paid.excluded_routes = vec![route_id];
         assert!(matches!(route(&paid), Route::None { .. }));
-        // Another format, a rail not known to be EVM, or a hex string that is no EVM address,
-        // keeps its case.
+        // A hex address on any rail folds its case; another format, or a hex string that is no
+        // such address, keeps it.
         let custom = |payload: &str| destination(&endpoint("usdt-custom-address", payload));
-        assert_ne!(
+        assert_eq!(
             custom("0xABCDEF1111111111111111111111111111111111"),
             custom("0xabcdef1111111111111111111111111111111111")
         );
@@ -994,6 +1018,37 @@ mod tests {
         // Base58, such as a Tron address, keeps its case.
         let tron = |payload: &str| destination(&endpoint("usdt-tron-address", payload));
         assert_ne!(tron("TAbc"), tron("Tabc"));
+    }
+
+    #[test]
+    fn test_token_leaves_out_legs_with_unlisted_trust_labels() {
+        let mut assumed = leg("assumed", "5", amount("5.1", "usdt"), None);
+        assumed.trust_labels = vec!["custom-assumption".into()];
+        let mut paid = request(vec![], vec![assumed]);
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.allowed_trust = vec!["custom-assumption".into()];
+        assert_eq!(service_offer(route(&paid)), "assumed");
+        // A via label needs its own allowlist, and the leg's new_party reaches its candidate.
+        paid.service_legs[0].via = vec!["some-bridge".into()];
+        paid.service_legs[0].new_party = true;
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.allowed_via = vec!["some-bridge".into()];
+        let found = candidates(&paid, Mode::Cheapest, NOW_MS);
+        assert!(found[0].0.new_party);
+        // An operator leg is below a floor of hash above 1 usdt, and admitted at or below it.
+        paid.trust.atomicity_floors = vec![crate::AtomicityFloor {
+            above: amount("1", "usdt"),
+            atomicity_min: Atomicity::Hash,
+        }];
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.atomicity_floors[0].above = amount("5", "usdt");
+        assert_eq!(service_offer(route(&paid)), "assumed");
+        // A leg that claims direct atomicity is left out.
+        paid.service_legs[0].atomicity = Atomicity::Direct;
+        assert!(matches!(route(&paid), Route::None { .. }));
+        // The default floor leaves out a fiat_attested leg.
+        paid.service_legs[0].atomicity = Atomicity::FiatAttested;
+        assert!(matches!(route(&paid), Route::None { .. }));
     }
 
     #[test]

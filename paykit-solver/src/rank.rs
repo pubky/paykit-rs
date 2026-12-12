@@ -150,6 +150,13 @@ pub struct Candidate {
     /// Private Payment List entry and a recurring Request's `payment_endpoints` without
     /// `per_period_endpoints`, which serve every period (solver-modes Section 2).
     pub reusable_endpoint: bool,
+    /// The named trust assumptions of the route's legs beyond their atomicity class, as the
+    /// provider's offer or the adapter names them; empty when none. Each must be in
+    /// [`TrustPolicy::allowed_trust`] (solver-modes Section 3.1).
+    pub trust_labels: Vec<String>,
+    /// The external networks a provider uses inside a leg, such as a bridge or an intent
+    /// network; empty when none. Each must be in [`TrustPolicy::allowed_via`].
+    pub via: Vec<String>,
 }
 
 /// A `route_id` without the digest after the `/` in its destination, its last segment, so a log
@@ -183,6 +190,8 @@ impl fmt::Debug for Candidate {
             .field("new_party", &self.new_party)
             .field("onchain_txs", &self.onchain_txs)
             .field("reusable_endpoint", &self.reusable_endpoint)
+            .field("trust_labels", &self.trust_labels)
+            .field("via", &self.via)
             .finish()
     }
 }
@@ -244,6 +253,12 @@ pub struct Policy {
     /// candidate that passes Stage B, in every mode (solver-modes Section 3 item 5). Off by
     /// default: direct and routed candidates compare by the mode's keys.
     pub direct_first: bool,
+    /// How long `plan` waits for one RFQ's answer, in seconds; a provider silent that long has
+    /// refused (solver-modes Section 4.4). The host's quote adapter enforces it.
+    pub rfq_timeout_s: u64,
+    /// How long the `most_private` walk keeps sending RFQs after its first, in seconds
+    /// (solver-modes Section 4.3 item 6).
+    pub private_wait_s: u64,
 }
 
 impl Default for Policy {
@@ -252,18 +267,92 @@ impl Default for Policy {
             mode_premium_bps: 100,
             fanout_budget: 3,
             direct_first: false,
+            rfq_timeout_s: 10,
+            private_wait_s: 30,
         }
     }
 }
 
 impl Policy {
-    /// How many providers `mode` asks for a quote at once (solver-modes Section 4.4): the whole
-    /// budget in parallel, or one at a time in `most_private`.
+    /// How many providers `mode` asks for a quote at once (solver-modes Section 4.4): up to
+    /// `fanout_budget` of each kind, those that are new parties and those that are not, in
+    /// parallel, or one at a time in `most_private`.
     pub fn concurrency(&self, mode: Mode) -> usize {
         match mode {
             Mode::MostPrivate => self.fanout_budget.min(1),
-            Mode::Cheapest | Mode::Fastest => self.fanout_budget,
+            Mode::Cheapest | Mode::Fastest => self.fanout_budget.saturating_mul(2),
         }
+    }
+}
+
+/// A stronger atomicity floor above an amount (solver-modes Section 3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomicityFloor {
+    /// The threshold: the floor applies to a requested amount in its asset above it.
+    pub above: PaymentAmount,
+    /// The weakest class a route may have there.
+    pub atomicity_min: Atomicity,
+}
+
+/// The atomicity and label checks of Gate 3 (capabilities-and-routing Section 3.2,
+/// solver-modes Section 3.1), run on indicative facts before quoting and again on the binding
+/// quote. Labels fail closed: one not listed here makes the candidate ineligible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustPolicy {
+    /// The weakest class a route may have. The default, `provider_trusted`, leaves out
+    /// `fiat_attested`, whose evidence is a provider's postback and can be reversed.
+    pub atomicity_min: Atomicity,
+    /// Stronger floors above amount thresholds, set per asset its Requests come in. When none is
+    /// in the requested amount's asset, the strongest of their classes applies.
+    pub atomicity_floors: Vec<AtomicityFloor>,
+    /// The `trust` labels the wallet accepts.
+    pub allowed_trust: Vec<String>,
+    /// The `via` labels the wallet accepts.
+    pub allowed_via: Vec<String>,
+}
+
+impl Default for TrustPolicy {
+    fn default() -> Self {
+        Self {
+            atomicity_min: Atomicity::ProviderTrusted,
+            atomicity_floors: vec![],
+            allowed_trust: vec![],
+            allowed_via: vec![],
+        }
+    }
+}
+
+impl TrustPolicy {
+    /// Whether `candidate` may pay `requested`: its atomicity is `direct` exactly when it is
+    /// direct, so a routed leg can't claim the strongest class (solver-modes Section 3.1), meets
+    /// `atomicity_min` and every floor that applies, and each of its `trust` and `via` labels is
+    /// listed.
+    pub fn admits(&self, candidate: &Candidate, requested: &PaymentAmount) -> bool {
+        if (candidate.group == Group::Direct) != (candidate.atomicity == Atomicity::Direct) {
+            return false;
+        }
+        let floors = &self.atomicity_floors;
+        let own_asset = floors.iter().any(|f| f.above.asset == requested.asset);
+        let floors = floors.iter().all(|floor| {
+            let applies = if own_asset {
+                floor.above.asset == requested.asset
+                    && requested.value.scaled() > floor.above.value.scaled()
+            } else {
+                // Which side of a threshold in another asset the payment is can't be told.
+                true
+            };
+            !applies || candidate.atomicity <= floor.atomicity_min
+        });
+        candidate.atomicity <= self.atomicity_min
+            && floors
+            && candidate
+                .trust_labels
+                .iter()
+                .all(|label| self.allowed_trust.contains(label))
+            && candidate
+                .via
+                .iter()
+                .all(|label| self.allowed_via.contains(label))
     }
 }
 
@@ -589,6 +678,8 @@ mod tests {
             new_party,
             onchain_txs: 1,
             reusable_endpoint: true,
+            trust_labels: vec![],
+            via: vec![],
         }
     }
 
@@ -621,9 +712,16 @@ mod tests {
     #[test]
     fn test_concurrency_stays_within_the_fanout_budget() {
         let policy = Policy::default();
-        assert_eq!(policy.concurrency(Mode::Cheapest), 3);
-        assert_eq!(policy.concurrency(Mode::Fastest), 3);
+        assert_eq!((policy.rfq_timeout_s, policy.private_wait_s), (10, 30));
+        // Three RFQs to known providers and three to new parties, at once.
+        assert_eq!(policy.concurrency(Mode::Cheapest), 6);
+        assert_eq!(policy.concurrency(Mode::Fastest), 6);
         assert_eq!(policy.concurrency(Mode::MostPrivate), 1);
+        let huge = Policy {
+            fanout_budget: usize::MAX,
+            ..policy
+        };
+        assert_eq!(huge.concurrency(Mode::Cheapest), usize::MAX);
         let none = Policy {
             fanout_budget: 0,
             ..policy
@@ -644,6 +742,8 @@ mod tests {
             new_party: false,
             onchain_txs,
             reusable_endpoint: reusable,
+            trust_labels: vec![],
+            via: vec![],
         }
     }
 
@@ -651,6 +751,8 @@ mod tests {
         mode_premium_bps: 100,
         fanout_budget: 3,
         direct_first: true,
+        rfq_timeout_s: 10,
+        private_wait_s: 30,
     };
 
     #[test]
@@ -851,6 +953,8 @@ mod tests {
             new_party: false,
             onchain_txs: 1,
             reusable_endpoint: true,
+            trust_labels: vec![],
+            via: vec![],
         };
         let policy = Policy::default();
         let order = |mode, candidates| {
@@ -884,6 +988,8 @@ mod tests {
             new_party: false,
             onchain_txs: 0,
             reusable_endpoint: true,
+            trust_labels: vec![],
+            via: vec![],
         };
         let both = vec![
             pays("direct:onchain", "0.000215", 600),
@@ -987,6 +1093,8 @@ mod tests {
             new_party: true,
             onchain_txs: 1,
             reusable_endpoint: true,
+            trust_labels: vec![],
+            via: vec![],
         };
         // The swap sorts first by route_id; only the conversion can put the bridge first.
         let both = vec![
@@ -1045,6 +1153,8 @@ mod tests {
             new_party: true,
             onchain_txs: 1,
             reusable_endpoint: true,
+            trust_labels: vec![],
+            via: vec![],
         };
         let both = vec![
             candidate(
@@ -1114,6 +1224,99 @@ mod tests {
                 "direct:onchain:::paykit:btc-bitcoin-p2tr/...".into()
             ))
         );
+    }
+
+    #[test]
+    fn test_trust_policy_admits_direct_atomicity_only_on_a_direct_route() {
+        let requested = btc(REQUESTED);
+        let floor = TrustPolicy {
+            atomicity_min: Atomicity::Direct,
+            ..TrustPolicy::default()
+        };
+        let ln = direct("ln", 0, 5, 0, false);
+        assert!(floor.admits(&ln, &requested));
+        assert!(TrustPolicy::default().admits(&ln, &requested));
+        // A routed leg that claims direct is left out, under any floor.
+        let claimed = routed("r", 0, 5, Atomicity::Direct, false);
+        assert!(!floor.admits(&claimed, &requested));
+        assert!(!TrustPolicy::default().admits(&claimed, &requested));
+        // So is a direct candidate that isn't direct.
+        let mut weaker = ln;
+        weaker.atomicity = Atomicity::Hash;
+        assert!(!TrustPolicy::default().admits(&weaker, &requested));
+    }
+
+    #[test]
+    fn test_trust_policy_fails_closed_on_unlisted_labels() {
+        let requested = btc(REQUESTED);
+        let policy = TrustPolicy::default();
+        let plain = routed("r", 0, 0, Atomicity::Hash, false);
+        assert!(policy.admits(&plain, &requested));
+        let mut bridged = plain.clone();
+        bridged.via = vec!["unknown-bridge".into()];
+        assert!(!policy.admits(&bridged, &requested));
+        let mut assumed = plain.clone();
+        assumed.trust_labels = vec!["custom-assumption".into()];
+        assert!(!policy.admits(&assumed, &requested));
+        let listed = TrustPolicy {
+            allowed_trust: vec!["custom-assumption".into()],
+            allowed_via: vec!["unknown-bridge".into()],
+            ..TrustPolicy::default()
+        };
+        assert!(listed.admits(&bridged, &requested));
+        assert!(listed.admits(&assumed, &requested));
+        // A label of one kind doesn't admit the other.
+        let trust_only = TrustPolicy {
+            allowed_trust: vec!["unknown-bridge".into()],
+            ..TrustPolicy::default()
+        };
+        assert!(!trust_only.admits(&bridged, &requested));
+    }
+
+    #[test]
+    fn test_trust_policy_applies_floors_above_their_amount() {
+        let policy = TrustPolicy {
+            atomicity_floors: vec![AtomicityFloor {
+                above: btc(100_000),
+                atomicity_min: Atomicity::Hash,
+            }],
+            ..TrustPolicy::default()
+        };
+        let trusted = routed("r", 0, 0, Atomicity::ProviderTrusted, true);
+        assert!(policy.admits(&trusted, &btc(50_000)));
+        assert!(policy.admits(&trusted, &btc(100_000)));
+        assert!(!policy.admits(&trusted, &btc(200_000)));
+        let hash = routed("r", 0, 0, Atomicity::Hash, false);
+        assert!(policy.admits(&hash, &btc(200_000)));
+        // A floor in another asset doesn't apply beside one in the requested asset, and applies
+        // when none is in it.
+        let two = TrustPolicy {
+            atomicity_floors: vec![
+                AtomicityFloor {
+                    above: amount("10", "usdt"),
+                    atomicity_min: Atomicity::Hash,
+                },
+                AtomicityFloor {
+                    above: btc(100_000),
+                    atomicity_min: Atomicity::Operator,
+                },
+            ],
+            ..TrustPolicy::default()
+        };
+        assert!(two.admits(&trusted, &btc(50_000)));
+        assert!(!two.admits(&trusted, &amount("20", "usdt")));
+        assert!(two.admits(&trusted, &amount("5", "usdt")));
+        let operator = routed("r", 0, 0, Atomicity::Operator, false);
+        assert!(!two.admits(&operator, &amount("1", "usd")));
+        assert!(two.admits(&hash, &amount("1", "usd")));
+        // The default floor leaves out fiat_attested.
+        let fiat = routed("r", 0, 0, Atomicity::FiatAttested, true);
+        assert!(!TrustPolicy::default().admits(&fiat, &btc(1)));
+        let lowered = TrustPolicy {
+            atomicity_min: Atomicity::FiatAttested,
+            ..TrustPolicy::default()
+        };
+        assert!(lowered.admits(&fiat, &btc(1)));
     }
 
     #[test]
@@ -1216,6 +1419,8 @@ mod tests {
                         new_party,
                         onchain_txs,
                         reusable_endpoint: reusable,
+                        trust_labels: vec![],
+                        via: vec![],
                     }
                 },
             )

@@ -25,11 +25,12 @@
 )]
 
 pub mod bitcoin;
+mod destination;
 mod math;
 mod rank;
 pub mod token;
 
 pub use rank::{
-    ends_discovery, fits_deadline, rank, route_id, Atomicity, Candidate, EtaBucket, Group, Mode,
-    Policy, SolverError,
+    ends_discovery, fits_deadline, rank, route_id, Atomicity, AtomicityFloor, Candidate, EtaBucket,
+    Group, Mode, Policy, SolverError, TrustPolicy,
 };
