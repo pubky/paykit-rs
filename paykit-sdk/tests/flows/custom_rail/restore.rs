@@ -225,7 +225,7 @@ impl Rail for CountingRail {
 }
 
 #[tokio::test]
-async fn test_payee_receipt_identical_reread_skips_natural_key_derivation() {
+async fn test_payee_receipt_identical_reread_binds_current_physical_key() {
     let Payment {
         world: w,
         mut shop,
@@ -261,7 +261,196 @@ async fn test_payee_receipt_identical_reread_skips_natural_key_derivation() {
         .read_record_fresh(&target)
         .await
         .unwrap();
-    assert_eq!(counting.settlement_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(counting.settlement_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_payee_receipt_same_proof_successor_skips_prior_derivation() {
+    let Payment {
+        world: w,
+        mut shop,
+        rail,
+        target,
+        key,
+        signed,
+        proof_only,
+        ..
+    } = Box::pin(issue()).await;
+    let mut writer = w
+        .join(
+            &w.bob,
+            "writer",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let prior = paykit_lib::records::ActivityRecord::read(
+        &proof_only,
+        &w.bob_id(),
+        paykit_lib::records::ActivitySide::Payee,
+    )
+    .unwrap();
+    let current = paykit_lib::records::ActivityRecord::read(
+        &signed,
+        &w.bob_id(),
+        paykit_lib::records::ActivitySide::Payee,
+    )
+    .unwrap();
+    assert_eq!(
+        current.proof.as_ref().unwrap().hash(),
+        prior.proof.as_ref().unwrap().hash()
+    );
+    let backup = backup_with_seen_mark(&shop.backup().await.unwrap(), &key, &proof_only);
+    inject_raw_value(&w.bob, "writer", &mut writer, &target, &signed).await;
+    drop(shop);
+    let counting = Arc::new(CountingRail {
+        inner: rail,
+        settlement_calls: AtomicUsize::new(0),
+    });
+    let mut restored = Box::pin(restore(&w, &store(), &backup, counting.clone()))
+        .await
+        .unwrap();
+    counting.settlement_calls.store(0, Ordering::SeqCst);
+    restored.app_mut().read_record_fresh(&target).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(held.authenticated && !held.flagged && !held.not_taken);
+    assert_eq!(held.content.value(), Some(signed.as_slice()));
+    assert_eq!(counting.settlement_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_payee_receipt_settlement_marks_recover_by_physical_key() {
+    let Payment {
+        world: w,
+        mut shop,
+        mut wallet,
+        rail,
+        target: _,
+        key: first_key,
+        signed: first_signed,
+        ..
+    } = Box::pin(issue()).await;
+    *rail.outputs.lock().unwrap() = Some(Default::default());
+    pay(&mut wallet, &w).await;
+    shop.receive(None).await.unwrap();
+    let second_key = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|activity| activity.record != first_key)
+        .unwrap()
+        .record;
+    let second_proof_only = shop
+        .app()
+        .shared_record(&second_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
+        .value()
+        .unwrap()
+        .to_vec();
+    shop.confirm_payment(&second_key).await.unwrap().unwrap();
+    let second_signed = shop
+        .app()
+        .shared_record(&second_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
+        .value()
+        .unwrap()
+        .to_vec();
+    let second_id = rail
+        .settlement_id(
+            &endpoint("btc-lightning-bolt12"),
+            rail.last.lock().unwrap().as_ref().unwrap(),
+        )
+        .unwrap();
+    let second_target = target(&paykit_lib::derive::natural_key::payee_payment_record(
+        &endpoint("btc-lightning-bolt12"),
+        &second_id,
+    ));
+    assert_eq!(shop.app().record_key(&second_target).unwrap(), second_key);
+    let mut writer = w
+        .join(
+            &w.bob,
+            "writer",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let backup = backup_with_seen_mark(&shop.backup().await.unwrap(), &second_key, &first_signed);
+    inject_raw_value(&w.bob, "writer", &mut writer, &second_target, &first_signed).await;
+    drop(shop);
+    let counting = Arc::new(CountingRail {
+        inner: rail,
+        settlement_calls: AtomicUsize::new(0),
+    });
+    let mut restored = Box::pin(restore(&w, &store(), &backup, counting.clone()))
+        .await
+        .unwrap();
+    restored.receive(None).await.unwrap();
+    counting.settlement_calls.store(0, Ordering::SeqCst);
+    inject_raw_value(
+        &w.bob,
+        "writer",
+        &mut writer,
+        &second_target,
+        &second_signed,
+    )
+    .await;
+    restored.receive(None).await.unwrap();
+    let held = restored
+        .app()
+        .shared_record(&second_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        held.authenticated && !held.flagged && !held.not_taken,
+        "valid settlement successor was not accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(second_signed.as_slice()));
+    assert_eq!(
+        restored
+            .app()
+            .record_seen(&second_key)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(second_signed.as_slice())
+    );
+    assert_eq!(counting.settlement_calls.load(Ordering::SeqCst), 5);
+
+    inject_raw_value(
+        &w.bob,
+        "writer",
+        &mut writer,
+        &second_target,
+        &second_proof_only,
+    )
+    .await;
+    restored.receive(None).await.unwrap();
+    let held = restored
+        .app()
+        .shared_record(&second_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        held.flagged,
+        "same-settlement regression was accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(second_signed.as_slice()));
+    assert_eq!(
+        restored
+            .app()
+            .record_seen(&second_key)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(second_signed.as_slice())
+    );
 }
 
 #[tokio::test]

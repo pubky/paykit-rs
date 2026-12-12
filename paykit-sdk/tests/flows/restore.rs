@@ -305,6 +305,271 @@ async fn test_restore_different_label_foreign_mark_recovers_with_regression_cont
 }
 
 #[tokio::test]
+async fn test_restore_equal_wrong_key_incoming_and_local_write_are_refused() {
+    let w = World::new();
+    let _shop = w.shop().await;
+    let mut source = w.wallet("source").await;
+    let mut writer = w.wallet("writer").await;
+    let (first, second) = receive_two_payer_requests(&w, &mut source).await;
+    let natural = crate::outcome_record::payer_record(&first);
+    let wrong = crate::outcome_record::payer_record(&second);
+    let natural_key = source.app().record_key(&natural).unwrap();
+    let held = source
+        .app()
+        .shared_record(&natural_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign = held.content.value().unwrap().to_vec();
+    let key = source.app().record_key(&wrong).unwrap();
+    let backup = backup_with_seen_mark(&source.backup().await.unwrap(), &key, &foreign);
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    drop(source);
+    let mut restored = restored(&w, &backup).await;
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.authenticated && held.flagged,
+        "equal wrong-key write was accepted: {held:?}"
+    );
+    assert!(matches!(
+        held.content,
+        pubky_dispatch_client::app::RecordContent::Unreadable(
+            pubky_dispatch_client::app::Unopened::Refused
+        )
+    ));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(foreign.as_slice())
+    );
+    let writes = w.record_writes(&w.alice, &key);
+    let error = restored
+        .app_mut()
+        .put_record(&wrong, &foreign, Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        pubky_dispatch_client::app::AppError::Refused(pubky_dispatch_client::app::Refusal::Usage(
+            _
+        ))
+    ));
+    assert_eq!(w.record_writes(&w.alice, &key), writes);
+}
+
+async fn paid_period_role_drop(subsecond_start: bool) {
+    let w = World::new();
+    let shop = w.shop().await;
+    let mut source = w.wallet("source").await;
+    let mut writer = w.wallet("writer").await;
+    let request_hash = [7; 32];
+    let period = paykit_lib::periods::PeriodRef {
+        starts_at: w.clock.now_ms() + 500,
+        ends_at: w.clock.now_ms() + 2_500,
+    };
+    let attempt_id = paykit_lib::AttemptId::generate().unwrap();
+    let body = paykit_lib::bodies::PaymentProof {
+        attempt_id,
+        billing_period: Some(period),
+        payment_endpoint_identifier: crate::common::endpoint("btc-lightning-bolt11"),
+        payment_app_id: shop.app_id(),
+        list_version: None,
+        amount: None,
+        allowance_id: None,
+        label: None,
+        payment_reference: None,
+        proof: serde_json::json!({ "reference": "period" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    }
+    .to_body(1)
+    .unwrap();
+    let mut outgoing =
+        pubky_dispatch_client::app::OutgoingMessage::new(w.bob_id(), "paykit.payment_proof", body);
+    outgoing.refs.push(request_hash);
+    let signed = source.app().sign_message(outgoing).unwrap();
+    let proof = paykit_lib::records::StoredMessage::new(
+        w.alice_id(),
+        source.app().cert().signed(),
+        signed.plaintext().clone(),
+        None,
+        &w.bob_id(),
+    )
+    .unwrap();
+    let mut paid = paykit_lib::records::ActivityRecord::new(
+        paykit_lib::records::ActivitySide::Payer,
+        w.bob_id(),
+    );
+    paid.request_hash = Some(request_hash);
+    paid.billing_period = Some(period);
+    paid.msg_ids = vec![proof.message().msg_id.clone()];
+    paid.proof = Some(proof);
+    let paid_bytes = paid.to_json().unwrap();
+    let target = pubky_dispatch_client::app::RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(
+            paykit_lib::collections::Collection::PayerActivity.name(),
+            paykit_lib::collections::Collection::PayerActivity.fixed_policy(),
+        ),
+        &paykit_lib::derive::natural_key::period_record(
+            &w.bob_id(),
+            &request_hash,
+            period.start_secs(),
+        ),
+    );
+    source
+        .app_mut()
+        .put_record(&target, &paid_bytes, Vec::new())
+        .await
+        .unwrap();
+    let key = source.app().record_key(&target).unwrap();
+    assert_eq!(
+        source.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(paid_bytes.as_slice())
+    );
+    let backup = source.backup().await.unwrap();
+
+    let mut dropped = paid;
+    dropped.proof = None;
+    dropped.msg_ids.clear();
+    dropped.status = None;
+    dropped.manual_only = true;
+    let changed = if subsecond_start {
+        paykit_lib::periods::PeriodRef {
+            starts_at: period.starts_at + 499,
+            ends_at: period.ends_at + 499,
+        }
+    } else {
+        paykit_lib::periods::PeriodRef {
+            starts_at: period.starts_at,
+            ends_at: period.ends_at + 1,
+        }
+    };
+    assert_eq!(changed.start_secs(), period.start_secs());
+    dropped.billing_period = Some(changed);
+    let dropped = dropped.to_json().unwrap();
+    inject_raw_value(&w.alice, "writer", &mut writer, &target, &dropped).await;
+    drop(source);
+    let restored = restored(&w, &backup).await;
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.flagged,
+        "same-key paid-period role drop was accepted: {held:?}"
+    );
+    assert!(matches!(
+        held.content,
+        pubky_dispatch_client::app::RecordContent::Unreadable(
+            pubky_dispatch_client::app::Unopened::Refused
+        )
+    ));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(paid_bytes.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn test_restore_paid_period_ends_at_change_preserves_seen_roles() {
+    paid_period_role_drop(false).await;
+}
+
+#[tokio::test]
+async fn test_restore_paid_period_subsecond_start_change_preserves_seen_roles() {
+    paid_period_role_drop(true).await;
+}
+
+#[tokio::test]
+async fn test_restore_unrequested_attempt_marks_recover_by_physical_key() {
+    let w = World::new();
+    let mut source = w.wallet("source").await;
+    let mut writer = w.wallet("writer").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(&mut shop, &[source.app_id()], list_version(1, 1))
+        .await;
+    source.receive(None).await.unwrap();
+    async fn pay(w: &World, source: &mut Paykit, value: &str) -> paykit_lib::AttemptId {
+        source
+            .pay_without_request(
+                paykit_sdk::UnrequestedPayment::new(w.bob_id(), crate::common::btc(value))
+                    .with_options(
+                        PayOptions::default()
+                            .with_endpoint(crate::common::endpoint("btc-lightning-bolt12")),
+                    ),
+            )
+            .await
+            .outcome
+            .unwrap()
+            .attempt_id()
+    }
+    let first = pay(&w, &mut source, "0.0015").await;
+    let second = pay(&w, &mut source, "0.0025").await;
+    assert_ne!(first, second);
+    let target_of = |attempt: paykit_lib::AttemptId| {
+        pubky_dispatch_client::app::RecordTarget::new(
+            pubky_dispatch_client::app::Collection::new(
+                paykit_lib::collections::Collection::PayerActivity.name(),
+                paykit_lib::collections::Collection::PayerActivity.fixed_policy(),
+            ),
+            &paykit_lib::derive::natural_key::payer_payment_record(&w.alice_id(), &attempt),
+        )
+    };
+    let natural = target_of(first);
+    let wrong = target_of(second);
+    let natural_key = source.app().record_key(&natural).unwrap();
+    let held = source
+        .app()
+        .shared_record(&natural_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign = held.content.value().unwrap().to_vec();
+    let key = source.app().record_key(&wrong).unwrap();
+    let held = source.app().shared_record(&key).await.unwrap().unwrap();
+    let legitimate = held.content.value().unwrap().to_vec();
+    let backup = backup_with_seen_mark(&source.backup().await.unwrap(), &key, &foreign);
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    drop(source);
+    let mut restored = restored(&w, &backup).await;
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(foreign.as_slice())
+    );
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.authenticated && !held.flagged && !held.not_taken,
+        "valid unrequested successor was not accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(legitimate.as_slice())
+    );
+
+    let mut dropped = paykit_lib::records::ActivityRecord::read(
+        &legitimate,
+        &w.alice_id(),
+        paykit_lib::records::ActivitySide::Payer,
+    )
+    .unwrap();
+    dropped.proof = None;
+    let dropped = dropped.to_json().unwrap();
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &dropped).await;
+    restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.flagged,
+        "same-attempt regression was accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(legitimate.as_slice())
+    );
+}
+
+#[tokio::test]
 async fn test_restore_unreadable_activity_mark_uses_ordinary_acceptance() {
     let w = World::new();
     let _shop = w.shop().await;
