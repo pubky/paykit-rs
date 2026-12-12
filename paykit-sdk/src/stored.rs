@@ -265,6 +265,16 @@ pub(crate) fn past_window(accepted_at: u64, service: Option<u64>) -> bool {
     service.is_some_and(|t| accepted_at.saturating_add(crate::receive::KEPT_MESSAGE_MS) <= t)
 }
 
+/// Whether a retained response is past its window and can require cross-pool expiry.
+pub(crate) fn response_past_window(
+    stored: &StoredMessage,
+    received: crate::records::RetainedAt,
+    service: Option<u64>,
+) -> bool {
+    crate::activity::response_group(stored, received).is_some()
+        && past_window(received.accepted_at(), service)
+}
+
 /// The side of the shared records `target` is of.
 pub(crate) fn record_side(target: &ActivityTarget) -> crate::hold::RecordSide {
     match target.side {
@@ -1063,13 +1073,17 @@ impl Paykit {
     /// Give up every unresolved response past its window before any pool drops a competitor.
     /// The same response group may span stored entries, kept replies and divergent writes;
     /// retiring one member must never leave another looking like a proven singleton.
-    async fn expire_unordered_responses(&mut self) -> Result<()> {
+    pub(crate) async fn expire_unordered_responses(&mut self) -> Result<()> {
         enum Pool {
             Stored(Box<StoredNote>),
             Kept,
             Divergent,
         }
 
+        let service = self.service_time();
+        if service.is_none() {
+            return Ok(());
+        }
         let own = self.identity();
         let mut pending = Vec::new();
         for (rest, BoundNote { note, message }) in self.local_scan(key::STORED_NOTES).await? {
@@ -1100,7 +1114,6 @@ impl Paykit {
             |item| item.1.clone(),
             |a, b| self.app.received_order(a, b),
         );
-        let service = self.service_time();
         let mut blocked = std::collections::BTreeSet::new();
         for (received, key, stored, _) in &pending {
             if !deferred.contains(key) || !past_window(received.accepted_at(), service) {
@@ -1158,7 +1171,6 @@ impl Paykit {
         &mut self,
         pending_read: Option<&pubky_dispatch_client::app::ReceiveReport>,
     ) -> Result<()> {
-        self.expire_unordered_responses().await?;
         // Every note is taken in inbox acceptance order, never by storage key. Competing
         // responses use their full feed positions and wait if those are incomparable.
         let mut notes = Vec::new();
@@ -1171,6 +1183,22 @@ impl Paykit {
                 note,
                 message,
             ));
+        }
+        if notes.iter().any(|item| {
+            !item.3.placed && response_past_window(&item.4, item.0, self.service_time())
+        }) {
+            self.expire_unordered_responses().await?;
+            notes.clear();
+            for (rest, BoundNote { note, message }) in self.local_scan(key::STORED_NOTES).await? {
+                let note_key = format!("{}{rest}", key::STORED_NOTES);
+                notes.push((
+                    note.message.retained_at()?,
+                    note.message.order()?,
+                    note_key,
+                    note,
+                    message,
+                ));
+            }
         }
         let (ranks, deferred) = crate::activity::response_placement(
             &notes,

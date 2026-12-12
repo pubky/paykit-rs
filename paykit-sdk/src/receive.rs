@@ -3673,6 +3673,18 @@ impl Paykit {
             let reply = kept.stored(&own)?;
             held.push((kept.retained_at()?, kept.order()?, kept_key, reply));
         }
+        if held
+            .iter()
+            .any(|item| crate::stored::response_past_window(&item.3, item.0, self.service_time()))
+        {
+            self.expire_unordered_responses().await?;
+            held.clear();
+            for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+                let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+                let reply = kept.stored(&own)?;
+                held.push((kept.retained_at()?, kept.order()?, kept_key, reply));
+            }
+        }
         let (ranks, deferred) = crate::activity::response_placement(
             &held,
             |item| crate::activity::response_group(&item.3, item.0),

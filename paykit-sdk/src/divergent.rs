@@ -1759,6 +1759,34 @@ impl Paykit {
                 kept,
             ));
         }
+        if all
+            .iter()
+            .any(|item| crate::stored::response_past_window(&item.5, item.1, self.service_time()))
+        {
+            self.expire_unordered_responses().await?;
+            all.clear();
+            for (rest, value) in self
+                .local_scan::<DivergentWrite>(key::DIVERGENT_WRITES)
+                .await?
+            {
+                let kept_key = format!("{}{rest}", key::DIVERGENT_WRITES);
+                let stored = value.message.stored(&own)?;
+                let kept = value.kept(&own, &|endpoint, proof| {
+                    self.rail.settlement_id(endpoint, proof)
+                })?;
+                let order = value.order()?;
+                let received = value.message.retained_at()?;
+                all.push((
+                    value.record,
+                    received,
+                    order,
+                    value.role,
+                    kept_key,
+                    stored,
+                    kept,
+                ));
+            }
+        }
         let (ranks, deferred) = crate::activity::response_placement(
             &all,
             |item| crate::activity::response_group(&item.5, item.1),
