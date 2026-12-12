@@ -43,7 +43,7 @@ Gate 3).
 
 | Fact | Meaning |
 |---|---|
-| `route_id` | Text unique within one `plan` and built only from facts known before quoting, so the same inputs give the same RFQ order: `<adapter>:<source>:<provider>:<offer>:<payee app>:<destination>`. `<source>` is the wallet balance that funds the delivered amount (the `SourceBalanceId`); `<provider>` the provider's stable identifier in that adapter (its Pubky identity and the App ID of the record that published the offer, joined by `/`, where it has them, else the adapter's own name for it), empty for `direct`; `<offer>` the offer or edge ID the provider published, empty when none; `<payee app>` the App ID that published the Payee's endpoint; `<destination>` its Payment Endpoint Identifier and the SHA-256 of its payload in lowercase hex, joined by `/`, so a replacement invoice or address gets its own ID. The digest covers the payload as the adapter spells it canonically, so two spellings of one destination share an ID: a bech32 string, such as a BOLT11 invoice, an LNURL or a segwit address, is lowercased first. Each segment percent-encodes `%` and `:` with uppercase hex (`%3A`). Never a quote ID. The final tie-break, compared bytewise, lowest first. |
+| `route_id` | Text unique within one `plan` and built only from facts known before quoting, so the same inputs give the same RFQ order: `<adapter>:<source>:<provider>:<offer>:<payee app>:<destination>`. `<source>` is the wallet balance that funds the delivered amount (the `SourceBalanceId`); `<provider>` the provider's stable identifier in that adapter (its Pubky identity and the App ID of the record that published the offer, joined by `/`, where it has them, else the adapter's own name for it), empty for `direct`; `<offer>` the offer or edge ID the provider published, empty when none; `<payee app>` the App ID that published the Payee's endpoint; `<destination>` its Payment Endpoint Identifier and the SHA-256 of its payload in lowercase hex, joined by `/`, so a replacement invoice or address gets its own ID. The digest covers the payload as the adapter spells it canonically, so two spellings of one destination share an ID: a bech32 string, such as a BOLT11 invoice, an LNURL or a segwit address, is lowercased first; a BOLT 12 offer has its `+` joins and the whitespace after them removed, then is lowercased; an `address` of `0x` and 40 hex digits is lowercased. Each segment percent-encodes `%` and `:` with uppercase hex (`%3A`). Never a quote ID. The final tie-break, compared bytewise, lowest first. |
 | `group` | `direct` or `routed` (Section 3). |
 | `spend` | What the wallet must have available for this route, gross: the delivered amount plus every fee and reserve the wallet commits (service, network, and any claim fee budget), with nothing subtracted for what may come back. It is one Payment Amount per asset spent, since a route can pay a fee in another asset (gas on an EVM chain); per asset it is the sum of Gate 8's `debit + max_fee` over the balances in that asset, which Gate 8 still checks one balance at a time. Before quoting it is the indicative value, or absent when the provider publishes none. |
 | `eta_s` | Expected seconds from the start of `execute`, once the user confirms, to the Payee's settlement evidence (the completion evidence of `capabilities-and-routing.md` Section 4.2 step 4), counting every step `execute` waits on (Section 2.2). `null` when unknown. |
@@ -149,19 +149,22 @@ In every mode:
    below. The first
    candidate ends discovery:
    - in `cheapest`, never on its own: a routed route may cost less (Example 7.1);
-   - in `fastest`, direct or locally quoted, when its bucket is `instant` and its `spend` is in a
-     single asset: no route is faster. Ranking first means it is also within the premium of the
-     candidates already priced. Another `instant` route might cost less, but asking providers to
-     find out would tell them about the payment. A first candidate with no `spend`, or one in
-     several assets, may be unpriced (Section 2.1), and a quoted route could then put it outside
-     the premium, so it does not end discovery;
+   - in `fastest`, when it is direct, its bucket is `instant` and its `spend` converts to the
+     requested asset (Section 2.1, with the plan's reference rates): no route is faster. Ranking
+     first means it is also within the premium of the candidates already priced. Another `instant`
+     route might cost less, but asking providers to find out would tell them about the payment. A
+     first candidate whose `spend` doesn't convert, even one priced against the others in one
+     spend asset, may be unpriced once a quote in the requested asset arrives, and that quote
+     could put it outside the premium. A locally quoted routed candidate, whose fee may sit near
+     the caps, could likewise fall outside the premium of a cheaper quoted route. Neither ends
+     discovery;
    - in `most_private`, when it is direct and its privacy facts are all `false` or zero (not
      custodial, no new party, no on-chain transaction, a single-use endpoint): no route exposes
      less, and it wins the tie on atomicity. Any other candidate in hand still bounds the walk
      (Section 4.3 item 2).
 
-   Otherwise `plan` sends RFQs as Section 4.4 says, and the direct candidates that passed rank with
-   the routed ones that do.
+   Otherwise `plan` sends RFQs as Section 4.4 says, and the direct and locally quoted candidates
+   that passed rank with the RFQ-quoted ones that do.
 3. A candidate has a **deadline** when the plan has a `payment_deadline_ms`, or when the route pays
    at the rates of Period details (Paykit spec 8.2), whose `expires_at` is `rates_expire_at_ms`; a
    Request's own fixed rates don't expire, and a route that pays the requested asset 1:1 keeps only
@@ -200,6 +203,10 @@ decide whether it may compete at all.
 These are Gate 3 checks (`capabilities-and-routing.md` Section 3.2), run at Stage A on indicative
 facts and again at Stage B on the binding quote:
 
+- **Only a direct candidate is `direct`.** A routed candidate, one with a service leg, whose
+  atomicity is `direct` is ineligible: a leg through a provider can't be as strong as paying the
+  Payee's endpoint from the wallet's own balance, and taking its claim would let it pass a floor of
+  `direct` and tie real direct routes.
 - **Labels fail closed.** Every `trust` and `via` label on a candidate must be in the policy's
   allowlist for its kind (`allowed_trust`, `allowed_via`; Section 5). A label the policy does not
   list, including one the wallet has never seen, makes the candidate ineligible, as an unknown
@@ -294,8 +301,9 @@ compare on their indicative facts.
 5. If the time checks of Section 6 then drop the candidate in hand that ended the walk, the walk
    goes on from where it ended, against the best candidate still in hand.
 6. The walk sends no further RFQ once `private_wait_s` has passed since it sent its first one.
-   With both caps full and every provider silent, the walk would otherwise wait
-   `2 * fanout_budget * rfq_timeout_s`, a minute at the defaults.
+   An RFQ already sent still gets its full `rfq_timeout_s`, so the walk lasts at most
+   `private_wait_s + rfq_timeout_s`, 40 seconds at the defaults. With both caps full and every
+   provider silent, it would otherwise wait `2 * fanout_budget * rfq_timeout_s`, a minute.
 
 The walk only decides whom to ask, not who wins. `plan` then returns every candidate in hand in the
 order of the keys above, as Section 6 says; the first of them wins. `most_private` applies no

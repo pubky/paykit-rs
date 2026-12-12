@@ -280,12 +280,14 @@ Eligibility checks run in two stages so providers that omit indicative pricing (
    the reader's table version, makes that identifier ineligible for automatic routing (manual
    payment still works). On-chain Bitcoin identifiers match the wallet's network (`bitcoin`,
    `testnet`, `signet`, `regtest`), BOLT11 invoices match the network, unexpired expiry, and exact
-   or amountless value, and EVM/token identifiers match the exact chain and token contract.
+   or amountless value, BOLT 12 offers match the chain, unexpired expiry, and exact or amountless
+   value, and EVM/token identifiers match the exact chain and token contract.
 3. **Atomicity floor and assumption labels:** route atomicity (`min(leg.atomicity)`) meets
    `policy.atomicity_min` and, above each of the policy's amount thresholds, that threshold's
    stronger floor. Ordering from strongest to weakest: `direct` > `point` > `hash` > `escrow` >
    `attested` > `operator` > `credit_bounded` > `provider_trusted` > `fiat_attested`. Unknown
-   classes are rejected. Every `trust` and `via` label a leg carries is in the policy's allowlist
+   classes are rejected, and so is `direct` on a route with a service leg: only a direct
+   payment from the wallet's own balance is `direct`. Every `trust` and `via` label a leg carries is in the policy's allowlist
    for its kind: an unknown or unlisted label makes the route ineligible (`solver-modes.md`
    Section 3.1).
 4. **Liveness fit:** routes requiring background wake-ups (such as reverse HTLC claims) require
