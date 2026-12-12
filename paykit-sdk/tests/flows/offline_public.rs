@@ -344,15 +344,15 @@ async fn test_offline_public_restored_open_attempt_uses_paid_history_that_does_n
     assert!(
         matches!(
             outcomes.as_slice(),
-            [PayOutcome::PaidOutcomeUnwritten { attempt_id, .. }] if *attempt_id == id
+            [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == id
         ),
         "{outcomes:?}"
     );
     let payments = restored.payments().await.unwrap();
     assert_eq!(payments.len(), 1, "{payments:?}");
-    assert!(payments[0].paid_by_method, "{payments:?}");
+    assert!(!payments[0].paid_by_method, "{payments:?}");
     assert!(payments[0].restored, "{payments:?}");
-    assert_eq!(payments[0].stage, Stage::RailPaid, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
     assert_eq!(world.rail.pay_calls(&id), 1);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
 }

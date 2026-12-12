@@ -1633,6 +1633,11 @@ impl StoredEntry {
         self.0.obligation
     }
 
+    /// Whether the entry came back from a backup.
+    pub(crate) fn restored(&self) -> bool {
+        self.0.restored
+    }
+
     /// Whether the installation's offline payment still has an uninterrupted local
     /// submission history (Paykit spec 8.4).
     pub(crate) fn offline_uninterrupted(&self) -> bool {
@@ -1676,6 +1681,11 @@ impl StoredEntry {
     /// ([`JournalEntry::with_facts`]).
     pub(crate) fn with_facts(self, facts: Option<&StoredFacts>) -> Result<JournalEntry> {
         self.0.with_facts(facts.map(StoredFacts::facts))
+    }
+
+    /// Keep this copy's proof send record on `entry` when their attempt and proof agree.
+    pub(crate) fn overlay_send_record(&self, entry: JournalEntry) -> Result<JournalEntry> {
+        entry.with_send_record(&self.0)
     }
 }
 

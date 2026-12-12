@@ -1081,6 +1081,651 @@ async fn test_restore_journal_entry_without_ask_method_refused_and_nothing_writt
     nothing_restored(&w, target, app_id).await;
 }
 
+/// A stale backup with open attempt A, and its installation with A failed and only retry B open.
+async fn stale_open_backup_with_installation_only_retry(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (
+    Paykit,
+    PaykitBackup,
+    paykit_lib::AttemptId,
+    paykit_lib::AttemptId,
+) {
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: first, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected attempt A in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+
+    w.rail.settle(&first, false);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Failed { attempt_id, .. }] if *attempt_id == first
+        ),
+        "{outcomes:?}"
+    );
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected installation-only retry B in flight");
+    };
+    (wallet, backup, first, retry)
+}
+
+async fn clear_method_failure(wallet: &mut Paykit, attempt: &paykit_lib::AttemptId) {
+    let mut facts = entry_of_facts(wallet, attempt).await;
+    assert_eq!(facts["d"]["method_failed"], true);
+    facts["d"]["method_failed"] = serde_json::json!(false);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("jf/{}", attempt.to_text()).into_bytes(),
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_restore_in_place_allows_failed_entry_beside_installation_only_retry() {
+    let w = World::new();
+    let storage = store();
+    let (wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    drop(wallet);
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("a definitive failure does not block its retry");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(
+        payments.iter().all(|payment| payment.restored),
+        "{payments:?}"
+    );
+    let failed = payments
+        .iter()
+        .find(|payment| payment.attempt_id == first)
+        .expect("failed attempt A is preserved");
+    assert_eq!(failed.stage, paykit_sdk::Stage::RailFailed);
+    let open = payments
+        .iter()
+        .find(|payment| payment.attempt_id == retry)
+        .expect("open retry B is preserved");
+    assert_eq!(open.stage, paykit_sdk::Stage::Paying);
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_rejects_duplicate_unresolved_from_installation_only_entry() {
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+    let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let observed = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+    let error = match Paykit::restore(
+        w.env(&w.alice, Arc::clone(&observed) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    {
+        Ok(_) => panic!("unresolved A and installation-only open B were both restored"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(_))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(observed.commits(), 0);
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.app().protocol_scan("paykit", b"").await.unwrap(),
+        before
+    );
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_refuses_same_attempt_with_different_obligations() {
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+
+    // Replace the installation's restored A with another valid request's entry under A's
+    // attempt ID. The backup's A and installation-only B still pay the first request.
+    let mut shop = w
+        .join(
+            &w.bob,
+            "other-shop",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let other_request = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending {
+        attempt_id: other, ..
+    } = wallet
+        .pay_request(&other_request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an attempt for the other obligation");
+    };
+    let mut other_entry = entry_of(&wallet, &other).await.unwrap();
+    other_entry["d"]["attempt_id"] = serde_json::json!(first.to_text());
+    other_entry["d"]["restored"] = serde_json::json!(true);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", first.to_text()).into_bytes(),
+                value: serde_json::to_vec(&other_entry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
+    let app_id = wallet.app_id();
+    drop(wallet);
+
+    let observed = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+    let error = match Paykit::restore(
+        w.env(&w.alice, Arc::clone(&observed) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    {
+        Ok(_) => panic!("one attempt restored with two different obligations"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(why))
+                if why.contains("different obligations")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(observed.commits(), 0);
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.app().protocol_scan("paykit", b"").await.unwrap(),
+        before
+    );
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.pay_calls(&other), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 3);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_allows_installation_only_open_beside_earlier_restored_entry() {
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+    let backup = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let backup = with_journal_member(&backup, "restored", serde_json::json!(true));
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    drop(wallet);
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("an earlier-restored open entry is the permitted exception");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(
+        payments.iter().all(|payment| payment.restored),
+        "{payments:?}"
+    );
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == first)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == retry)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_allows_unrestored_backup_beside_restored_installation_only_entry() {
+    // The other ordering of the permitted exception: the backup's A is unrestored, while the
+    // installation-only B came back from an earlier restore. Both remain restored afterwards.
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+    let mut entry = entry_of(&wallet, &retry).await.unwrap();
+    assert_eq!(entry["d"]["restored"], false);
+    entry["d"]["restored"] = serde_json::json!(true);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", retry.to_text()).into_bytes(),
+                value: serde_json::to_vec(&entry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the installation-only entry was restored earlier");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert!(payments.iter().all(|payment| payment.restored));
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == first)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == retry)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_merges_proof_into_installation_only_open_beside_stale_entry() {
+    // The installation-only B is still open in its raw journal, while its facts hold the
+    // method's proof. The merged proof exempts it from the open-payment check and survives
+    // beside stale open A, with no further handoff (Paykit spec 7.2).
+    let w = World::new();
+    let storage = store();
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(&w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+    let open_retry = entry_of(&wallet, &retry).await.unwrap();
+    assert!(open_retry["d"]["rail_proof"].is_null());
+    w.rail.settle(&retry, true);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        outcomes.iter().any(|outcome| matches!(
+            outcome,
+            PayOutcome::Paid { attempt_id, .. } if *attempt_id == retry
+        )),
+        "{outcomes:?}"
+    );
+    let facts = entry_of_facts(&wallet, &retry).await;
+    assert!(!facts["d"]["proof"].is_null(), "{facts}");
+    // A replay of the older batch leaves the raw journal open without the proof its facts keep.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", retry.to_text()).into_bytes(),
+                value: serde_json::to_vec(&open_retry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the merged proof resolves the installation-only entry");
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 2, "{payments:?}");
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == first)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Paying),
+        "{payments:?}"
+    );
+    assert_eq!(
+        payments
+            .iter()
+            .find(|payment| payment.attempt_id == retry)
+            .map(|payment| payment.stage),
+        Some(paykit_sdk::Stage::Finished),
+        "{payments:?}"
+    );
+    let merged = entry_of(&restored, &retry).await.unwrap();
+    assert!(!merged["d"]["rail_proof"].is_null(), "{merged}");
+    let retained_facts = entry_of_facts(&restored, &retry).await;
+    assert_eq!(retained_facts, facts);
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+}
+
+async fn refuse_terminal_entry_beside_retry(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    terminal: paykit_sdk::Stage,
+) -> (paykit_lib::AttemptId, paykit_lib::AttemptId) {
+    use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+
+    let (mut wallet, backup, first, retry) =
+        stale_open_backup_with_installation_only_retry(w, Arc::clone(&storage)).await;
+    clear_method_failure(&mut wallet, &first).await;
+    let facts = entry_of_facts(&wallet, &first).await;
+    assert!(facts["d"]["proof"].is_null(), "{facts}");
+    let mut entry = entry_of(&wallet, &first).await.unwrap();
+    assert!(entry["d"]["rail_proof"].is_null(), "{entry}");
+    entry["d"]["stage"] = serde_json::to_value(terminal).unwrap();
+    entry["d"]["failed_by_method"] = serde_json::json!(false);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("j/{}", first.to_text()).into_bytes(),
+                value: serde_json::to_vec(&entry).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    let before = wallet.app().protocol_scan("paykit", b"").await.unwrap();
+    let app_id = wallet.app_id();
+    drop(wallet);
+
+    let backup = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    let backup = with_journal_member(&backup, "stage", serde_json::json!("attempted"));
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let observed = Arc::new(FaultStore::new(Arc::clone(&storage), Fault::None));
+    let error = match Paykit::restore(
+        w.env(&w.alice, Arc::clone(&observed) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    {
+        Ok(_) => panic!("an ambiguous terminal entry displaced the backup's open attempt"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(
+            &error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::InvalidData(why))
+                if why.contains("two payments in progress")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(observed.commits(), 0);
+    let reopened = Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened.app().protocol_scan("paykit", b"").await.unwrap(),
+        before
+    );
+    (first, retry)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_refuses_finished_entry_beside_open_backup_and_retry() {
+    let w = World::new();
+    let (first, retry) =
+        refuse_terminal_entry_beside_retry(&w, store(), paykit_sdk::Stage::Finished).await;
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn test_restore_in_place_refuses_abandoned_entry_beside_open_backup_and_retry() {
+    let w = World::new();
+    let (first, retry) =
+        refuse_terminal_entry_beside_retry(&w, store(), paykit_sdk::Stage::Abandoned).await;
+    assert_eq!(w.rail.pay_calls(&first), 1);
+    assert_eq!(w.rail.pay_calls(&retry), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 2);
+}
+
+async fn restore_newer_open_backup_over_terminal(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    terminal: paykit_sdk::Stage,
+) -> (Paykit, paykit_sdk::RequestRef, paykit_lib::AttemptId) {
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true),
+    );
+    let mut installed = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    installed.receive(None).await.unwrap();
+    let attempt_id;
+    let open = match terminal {
+        paykit_sdk::Stage::Finished => {
+            w.rail.next(Behaviour::Hang);
+            let PayOutcome::Pending { attempt_id: id, .. } = installed
+                .pay_request(&request, PayOptions::default())
+                .await
+                .outcome
+                .unwrap()
+            else {
+                panic!("expected an open attempt");
+            };
+            attempt_id = id;
+            let open = installed.backup().await.unwrap();
+            let obligation = installed.payments().await.unwrap()[0].obligation;
+            installed
+                .resolve_attempt(
+                    &obligation,
+                    attempt_id,
+                    paykit_sdk::Resolution::Failed,
+                    UserConfirmed::new(),
+                )
+                .await
+                .unwrap();
+            open
+        }
+        paykit_sdk::Stage::Abandoned => {
+            w.alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: "/ops".into(),
+                    after: 0,
+                });
+            let kept = installed
+                .pay_request(&request, PayOptions::default())
+                .await
+                .outcome
+                .unwrap_err();
+            assert!(kept.kept_batch().is_some(), "{kept:?}");
+            attempt_id = installed.payments().await.unwrap()[0].attempt_id;
+            let open = installed.backup().await.unwrap();
+            w.alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                    path: "/ops".into(),
+                    code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
+                    current: serde_json::Value::Null,
+                });
+            installed.flush().await.unwrap();
+            installed.resume_payments().await.unwrap();
+            open
+        }
+        other => panic!("unexpected terminal stage {other:?}"),
+    };
+    assert_eq!(
+        installed.payments().await.unwrap()[0].stage,
+        terminal,
+        "the installation ended before the other store's backup"
+    );
+
+    let other_store = store();
+    let mut other = Paykit::restore(
+        w.env(&w.alice, other_store),
+        PaykitConfig::default(),
+        &open,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let newer_open = other.backup().await.unwrap();
+    drop(other);
+    drop(installed);
+    let restored = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        &newer_open,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the newer open backup survives the older terminal entry");
+    assert_ne!(restored.payments().await.unwrap()[0].stage, terminal);
+    (restored, request, attempt_id)
+}
+
+async fn assert_newer_open_backup_requires_doubt(w: &World, terminal: paykit_sdk::Stage) {
+    let storage = store();
+    let (mut restored, request, attempt_id) =
+        restore_newer_open_backup_over_terminal(w, storage, terminal).await;
+    restored.receive(None).await.unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    let options = crate::common::over_hold(&restored, &request).await;
+    let calls_before = w.rail.all_pay_calls().len();
+    let refused = restored.pay_request(&request, options).await.outcome;
+    let doubt = crate::provider_loss::doubt_of(&refused);
+    assert!(
+        doubt.restored.contains(&attempt_id) || doubt.pending_at_method.contains(&attempt_id),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), calls_before);
+}
+
+#[tokio::test]
+async fn test_restore_newer_open_backup_over_finished_installation_requires_doubt() {
+    let w = World::new();
+    assert_newer_open_backup_requires_doubt(&w, paykit_sdk::Stage::Finished).await;
+}
+
+#[tokio::test]
+async fn test_restore_newer_open_backup_over_abandoned_installation_requires_doubt() {
+    let w = World::new();
+    assert_newer_open_backup_requires_doubt(&w, paykit_sdk::Stage::Abandoned).await;
+}
+
 #[tokio::test]
 async fn test_restore_two_open_entries_for_one_obligation_refused() {
     let w = World::new();
@@ -5160,6 +5805,114 @@ async fn test_restore_in_place_keeps_a_sent_proof_over_the_users_done() {
     let kept = read(&again, &entry_key).await;
     assert_eq!(kept["d"]["proof_msg_id"], serde_json::json!(sent), "{kept}");
     assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_restore_rail_paid_backup_keeps_entry_only_send_record() {
+    // A crash after the outcome sends the proof but before `learn_sent` records its msg_id in
+    // the facts leaves that send record only on the finished entry. Restoring a RailPaid backup
+    // over it keeps the send record, so no second proof is signed (Paykit spec 7.2).
+    let w = World::new();
+    let store_a = store();
+    let mut wallet_a = w.wallet_on("wallet", store_a).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet_a.receive(None).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/ops".into(),
+            after: 1,
+        });
+    let PayOutcome::PaidOutcomeUnwritten { attempt_id, .. } = wallet_a
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is paid with its outcome unwritten");
+    };
+    let rail_paid_entry = entry_of(&wallet_a, &attempt_id).await.unwrap();
+    assert_eq!(
+        rail_paid_entry["d"]["stage"],
+        serde_json::json!("rail_paid")
+    );
+    assert!(rail_paid_entry["d"]["proof_msg_id"].is_null());
+    assert!(entry_of_facts(&wallet_a, &attempt_id).await["d"]["proof_msg_id"].is_null());
+    let rail_paid = wallet_a.backup().await.unwrap();
+    drop(wallet_a);
+
+    let store_b = store();
+    let mut installed = restored_in_place(&w, Arc::clone(&store_b), &rail_paid).await;
+    let outcomes = installed.resume_payments().await.unwrap();
+    assert!(
+        outcomes.iter().all(|outcome| matches!(
+            outcome,
+            PayOutcome::Paid { attempt_id: paid, proof_msg_id: Some(_), .. } if *paid == attempt_id
+        )),
+        "{outcomes:?}"
+    );
+    let entry_key = format!("j/{}", attempt_id.to_text()).into_bytes();
+    let facts_key = format!("jf/{}", attempt_id.to_text()).into_bytes();
+    let finished = entry_of(&installed, &attempt_id).await.unwrap();
+    assert_eq!(finished["d"]["stage"], serde_json::json!("finished"));
+    let sent = finished["d"]["proof_msg_id"]
+        .as_str()
+        .expect("the outcome recorded the proof's send")
+        .to_owned();
+    let proof_messages = async |app: &Paykit| {
+        app.app()
+            .sent_to(&w.bob_id(), 0, u64::MAX)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|message| message.kind == "paykit.payment_proof")
+            .count()
+    };
+    let messages_before = proof_messages(&installed).await;
+    let mut facts = entry_of_facts(&installed, &attempt_id).await;
+    facts["d"]["proof_msg_id"] = serde_json::Value::Null;
+    installed
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: facts_key,
+                value: serde_json::to_vec(&facts).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    drop(installed);
+
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store_b),
+        PaykitConfig::default(),
+        &rail_paid,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .expect("the compatible entry-only send record is retained");
+    let kept = restored
+        .app()
+        .protocol_get("paykit", &entry_key)
+        .await
+        .unwrap()
+        .expect("restored journal");
+    let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(kept["d"]["proof_msg_id"], serde_json::json!(sent));
+    assert_eq!(kept["d"]["stage"], serde_json::json!("finished"));
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        outcomes.iter().all(|outcome| match outcome {
+            PayOutcome::Paid { proof_msg_id, .. } => proof_msg_id.as_deref() == Some(&*sent),
+            _ => true,
+        }),
+        "{outcomes:?}"
+    );
+    assert_eq!(proof_messages(&restored).await, messages_before);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
 }
 
 #[tokio::test]
