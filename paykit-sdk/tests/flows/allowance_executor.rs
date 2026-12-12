@@ -3952,7 +3952,8 @@ async fn test_allowance_release_keeps_a_proof_the_record_cant_be_read_for_counte
     use paykit_lib::allowances::EntryOutcome;
     use pubky_dispatch_client::testing::Fault;
 
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let store = std::sync::Arc::new(crate::common::FailingRecordReads::default());
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
     world.rail.set_history_payer(payer.identity());
     let request = Box::pin(request_from(
         &mut shop,
@@ -4010,7 +4011,23 @@ async fn test_allowance_release_keeps_a_proof_the_record_cant_be_read_for_counte
         .unwrap()
         .unwrap();
     assert_eq!((usage.lifetime().as_str(), usage.released()), ("7", 0));
-    // Once the record reads again, the proof is copied into the ledger, once.
+    // A local record-read failure propagates instead of becoming another kept read.
+    store.limit_next_record(&records[0].key);
+    let error = Box::pin(payer.reconcile_allowance(&key)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(
+                pubky_dispatch_client::error::StoreError::TooLarge { .. }
+            ))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        only_ledger(&payer).await.0.entries[0].outcome,
+        Some(EntryOutcome::Failed)
+    );
+    // Once the record reads again, the recovery retry copies the proof into the ledger, once.
     Box::pin(payer.resume_payments()).await.unwrap();
     let (done, revision) = only_ledger(&payer).await;
     assert_eq!(done.entries[0].outcome, Some(EntryOutcome::Done));

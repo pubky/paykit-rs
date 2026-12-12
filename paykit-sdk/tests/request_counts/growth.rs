@@ -388,7 +388,21 @@ async fn test_request_counts_restored_allowance_reads_payer_history_once_per_rec
     on_scripted_backend(restored_allowance_payer_history).await
 }
 
+#[tokio::test]
+async fn test_request_counts_kept_allowance_reads_payer_history_once_per_reconciliation(
+) -> TestResult {
+    on_scripted_backend(kept_allowance_payer_history).await
+}
+
 async fn restored_allowance_payer_history(lab: &Lab) -> TestResult {
+    allowance_payer_history(lab, false).await
+}
+
+async fn kept_allowance_payer_history(lab: &Lab) -> TestResult {
+    allowance_payer_history(lab, true).await
+}
+
+async fn allowance_payer_history(lab: &Lab, kept: bool) -> TestResult {
     let elapsed = 32 * pubky_dispatch_core::records::DAY_MS;
     let present = lab.world.now_ms();
     lab.world.clock().set_ms(
@@ -470,6 +484,90 @@ async fn restored_allowance_payer_history(lab: &Lab) -> TestResult {
         lab.world.now_ms()
     );
     lab.fake_rail.complete_after_failure(&attempt_id);
+    if kept {
+        let payer_records =
+            Box::pin(wallet.app().records_of(Collection::PayerActivity.name())).await?;
+        assert_eq!(payer_records.len(), 1);
+        let payer_path = format!("/records/{}", b64(&payer_records[0].key));
+        let action = Action {
+            name: "reconcile_kept_allowance",
+            what: "an executor reconciles a late proof after a kept payer-record read",
+            window: false,
+            store_bytes_vary: true,
+        };
+        lab.world.unreachable("GET", &payer_path);
+        Box::pin(wallet.resume_payments()).await?;
+        let mut restored = Box::pin(lab.restore(&checkout.payer, "wallet", &failed_backup)).await?;
+        for _ in 0..8 {
+            if !Box::pin(restored.app_mut().list_collections()).await? {
+                break;
+            }
+        }
+        assert!(!restored.app().listing_owed().await?);
+        let failed_revision = restored
+            .app()
+            .shared_record(&ledger_key)
+            .await?
+            .ok_or("the failed ledger is missing")?
+            .version;
+        lab.world.unreachable("GET", &payer_path);
+        let first = Box::pin(measure_restored_allowance(
+            lab,
+            &mut restored,
+            &allowance,
+            &action,
+            &payer_path,
+        ))
+        .await?;
+        assert_eq!(
+            first.0, 1,
+            "two same-key kept reads must share one payer-record GET"
+        );
+        assert_eq!(
+            (&first.1, first.2, first.3),
+            (&"0.0003".to_owned(), 1, 0),
+            "the kept proof did not stay counted"
+        );
+        assert_eq!(
+            restored
+                .app()
+                .shared_record(&ledger_key)
+                .await?
+                .ok_or("the kept ledger is missing")?
+                .version,
+            failed_revision,
+            "the kept reconciliation rewrote the ledger"
+        );
+
+        let second = Box::pin(measure_restored_allowance(
+            lab,
+            &mut restored,
+            &allowance,
+            &action,
+            &payer_path,
+        ))
+        .await?;
+        assert_eq!(
+            second.0, 1,
+            "the next reconciliation must freshly read the repaired proof once"
+        );
+        assert_eq!(
+            (&second.1, second.2, second.3),
+            (&"0.0003".to_owned(), 1, 0),
+            "the fresh proof was not applied to the usage"
+        );
+        assert_eq!(
+            restored
+                .app()
+                .shared_record(&ledger_key)
+                .await?
+                .ok_or("the reconciled ledger is missing")?
+                .version,
+            failed_revision,
+            "reconciliation rewrote the current ledger"
+        );
+        return Ok(());
+    }
     Box::pin(wallet.resume_payments()).await?;
     let current = wallet
         .app()

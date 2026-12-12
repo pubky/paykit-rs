@@ -1200,10 +1200,9 @@ impl Paykit {
                 let target = crate::activity::ActivityTarget::payer(natural);
                 let expected = self.activity_key(&target)?;
                 let record = target.record_target();
-                if let RecordRead::Kept { reason, .. } =
-                    payer_history.read(self, &target, expected).await?
-                {
-                    if let Some(stop) = crate::pay::kept_read_stop(&reason) {
+                let read = payer_history.read(self, &target, expected).await?;
+                if let RecordRead::Kept { reason, .. } = read.as_ref() {
+                    if let Some(stop) = crate::pay::kept_read_stop(reason) {
                         return Err(stop);
                     }
                 }

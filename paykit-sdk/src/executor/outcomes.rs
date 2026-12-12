@@ -1,6 +1,7 @@
 //! Verified outcomes shown to the executor of an Allowance (Paykit spec 8.3).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use paykit_lib::allowances::{record_outcomes, AttemptEvidence, ClaimState, EntryOutcome, Ledger};
 use paykit_lib::records::{ActivityRecord, RecordBinding};
@@ -18,56 +19,66 @@ use crate::{Paykit, Result};
 #[derive(Default)]
 pub(super) struct PayerHistory {
     records: Option<Vec<BoundPayerRecord>>,
-    reads: HashMap<[u8; 32], RecordRead>,
+    indices: HashMap<[u8; 32], usize>,
+    reads: HashMap<[u8; 32], Arc<RecordRead>>,
 }
 
 struct BoundPayerRecord {
     key: [u8; 32],
-    activity: Option<ActivityRecord>,
+    activity: Option<Arc<ActivityRecord>>,
 }
 
 impl PayerHistory {
     pub(super) async fn activities(
         &mut self,
         paykit: &Paykit,
-    ) -> Result<Vec<([u8; 32], ActivityRecord)>> {
+    ) -> Result<Vec<([u8; 32], Arc<ActivityRecord>)>> {
         if self.records.is_none() {
-            self.records = Some(
-                paykit
-                    .payer_records_with_keys()
-                    .await?
-                    .into_iter()
-                    .map(|(key, activity)| BoundPayerRecord {
-                        key,
-                        activity: Some(activity),
-                    })
-                    .collect(),
-            );
+            let records: Vec<_> = paykit
+                .payer_records_with_keys()
+                .await?
+                .into_iter()
+                .map(|(key, activity)| BoundPayerRecord {
+                    key,
+                    activity: Some(Arc::new(activity)),
+                })
+                .collect();
+            self.indices = records
+                .iter()
+                .enumerate()
+                .map(|(index, bound)| (bound.key, index))
+                .collect();
+            self.records = Some(records);
         }
         Ok(self
             .records
             .iter()
             .flatten()
-            .filter_map(|bound| bound.activity.clone().map(|activity| (bound.key, activity)))
+            .filter_map(|bound| {
+                bound
+                    .activity
+                    .as_ref()
+                    .map(|activity| (bound.key, Arc::clone(activity)))
+            })
             .collect())
     }
 
-    fn activity(&self, expected: [u8; 32]) -> Option<ActivityRecord> {
+    fn activity(&self, expected: [u8; 32]) -> Option<Arc<ActivityRecord>> {
         self.records
-            .iter()
-            .flatten()
-            .find(|bound| bound.key == expected)
-            .and_then(|bound| bound.activity.clone())
+            .as_ref()?
+            .get(*self.indices.get(&expected)?)?
+            .activity
+            .as_ref()
+            .map(Arc::clone)
     }
 
     fn replace(&mut self, expected: [u8; 32], activity: Option<ActivityRecord>) {
         if let Some(bound) = self
-            .records
-            .iter_mut()
-            .flatten()
-            .find(|bound| bound.key == expected)
+            .indices
+            .get(&expected)
+            .and_then(|index| self.records.as_mut()?.get_mut(*index))
         {
-            bound.activity = activity;
+            bound.activity = activity.map(Arc::new);
         }
     }
 
@@ -76,19 +87,21 @@ impl PayerHistory {
         paykit: &mut Paykit,
         target: &ActivityTarget,
         expected: [u8; 32],
-    ) -> Result<RecordRead> {
+    ) -> Result<Arc<RecordRead>> {
         if let Some(read) = self.reads.get(&expected) {
-            return Ok(read.clone());
+            return Ok(Arc::clone(read));
         }
-        let read = paykit
-            .app
-            .read_record_fresh(&target.record_target())
-            .await?;
-        if let RecordRead::Fresh(fresh) = &read {
+        let read = Arc::new(
+            paykit
+                .app
+                .read_record_fresh(&target.record_target())
+                .await?,
+        );
+        if let RecordRead::Fresh(fresh) = read.as_ref() {
             let activity = paykit.read_activity(target, Some(fresh));
             self.replace(expected, activity);
         }
-        self.reads.insert(expected, read.clone());
+        self.reads.insert(expected, Arc::clone(&read));
         Ok(read)
     }
 }
@@ -285,7 +298,8 @@ impl Paykit {
                 })?,
             );
             let record = target.record_target();
-            let RecordRead::Fresh(fresh) = history.read(self, &target, expected).await? else {
+            let read = history.read(self, &target, expected).await?;
+            let RecordRead::Fresh(fresh) = read.as_ref() else {
                 continue;
             };
             let Some(current) = history.activity(expected) else {
@@ -311,7 +325,7 @@ impl Paykit {
                 let current_write = held
                     .ops
                     .iter()
-                    .any(|op| AppliedRecord::current(&self.app, &record, &fresh, op).is_some());
+                    .any(|op| AppliedRecord::current(&self.app, &record, fresh, op).is_some());
                 // A proof the method's history shows paid must be that payment's. A history
                 // showing the attempt failed, pending or not at all doesn't refute the payer's
                 // own signed proof, which counts the attempt spent (Paykit spec 8.3, `failed`
@@ -609,23 +623,96 @@ mod tests {
     const ATTEMPT: [u8; 16] = [4; 16];
     const OBLIGATION: [u8; 32] = [6; 32];
 
-    #[test]
-    fn test_payer_history_wrong_key_fresh_invalidates_only_expected_record() {
-        let expected = [1; 32];
-        let unexpected = [2; 32];
-        let mut history = PayerHistory {
-            records: Some(
-                [expected, unexpected]
-                    .map(|key| super::BoundPayerRecord {
-                        key,
-                        activity: Some(ActivityRecord::new(ActivitySide::Payer, [3; 32])),
-                    })
-                    .into_iter()
-                    .collect(),
-            ),
-            ..Default::default()
+    #[tokio::test]
+    async fn test_payer_history_wrong_key_fresh_invalidates_only_expected_record() {
+        use std::sync::Arc;
+
+        use paykit_lib::derive::natural_key;
+        use paykit_lib::kinds::Kind;
+        use pubky_dispatch_client::app::RecordRead;
+        use serde_json::json;
+
+        use crate::activity::ActivityTarget;
+        use crate::testkit::{object, Dispatches};
+        use crate::AppScopes;
+
+        let w = Dispatches::new();
+        let mut wallet =
+            Box::pin(w.join(&w.alice, "wallet", AppScopes::new().pay().build().unwrap())).await;
+        let shop =
+            Box::pin(w.join(&w.bob, "shop", AppScopes::new().request().build().unwrap())).await;
+        let payee = shop.identity();
+        let mut targets = Vec::new();
+        let mut values = Vec::new();
+        for (reference, invoice) in [("order-1", "lnbc1"), ("order-2", "lnbc2")] {
+            let signed = shop
+                .sign(
+                    wallet.identity(),
+                    Kind::PaymentRequest,
+                    Vec::new(),
+                    object(json!({
+                        "amount": { "asset": "btc", "value": "1" },
+                        "payment_reference": reference,
+                        "proposal_expires_at": null,
+                        "payment_endpoints": { "btc-lightning-bolt11": invoice }
+                    })),
+                )
+                .unwrap();
+            let target = ActivityTarget::payer(natural_key::request_record(&payee, &signed.hash()));
+            let mut activity = ActivityRecord::new(ActivitySide::Payer, payee);
+            activity.request = Some(shop.own_copy(&signed).unwrap());
+            let value = activity.to_json().unwrap();
+            wallet
+                .app_mut()
+                .put_record(&target.record_target(), &value, Vec::new())
+                .await
+                .unwrap();
+            targets.push(target);
+            values.push(value);
+        }
+        let expected = wallet.activity_key(&targets[0]).unwrap();
+        let unexpected = wallet.activity_key(&targets[1]).unwrap();
+        let mut history = PayerHistory::default();
+        let bound = history.activities(&wallet).await.unwrap();
+        assert_eq!(bound.len(), 2);
+        assert!(bound.iter().any(|(key, _)| *key == expected));
+        assert!(bound.iter().any(|(key, _)| *key == unexpected));
+
+        // The first key's fresh read holds the second record's value, which doesn't bind there.
+        wallet
+            .app_mut()
+            .put_record(&targets[0].record_target(), &values[1], Vec::new())
+            .await
+            .unwrap();
+        let first = history
+            .read(&mut wallet, &targets[0], expected)
+            .await
+            .unwrap();
+        let RecordRead::Fresh(fresh) = first.as_ref() else {
+            panic!("the first read was not fresh: {first:?}");
         };
-        history.replace(expected, None);
+        assert_eq!(fresh.key, expected);
+        assert!(history.activity(expected).is_none());
+        assert!(history.activity(unexpected).is_some());
+
+        let memo = history
+            .read(&mut wallet, &targets[0], expected)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &memo));
+        assert!(matches!(memo.as_ref(), RecordRead::Fresh(_)));
+        assert!(history.activity(expected).is_none());
+        assert!(history.activity(unexpected).is_some());
+
+        let second = history
+            .read(&mut wallet, &targets[1], unexpected)
+            .await
+            .unwrap();
+        let RecordRead::Fresh(fresh) = second.as_ref() else {
+            panic!("the second read was not fresh: {second:?}");
+        };
+        assert_eq!(fresh.key, unexpected);
+        assert!(!Arc::ptr_eq(&first, &second));
         assert!(history.activity(expected).is_none());
         assert!(history.activity(unexpected).is_some());
     }
