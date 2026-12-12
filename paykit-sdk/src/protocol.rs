@@ -2933,8 +2933,82 @@ impl Protocol for PaykitProtocol {
         seen: Option<&[u8]>,
         value: &[u8],
     ) -> Option<Result<Vec<u8>, String>> {
-        (input.collection.name == Collection::AllowanceProposals.name())
-            .then(|| self.pending_mark(input, seen, value))
+        if input.collection.name == Collection::AllowanceProposals.name() {
+            return Some(self.pending_mark(input, seen, value));
+        }
+        let own = self.own()?;
+        let family = Collection::from_name(&input.collection.name)?;
+        let label = match family {
+            Collection::PayerActivity | Collection::PayeeActivity | Collection::PaymentLists => {
+                family.policy_label(&input.collection.policy)?
+            }
+            _ => return None,
+        };
+        let another_key = |target: &pubky_dispatch_client::app::RecordTarget| {
+            input.record_key(target).is_ok_and(|key| key != input.key)
+        };
+        match family {
+            Collection::PayerActivity | Collection::PayeeActivity => {
+                let side = if family == Collection::PayerActivity {
+                    ActivitySide::Payer
+                } else {
+                    ActivitySide::Payee
+                };
+                if paykit_lib::records::ActivityRecord::read(value, &own.identity, side).is_err() {
+                    return None;
+                }
+                if crate::records::bind_activity(
+                    value,
+                    &own.identity,
+                    side,
+                    label.as_ref(),
+                    &input.key,
+                    |target| input.record_key(target).ok(),
+                    &|endpoint, proof| self.settlement_id(endpoint, proof),
+                )
+                .is_none()
+                {
+                    return Some(Err(
+                        "Paykit wire 5.3: an activity record at another key".into()
+                    ));
+                }
+                let seen = seen.and_then(|seen| {
+                    paykit_lib::records::ActivityRecord::read(seen, &own.identity, side).ok()
+                })?;
+                if seen.check_label(label.as_ref()).is_err() {
+                    return None;
+                }
+                let natural = seen
+                    .natural_key_with(&own.identity, &|endpoint, proof| {
+                        self.settlement_id(endpoint, proof)
+                    })
+                    .ok()?;
+                let target = pubky_dispatch_client::app::RecordTarget::new(
+                    activity::dispatch_collection(family, label.as_ref()),
+                    &natural,
+                );
+                another_key(&target).then(|| Ok(value.to_vec()))
+            }
+            Collection::PaymentLists => {
+                if PaymentListRecord::read(value, &own.identity).is_err() {
+                    return None;
+                }
+                if crate::records::bind_list(value, &own.identity, &input.key, |target| {
+                    input.record_key(target).ok()
+                })
+                .is_none()
+                {
+                    return Some(Err(
+                        "Paykit wire 5.4: a payment_lists record at another key".into(),
+                    ));
+                }
+                let seen =
+                    seen.and_then(|seen| PaymentListRecord::read(seen, &own.identity).ok())?;
+                let target = crate::records::list_target(&seen.payee, &seen.app_id);
+                another_key(&target).then(|| Ok(value.to_vec()))
+            }
+            _ => None,
+        }
     }
 
     /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4).
@@ -2957,10 +3031,6 @@ impl Protocol for PaykitProtocol {
             (Collection::PayeeActivity, Some(v)) => {
                 activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
             }
-            // The limit: the client gives this mark no record key, so a value is not bound
-            // here to the key its payee and app derive (Paykit wire 5.4), and another payee
-            // app's valid record written at a key becomes the mark there, against which the
-            // real payee app's lists are then refused. Binding needs the key from the client.
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }

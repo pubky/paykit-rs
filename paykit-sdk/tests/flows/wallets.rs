@@ -6,7 +6,7 @@ use paykit_sdk::rail::Behaviour;
 use paykit_sdk::{PayOptions, PayOutcome, Refusal, RequestStatus};
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, request_from, World};
+use crate::common::{draft, inject_raw_value, request_from, World};
 
 #[tokio::test]
 async fn test_wallets_race_and_exactly_one_pays() {
@@ -401,7 +401,18 @@ async fn test_wallets_payment_past_the_deadline_over_a_record_gone_or_unreadable
                 Some(held.content.value().unwrap().to_vec())
             }
         };
-        crate::outcome_record::phone_writes(&mut phone, &request, value.as_deref()).await;
+        if write == "another" {
+            inject_raw_value(
+                &w.alice,
+                "phone",
+                &mut phone,
+                &crate::outcome_record::payer_record(&request),
+                value.as_deref().unwrap(),
+            )
+            .await;
+        } else {
+            crate::outcome_record::phone_writes(&mut phone, &request, value.as_deref()).await;
+        }
         w.clock.advance_ms(25 * crate::common::HOUR_MS);
         let error = wallet
             .pay_request(&request, PayOptions::default())

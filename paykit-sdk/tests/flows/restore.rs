@@ -12,7 +12,7 @@ use paykit_sdk::{
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
 
-use crate::common::{draft, list_version, request_from, store, World};
+use crate::common::{draft, inject_raw_value, list_version, request_from, store, World};
 
 async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     let mut app = Paykit::restore(
@@ -26,6 +26,143 @@ async fn restored(w: &World, backup: &paykit_sdk::PaykitBackup) -> Paykit {
     .unwrap();
     app.receive(None).await.unwrap();
     app
+}
+
+#[tokio::test]
+async fn test_restore_foreign_seen_mark_recovers_only_at_valid_successor() {
+    let w = World::new();
+    let _shop = w.shop().await;
+    let mut source = w.wallet("source").await;
+    let mut writer = w.wallet("writer").await;
+    source.app_mut().invite(&w.bob_id()).await.unwrap();
+    let request = |reference: &str| {
+        let body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": reference,
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+        });
+        w.sign_as(
+            &w.bob,
+            "shop",
+            &w.alice,
+            "paykit.payment_request",
+            Vec::new(),
+            body.as_object().cloned().unwrap(),
+        )
+    };
+    let first = request("order-first");
+    let second = request("order-second");
+    for plaintext in [&first, &second] {
+        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
+    }
+    source.receive(None).await.unwrap();
+    let first_ref = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: first.hash(),
+    };
+    let second_ref = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: second.hash(),
+    };
+    let natural = crate::outcome_record::payer_record(&first_ref);
+    let wrong = crate::outcome_record::payer_record(&second_ref);
+
+    let mut outgoing = pubky_dispatch_client::app::OutgoingMessage::new(
+        w.bob_id(),
+        "paykit.payment_request_acceptance",
+        serde_json::Map::new(),
+    );
+    outgoing.refs.push(second_ref.request_hash);
+    let response = source.app().sign_message(outgoing).unwrap();
+    let key = source.app().record_key(&wrong).unwrap();
+    let held = source.app().shared_record(&key).await.unwrap().unwrap();
+    let mut record = paykit_lib::records::ActivityRecord::read(
+        held.content.value().unwrap(),
+        &w.alice_id(),
+        paykit_lib::records::ActivitySide::Payer,
+    )
+    .unwrap();
+    let stored = paykit_lib::records::StoredMessage::new(
+        w.alice_id(),
+        source.app().cert().signed(),
+        response.plaintext().clone(),
+        None,
+        &w.bob_id(),
+    )
+    .unwrap();
+    record.msg_ids.push(stored.message().msg_id.clone());
+    record.response = Some(stored);
+    let legitimate = record.to_json().unwrap();
+    source
+        .app_mut()
+        .put_record(&wrong, &legitimate, Vec::new())
+        .await
+        .unwrap();
+    let held = source.app().shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    let foreign_key = source.app().record_key(&natural).unwrap();
+    let held = source
+        .app()
+        .shared_record(&foreign_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign = held.content.value().unwrap().to_vec();
+
+    let mut backup: serde_json::Value =
+        serde_json::from_slice(&source.backup().await.unwrap().to_bytes().unwrap()).unwrap();
+    let mark = backup["seen_marks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|mark| mark["key"].as_str() == Some(pubky_dispatch_core::enc::b64(&key).as_str()))
+        .unwrap();
+    assert_eq!(
+        mark["mark"]["mark"].as_str(),
+        Some(pubky_dispatch_core::enc::b64(&legitimate).as_str())
+    );
+    mark["mark"]["mark"] = serde_json::Value::String(pubky_dispatch_core::enc::b64(&foreign));
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    drop(source);
+    let mut restored = restored(&w, &backup).await;
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(foreign.as_slice())
+    );
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.authenticated && !held.flagged && !held.not_taken,
+        "valid successor was not accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(legitimate.as_slice())
+    );
+
+    let mut dropped = paykit_lib::records::ActivityRecord::read(
+        &legitimate,
+        &w.alice_id(),
+        paykit_lib::records::ActivitySide::Payer,
+    )
+    .unwrap();
+    dropped.response = None;
+    let dropped = dropped.to_json().unwrap();
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &dropped).await;
+    restored.receive(None).await.unwrap();
+    let held = restored.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(held.flagged, "bound regression was not flagged: {held:?}");
+    assert_eq!(held.content.value(), Some(legitimate.as_slice()));
+    assert_eq!(
+        restored.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(legitimate.as_slice())
+    );
 }
 
 #[tokio::test]

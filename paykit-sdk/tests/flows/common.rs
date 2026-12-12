@@ -19,14 +19,85 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
+use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::{Clock, TestClock};
-use pubky_dispatch_client::store::{MemoryStore, StateStore};
+use pubky_dispatch_client::store::{MemoryStore, StateStore, WriteBatch};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
 use pubky_dispatch_client::transport::Transport;
-use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
+use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
+
+/// Write `value` at `target` as `writer`, bypassing the SDK's own record checks while keeping
+/// the operation's key derivation, expected version, certificate and sealing authentic. The
+/// current service version makes this an update; `RecordVersion::NONE` creates the record.
+pub async fn inject_raw_value(
+    signer: &TestSigner,
+    writer_name: &str,
+    writer: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+) {
+    let key = writer.app().record_key(target).unwrap();
+    let expected_version = signer
+        .dispatch()
+        .record(&key)
+        .map_or(RecordVersion::NONE, |record| record.state.version);
+    let collection = writer.app().collection_id(&target.collection.name);
+    let epoch = writer.app().data_epoch();
+    let scope = target.collection.policy.read_scope.as_str();
+    let value_sealed = SealedValue::seal(
+        &writer.app().scope_key(epoch, scope).unwrap(),
+        &writer.identity(),
+        epoch,
+        scope,
+        &key,
+        value,
+    )
+    .unwrap();
+    let blinded_key = writer
+        .app()
+        .naming_key()
+        .record_blind(&collection, &target.natural_key);
+    let op = OpKind::RecordPut(RecordPut {
+        key,
+        collection,
+        policy: target.collection.policy.clone(),
+        expected_version,
+        value_sealed,
+        id_inputs: IdInputs { blinded_key },
+    });
+    signer
+        .dispatch()
+        .app_op(&signer.identity().app_keys(writer_name), op)
+        .unwrap();
+}
+
+/// Recreate the readable content cache an installation kept before activity-key qualification.
+/// The client has already authenticated and stored the operation; only its refused content
+/// marker changes, leaving its signed operation, certificate, version and sealed value intact.
+pub fn cache_refused_record_value(
+    store: &Arc<dyn StateStore>,
+    app: &Paykit,
+    key: &[u8; 32],
+    value: &[u8],
+) {
+    let ns = pubky_dispatch_client::store::client_namespace(&app.app_id());
+    let at = format!("rec/{}", pubky_dispatch_core::enc::b64(key));
+    let bytes = store.get(&ns, at.as_bytes()).unwrap().unwrap();
+    let mut held: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(held["d"]["content"], Value::String("Refused".into()));
+    held["d"]["content"] = serde_json::json!({
+        "Value": pubky_dispatch_core::enc::b64(value),
+    });
+    let mut batch = WriteBatch::new();
+    batch
+        .put(&ns, at.into_bytes(), serde_json::to_vec(&held).unwrap())
+        .unwrap();
+    store.commit(batch).unwrap();
+}
 
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {

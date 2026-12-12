@@ -1,6 +1,8 @@
 //! Restore a signed payment without a request while its method is unavailable.
 use super::{joined, LedgerRail};
-use crate::common::{btc, endpoint, list_version, store, World};
+use crate::common::{
+    btc, cache_refused_record_value, endpoint, inject_raw_value, list_version, store, World,
+};
 use paykit_lib::collections::Collection;
 use paykit_sdk::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitBackup, Rail, UnrequestedPayment,
@@ -226,6 +228,7 @@ async fn test_payee_receipt_unresolved_source_limit_preserves_the_installation()
         key,
         receipt,
         signed,
+        target: original,
         ..
     } = Box::pin(issue()).await;
     // A second payee installation without the custom method installed observes the receipt
@@ -248,12 +251,15 @@ async fn test_payee_receipt_unresolved_source_limit_preserves_the_installation()
     let app_id = observer.app_id();
     let observer_earlier = observer.backup().await.unwrap();
     for i in 1..8 {
-        shop.app_mut()
-            .put_record(&target(&[i]), &signed, Vec::new())
-            .await
-            .unwrap();
+        inject_raw_value(&w.bob, "shop", &mut shop, &target(&[i]), &signed).await;
     }
     observer.receive(None).await.unwrap();
+    let original_key = observer.app().record_key(&original).unwrap();
+    cache_refused_record_value(&observer_device, &observer, &original_key, &signed);
+    for i in 1..8 {
+        let key = observer.app().record_key(&target(&[i])).unwrap();
+        cache_refused_record_value(&observer_device, &observer, &key, &signed);
+    }
     drop(observer);
     let mut pending = Box::pin(restore(
         &w,
@@ -273,11 +279,9 @@ async fn test_payee_receipt_unresolved_source_limit_preserves_the_installation()
     assert_eq!(receipt_row(&pending).await, initial);
     let extra = target(&[8]);
     let extra_key = pending.app().record_key(&extra).unwrap();
-    pending
-        .app_mut()
-        .put_record(&extra, &signed, Vec::new())
-        .await
-        .unwrap();
+    inject_raw_value(&w.bob, "observer", &mut pending, &extra, &signed).await;
+    pending.receive(None).await.unwrap();
+    cache_refused_record_value(&observer_device, &pending, &extra_key, &signed);
     drop(pending);
     let overflow = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone())).await;
     // The restore carries the refusal as the protocol's failure, by its text (Paykit spec 6).
@@ -350,10 +354,14 @@ async fn test_payee_receipt_a_misplaced_custom_receipt_does_not_count_as_credit(
     .await
     .unwrap();
     let observer_earlier = observer.backup().await.unwrap();
-    shop.app_mut()
-        .put_record(&target(b"other activity"), &signed, Vec::new())
-        .await
-        .unwrap();
+    inject_raw_value(
+        &w.bob,
+        "shop",
+        &mut shop,
+        &target(b"other activity"),
+        &signed,
+    )
+    .await;
     shop.app_mut()
         .put_record(&original, &proof_only, Vec::new())
         .await
