@@ -79,7 +79,8 @@ impl Atomicity {
     }
 }
 
-/// Whether a candidate pays from the wallet's own balance (solver-modes Section 3).
+/// Whether a candidate pays from the wallet's own balance (solver-modes Section 3). Both groups
+/// rank together by the mode's keys, unless [`Policy::direct_first`] is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
     /// A balance the wallet holds pays the Payee's endpoint over that endpoint's own rail.
@@ -233,11 +234,16 @@ pub fn fits_deadline(now_ms: u64, eta_s: Option<u64>, deadline_ms: Option<u64>) 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// How much more than the cheapest route `fastest` may cost, in basis points of the
-    /// requested amount.
+    /// requested amount, or of the cheapest spend when every candidate spends one other asset
+    /// (solver-modes Section 4.2).
     pub mode_premium_bps: u16,
     /// The most RFQs one plan sends to providers that are not new parties, and separately to
     /// new parties, in every mode.
     pub fanout_budget: usize,
+    /// Rank every direct candidate before every routed one, and end discovery on any direct
+    /// candidate that passes Stage B, in every mode (solver-modes Section 3 item 5). Off by
+    /// default: direct and routed candidates compare by the mode's keys.
+    pub direct_first: bool,
 }
 
 impl Default for Policy {
@@ -245,6 +251,7 @@ impl Default for Policy {
         Self {
             mode_premium_bps: 100,
             fanout_budget: 3,
+            direct_first: false,
         }
     }
 }
@@ -256,6 +263,43 @@ impl Policy {
         match mode {
             Mode::MostPrivate => self.fanout_budget.min(1),
             Mode::Cheapest | Mode::Fastest => self.fanout_budget,
+        }
+    }
+}
+
+/// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
+/// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
+/// passed Stage B, before any RFQ, with the `requested` amount and reference `rates` passed to
+/// [`rank`]. Only a direct candidate ends it: always with [`Policy::direct_first`]; in `fastest`
+/// when its bucket is `instant` and its `spend` converts to the requested asset with `rates`, so a
+/// quote can't leave it unpriced; in `most_private` when its privacy facts are all `false` or
+/// zero; and never in `cheapest` on its own, since a routed route may cost less. A locally quoted
+/// routed candidate never ends it, since a cheaper quoted route could put it outside the premium.
+pub fn ends_discovery(
+    mode: Mode,
+    requested: &PaymentAmount,
+    rates: &[Rate],
+    policy: &Policy,
+    first: &Candidate,
+) -> bool {
+    let direct = first.group == Group::Direct && first.atomicity == Atomicity::Direct;
+    if !direct {
+        return false;
+    }
+    if policy.direct_first {
+        return true;
+    }
+    match mode {
+        Mode::Cheapest => false,
+        Mode::Fastest => {
+            EtaBucket::of(first.eta_s) == EtaBucket::Instant
+                && comparable_spend(&first.spend, requested, rates).is_some()
+        }
+        Mode::MostPrivate => {
+            !first.is_custodial()
+                && !first.new_party
+                && first.onchain_txs == 0
+                && !first.reusable_endpoint
         }
     }
 }
@@ -279,7 +323,8 @@ pub enum SolverError {
 /// A candidate with what its ranking needs, computed once.
 struct Keyed {
     candidate: Candidate,
-    /// The spend in the requested asset, scaled by 10^18; `None` when unpriced.
+    /// The spend in the comparison asset (solver-modes Section 2.1), scaled by 10^18; `None` when
+    /// unpriced.
     spend: Option<u128>,
     bucket: EtaBucket,
     /// Within `fastest`'s premium.
@@ -341,6 +386,26 @@ pub(crate) fn comparable_spend(
     })
 }
 
+/// The one asset every priced candidate spends, when there is one (solver-modes Section 2.1): each
+/// candidate with a spend has exactly one part, all in the same asset. Spends then compare in it
+/// with no rate, whatever the requested asset.
+fn one_spend_asset<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+) -> Option<&'a paykit_lib::Asset> {
+    let mut common = None;
+    for candidate in candidates.filter(|c| !c.spend.is_empty()) {
+        let [part] = candidate.spend.as_slice() else {
+            return None;
+        };
+        match common {
+            None => common = Some(&part.asset),
+            Some(asset) if *asset == part.asset => {}
+            Some(_) => return None,
+        }
+    }
+    common
+}
+
 fn cheapest_order(a: &Keyed, b: &Keyed) -> Ordering {
     a.cost()
         .cmp(&b.cost())
@@ -374,12 +439,17 @@ fn most_private_order(a: &Keyed, b: &Keyed) -> Ordering {
         .then(a.route_id().cmp(b.route_id()))
 }
 
-/// Order `candidates` for paying `requested` in `mode` (solver-modes Sections 3 and 4): every
-/// direct candidate before every routed one, each group in the mode's order. `rates` are the
-/// plan's reference rates: the host's current rates for the assets it can spend, each in units of
-/// that asset per unit of the requested asset (Paykit wire 4.4). They only compare spends in other
-/// assets, never the Request's own rates (solver-modes Section 2.1); the first asset-wide rate for
-/// an asset is used, and a rail-qualified rate (`btc-lightning`) is ignored.
+/// Order `candidates` for paying `requested` in `mode` (solver-modes Sections 3 and 4): direct and
+/// routed candidates together in the mode's order, a direct one winning where the keys before
+/// atomicity tie; with [`Policy::direct_first`], every direct candidate before every routed one,
+/// each group in the mode's order.
+///
+/// When every candidate with a spend spends one and the same asset, spends compare in it with no
+/// rate (solver-modes Section 2.1). Otherwise `rates` convert them: the plan's reference rates,
+/// the host's current rates for the assets it can spend, each in units of that asset per unit of
+/// the requested asset (Paykit wire 4.4). They only compare spends in other assets, never the
+/// Request's own rates; the first asset-wide rate for an asset is used, and a rail-qualified rate
+/// (`btc-lightning`) is ignored.
 ///
 /// Rank the candidates that passed the gates to choose a route; rank indicative candidates to
 /// choose whom to ask for a quote ([`Policy::concurrency`]). Ranking admits nothing: the gates
@@ -403,37 +473,67 @@ pub fn rank(
             )));
         }
     }
-    // Rounded down, so the extra spend stays within the stated bound; an overflow means no
-    // candidate can exceed it.
-    let premium = mul_div(
-        requested.value.scaled(),
-        u128::from(policy.mode_premium_bps),
-        10_000,
-        false,
-    )
-    .unwrap_or(u128::MAX);
+    // Whether the candidates a mode compares with those of `group` (all of them, or that group
+    // alone with `direct_first`) spend one asset other than the requested one. Their spends then
+    // compare in it, and the premium is a share of the cheapest, as no rate relates it to the
+    // requested amount (solver-modes Sections 2.1 and 4.2).
+    let other_asset_in = |group: Group| {
+        let compared = candidates
+            .iter()
+            .filter(|c| !policy.direct_first || c.group == group);
+        one_spend_asset(compared).is_some_and(|asset| *asset != requested.asset)
+    };
+    let other_direct = other_asset_in(Group::Direct);
+    let other_routed = other_asset_in(Group::Routed);
+    let other_asset = |group: Group| match group {
+        Group::Direct => other_direct,
+        Group::Routed => other_routed,
+    };
     let mut keyed: Vec<Keyed> = candidates
         .into_iter()
         .map(|candidate| Keyed {
-            spend: comparable_spend(&candidate.spend, requested, rates),
+            spend: if other_asset(candidate.group) {
+                candidate.spend.first().map(|part| part.value.scaled())
+            } else {
+                comparable_spend(&candidate.spend, requested, rates)
+            },
             bucket: EtaBucket::of(candidate.eta_s),
             within: false,
             candidate,
         })
         .collect();
+    // The candidates a mode compares: all of them, or each group apart with `direct_first`.
+    let compared = |k: &Keyed, group: Group| !policy.direct_first || k.candidate.group == group;
     if mode == Mode::Fastest {
-        for group in [Group::Direct, Group::Routed] {
+        let groups: &[Group] = if policy.direct_first {
+            &[Group::Direct, Group::Routed]
+        } else {
+            &[Group::Direct]
+        };
+        for &group in groups {
             let cheapest = keyed
                 .iter()
-                .filter(|k| k.candidate.group == group)
+                .filter(|k| compared(k, group))
                 .filter_map(|k| k.spend)
                 .min();
+            // Rounded down, so the extra spend stays within the stated bound; an overflow means
+            // no candidate can exceed it.
+            let premium = |base: u128| {
+                mul_div(base, u128::from(policy.mode_premium_bps), 10_000, false)
+                    .unwrap_or(u128::MAX)
+            };
             // With nothing priced there is no cost to bound: every candidate is within.
-            for k in keyed.iter_mut().filter(|k| k.candidate.group == group) {
-                k.within = match cheapest {
-                    Some(cheapest) => k
-                        .spend
-                        .is_some_and(|d| d <= cheapest.saturating_add(premium)),
+            let ceiling = cheapest.map(|cheapest| {
+                let base = if other_asset(group) {
+                    cheapest
+                } else {
+                    requested.value.scaled()
+                };
+                cheapest.saturating_add(premium(base))
+            });
+            for k in keyed.iter_mut().filter(|k| compared(k, group)) {
+                k.within = match ceiling {
+                    Some(ceiling) => k.spend.is_some_and(|d| d <= ceiling),
                     None => true,
                 };
             }
@@ -445,10 +545,12 @@ pub fn rank(
         Mode::MostPrivate => most_private_order,
     };
     keyed.sort_by(|a, b| {
-        a.candidate
-            .group
-            .cmp(&b.candidate.group)
-            .then_with(|| order(a, b))
+        let group = if policy.direct_first {
+            a.candidate.group.cmp(&b.candidate.group)
+        } else {
+            Ordering::Equal
+        };
+        group.then_with(|| order(a, b))
     });
     Ok(keyed.into_iter().map(|k| k.candidate).collect())
 }
@@ -494,6 +596,10 @@ mod tests {
         ranked.iter().map(|c| c.route_id.as_str()).collect()
     }
 
+    fn ends(mode: Mode, policy: &Policy, first: &Candidate) -> bool {
+        ends_discovery(mode, &btc(REQUESTED), &[], policy, first)
+    }
+
     fn ranked(mode: Mode, policy: Policy, candidates: Vec<Candidate>) -> Vec<String> {
         rank(mode, &btc(REQUESTED), &[], &policy, candidates)
             .unwrap()
@@ -527,38 +633,306 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_rank_own_balance_wins_in_every_mode() {
-        // solver-modes Section 7.1.
-        let direct = Candidate {
-            route_id: "direct:onchain::::btc-bitcoin-p2wpkh".into(),
+    fn direct(id: &str, cost: u64, eta_s: u64, onchain_txs: u32, reusable: bool) -> Candidate {
+        Candidate {
+            route_id: id.into(),
             group: Group::Direct,
-            spend: vec![btc(REQUESTED + 1_400)],
-            eta_s: Some(600),
+            spend: vec![btc(REQUESTED + cost)],
+            eta_s: Some(eta_s),
             atomicity: Atomicity::Direct,
             custodial: false,
+            new_party: false,
+            onchain_txs,
+            reusable_endpoint: reusable,
+        }
+    }
+
+    const DIRECT_FIRST: Policy = Policy {
+        mode_premium_bps: 100,
+        fanout_budget: 3,
+        direct_first: true,
+    };
+
+    #[test]
+    fn test_rank_direct_competes_with_a_cheaper_swap() {
+        // solver-modes Section 7.1.
+        let onchain = direct("onchain", 1_400, 600, 1, true);
+        let swap = routed("swap", 1_100, 1_800, Atomicity::Hash, true);
+        let both = vec![swap.clone(), onchain.clone()];
+        let policy = Policy::default();
+        assert_eq!(
+            ranked(Mode::Cheapest, policy, both.clone()),
+            ["swap", "onchain"]
+        );
+        assert_eq!(
+            ranked(Mode::Fastest, policy, both.clone()),
+            ["onchain", "swap"]
+        );
+        assert_eq!(
+            ranked(Mode::MostPrivate, policy, both.clone()),
+            ["onchain", "swap"]
+        );
+        for mode in [Mode::Cheapest, Mode::Fastest, Mode::MostPrivate] {
+            assert!(!ends(mode, &policy, &onchain), "{mode:?}");
+            assert!(ends(mode, &DIRECT_FIRST, &onchain), "{mode:?}");
+            assert!(!ends(mode, &DIRECT_FIRST, &swap), "{mode:?}");
+            assert_eq!(
+                ranked(mode, DIRECT_FIRST, both.clone()),
+                ["onchain", "swap"],
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rank_cheapest_compares_direct_and_routed_on_cost() {
+        // solver-modes Section 7.4: a fee spike on chain against a hash swap.
+        let spike = direct("a-onchain", 15_000, 600, 1, true);
+        let swap = routed("b-swap", 700, 1_800, Atomicity::Hash, false);
+        let policy = Policy::default();
+        assert_eq!(
+            ranked(Mode::Cheapest, policy, vec![spike, swap.clone()]),
+            ["b-swap", "a-onchain"]
+        );
+        // At equal cost the direct route wins on atomicity, whatever its route ID.
+        let tie = direct("z-onchain", 700, 600, 1, true);
+        assert_eq!(
+            ranked(Mode::Cheapest, policy, vec![swap, tie.clone()]),
+            ["z-onchain", "b-swap"]
+        );
+        assert!(!ends(Mode::Cheapest, &policy, &tie));
+    }
+
+    #[test]
+    fn test_rank_fastest_takes_an_instant_route_over_a_slow_direct_one() {
+        // solver-modes Section 7.4: the premium bound is 51,000 sats.
+        let slow = direct("a-onchain", 500, 1_800, 1, true);
+        let quick = routed("b-routed", 700, 5, Atomicity::Hash, false);
+        let policy = Policy::default();
+        assert_eq!(
+            ranked(Mode::Fastest, policy, vec![slow.clone(), quick.clone()]),
+            ["b-routed", "a-onchain"]
+        );
+        assert!(!ends(Mode::Fastest, &policy, &slow));
+        // Past the premium the direct route wins on cost.
+        let dear = routed("b-routed", 1_001, 5, Atomicity::Hash, false);
+        assert_eq!(
+            ranked(Mode::Fastest, policy, vec![slow, dear]),
+            ["a-onchain", "b-routed"]
+        );
+        // An instant direct route ends discovery.
+        assert!(ends(Mode::Fastest, &policy, &direct("ln", 500, 5, 0, true)));
+        // A locally quoted instant route doesn't: a cheaper quoted one could put it outside the
+        // premium.
+        assert!(!ends(Mode::Fastest, &policy, &quick));
+        // Nor does a direct one with no price.
+        let mut unpriced = direct("ln", 500, 5, 0, true);
+        unpriced.spend = vec![];
+        assert!(!ends(Mode::Fastest, &policy, &unpriced));
+    }
+
+    #[test]
+    fn test_ends_discovery_fastest_needs_a_spend_priced_in_the_requested_asset() {
+        // A usdt Request paid from btc and eth, direct and instant.
+        let requested = amount("20", "usdt");
+        let mut from_btc = direct("a-btc", 0, 5, 0, false);
+        from_btc.spend = vec![amount("0.0002", "btc")];
+        let mut from_eth = direct("b-eth", 0, 600, 0, false);
+        from_eth.spend = vec![amount("0.005", "eth")];
+        let policy = Policy::default();
+        // With no rates both are unpriced; the btc route ranks first and keeps discovery open,
+        // alone or beside the eth one, since a quote in usdt would rank before it.
+        let ranked = rank(
+            Mode::Fastest,
+            &requested,
+            &[],
+            &policy,
+            vec![from_btc.clone(), from_eth],
+        )
+        .unwrap();
+        assert_eq!(ranked[0].route_id, "a-btc");
+        assert!(!ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &[],
+            &policy,
+            &ranked[0]
+        ));
+        // A btc rate prices it, and it ends discovery.
+        let btc_rate = Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap());
+        let rates = [btc_rate.unwrap()];
+        assert!(ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &rates,
+            &policy,
+            &from_btc
+        ));
+        // A usdt spend with eth gas ends it once eth has a rate, and not before.
+        let mut with_gas = direct("c-usdt", 0, 5, 0, false);
+        with_gas.spend = vec![amount("20", "usdt"), amount("0.0001", "eth")];
+        assert!(!ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &rates,
+            &policy,
+            &with_gas
+        ));
+        let eth_rate = Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.0003").unwrap());
+        assert!(ends_discovery(
+            Mode::Fastest,
+            &requested,
+            &[eth_rate.unwrap()],
+            &policy,
+            &with_gas
+        ));
+    }
+
+    #[test]
+    fn test_rank_most_private_takes_a_single_use_route_over_a_public_direct_one() {
+        // solver-modes Section 7.4.
+        let public = direct("a-onchain", 500, 600, 1, true);
+        let mut contact = routed("b-contact", 900, 60, Atomicity::Hash, false);
+        contact.onchain_txs = 0;
+        contact.reusable_endpoint = false;
+        let policy = Policy::default();
+        assert_eq!(
+            ranked(
+                Mode::MostPrivate,
+                policy,
+                vec![public.clone(), contact.clone()]
+            ),
+            ["b-contact", "a-onchain"]
+        );
+        // A routed route with no privacy fact still lets the walk ask others: only a direct one
+        // ends discovery here.
+        assert!(!ends(Mode::MostPrivate, &policy, &contact));
+        assert!(!ends(Mode::MostPrivate, &policy, &public));
+        let single_use = direct("ln", 500, 5, 0, false);
+        assert!(ends(Mode::MostPrivate, &policy, &single_use));
+        // A direct candidate that isn't `direct` never ends discovery.
+        let mut weaker = single_use.clone();
+        weaker.atomicity = Atomicity::Hash;
+        assert!(!ends(Mode::MostPrivate, &policy, &weaker));
+        assert!(!ends(Mode::Fastest, &DIRECT_FIRST, &weaker));
+        assert!(!ends(Mode::Cheapest, &policy, &single_use));
+        // Each fact alone keeps discovery open: a single-use address paid on chain, a reusable
+        // invoice, a new party, a custodial route.
+        let mut exposed = [
+            single_use.clone(),
+            single_use.clone(),
+            single_use.clone(),
+            single_use,
+        ];
+        exposed[0].onchain_txs = 1;
+        exposed[1].reusable_endpoint = true;
+        exposed[2].new_party = true;
+        exposed[3].custodial = true;
+        exposed[3].atomicity = Atomicity::Operator;
+        for candidate in &exposed {
+            assert!(
+                !ends(Mode::MostPrivate, &policy, candidate),
+                "{candidate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rank_compares_one_spend_asset_without_a_rate() {
+        // solver-modes Section 7.5: a usdt Request paid from btc, with no rates.
+        let requested = amount("5", "usdt");
+        let leg = |id: &str, spend: &str, eta_s: u64| Candidate {
+            route_id: id.into(),
+            group: Group::Routed,
+            spend: vec![amount(spend, "btc")],
+            eta_s: Some(eta_s),
+            atomicity: Atomicity::Operator,
+            custodial: true,
             new_party: false,
             onchain_txs: 1,
             reusable_endpoint: true,
         };
-        let swap = routed(
-            "swap:lightning:sub-1:::btc-bitcoin-p2wpkh",
-            1_100,
-            1_800,
-            Atomicity::Hash,
-            true,
+        let policy = Policy::default();
+        let order = |mode, candidates| {
+            ids(&rank(mode, &requested, &[], &policy, candidates).unwrap())
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let dear_first = vec![leg("a-dear", "0.00009", 60), leg("b-cheap", "0.00006", 60)];
+        assert_eq!(order(Mode::Cheapest, dear_first), ["b-cheap", "a-dear"]);
+        // The premium is 1% of the cheapest spend: 0.000101 btc at most.
+        let slow_first = vec![
+            leg("a-slow", "0.0001", 1_200),
+            leg("b-fast", "0.000105", 10),
+        ];
+        assert_eq!(order(Mode::Fastest, slow_first), ["a-slow", "b-fast"]);
+        let within = vec![
+            leg("a-slow", "0.0001", 1_200),
+            leg("b-fast", "0.000101", 10),
+        ];
+        assert_eq!(order(Mode::Fastest, within), ["b-fast", "a-slow"]);
+        // A usd Request paid from btc directly: Lightning wins on spend, not on route ID.
+        let usd = amount("20", "usd");
+        let pays = |id: &str, spend: &str, eta_s: u64| Candidate {
+            route_id: id.into(),
+            group: Group::Direct,
+            spend: vec![amount(spend, "btc")],
+            eta_s: Some(eta_s),
+            atomicity: Atomicity::Direct,
+            custodial: false,
+            new_party: false,
+            onchain_txs: 0,
+            reusable_endpoint: true,
+        };
+        let both = vec![
+            pays("direct:onchain", "0.000215", 600),
+            pays("direct:z-ln", "0.0002001", 5),
+        ];
+        let ranked = rank(Mode::Cheapest, &usd, &[], &policy, both).unwrap();
+        assert_eq!(ids(&ranked), ["direct:z-ln", "direct:onchain"]);
+        // With direct_first each group finds its own comparison asset: a usdt leg beside them
+        // leaves the direct btc spends comparable.
+        let mut usdt_leg = leg("0-usdt", "9", 60);
+        usdt_leg.spend = vec![amount("9", "usdt")];
+        let mut grouped = vec![
+            pays("direct:onchain", "0.000215", 600),
+            pays("direct:z-ln", "0.0002001", 5),
+        ];
+        grouped.push(usdt_leg);
+        let direct_first = Policy {
+            direct_first: true,
+            ..policy
+        };
+        let ranked = rank(Mode::Cheapest, &usd, &[], &direct_first, grouped).unwrap();
+        assert_eq!(ids(&ranked), ["direct:z-ln", "direct:onchain", "0-usdt"]);
+        // An unpriced candidate doesn't break the common asset, ranks last and is not within
+        // the premium.
+        let mut unpriced = leg("0-unpriced", "0.0001", 5);
+        unpriced.spend.clear();
+        let with_unpriced = vec![
+            unpriced.clone(),
+            leg("a-dear", "0.00009", 600),
+            leg("b-cheap", "0.00006", 600),
+        ];
+        assert_eq!(
+            order(Mode::Cheapest, with_unpriced.clone()),
+            ["b-cheap", "a-dear", "0-unpriced"]
         );
-        for mode in [Mode::Cheapest, Mode::Fastest, Mode::MostPrivate] {
-            let order = ranked(mode, Policy::default(), vec![swap.clone(), direct.clone()]);
-            assert_eq!(
-                order,
-                [
-                    "direct:onchain::::btc-bitcoin-p2wpkh",
-                    "swap:lightning:sub-1:::btc-bitcoin-p2wpkh"
-                ],
-                "{mode:?}"
-            );
-        }
+        assert_eq!(
+            order(Mode::Fastest, with_unpriced),
+            ["b-cheap", "a-dear", "0-unpriced"]
+        );
+        // A spend in two assets breaks it: without rates the btc spends are unpriced, and the
+        // route IDs decide.
+        let mut gas = leg("c-gas", "0.00001", 600);
+        gas.spend.push(amount("0.0001", "eth"));
+        let mixed = vec![
+            leg("a-dear", "0.00009", 600),
+            leg("b-cheap", "0.00006", 600),
+            gas,
+        ];
+        assert_eq!(order(Mode::Cheapest, mixed), ["a-dear", "b-cheap", "c-gas"]);
     }
 
     #[test]
@@ -865,15 +1239,16 @@ mod tests {
     }
 
     proptest! {
-        /// The same candidates in any order rank the same, direct ones first, every candidate
-        /// kept once.
+        /// The same candidates in any order rank the same, every candidate kept once, and with
+        /// `direct_first` direct ones first.
         #[test]
         fn test_rank_is_a_deterministic_permutation(
             mode in arb_mode(),
             candidates in arb_candidates(),
             premium in 0u16..1_000,
+            direct_first in any::<bool>(),
         ) {
-            let policy = Policy { mode_premium_bps: premium, ..Policy::default() };
+            let policy = Policy { mode_premium_bps: premium, direct_first, ..Policy::default() };
             let forward = rank(mode, &btc(REQUESTED), &[], &policy, candidates.clone()).unwrap();
             let mut reversed = candidates.clone();
             reversed.reverse();
@@ -881,18 +1256,21 @@ mod tests {
             prop_assert_eq!(&forward, &backward);
             prop_assert_eq!(forward.len(), candidates.len());
             let first_routed = forward.iter().position(|c| c.group == Group::Routed);
-            if let Some(i) = first_routed {
+            if let (true, Some(i)) = (direct_first, first_routed) {
                 prop_assert!(forward[i..].iter().all(|c| c.group == Group::Routed));
             }
         }
 
-        /// `cheapest` never puts a priced candidate after a costlier one of its group.
+        /// `cheapest` never puts a priced candidate after a costlier one it compares with.
         #[test]
-        fn test_cheapest_orders_by_cost(candidates in arb_candidates()) {
-            let ranked = rank(Mode::Cheapest, &btc(REQUESTED), &[], &Policy::default(), candidates)
-                .unwrap();
+        fn test_cheapest_orders_by_cost(
+            candidates in arb_candidates(),
+            direct_first in any::<bool>(),
+        ) {
+            let policy = Policy { direct_first, ..Policy::default() };
+            let ranked = rank(Mode::Cheapest, &btc(REQUESTED), &[], &policy, candidates).unwrap();
             for pair in ranked.windows(2) {
-                if pair[0].group == pair[1].group {
+                if !direct_first || pair[0].group == pair[1].group {
                     if let (Some(a), Some(b)) = (pair[0].spend.first(), pair[1].spend.first()) {
                         prop_assert!(a.value <= b.value);
                     } else {
@@ -902,19 +1280,20 @@ mod tests {
             }
         }
 
-        /// `fastest`'s winner never costs more than the cheapest priced route of its group plus
-        /// the premium.
+        /// `fastest`'s winner never costs more than the cheapest priced route it compares with
+        /// plus the premium.
         #[test]
         fn test_fastest_stays_within_the_premium(
             candidates in arb_candidates(),
             premium in 0u16..1_000,
+            direct_first in any::<bool>(),
         ) {
-            let policy = Policy { mode_premium_bps: premium, ..Policy::default() };
+            let policy = Policy { mode_premium_bps: premium, direct_first, ..Policy::default() };
             let ranked = rank(Mode::Fastest, &btc(REQUESTED), &[], &policy, candidates).unwrap();
             let Some(winner) = ranked.first() else { return Ok(()); };
             let cheapest = ranked
                 .iter()
-                .filter(|c| c.group == winner.group)
+                .filter(|c| !direct_first || c.group == winner.group)
                 .filter_map(|c| c.spend.first().map(|d| d.value.scaled()))
                 .min();
             if let Some(cheapest) = cheapest {

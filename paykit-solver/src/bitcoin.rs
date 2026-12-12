@@ -70,7 +70,8 @@ pub struct DirectBalance {
 
 /// A one-leg route through a service the wallet holds a balance on, such as a withdrawal to the
 /// Payee's on-chain address. The wallet quotes it with that service's engine and runs it, and
-/// quotes it only once no direct candidate passes (see [`Request::service_legs`]).
+/// quotes it only when the first candidate without it does not end discovery (see
+/// [`Request::service_legs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -110,11 +111,11 @@ pub struct Request {
     pub lightning: Option<DirectBalance>,
     /// The wallet's on-chain balance.
     pub onchain: Option<DirectBalance>,
-    /// Service legs, each already quoted. Quote them only once [`candidates`] for the request
-    /// without them returns no direct candidate: a quote that carries the Payee's address and
-    /// amount is a request for quote, which solver-modes Section 3 item 2 sends only when no
-    /// direct route passes, so quoting early tells the service about a payment Lightning or on
-    /// chain would have made directly.
+    /// Service legs, each already quoted. Quote them only when the first of [`candidates`] for
+    /// the request without them, as [`crate::rank`] orders them, does not end discovery in the
+    /// mode ([`crate::ends_discovery`]): a quote that carries the Payee's address and amount is a
+    /// request for quote, which solver-modes Section 3 item 2 sends only then, so quoting early
+    /// tells the service about a payment Lightning or on chain would have made directly.
     pub service_legs: Vec<ServiceLeg>,
     /// When the payment must have settled, in milliseconds since the Unix epoch; `None` when
     /// it has no deadline.
@@ -742,12 +743,22 @@ mod tests {
     }
 
     #[test]
-    fn test_route_direct_before_any_cheaper_service_leg() {
+    fn test_route_cheaper_service_leg_wins_unless_direct_first() {
         let legs = vec![leg("btc-regtest-p2tr", 20_000, 20_001, 0)];
-        assert_eq!(
-            route(request(&["btc-regtest-p2tr"], 0, 20_000, legs)),
-            direct("btc-regtest-p2tr", 500)
+        let both = request(&["btc-regtest-p2tr"], 0, 20_000, legs);
+        assert!(matches!(route(both.clone()), Route::Service { .. }));
+        let direct_first = Policy {
+            direct_first: true,
+            ..Policy::default()
+        };
+        let picked = route_payment(
+            &both,
+            Mode::Cheapest,
+            &direct_first,
+            Network::Regtest,
+            NOW_MS,
         );
+        assert_eq!(picked, Ok(direct("btc-regtest-p2tr", 500)));
     }
 
     #[test]
