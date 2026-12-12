@@ -323,9 +323,14 @@ impl Default for TrustPolicy {
 }
 
 impl TrustPolicy {
-    /// Whether `candidate` may pay `requested`: its atomicity meets `atomicity_min` and every
-    /// floor that applies, and each of its `trust` and `via` labels is listed.
+    /// Whether `candidate` may pay `requested`: its atomicity is `direct` exactly when it is
+    /// direct, so a routed leg can't claim the strongest class (solver-modes Section 3.1), meets
+    /// `atomicity_min` and every floor that applies, and each of its `trust` and `via` labels is
+    /// listed.
     pub fn admits(&self, candidate: &Candidate, requested: &PaymentAmount) -> bool {
+        if (candidate.group == Group::Direct) != (candidate.atomicity == Atomicity::Direct) {
+            return false;
+        }
         let floors = &self.atomicity_floors;
         let own_asset = floors.iter().any(|f| f.above.asset == requested.asset);
         let floors = floors.iter().all(|floor| {
@@ -1219,6 +1224,26 @@ mod tests {
                 "direct:onchain:::paykit:btc-bitcoin-p2tr/...".into()
             ))
         );
+    }
+
+    #[test]
+    fn test_trust_policy_admits_direct_atomicity_only_on_a_direct_route() {
+        let requested = btc(REQUESTED);
+        let floor = TrustPolicy {
+            atomicity_min: Atomicity::Direct,
+            ..TrustPolicy::default()
+        };
+        let ln = direct("ln", 0, 5, 0, false);
+        assert!(floor.admits(&ln, &requested));
+        assert!(TrustPolicy::default().admits(&ln, &requested));
+        // A routed leg that claims direct is left out, under any floor.
+        let claimed = routed("r", 0, 5, Atomicity::Direct, false);
+        assert!(!floor.admits(&claimed, &requested));
+        assert!(!TrustPolicy::default().admits(&claimed, &requested));
+        // So is a direct candidate that isn't direct.
+        let mut weaker = ln;
+        weaker.atomicity = Atomicity::Hash;
+        assert!(!TrustPolicy::default().admits(&weaker, &requested));
     }
 
     #[test]

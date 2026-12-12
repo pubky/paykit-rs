@@ -120,7 +120,7 @@ pub struct Request {
     /// solver-modes Section 2), so 50,000.1 sats is paid as 50,001.
     pub amount_msat: u64,
     /// All of the Payee's current Payment Endpoints. Pass the full list: the solver picks the
-    /// endpoint, checking BOLT11 invoices for network, expiry and amount.
+    /// endpoint, checking BOLT11 invoices and BOLT12 offers for network, expiry and amount.
     pub endpoints: Vec<Endpoint>,
     /// The wallet's Lightning balance, its balances that pay Lightning directly included.
     pub lightning: Option<DirectBalance>,
@@ -335,12 +335,14 @@ fn bolt12_payable(payload: &str, amount_msat: u64, network: Network, now_ms: u64
 
 /// A BOLT12 string with its parts joined, or `None` when a `+` is misplaced: each `+` follows a
 /// part directly and is followed by optional whitespace and the next part (BOLT 12, encoding).
+/// Whitespace is ASCII only: tab, line feed, vertical tab, form feed, carriage return and space.
 pub(crate) fn bolt12_joined(payload: &str) -> Option<String> {
-    let mut parts = payload.trim().split('+');
+    let space = |c: char| matches!(c, '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ');
+    let mut parts = payload.trim_matches(space).split('+');
     let mut text = parts.next()?.to_owned();
     for part in parts {
-        let part = part.trim_start();
-        if part.is_empty() || text.is_empty() || text.ends_with(char::is_whitespace) {
+        let part = part.trim_start_matches(space);
+        if part.is_empty() || text.is_empty() || text.ends_with(space) {
             return None;
         }
         text.push_str(part);
@@ -961,6 +963,8 @@ mod tests {
             format!("{head}++{tail}"),
             format!("{head}{tail}+"),
             format!("+{head}{tail}"),
+            // Only ASCII whitespace may follow a `+`: not a no-break space.
+            format!("{head}+\u{a0}{tail}"),
         ] {
             assert!(!at(misplaced, Network::Regtest));
         }
@@ -1095,6 +1099,10 @@ mod tests {
         assert!(matches!(route(paid.clone()), Route::None { .. }));
         paid.trust.allowed_trust = vec!["operator-kyc".into()];
         assert!(matches!(route(paid.clone()), Route::Service { .. }));
+        // A leg that claims direct atomicity is left out.
+        paid.service_legs[0].atomicity = Atomicity::Direct;
+        assert!(matches!(route(paid.clone()), Route::None { .. }));
+        paid.service_legs[0].atomicity = Atomicity::Operator;
         // An operator leg is below a floor of hash above 10,000 sats.
         paid.trust.atomicity_floors = vec![crate::AtomicityFloor {
             above: msats(10_000_000),
