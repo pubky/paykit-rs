@@ -4255,6 +4255,452 @@ async fn test_divergent_messages_of_one_millisecond_kept_dropped_and_written_in_
     assert!(got.applied.contains(&ids[1]), "{got:?}");
 }
 
+async fn divergent_replies_across_loss(
+    another_loss: bool,
+    expire: bool,
+    proven_winner: bool,
+    occupied: bool,
+    mixed_kept: bool,
+) {
+    use pubky_dispatch_client::app::FeedPosition;
+    use pubky_dispatch_client::testing::{ScriptedDispatch, DISPATCH_ORIGIN};
+
+    let w = World::new();
+    let base = store();
+    let wallet = w.wallet("wallet").await;
+    let mut shop = shop_on(&w, Arc::clone(&base)).await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let request = crate::replies::request_with_reference(&w, &shop, "order-1");
+    let shop_app_id = shop.app_id();
+    let send = |service: &ScriptedDispatch,
+                kind: &str,
+                request_hash: [u8; 32],
+                body: serde_json::Value| {
+        let plaintext = w.sign_as(
+            &w.alice,
+            "wallet",
+            &w.bob,
+            kind,
+            vec![request_hash],
+            body.as_object().cloned().unwrap(),
+        );
+        service
+            .send_plaintext(
+                w.alice_id(),
+                wallet.app().cert(),
+                &plaintext,
+                &[shop_app_id],
+            )
+            .unwrap();
+        pubky_dispatch_core::message::Message::parse(plaintext.json(), &[])
+            .unwrap()
+            .msg_id
+    };
+    let rejection = || {
+        (
+            "paykit.payment_request_rejection",
+            serde_json::json!({ "reason": null, "label": null }),
+        )
+    };
+
+    if proven_winner {
+        let first = crate::replies::lose_payee_provider(&w, crate::common::BOB_ORIGIN, [0x4e; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        let old = send(
+            &first,
+            "paykit.payment_request_acceptance",
+            request.hash(),
+            serde_json::json!({ "label": null }),
+        );
+        shop.receive(None).await.unwrap();
+
+        let second = crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        for _ in 0..24 {
+            let (kind, body) = rejection();
+            send(&second, kind, [42; 32], body);
+        }
+        let new = send(
+            &second,
+            "paykit.payment_request_acceptance",
+            request.hash(),
+            serde_json::json!({ "label": null }),
+        );
+        shop.receive(None).await.unwrap();
+
+        let third = crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x70; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        for _ in 0..12 {
+            let (kind, body) = rejection();
+            send(&third, kind, [42; 32], body);
+        }
+        let last = send(
+            &third,
+            "paykit.payment_request_acceptance",
+            request.hash(),
+            serde_json::json!({ "label": null }),
+        );
+        shop.receive(None).await.unwrap();
+        crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x71; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        assert_eq!(shop.app().own_identity().generation(), 5);
+
+        let originals: Vec<_> = shop
+            .app()
+            .protocol_scan("paykit", b"pr/")
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(key, _)| {
+                [&old, &new, &last]
+                    .iter()
+                    .any(|id| key.ends_with(id.as_bytes()))
+            })
+            .collect();
+        assert_eq!(originals.len(), 3, "{originals:?}");
+        let received = |id: &str| {
+            let (_, raw) = originals
+                .iter()
+                .find(|(key, _)| key.ends_with(id.as_bytes()))
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let data = &value["d"];
+            (
+                data["accepted_at"].as_u64().unwrap(),
+                FeedPosition {
+                    generation: data["generation"].as_u64().unwrap(),
+                    seq: data["seq"].as_u64().unwrap(),
+                },
+            )
+        };
+        let (old_ms, old_position) = received(&old);
+        let (new_ms, new_position) = received(&new);
+        let (last_ms, last_position) = received(&last);
+        assert_eq!(old_ms, new_ms);
+        assert_eq!(old_ms, last_ms);
+        assert!(old_position.seq < new_position.seq);
+        assert!(old_position.seq < last_position.seq);
+        assert!(new_position.seq > last_position.seq);
+        assert_eq!(
+            shop.app().received_order(old_position, new_position),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(
+            shop.app().received_order(old_position, last_position),
+            Some(std::cmp::Ordering::Less)
+        );
+        assert_eq!(shop.app().received_order(new_position, last_position), None);
+
+        crate::replies::record_request(&w, &mut shop, &request).await;
+        let request_ref = RequestRef {
+            payee: w.bob_id(),
+            request_hash: request.hash(),
+        };
+        let record = sale(&shop, &request_ref).await.record;
+        set_divergent(&base, &shop, &record, true);
+        shop.receive(None).await.unwrap();
+        confirm(&mut shop, &record).await.unwrap();
+        for _ in 0..3 {
+            shop.receive(None).await.unwrap();
+            if sale(&shop, &request_ref).await.status == PayeeStatus::Accepted {
+                break;
+            }
+        }
+        assert_eq!(
+            sale(&shop, &request_ref).await.status,
+            PayeeStatus::Accepted
+        );
+        assert_eq!(in_role(&shop, &record, "response").await, Some(old));
+        let retained: Vec<_> = shop
+            .app()
+            .protocol_scan("paykit", b"pr/")
+            .await
+            .unwrap()
+            .into_iter()
+            .chain(shop.app().protocol_scan("paykit", b"dw/").await.unwrap())
+            .filter(|(key, _)| [&new, &last].iter().any(|id| key.ends_with(id.as_bytes())))
+            .collect();
+        assert_eq!(retained.len(), 2, "{retained:?}");
+        assert!(retained
+            .iter()
+            .any(|(key, _)| key.ends_with(new.as_bytes())));
+        assert!(retained
+            .iter()
+            .any(|(key, _)| key.ends_with(last.as_bytes())));
+        let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(held.content.value().unwrap()).unwrap();
+        let reflected = value["msg_ids"].as_array().unwrap();
+        assert!(!reflected.iter().any(|id| id.as_str() == Some(new.as_str())));
+        assert!(!reflected
+            .iter()
+            .any(|id| id.as_str() == Some(last.as_str())));
+        return;
+    }
+
+    let first = crate::replies::lose_payee_provider(&w, crate::common::BOB_ORIGIN, [0x4e; 32]);
+    Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+    assert_eq!(shop.app().own_identity().generation(), 2);
+    let request_ref = RequestRef {
+        payee: w.bob_id(),
+        request_hash: request.hash(),
+    };
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.policy(None),
+        ),
+        &natural_key::request_record(&w.bob_id(), &request.hash()),
+    );
+    let record = shop.app().record_key(&target).unwrap();
+    for _ in 0..24 {
+        let (kind, body) = rejection();
+        send(&first, kind, [42; 32], body);
+    }
+    let old = send(
+        &first,
+        "paykit.payment_request_acceptance",
+        request.hash(),
+        serde_json::json!({ "label": null }),
+    );
+    shop.receive(None).await.unwrap();
+    let first_originals: Vec<_> = shop
+        .app()
+        .protocol_scan("paykit", b"pr/")
+        .await
+        .unwrap()
+        .into_iter()
+        .chain(shop.app().protocol_scan("paykit", b"dw/").await.unwrap())
+        .filter(|(key, _)| key.ends_with(old.as_bytes()))
+        .collect();
+    assert_eq!(
+        first_originals.len(),
+        1,
+        "sales={:?} kept={:?} stored={:?} divergent={:?}",
+        shop.payee_activity().await.unwrap(),
+        shop.app().protocol_scan("paykit", b"pr/").await.unwrap(),
+        shop.app().protocol_scan("paykit", b"se/").await.unwrap(),
+        shop.divergent_records().await.unwrap()
+    );
+
+    let second = crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x4f; 32]);
+    Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+    assert_eq!(shop.app().own_identity().generation(), 3);
+    let new = send(
+        &second,
+        "paykit.payment_request_acceptance",
+        request.hash(),
+        serde_json::json!({ "label": null }),
+    );
+    shop.receive(None).await.unwrap();
+    let originals: Vec<_> = shop
+        .app()
+        .protocol_scan("paykit", b"dw/")
+        .await
+        .unwrap()
+        .into_iter()
+        .chain(shop.app().protocol_scan("paykit", b"pr/").await.unwrap())
+        .chain(shop.app().protocol_scan("paykit", b"se/").await.unwrap())
+        .filter(|(key, _)| [&old, &new].iter().any(|id| key.ends_with(id.as_bytes())))
+        .collect();
+    assert_eq!(originals.len(), 2, "{originals:?}");
+    let received = |id: &str| {
+        let (_, raw) = originals
+            .iter()
+            .find(|(key, _)| key.ends_with(id.as_bytes()))
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        if value["d"]["message"].is_object() {
+            let data = &value["d"]["message"];
+            return (
+                data["accepted_at"].as_u64().unwrap(),
+                FeedPosition {
+                    generation: value["d"]["seen"]["generation"].as_u64().unwrap(),
+                    seq: data["seq"].as_u64().unwrap(),
+                },
+            );
+        }
+        let data = &value["d"];
+        (
+            data["accepted_at"].as_u64().unwrap(),
+            FeedPosition {
+                generation: data["generation"].as_u64().unwrap(),
+                seq: data["seq"].as_u64().unwrap(),
+            },
+        )
+    };
+    let (new_ms, new_position) = received(&new);
+    let (old_ms, old_position) = received(&old);
+    assert_eq!(old_ms, new_ms);
+    assert!(
+        old_position.generation < new_position.generation && old_position.seq > new_position.seq,
+        "{old_position:?} {new_position:?}"
+    );
+
+    let current = if another_loss {
+        let current = crate::replies::lose_payee_provider(&w, DISPATCH_ORIGIN, [0x70; 32]);
+        Box::pin(crate::provider_loss::follow_generation(&mut shop)).await;
+        assert_eq!(shop.app().own_identity().generation(), 4);
+        current
+    } else {
+        second.clone()
+    };
+    crate::replies::record_request(&w, &mut shop, &request).await;
+    set_divergent(&base, &shop, &record, true);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.app().received_order(old_position, new_position),
+        (!another_loss).then_some(std::cmp::Ordering::Less)
+    );
+
+    if occupied {
+        crate::replies::occupy_response(
+            &w,
+            &wallet,
+            &mut shop,
+            &request,
+            &[old.clone(), new.clone()],
+        )
+        .await;
+        set_divergent(&base, &shop, &record, true);
+        shop.receive(None).await.unwrap();
+    }
+    if mixed_kept {
+        crate::replies::move_divergent_response_to_kept(&w, &mut shop, &request, &new).await;
+    }
+    confirm(&mut shop, &record).await.unwrap();
+    if expire {
+        w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS + 1);
+        let other = crate::replies::request_with_reference(&w, &shop, "order-unrelated");
+        crate::replies::record_request(&w, &mut shop, &other).await;
+        let other_ref = RequestRef {
+            payee: w.bob_id(),
+            request_hash: other.hash(),
+        };
+        let other_record = sale(&shop, &other_ref).await.record;
+        set_divergent(&base, &shop, &other_record, true);
+        let unrelated = send(
+            &current,
+            "paykit.payment_request_rejection",
+            other.hash(),
+            serde_json::json!({ "reason": null, "label": null }),
+        );
+        shop.receive(None).await.unwrap();
+        confirm(&mut shop, &other_record).await.unwrap();
+        for _ in 0..2 {
+            shop.receive(None).await.unwrap();
+        }
+        assert_eq!(
+            sale(&shop, &request_ref).await.status,
+            if occupied {
+                PayeeStatus::Rejected
+            } else {
+                PayeeStatus::Requested
+            }
+        );
+        assert_eq!(
+            in_role(&shop, &record, "response").await.is_some(),
+            occupied
+        );
+        assert_eq!(sale(&shop, &other_ref).await.status, PayeeStatus::Rejected);
+        assert_eq!(
+            in_role(&shop, &other_record, "response").await,
+            Some(unrelated)
+        );
+        for id in [&old, &new] {
+            assert_eq!(
+                shop.notices().await.unwrap().iter().any(|notice| {
+                    notice.kind == paykit_sdk::NoticeKind::MessageGivenUp
+                        && notice.msg_id.as_deref() == Some(id.as_str())
+                }),
+                !occupied
+            );
+        }
+        for prefix in [b"dw/".as_slice(), b"pr/", b"se/"] {
+            assert!(shop
+                .app()
+                .protocol_scan("paykit", prefix)
+                .await
+                .unwrap()
+                .into_iter()
+                .all(|(key, _)| { [&old, &new].iter().all(|id| !key.ends_with(id.as_bytes())) }));
+        }
+        return;
+    }
+    for _ in 0..8 {
+        shop.receive(None).await.unwrap();
+        if !another_loss && sale(&shop, &request_ref).await.status == PayeeStatus::Accepted {
+            break;
+        }
+    }
+    let activity = sale(&shop, &request_ref).await;
+    if another_loss {
+        assert_eq!(activity.status, PayeeStatus::Requested);
+        assert_eq!(in_role(&shop, &record, "response").await, None);
+        let retained: Vec<_> = shop
+            .app()
+            .protocol_scan("paykit", b"dw/")
+            .await
+            .unwrap()
+            .into_iter()
+            .chain(shop.app().protocol_scan("paykit", b"pr/").await.unwrap())
+            .chain(shop.app().protocol_scan("paykit", b"se/").await.unwrap())
+            .filter(|(key, _)| [&old, &new].iter().any(|id| key.ends_with(id.as_bytes())))
+            .collect();
+        assert_eq!(
+            retained, originals,
+            "raw sequence fallback retired an incomparable original"
+        );
+    } else {
+        assert_eq!(activity.status, PayeeStatus::Accepted);
+        assert_eq!(in_role(&shop, &record, "response").await, Some(old));
+        let held = shop.app().shared_record(&record).await.unwrap().unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(held.content.value().unwrap()).unwrap();
+        assert!(value["msg_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|id| id.as_str() == Some(new.as_str())));
+        assert!(shop
+            .app()
+            .protocol_scan("paykit", b"dw/")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_divergent_replies_across_generations_of_one_millisecond_placed_in_received_order() {
+    divergent_replies_across_loss(false, false, false, false, false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_replies_across_generations_with_unknown_order_stay_retained() {
+    divergent_replies_across_loss(true, false, false, false, false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_replies_unknown_order_expires_and_unrelated_reply_places() {
+    divergent_replies_across_loss(true, true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_replies_occupied_unknown_order_expires_without_notice() {
+    divergent_replies_across_loss(true, true, false, true, false).await;
+}
+
+#[tokio::test]
+async fn test_divergent_mixed_response_pools_kept_and_divergent_expire_together() {
+    divergent_replies_across_loss(true, true, false, false, true).await;
+}
+
+#[tokio::test]
+async fn test_divergent_replies_proven_winner_ignores_incomparable_later_replies() {
+    divergent_replies_across_loss(true, false, true, false, false).await;
+}
+
 #[tokio::test]
 async fn test_divergent_paused_list_above_the_payees_generation_pauses_nothing() {
     // Bob's shop's list is of a generation his identity hasn't reached, and its record is
