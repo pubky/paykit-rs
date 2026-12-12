@@ -142,6 +142,10 @@ pub struct PaykitProtocol {
     /// endpoints (`crate::own_record`): `PUBLISHES_UNKNOWN` until the SDK's constructors
     /// set it, as for a protocol a host registers itself, when only the scopes decide.
     publishes_record: std::sync::atomic::AtomicU8,
+    /// The bound for the backup's pending unblock cutoff during restore, from its verified
+    /// service time, or `u64::MAX` when it has none so no device clock lowers the cutoff. The
+    /// installation's cutoff is merged without it. `u64::MAX` outside the SDK's constructor.
+    restore_unblock_bound: std::sync::atomic::AtomicU64,
     /// The app's rail, which names a proof's settlement (Paykit wire 1.5); without one, no
     /// proof names a settlement.
     rail: Option<Arc<dyn Rail>>,
@@ -178,6 +182,7 @@ impl PaykitProtocol {
             own: RwLock::new(None),
             continuity: RwLock::new(crate::loss::Continuity::default()),
             publishes_record: std::sync::atomic::AtomicU8::new(PUBLISHES_UNKNOWN),
+            restore_unblock_bound: std::sync::atomic::AtomicU64::new(u64::MAX),
             rail: None,
             extensions: Vec::new(),
             held_inventory: Default::default(),
@@ -195,6 +200,11 @@ impl PaykitProtocol {
         };
         self.publishes_record
             .store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_restore_unblock_bound(&self, bound: u64) {
+        self.restore_unblock_bound
+            .store(bound, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the app publishes its record: `None` when Paykit wasn't told.
@@ -505,6 +515,27 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
+/// A fresh destination has none.
+fn previous_pending_unblocks(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<Option<crate::floor::PendingUnblocks>, String> {
+    let mut pending = None;
+    for (k, value) in restoring
+        .previous_local_scan(key::BLOCK_FLOOR.as_bytes())
+        .map_err(|_| "the installation's pending unblocks cannot be read")?
+    {
+        if k == key::BLOCK_FLOOR.as_bytes() {
+            pending = Some(
+                state::restored::<crate::floor::PendingUnblocks>(&k, &value, binder)
+                    .map_err(|_| "invalid retained pending unblocks")?,
+            );
+        }
+    }
+    Ok(pending)
+}
+
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
 /// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
@@ -585,6 +616,7 @@ pub(crate) fn restore_paykit_layer(
     layer: Option<&ProtocolLayer>,
     restoring: &RestoreContext<'_>,
     settlement: crate::receive::Settlement<'_>,
+    restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
@@ -774,6 +806,9 @@ pub(crate) fn restore_paykit_layer(
     // An in-place restore from an earlier backup keeps the installation's divergence hold
     // and highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
+    // Keep the installation's owed unblock raises and merge any the backup carries too: the
+    // later cutoff covers both, and either copy's senders stay held until the raise applies.
+    let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
     // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
     // (Paykit spec 8.1, wire 5.6).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
@@ -1275,9 +1310,18 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::BlockFloor => {
-                state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                let mut backup =
+                    state::restored::<crate::floor::PendingUnblocks>(&key, &value, &binder)
+                        .map_err(|_| unread())?;
+                backup.to_ms = backup.to_ms.min(restore_unblock_bound);
+                if let Some(installed) = &mut pending_unblocks {
+                    installed.to_ms = installed.to_ms.max(backup.to_ms);
+                    installed.senders.extend(backup.senders);
+                    installed.senders.sort_unstable();
+                    installed.senders.dedup();
+                } else {
+                    pending_unblocks = Some(backup);
+                }
                 continue;
             }
             StateKey::Ask { .. } => {
@@ -1967,6 +2011,12 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the recorded provider loss cannot be written")?,
         );
     }
+    if let Some(pending) = pending_unblocks {
+        writes.push(
+            state::local_put(key::BLOCK_FLOOR, &pending)
+                .map_err(|_| "the pending unblocks cannot be written")?,
+        );
+    }
     if !floor_kept.is_empty() {
         writes.push(
             state::local_put(key::FLOOR_KEPT, &floor_kept)
@@ -2409,9 +2459,13 @@ impl Protocol for PaykitProtocol {
         // certificate the Dispatch takes and Paykit refuses writes nothing.
         check_certificate(restoring.cert())
             .map_err(|error| format!("the backup's certificate: {error}"))?;
-        restore_paykit_layer(layer, restoring, &|endpoint, proof| {
-            self.settlement_id(endpoint, proof)
-        })
+        restore_paykit_layer(
+            layer,
+            restoring,
+            &|endpoint, proof| self.settlement_id(endpoint, proof),
+            self.restore_unblock_bound
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     /// Check the applied original before delivering any Allowance reply (Paykit spec
