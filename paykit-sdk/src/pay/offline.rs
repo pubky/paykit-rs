@@ -180,6 +180,11 @@ impl Paykit {
         // Silence on the claim or in a device-local wallet is no evidence of nonpayment.
         let declaration = self.rail.declaration();
         match self.rail.payment(attempt_id).await? {
+            Some(RailOutcome::Paid(_))
+                if entry.restored && !declaration.history_survives_restore =>
+            {
+                Ok(PayOutcome::Uncertain { attempt_id })
+            }
             Some(outcome) => self.take_outcome(entry, outcome, None).await,
             None if declaration.history
                 && (!entry.restored || declaration.history_survives_restore)

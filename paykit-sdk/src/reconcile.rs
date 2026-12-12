@@ -6,10 +6,12 @@
 //! from the payment method's history: a handoff the history shows paid is written `done`
 //! (basis `owner`) with the payer's activity record and the proof, then the proof is sent,
 //! as any payment's outcome (Paykit spec 7.2 steps 3 and 4); one it shows failed `failed`.
+//! A Paid answer from history declared not to survive the restore stays doubtful instead.
 //! An attempt the journal doesn't hold, made after the backup a restore came from, has its
-//! entry rebuilt from the records; one whose destination they can't tell, and so whose proof
-//! can't be written, stays doubtful, a reported failure too, since a payment that completed
-//! after all couldn't be reported for it. What nothing can tell stays doubtful, "may be paid", for
+//! entry rebuilt from the records only for an outcome that can be reported; unresolved history
+//! writes no entry. One whose destination the records can't tell, and so whose proof can't be
+//! written, stays doubtful, a reported failure too, since a payment that completed after all
+//! couldn't be reported for it. What nothing can tell stays doubtful, "may be paid", for
 //! the user: [`Paykit::resolve_attempt`] writes the user's choice (`done` basis
 //! `reconcile`, `unknown`, or `failed`). [`Paykit::end_reconcile`] completes Paykit's part;
 //! the app stays in reconcile mode until its other protocols complete theirs.
@@ -29,6 +31,8 @@
 //!
 //! Only the payee's yes counts: a receipt settles an attempt; nothing from the payee shows an
 //! attempt wasn't paid (Paykit spec 7.3).
+
+use std::collections::HashSet;
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
@@ -123,6 +127,11 @@ struct Obligation {
     /// The natural key of the record its outcome writes: the request's, the period's, or
     /// the payment's.
     natural_key: Vec<u8>,
+}
+
+enum RebuiltEntry {
+    Unrebuildable,
+    Entry(Box<JournalEntry>),
 }
 
 impl Paykit {
@@ -317,8 +326,12 @@ impl Paykit {
         on_heap(|| self.repair_settlement_buckets()).await?;
         // After a restore, the counterparties of the open requests the records now show are
         // asked to re-send from the backup's cursor time, once (`hold.rs`, Paykit spec 7.2);
-        // what isn't sent now goes at the next receive.
-        on_heap(|| self.queue_restore_asks()).await?;
+        // what isn't sent now goes at the next receive. The hold read here also supplies the
+        // restore provenance below.
+        let restore_hold = self.local_get::<RestoreHold>(key::RESTORE_HOLD).await?;
+        if restore_hold.as_ref().is_some_and(RestoreHold::asks_due) {
+            on_heap(|| self.queue_restore_asks()).await?;
+        }
         let _ = Box::pin(self.send_asks(&mut None)).await;
         let payer_pass = self.holds("paykit_pay");
         let _ = self.resume_payments().await?;
@@ -327,11 +340,15 @@ impl Paykit {
             doubtful: Vec::new(),
             payer_skipped: !payer_pass,
         };
-        let journaled: Vec<[u8; 16]> = self
-            .journal()
-            .await?
+        let journal = self.journal().await?;
+        let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
+        let restored_uncertain: HashSet<[u8; 16]> = journal
+            .iter()
+            .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
@@ -343,6 +360,10 @@ impl Paykit {
             Vec::new()
         };
         let me = self.app_id();
+        let restored = restore_hold.is_some()
+            || self.app.restore_held_cursor().is_some()
+            || self.payer_pass_owed().await?;
+        let history_survives_restore = self.rail.declaration().history_survives_restore;
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -353,18 +374,33 @@ impl Paykit {
             let mut doubtful = Vec::new();
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
-                if !open || journaled.contains(&attempt.attempt_id) {
+                if !open {
                     continue;
                 }
                 let id = AttemptId::from_bytes(attempt.attempt_id);
+                if journaled.contains(&attempt.attempt_id) {
+                    if !history_survives_restore && restored_uncertain.contains(&attempt.attempt_id)
+                    {
+                        doubtful.push(id);
+                    }
+                    continue;
+                }
                 if attempt.owner == me {
                     // An own attempt the journal doesn't hold, such as one made after the
                     // backup a restore came from: the method's history decides, and the
                     // outcome goes the normal way, `done` with the activity record and the
                     // proof in one batch, then the proof to the payee (Paykit spec 7.2 steps 3
                     // and 4). A payment whose destination the records can't tell stays
-                    // doubtful: its proof can't be written.
-                    match self.rail.payment(id).await? {
+                    // doubtful: its proof can't be written. After a restore, so does Paid
+                    // history the method declares does not survive one.
+                    let outcome = self.rail.payment(id).await?;
+                    match outcome {
+                        Some(RailOutcome::Paid(_) | RailOutcome::Pending) | None
+                            if restored && !history_survives_restore =>
+                        {
+                            // The durable restore hold keeps this answer doubtful on later
+                            // passes too; unresolved history itself writes no journal entry.
+                        }
                         Some(RailOutcome::Paid(RailPaid {
                             proof, paid_at_ms, ..
                         })) => {
@@ -393,7 +429,9 @@ impl Paykit {
                                 deadline,
                             )
                             .await?;
-                            if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
+                            if let RebuiltEntry::Entry(mut entry) =
+                                self.rebuilt_entry(&obligation, id).await?
+                            {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_paid(&mut entry, proof, paid_at_ms).await?;
@@ -410,7 +448,9 @@ impl Paykit {
                             // Without one, writing `failed` would free the claim for a second
                             // payment while a late success could never be reported: the
                             // attempt stays doubtful, for a receipt or the user.
-                            if let Some(mut entry) = self.rebuilt_entry(&obligation, id).await? {
+                            if let RebuiltEntry::Entry(mut entry) =
+                                self.rebuilt_entry(&obligation, id).await?
+                            {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
                                 self.learn_failed(&mut entry, true).await?;
@@ -484,7 +524,7 @@ impl Paykit {
             });
         }
         // Every own attempt on the payer's obligations was read: new attempts may follow
-        // once reconcile mode ends (`Paykit::payer_pass_owed`).
+        // once reconcile mode ends.
         if payer_pass {
             self.payer_pass_ran().await?;
         }
@@ -495,21 +535,20 @@ impl Paykit {
     /// The journal entry of an own attempt on `obligation` the journal doesn't hold, rebuilt
     /// from the payer's request record and the payee's lists, enough for its outcome and its
     /// proof (Paykit spec 7.2, Paykit wire 4.10): the request's amount, label and deadline,
-    /// the Billing Period's for a period, and the destination paid. `None` when the records
-    /// can't tell which destination was paid: a request whose own endpoints leave more than
-    /// one usable, a list endpoint not marked used by this attempt at the version held, a
-    /// later Billing Period of a request with `per_period_endpoints`, paid to its period
-    /// details' destination, or a payment without a request, whose record doesn't keep the
-    /// amount its proof states.
+    /// the Billing Period's for a period, and the destination paid. They can't when a
+    /// request's own endpoints leave more than one usable, a list endpoint was
+    /// not marked used by this attempt at the version held, a later Billing Period of a
+    /// request with `per_period_endpoints` paid to its period details' destination, or a
+    /// payment without a request has no record of the amount its proof states.
     async fn rebuilt_entry(
         &mut self,
         obligation: &Obligation,
         attempt: AttemptId,
-    ) -> Result<Option<JournalEntry>> {
+    ) -> Result<RebuiltEntry> {
         let (Some(request_hash), Some((stored, body))) =
             (obligation.request_hash, request_of(&obligation.record))
         else {
-            return Ok(None);
+            return Ok(RebuiltEntry::Unrebuildable);
         };
         let target = ActivityTarget::payer(natural_key::request_record(
             &obligation.payee,
@@ -520,7 +559,7 @@ impl Paykit {
                 .activity_base_changed(&self.activity_key(&target)?)
                 .await?
         {
-            return Ok(None);
+            return Ok(RebuiltEntry::Unrebuildable);
         }
         // The request's destination serves a period unless the request has
         // `per_period_endpoints` and it isn't the first (Paykit spec 8.2).
@@ -531,7 +570,7 @@ impl Paykit {
                 .ok_or_else(PaykitError::corrupt)?
                 .first()?;
             if body.per_period_endpoints && period != first {
-                return Ok(None);
+                return Ok(RebuiltEntry::Unrebuildable);
             }
         }
         let (destination, carrier) = match &body.destination {
@@ -542,7 +581,7 @@ impl Paykit {
                         .is_none_or(|ids| ids.contains(id))
                 });
                 let (Some((id, payload)), None) = (usable.next(), usable.next()) else {
-                    return Ok(None);
+                    return Ok(RebuiltEntry::Unrebuildable);
                 };
                 let destination = Destination::new(
                     stored.message().from.app_id,
@@ -601,10 +640,10 @@ impl Paykit {
                     }
                 }
                 if found.len() != 1 {
-                    return Ok(None);
+                    return Ok(RebuiltEntry::Unrebuildable);
                 }
                 let Some((_, found)) = found.pop_first() else {
-                    return Ok(None);
+                    return Ok(RebuiltEntry::Unrebuildable);
                 };
                 found
             }
@@ -616,7 +655,7 @@ impl Paykit {
             Some(paykit_lib::bodies::Conversion::PerPeriod)
         ) && destination.endpoint_id()?.asset_segment() != Some(body.amount.asset.as_str())
         {
-            return Ok(None);
+            return Ok(RebuiltEntry::Unrebuildable);
         }
         let allowance = if let Some(id) = &obligation.record.allowance_id {
             let Some(under) = on_heap(|| {
@@ -629,7 +668,7 @@ impl Paykit {
             })
             .await?
             else {
-                return Ok(None);
+                return Ok(RebuiltEntry::Unrebuildable);
             };
             Some(under)
         } else {
@@ -689,7 +728,7 @@ impl Paykit {
                 .map(|period| KeptPeriod::of(&PeriodRef::from(period))),
         };
         entry.keep_carrier(&carrier);
-        Ok(Some(entry))
+        Ok(RebuiltEntry::Entry(Box::new(entry)))
     }
 
     /// Write the user's resolution of a doubtful attempt (Paykit spec 7.3): `done` with basis

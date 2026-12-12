@@ -767,6 +767,79 @@ async fn test_certificate_issued_ahead_of_the_apps_clock_keeps_its_acceptance_ba
 }
 
 #[tokio::test]
+async fn test_certificate_restored_non_surviving_paid_history_waits_without_pay() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    w.rail.settle(&attempt_id, true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let resumed = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: pending, .. }] if *pending == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying);
+    assert!(!payments[0].paid_by_method);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay() {
     // In flight, its acceptance released, the payment is backed up while the app holds
     // `paykit_pay`; the app is then renewed to `paykit_contacts`. A restore of that backup on a
@@ -1103,13 +1176,20 @@ fn payer_pass_owed(error: &PaykitError) -> bool {
     )
 }
 
-#[tokio::test]
-async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile_under_pay() {
+async fn certificate_restore_without_pay_reconciles_paid_history(history_survives_restore: bool) {
     // Paid after the backup, then the app is renewed to `paykit_contacts` and its device lost. The
     // restored app reconciles without `paykit_pay`, so without the payer pass, and the host ends
     // reconcile mode. Renewed to `paykit_pay` again, no payment goes until a reconcile runs the
     // pass: it finds the payment made after the backup, and the other request is paid once.
     let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(history_survives_restore),
+    );
     let mut wallet = w.wallet("wallet").await;
     let me = wallet.app_id();
     let mut shop = w.shop().await;
@@ -1186,14 +1266,21 @@ async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile
         assert!(payer_pass_owed(&refused), "{refused:?}");
     }
     assert_eq!(w.rail.all_executions().len(), 1);
-    // A reconcile under `paykit_pay` runs the pass: the payment made after the backup is found and
-    // reported, and payments go again.
+    // A reconcile under `paykit_pay` runs the pass. Surviving history resolves the payment made
+    // after the backup; non-surviving history leaves its doubt. Payments go again in either case.
     let report = restored.reconcile().await.unwrap();
     assert!(!report.payer_skipped, "{report:?}");
-    assert!(
-        matches!(report.resolved.as_slice(), [paykit_sdk::PayOutcome::Paid { attempt_id: a, .. }] if *a == attempt_id),
-        "{report:?}"
-    );
+    if history_survives_restore {
+        assert!(report.doubtful.is_empty(), "{report:?}");
+        assert!(
+            matches!(report.resolved.as_slice(), [paykit_sdk::PayOutcome::Paid { attempt_id: a, .. }] if *a == attempt_id),
+            "{report:?}"
+        );
+    } else {
+        assert!(report.resolved.is_empty(), "{report:?}");
+        assert_eq!(report.doubtful.len(), 1, "{report:?}");
+        assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
+    }
     assert!(restored
         .pay_request(&paid, crate::common::over_hold(&restored, &paid).await)
         .await
@@ -1211,6 +1298,16 @@ async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile
     );
     assert_eq!(w.rail.all_executions().len(), 2);
     assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile_under_pay() {
+    certificate_restore_without_pay_reconciles_paid_history(true).await;
+}
+
+#[tokio::test]
+async fn test_certificate_restore_without_pay_keeps_non_surviving_paid_history_doubtful() {
+    certificate_restore_without_pay_reconciles_paid_history(false).await;
 }
 
 #[tokio::test]
