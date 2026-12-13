@@ -822,27 +822,43 @@ fn test_billing_period_at_returns_none_outside_the_recurrence() -> TestResult {
 fn test_billing_period_at_returns_none_for_a_payee_recurrence_without_wire_periods() -> TestResult {
     // Recurrences a payee can send, as the wallet reads them (Paykit wire 4.4): hourly,
     // anchored at 00:30 but starting at the epoch, so the first period would start before
-    // it; and yearly from 9999-01-01, so the first period would end past the latest time.
-    for (anchor, starts_at, unit) in [
+    // it; yearly from 9999-01-01, so the first period would end past the latest time; and
+    // yearly from 9998-01-01 to 9999-06-01, whose first period is valid but whose last would
+    // end past the latest time.
+    for (anchor, starts_at, unit, ends_at) in [
         (
             "1970-01-01T00:30:00.000Z",
             "1970-01-01T00:00:00.000Z",
             "hour",
+            None,
         ),
         (
             "9999-01-01T00:00:00.000Z",
             "9999-01-01T00:00:00.000Z",
             "year",
+            None,
+        ),
+        (
+            "9998-01-01T00:00:00.000Z",
+            "9998-01-01T00:00:00.000Z",
+            "year",
+            Some("9999-06-01T00:00:00.000Z"),
         ),
     ] {
         let received = Recurrence::from_json(&serde_json::json!({
-            "anchor": anchor, "starts_at": starts_at, "every": 1, "unit": unit, "ends_at": null
+            "anchor": anchor, "starts_at": starts_at, "every": 1, "unit": unit, "ends_at": ends_at
         }))?;
-        assert!(received.first().is_err());
+        // Only the ending recurrence has a valid first period; each fails at its first or
+        // last.
+        assert_eq!(received.first().is_ok(), ends_at.is_some());
+        assert!(received.first().and(received.last()).is_err());
         // The listed recurrence has no period at any time, rather than the host's input
         // error.
         let listed = crate::Recurrence::from(received);
-        for at_ms in [0, listed.starts_at, listed.anchor, MAX_TIME_MS - 1] {
+        for at_ms in [0, listed.starts_at, listed.anchor, MAX_TIME_MS - 1]
+            .into_iter()
+            .chain(listed.ends_at)
+        {
             assert_eq!(period_at(&listed, at_ms)?, None);
         }
     }
@@ -872,6 +888,15 @@ fn test_billing_period_at_rejects_invalid_input() {
     // Times the wire format does not carry (Paykit wire 4.4).
     invalid(
         anchored(1, RecurrenceUnit::Hour, MAX_TIME_MS + 1, None),
+        start,
+        "recurrence",
+    );
+    // An anchor alone past that time, with an in-range start (Paykit wire 4.4).
+    invalid(
+        crate::Recurrence {
+            anchor: MAX_TIME_MS + 1,
+            ..anchored(1, RecurrenceUnit::Hour, start, None)
+        },
         start,
         "recurrence",
     );
