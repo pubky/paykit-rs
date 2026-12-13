@@ -543,18 +543,6 @@ async fn confirm_after_other_credit(
     let paykit_lib::Body::PaymentProof(proof) = signed.body() else {
         return Err("missing losing occurrence's proof".into());
     };
-    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
-        record: *losing_key,
-        proof: signed.hash(),
-    };
-    // The racing call whose credit batch did not apply has shown its user already that
-    // the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
-    let raced = credited_elsewhere(loser)
-        .await?
-        .into_iter()
-        .filter(|n| n.settlement == Some(subject))
-        .count();
-    assert_eq!(raced, 1);
     let checked = rail.proof_checks().len();
     let consent = ReceiptDetails::new()
         .with_unmarked_credit_confirmed(pubky_dispatch_client::app::UserConfirmed::new());
@@ -567,6 +555,10 @@ async fn confirm_after_other_credit(
     assert_eq!(checks[checked].proof, proof.proof);
     // The bucket's mark decided it after the method's check, and the loser shows its user,
     // once, that the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
+        record: *losing_key,
+        proof: signed.hash(),
+    };
     let told: Vec<_> = credited_elsewhere(loser)
         .await?
         .into_iter()
@@ -688,7 +680,26 @@ async fn two_transactions(world: &World) -> TestResult {
         } else {
             (&mut wallets.seller_wallet, &plain_key)
         };
+        // The racing call whose credit batch did not apply has shown its user already that
+        // the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+        let about_loser = |notices: Vec<paykit_sdk::Notice>| {
+            notices
+                .into_iter()
+                .filter(|n| {
+                    matches!(
+                        n.settlement,
+                        Some(paykit_sdk::SettlementSubject::CreditedElsewhere { record, .. })
+                            if record == *losing_key
+                    )
+                })
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let raced = about_loser(credited_elsewhere(loser).await?);
+        assert_eq!(raced.len(), 1);
         Box::pin(confirm_after_other_credit(loser, losing_key, &wallets.rail)).await?;
+        // The second confirm raised no other notice, so the raced one names the losing proof.
+        assert_eq!(about_loser(credited_elsewhere(loser).await?), raced);
         wallets.buyer.receive(None).await?;
         wallets.other.receive(None).await?;
         let receipt_ids = |receipts: Vec<paykit_sdk::ReceivedReceipt>| {
