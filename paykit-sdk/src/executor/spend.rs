@@ -204,6 +204,22 @@ fn limit_refusal(
     }
 }
 
+/// Check a payment of `value` against the Allowance's limits (Paykit wire 5.5), refusing
+/// it as [`limit_refusal`] says when one has no room for it (Paykit spec 8.3).
+fn check_spend_limits(
+    terms: &paykit_lib::allowances::AllowanceTerms,
+    usage: &paykit_lib::allowances::Usage,
+    value: &paykit_lib::Decimal,
+) -> Result<()> {
+    check_limits(terms, usage, value).map_err(|limit| {
+        limit_refusal(
+            limit,
+            period_never_fits(terms, value),
+            lifetime_room(terms, usage, value),
+        )
+    })
+}
+
 /// Where an Allowance stands for a payment by this app as its executor (Paykit spec 8.3,
 /// "Executor", "Ends reach the executor"): the one classification the payment paths, the
 /// executor's grant paths and [`crate::AllowanceView::confirmation_needed`] follow.
@@ -612,15 +628,7 @@ impl AllowanceReservation {
                 "the transfer does not satisfy the Allowance terms",
             ));
         }
-        if let Err(limit) = check_limits(terms, &self.checked.usage, &amount.value) {
-            let room = lifetime_room(terms, &self.checked.usage, &amount.value);
-            return Err(limit_refusal(
-                limit,
-                period_never_fits(terms, &amount.value),
-                room,
-            ));
-        }
-        Ok(())
+        check_spend_limits(terms, &self.checked.usage, &amount.value)
     }
 
     pub(crate) async fn reserve(
@@ -645,14 +653,7 @@ impl AllowanceReservation {
                     not_automatic("the transfer does not satisfy the Allowance terms")
                 }
             })?;
-        if let Err(limit) = check_limits(&checked.terms, &checked.usage, &amount.value) {
-            let room = lifetime_room(&checked.terms, &checked.usage, &amount.value);
-            return Err(limit_refusal(
-                limit,
-                period_never_fits(&checked.terms, &amount.value),
-                room,
-            ));
-        }
+        check_spend_limits(&checked.terms, &checked.usage, &amount.value)?;
         checked.ledger = reserved_ledger(
             &checked.terms,
             checked.ledger,
@@ -1191,20 +1192,12 @@ mod tests {
                 [9; 32],
             )
         };
-        // The same three calls `check_amount_limits` and `reserve` make.
+        // The same check `check_amount_limits` and `reserve` make.
         let decide = |at: u64, value: &str| {
             let used = usage(&terms, &ledger, &Default::default(), at).unwrap();
-            let value = Decimal::parse(value).unwrap();
-            check_limits(&terms, &used, &value).err().map(|limit| {
-                limit_refusal(
-                    limit,
-                    period_never_fits(&terms, &value),
-                    lifetime_room(&terms, &used, &value),
-                )
-                .refusal()
-                .cloned()
-                .unwrap()
-            })
+            check_spend_limits(&terms, &used, &Decimal::parse(value).unwrap())
+                .err()
+                .map(|refused| refused.refusal().cloned().unwrap())
         };
         let now = t0 + 1_000;
         let later = t0 + 200_000;
