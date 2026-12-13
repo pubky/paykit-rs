@@ -548,6 +548,17 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
     }))
     .await?;
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    // Paykit spec 14, "Paying a public endpoint": the lookup answered before handoff. The
+    // pay holds a fresh copy of the seller's identity.json, whose lookup read_public_endpoints
+    // sent, so the check runs over the calls of both actions.
+    let lookup = format!("/v1/{}/identity", zbase32_encode(&seller_id));
+    let mut both = calls;
+    both.extend(
+        lab.calls_of(PAY_PUBLIC_ENDPOINT_SEVERAL_APPS.name)
+            .ok_or("pay_public_endpoint_several_apps was not measured")?,
+    );
+    answer_taken_before_pay(&both, &lookup)
+        .map_err(|error| format!("pay_public_endpoint_several_apps: {error}"))?;
     Ok(())
 }
 
@@ -761,24 +772,30 @@ async fn publishing_join(lab: &Lab) -> TestResult {
     let scopes = AppScopes::new().pay().request().manage_contacts().build()?;
     let approval = Box::pin(lab.approve(&mut seller, "shop", scopes)).await?;
     lab.world.advance_ms(1_000);
-    Box::pin(lab.measure(
+    let (shop, _) = Box::pin(lab.measure(
         &JOIN_PUBLISHING_APP,
         lab.join_approved(&seller, approval, publishes_record()),
     ))
     .await?;
-    // The join publishes the record on the app's own Homeserver (Dispatch spec 12.1).
+    // The join publishes the record on the app's own Homeserver (Dispatch spec 12.1): a
+    // read alone, or a write that failed, is not a publish.
     let calls = lab
         .calls_of(JOIN_PUBLISHING_APP.name)
         .ok_or("join_publishing_app was not measured")?;
-    let own_homeserver = calls
-        .iter()
-        .filter(
-            |call| matches!(&call.kind, CallKind::Net(net) if net.callee == Callee::OwnHomeserver),
-        )
-        .count();
+    let records = format!(
+        "/{}/pub/pubky-dispatch/v1/apps/",
+        zbase32_encode(&shop.identity())
+    );
+    let published = calls.iter().any(|call| {
+        matches!(&call.kind, CallKind::Net(net)
+            if net.callee == Callee::OwnHomeserver
+                && net.method == "PUT"
+                && net.path.starts_with(&records)
+                && net.answer.as_ref().is_some_and(|answer| answer.outcome == "written"))
+    });
     assert!(
-        own_homeserver > 0,
-        "join_publishing_app made no call to the shop's own Homeserver"
+        published,
+        "join_publishing_app wrote no app record to the shop's own Homeserver"
     );
     Ok(())
 }
