@@ -4,9 +4,11 @@
 //! proposed, accepted and paid under; the payer's follow-ups until the receipt is visible;
 //! a restore; and an app's enrolment. Each runs the setup of its journey in
 //! `tests/journeys/` and counts its steps on both backends, unless its `what:` line says
-//! otherwise.
+//! otherwise. Two more count the Homeserver calls those leave out: the join of an app that
+//! publishes its app record, and a payee with three apps whose public endpoints are read,
+//! then paid right after.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::allowances::AllowanceTerms;
 use paykit_lib::bodies::RequestDestination;
@@ -23,7 +25,7 @@ use pubky_dispatch_core::enc::zbase32_encode;
 use crate::cache_states::warm_up;
 use crate::calls::{Call, CallKind, Callee};
 use crate::decorators::path_identity;
-use crate::lab::{on_both_backends, Lab, Parties};
+use crate::lab::{admit_each_other, on_both_backends, Lab, Parties};
 use crate::report::Action;
 use crate::scenarios::{invoice, paid, read_all, request_received};
 use crate::targets::{cost_at, Upto};
@@ -113,6 +115,24 @@ const JOIN_APP: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+const JOIN_PUBLISHING_APP: Action = Action {
+    name: "join_publishing_app",
+    what: "as join_app, but the app is the seller's shop, which holds paykit_pay, paykit_request and paykit_manage_contacts and publishes its app record on its Homeserver; clock: 1 second after its signer approved it, which is not counted",
+    window: false,
+    store_bytes_vary: false,
+};
+const READ_PUBLIC_ENDPOINTS: Action = Action {
+    name: "read_public_endpoints",
+    what: "the wallet reads the public Payment Endpoints of a seller with three apps holding paykit_request and paykit_manage_contacts (Paykit::public_endpoints): the shop, which publishes its app record with one endpoint, the stall, which publishes its app record with none, and the till, which publishes no app record; clock: right after the shop set its endpoint",
+    window: false,
+    store_bytes_vary: false,
+};
+const PAY_PUBLIC_ENDPOINT_SEVERAL_APPS: Action = Action {
+    name: "pay_public_endpoint_several_apps",
+    what: "as pay_public_endpoint, but to the seller with three apps of read_public_endpoints; clock: right after read_public_endpoints, so the wallet's copy of the seller's identity.json is fresh",
+    window: false,
+    store_bytes_vary: false,
+};
 
 /// Older than the 10 minutes a copy of an `identity.json` or of the lists counts as fresh
 /// (Paykit spec 7.2, 8.1).
@@ -153,6 +173,16 @@ async fn test_request_counts_enrolment_matches_observed() -> TestResult {
     on_both_backends(enrolment).await
 }
 
+#[tokio::test]
+async fn test_request_counts_publishing_join_matches_observed() -> TestResult {
+    on_both_backends(publishing_join).await
+}
+
+#[tokio::test]
+async fn test_request_counts_public_endpoint_several_apps_matches_observed() -> TestResult {
+    on_both_backends(public_endpoint_several_apps).await
+}
+
 fn endpoints(
     id: &str,
     payload: &str,
@@ -165,6 +195,14 @@ fn endpoints(
     .collect())
 }
 
+/// The config of an app that publishes its app record.
+fn publishes_record() -> PaykitConfig {
+    PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    })
+}
+
 /// A payer's wallet and a seller's shop that publishes its app record, admitting each
 /// other, as in the public endpoint journey.
 fn publishing() -> TestResult<Parties> {
@@ -172,10 +210,7 @@ fn publishing() -> TestResult<Parties> {
         admit: true,
         wallet: AppScopes::new().pay().manage_contacts().build()?,
         shop: AppScopes::new().request().manage_contacts().build()?,
-        shop_config: PaykitConfig::default().with_app(AppConfig {
-            publishes_record: true,
-            ..AppConfig::default()
-        }),
+        shop_config: publishes_record(),
     })
 }
 
@@ -444,6 +479,78 @@ async fn public_endpoint_offline(lab: &Lab) -> TestResult {
     Ok(())
 }
 
+/// A seller with three apps, of which one publishes a public endpoint: the wallet reads its
+/// public endpoints, then pays that endpoint right after.
+async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
+    let mut payer = Box::pin(lab.enroll("payer")).await?;
+    let mut seller = Box::pin(lab.enroll("seller")).await?;
+    let wallet_scopes = AppScopes::new().pay().manage_contacts().build()?;
+    let (mut wallet, _) = Box::pin(lab.join(&mut payer, "wallet", wallet_scopes)).await?;
+    let mut apps = Vec::new();
+    for (app, config) in [
+        ("shop", publishes_record()),
+        ("stall", publishes_record()),
+        ("till", PaykitConfig::default()),
+    ] {
+        let scopes = AppScopes::new().request().manage_contacts().build()?;
+        let (joined, _) = Box::pin(lab.join_with(&mut seller, app, scopes, config)).await?;
+        apps.push(joined);
+    }
+    let shop = apps.first_mut().ok_or("the seller has no shop")?;
+    Box::pin(admit_each_other(&mut wallet, shop)).await?;
+    Box::pin(shop.set_public_endpoints(endpoints("btc-lightning-bolt12", "lno1tips")?, None))
+        .await?;
+    let seller_id = shop.identity();
+
+    let listed = Box::pin(lab.measure(&READ_PUBLIC_ENDPOINTS, async {
+        Ok(Box::pin(wallet.public_endpoints(&seller_id, None)).await?)
+    }))
+    .await?;
+    assert_eq!(listed.endpoints.len(), 1, "{listed:?}");
+    // One read of each app record the seller's identity.json lists. Only the reads of the
+    // seller's app records count: an own-record upkeep the wallet runs is not this read.
+    let calls = lab
+        .calls_of(READ_PUBLIC_ENDPOINTS.name)
+        .ok_or("read_public_endpoints was not measured")?;
+    let records = format!(
+        "/{}/pub/pubky-dispatch/v1/apps/",
+        zbase32_encode(&seller_id)
+    );
+    let reads: Vec<&str> = calls
+        .iter()
+        .filter_map(|call| match &call.kind {
+            CallKind::Net(net)
+                if net.callee == Callee::PeerHomeserver
+                    && net.method == "GET"
+                    && net.path.starts_with(&records) =>
+            {
+                Some(net.path.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let distinct: BTreeSet<&str> = reads.iter().copied().collect();
+    assert_eq!(
+        (reads.len(), distinct.len()),
+        (apps.len(), apps.len()),
+        "read_public_endpoints read the seller's app records {} times, {} of them distinct, \
+         for {} apps",
+        reads.len(),
+        distinct.len(),
+        apps.len()
+    );
+
+    let outcome = Box::pin(lab.measure(&PAY_PUBLIC_ENDPOINT_SEVERAL_APPS, async {
+        let payment = public_payment(seller_id, PayOptions::default())?;
+        Ok(Box::pin(wallet.pay_without_request(payment))
+            .await
+            .outcome?)
+    }))
+    .await?;
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    Ok(())
+}
+
 /// The shop publishes its Private Payment List to a payer it has sent to before.
 async fn private_list(lab: &Lab) -> TestResult {
     let mut checkout = Box::pin(lab.checkout(true)).await?;
@@ -644,6 +751,35 @@ async fn enrolment(lab: &Lab) -> TestResult {
     ))
     .await?;
     assert_eq!(wallet.identity(), lab.world.identity("payer")?.public());
+    Ok(())
+}
+
+/// The seller's signer approves a shop that pays, requests and publishes its app record,
+/// which then joins.
+async fn publishing_join(lab: &Lab) -> TestResult {
+    let mut seller = Box::pin(lab.enroll("seller")).await?;
+    let scopes = AppScopes::new().pay().request().manage_contacts().build()?;
+    let approval = Box::pin(lab.approve(&mut seller, "shop", scopes)).await?;
+    lab.world.advance_ms(1_000);
+    Box::pin(lab.measure(
+        &JOIN_PUBLISHING_APP,
+        lab.join_approved(&seller, approval, publishes_record()),
+    ))
+    .await?;
+    // The join publishes the record on the app's own Homeserver (Dispatch spec 12.1).
+    let calls = lab
+        .calls_of(JOIN_PUBLISHING_APP.name)
+        .ok_or("join_publishing_app was not measured")?;
+    let own_homeserver = calls
+        .iter()
+        .filter(
+            |call| matches!(&call.kind, CallKind::Net(net) if net.callee == Callee::OwnHomeserver),
+        )
+        .count();
+    assert!(
+        own_homeserver > 0,
+        "join_publishing_app made no call to the shop's own Homeserver"
+    );
     Ok(())
 }
 
