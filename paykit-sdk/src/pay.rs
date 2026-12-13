@@ -5121,7 +5121,7 @@ impl Paykit {
         let payload = destination.payload()?;
         let transfer = self.rail.transfer(&endpoint_id, &payload, amount);
         let reason = transfer_refused(&transfer, amount)
-            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY));
+            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY_RULE));
         let Some(reason) = reason else {
             return Ok(TransferBound::Asked {});
         };
@@ -5175,7 +5175,7 @@ impl Paykit {
             Some(TransferBound::Asked {}) | None => None,
         };
         let reason = transfer_refused(&transfer, &amount)
-            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY));
+            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY_RULE));
         // Amounts compare as values, whatever their spelling (Paykit wire 1.2).
         let as_confirmed = match confirmed {
             Some(kept_amount) => {
