@@ -4470,3 +4470,166 @@ async fn test_final_check_payee_copy_aged_at_an_automatic_fence_with_the_payee_b
     let outcome = by_policy(&mut wallet, &request, &period).await;
     left_pending(&w, &mut wallet, outcome, false).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// The payee's copy turning ten minutes old during a first handoff under an Allowance
+
+/// Alice's wallet on a hooked store, the executor of an Allowance her signer granted bob's
+/// shop, expiring at `expires_at`, and bob's one-time request received, as [`aging_wallet`]
+/// has it: her copy of his identity.json is 20 ms short of its ten minutes. Returns the
+/// Allowance's record key too.
+async fn aging_executor(
+    w: &Arc<World>,
+    expires_at: Option<u64>,
+) -> (
+    Arc<HookedStore>,
+    Arc<ScriptedIdentityReads>,
+    Paykit,
+    RequestRef,
+    [u8; 32],
+) {
+    let store = Arc::new(HookedStore::default());
+    let mut executor = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            paykit_sdk::AppScopes::new()
+                .allowance_execute()
+                .build()
+                .unwrap(),
+            day_window(),
+            Arc::clone(&store) as Arc<dyn StateStore>,
+        )
+        .await;
+    let app_id = executor.app_id();
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            paykit_sdk::AppScopes::new()
+                .allowance()
+                .request()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    executor.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+        "per_payment_amount": null, "active_from": null,
+        "expires_at": expires_at.map(pubky_dispatch_core::time::rfc3339),
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    Box::pin(executor.propose_executable_allowance(
+        w.bob_id(),
+        terms,
+        pubky_dispatch_client::app::UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(executor.receive(None)).await.unwrap();
+    let key = executor.allowances().await.unwrap().pop().unwrap().record;
+    Box::pin(executor.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    w.rail.set_history_payer(w.alice_id());
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    Box::pin(executor.receive(None)).await.unwrap();
+    drop(executor);
+    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    (store, reads, wallet, request, key)
+}
+
+/// Alice's wallet pays `request` under the Allowance `key`, its executor hook allowing it.
+async fn by_allowance(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    key: &[u8; 32],
+) -> paykit_sdk::Result<PayOutcome> {
+    Box::pin(wallet.pay_under_allowance_with(request, key, |_ctx| async {
+        paykit_sdk::ExecutorDecision::Allow(paykit_sdk::ExecutorPayOptions::default())
+    }))
+    .await
+    .outcome
+}
+
+/// The entries of the wallet's one Allowance ledger.
+async fn ledger_entries(wallet: &Paykit) -> Vec<paykit_lib::allowances::LedgerEntry> {
+    let records = wallet
+        .app()
+        .records_of("paykit.allowance_ledgers")
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    paykit_lib::allowances::Ledger::from_json(records[0].content.value().unwrap())
+        .unwrap()
+        .entries
+}
+
+/// As [`copy_aging_mid_pay`], the payment made under an Allowance: read again, the copy lets
+/// it go, and it is paid once, on the one reservation its attempt holds (Paykit spec 7.2,
+/// 8.3).
+async fn allowance_copy_aging_mid_pay(at_paying: bool) {
+    let w = Arc::new(World::new());
+    let (store, reads, mut wallet, request, key) = aging_executor(&w, None).await;
+    let hook = aging_commit(&w, &store, reads, false, |_, _| {});
+    if at_paying {
+        store.on_paying(hook);
+    } else {
+        store.on_acceptance_journaled(hook);
+    }
+    let outcome = by_allowance(&mut wallet, &request, &key).await;
+    paid_once(&w, &outcome);
+    assert_eq!(ledger_entries(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aging_under_an_allowance_is_paid_once() {
+    allowance_copy_aging_mid_pay(false).await;
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aging_at_an_allowance_fence_is_paid_once() {
+    allowance_copy_aging_mid_pay(true).await;
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_with_the_allowance_expiring_during_the_read_again_refused(
+) {
+    let w = Arc::new(World::new());
+    // The Allowance expires 5 s after the commit that ages the copy, and the read again of
+    // bob's identity.json takes 10 s: the first pass's checks find it current, and the
+    // retry's find it expired. Nothing was submitted, so the attempt is written `failed`
+    // (Paykit spec 8.3).
+    let expires_at = w.clock.now_ms() + 10 * 60_000 + 5_000;
+    let (store, reads, mut wallet, request, key) = aging_executor(&w, Some(expires_at)).await;
+    let aged = w.clock.now_ms() + 25;
+    assert!(aged < expires_at && expires_at <= aged + 10_000);
+    let slow = Arc::clone(&reads);
+    let bob = w.bob_id();
+    store.on_acceptance_journaled(aging_commit(&w, &store, reads, false, move |_, _| {
+        slow.then(bob, 10_000, false);
+    }));
+    let outcome = by_allowance(&mut wallet, &request, &key).await;
+    failed_unpaid(&w, &mut wallet, outcome, |inner| {
+        matches!(
+            inner,
+            paykit_sdk::Refusal::NotAutomatic(why) if why.contains("Allowance expired")
+        )
+    })
+    .await;
+    let entries = ledger_entries(&wallet).await;
+    assert_eq!(entries.len(), 1);
+    assert!(
+        format!("{:?}", entries[0].outcome).contains("Failed"),
+        "{:?}",
+        entries[0].outcome
+    );
+}
