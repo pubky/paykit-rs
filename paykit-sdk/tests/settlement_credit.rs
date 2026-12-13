@@ -543,6 +543,18 @@ async fn confirm_after_other_credit(
     let paykit_lib::Body::PaymentProof(proof) = signed.body() else {
         return Err("missing losing occurrence's proof".into());
     };
+    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
+        record: *losing_key,
+        proof: signed.hash(),
+    };
+    // The racing call whose credit batch did not apply has shown its user already that
+    // the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+    let raced = credited_elsewhere(loser)
+        .await?
+        .into_iter()
+        .filter(|n| n.settlement == Some(subject))
+        .count();
+    assert_eq!(raced, 1);
     let checked = rail.proof_checks().len();
     let consent = ReceiptDetails::new()
         .with_unmarked_credit_confirmed(pubky_dispatch_client::app::UserConfirmed::new());
@@ -555,10 +567,6 @@ async fn confirm_after_other_credit(
     assert_eq!(checks[checked].proof, proof.proof);
     // The bucket's mark decided it after the method's check, and the loser shows its user,
     // once, that the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
-    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
-        record: *losing_key,
-        proof: signed.hash(),
-    };
     let told: Vec<_> = credited_elsewhere(loser)
         .await?
         .into_iter()
@@ -661,6 +669,20 @@ async fn two_transactions(world: &World) -> TestResult {
         );
         let (a, b) = (a?, b?);
         assert_ne!(a.is_some(), b.is_some());
+        let (winning_wallet, winning_key) = if a.is_some() {
+            (&wallets.seller_wallet, &plain_key)
+        } else {
+            (&wallets.labelled, &label_key)
+        };
+        // The app whose credit applied is told nothing about its own occurrence.
+        assert!(!credited_elsewhere(winning_wallet)
+            .await?
+            .iter()
+            .any(|n| matches!(
+                n.settlement,
+                Some(paykit_sdk::SettlementSubject::CreditedElsewhere { record, .. })
+                    if record == *winning_key
+            )));
         let (loser, losing_key) = if a.is_some() {
             (&mut wallets.labelled, &label_key)
         } else {
