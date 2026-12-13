@@ -2362,13 +2362,18 @@ impl Paykit {
                     // Another own app's attempt stays open once orphaned, until it is
                     // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
                     // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
-                    // the kept view shows orphaned, or whose orphan age has passed on the
-                    // highest service time verified, which the Dispatch has reached too. An
-                    // owner the app's copy of `identity.json` doesn't list yet may have just
-                    // joined, and its attempt is still live.
+                    // the kept view shows orphaned, whose owner the app's copy of
+                    // `identity.json` lists as removed (Dispatch spec 10.2), or whose orphan
+                    // age has passed on the highest service time verified, which the Dispatch
+                    // has reached too. The kept view is rendered when the claim was last read,
+                    // so neither a later removal nor the passing age shows in its flag. An
+                    // owner that copy doesn't list yet may have just joined, and its attempt
+                    // is still live.
+                    let doc = self.app.own_identity();
                     let orphaned = view.attempts.iter().any(|a| {
                         a.outcome == Outcome::Open
                             && (a.orphaned
+                                || doc.lists_removed(&a.owner)
                                 || self.reached(Some(
                                     a.opened_at
                                         .saturating_add(a.orphan_after.saturating_mul(1000)),
