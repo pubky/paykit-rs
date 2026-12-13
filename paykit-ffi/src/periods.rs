@@ -252,9 +252,15 @@ impl RecurringRequest {
 /// reads no wallet and no clock.
 ///
 /// A host moves between periods with it: the first period is the one at the recurrence's
-/// `starts_at`, the next is the one at a period's `ends_at`, and the previous is the one at
-/// a period's `starts_at` minus one. The last period is whole, so it may end after the
-/// recurrence's `ends_at` (Paykit wire 4.4).
+/// `starts_at`, and the next is the one at a period's `ends_at`. Every period but the first
+/// has a previous one, at its `starts_at` minus one. The first has none, and may start at 0,
+/// so a host stops there rather than subtract below it. The last period is whole, so it may
+/// end after the recurrence's `ends_at` (Paykit wire 4.4).
+///
+/// A payee may send a recurrence the wire format accepts whose first or last period has a
+/// time outside the wire's range, so that no message can name any of its periods. The
+/// wallet lists such a request, and this returns none for it at every time (Paykit wire
+/// 4.4).
 ///
 /// The wallet still checks the named period, its start and the automatic payment window
 /// against verified service time when paying, so a host whose clock is wrong gets a refusal,
@@ -263,9 +269,9 @@ impl RecurringRequest {
 /// # Errors
 ///
 /// [`WalletError::InvalidInput`] with field `recurrence` for a recurrence the wire format
-/// refuses, such as `every` 0 or an `ends_at` not after `starts_at`, and with field `at_ms`
-/// for a time past the latest time the wire format carries, or whose period would end past
-/// it (Paykit wire 4.4).
+/// refuses, such as `every` 0, a time past the latest time the wire format carries or an
+/// `ends_at` not after `starts_at`, and with field `at_ms` for a time past that latest
+/// time, or whose period would end past it (Paykit wire 4.4).
 #[uniffi::export]
 pub fn billing_period_at(
     recurrence: Recurrence,
@@ -274,7 +280,27 @@ pub fn billing_period_at(
     if at_ms > MAX_TIME_MS {
         return Err(WalletError::invalid("at_ms"));
     }
-    let recurrence = paykit_lib::periods::Recurrence::try_from(recurrence)?;
+    // The checks a recurrence read from a request passes (Paykit wire 4.4). Failing one is
+    // the host's own input error: the wallet lists no recurrence that fails them.
+    let times = [
+        Some(recurrence.anchor),
+        Some(recurrence.starts_at),
+        recurrence.ends_at,
+    ];
+    if recurrence.every == 0
+        || times.into_iter().flatten().any(|time| time > MAX_TIME_MS)
+        || recurrence
+            .ends_at
+            .is_some_and(|ends_at| ends_at <= recurrence.starts_at)
+    {
+        return Err(WalletError::invalid("recurrence"));
+    }
+    // A recurrence that passes them but whose first or last period has a time outside the
+    // wire's range may come from a payee's request, and has no period a message can name
+    // (Paykit wire 4.4).
+    let Ok(recurrence) = paykit_lib::periods::Recurrence::try_from(recurrence) else {
+        return Ok(None);
+    };
     // A time before the first period or after the last has no period. Answer before the
     // lookup, whose grid around such a time may start before the Unix epoch or end past the
     // latest time, which no wire time carries (Paykit wire 4.4). The first and last periods

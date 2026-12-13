@@ -80,8 +80,11 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     precondition(first.startsAt == recurrence.startsAt && first.endsAt == recurrence.startsAt + 86_400_000)
     let next = try billingPeriodAt(recurrence: recurrence, atMs: first.endsAt)
     precondition(next?.startsAt == first.endsAt)
-    let before = try billingPeriodAt(recurrence: recurrence, atMs: recurrence.startsAt - 1)
-    precondition(before == nil)
+    // The first period has no previous one; it may start at 0, so check before stepping back.
+    if first.startsAt > 0 {
+        let before = try billingPeriodAt(recurrence: recurrence, atMs: first.startsAt - 1)
+        precondition(before == nil)
+    }
     var invalid = recurrence
     invalid.every = 0
     do {

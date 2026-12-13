@@ -810,6 +810,42 @@ fn test_billing_period_at_returns_none_outside_the_recurrence() -> TestResult {
     );
     assert_eq!(period_at(&late, 253_370_764_800_000)?, None);
     assert_eq!(period_at(&late, MAX_TIME_MS)?, None);
+
+    // Hourly from the Unix epoch: the first period starts at 0, and nothing comes before it
+    // (Paykit wire 4.4).
+    let epoch = anchored(1, RecurrenceUnit::Hour, 0, None);
+    assert_eq!(period_at(&epoch, 0)?, Some((0, 3_600_000)));
+    Ok(())
+}
+
+#[test]
+fn test_billing_period_at_returns_none_for_a_payee_recurrence_without_wire_periods() -> TestResult {
+    // Recurrences a payee can send, as the wallet reads them (Paykit wire 4.4): hourly,
+    // anchored at 00:30 but starting at the epoch, so the first period would start before
+    // it; and yearly from 9999-01-01, so the first period would end past the latest time.
+    for (anchor, starts_at, unit) in [
+        (
+            "1970-01-01T00:30:00.000Z",
+            "1970-01-01T00:00:00.000Z",
+            "hour",
+        ),
+        (
+            "9999-01-01T00:00:00.000Z",
+            "9999-01-01T00:00:00.000Z",
+            "year",
+        ),
+    ] {
+        let received = Recurrence::from_json(&serde_json::json!({
+            "anchor": anchor, "starts_at": starts_at, "every": 1, "unit": unit, "ends_at": null
+        }))?;
+        assert!(received.first().is_err());
+        // The listed recurrence has no period at any time, rather than the host's input
+        // error.
+        let listed = crate::Recurrence::from(received);
+        for at_ms in [0, listed.starts_at, listed.anchor, MAX_TIME_MS - 1] {
+            assert_eq!(period_at(&listed, at_ms)?, None);
+        }
+    }
     Ok(())
 }
 
@@ -830,6 +866,17 @@ fn test_billing_period_at_rejects_invalid_input() {
     );
     invalid(
         anchored(1, RecurrenceUnit::Hour, start, Some(start)),
+        start,
+        "recurrence",
+    );
+    // Times the wire format does not carry (Paykit wire 4.4).
+    invalid(
+        anchored(1, RecurrenceUnit::Hour, MAX_TIME_MS + 1, None),
+        start,
+        "recurrence",
+    );
+    invalid(
+        anchored(1, RecurrenceUnit::Hour, start, Some(MAX_TIME_MS + 1)),
         start,
         "recurrence",
     );

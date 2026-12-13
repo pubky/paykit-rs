@@ -63,7 +63,8 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     val first = checkNotNull(billingPeriodAt(recurrence, recurrence.startsAt)) { "missing first period" }
     check(first.startsAt == recurrence.startsAt && first.endsAt == recurrence.startsAt + 86_400_000uL)
     check(billingPeriodAt(recurrence, first.endsAt)?.startsAt == first.endsAt)
-    check(billingPeriodAt(recurrence, recurrence.startsAt - 1uL) == null)
+    // The first period has no previous one; it may start at 0, so check before stepping back.
+    if (first.startsAt > 0uL) check(billingPeriodAt(recurrence, first.startsAt - 1uL) == null)
     try {
         billingPeriodAt(recurrence.copy(every = 0uL), recurrence.startsAt)
         error("named a period of an invalid recurrence")
