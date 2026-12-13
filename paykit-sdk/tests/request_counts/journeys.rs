@@ -21,6 +21,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{AppConfig, UserConfirmed};
 use pubky_dispatch_core::enc::zbase32_encode;
+use pubky_dispatch_core::records::app_record_path;
 
 use crate::cache_states::warm_up;
 use crate::calls::{Call, CallKind, Callee};
@@ -522,17 +523,26 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
     let calls = lab
         .calls_of(READ_PUBLIC_ENDPOINTS.name)
         .ok_or("read_public_endpoints was not measured")?;
-    let records = format!(
-        "/{}/pub/pubky-dispatch/v1/apps/",
-        zbase32_encode(&seller_id)
-    );
+    // Each app's record path (Dispatch spec 3.4) and the answer its read should get.
+    let expected: BTreeMap<String, &str> = apps
+        .iter()
+        .zip(["found", "found", "missing"])
+        .map(|(app, outcome)| {
+            let path = format!(
+                "/{}{}",
+                zbase32_encode(&seller_id),
+                app_record_path(&app.app_id())
+            );
+            (path, outcome)
+        })
+        .collect();
     let reads: Vec<(&str, &str)> = calls
         .iter()
         .filter_map(|call| match &call.kind {
             CallKind::Net(net)
                 if net.callee == Callee::PeerHomeserver
                     && net.method == "GET"
-                    && net.path.starts_with(&records) =>
+                    && expected.contains_key(&net.path) =>
             {
                 let outcome = net
                     .answer
@@ -555,14 +565,6 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
     );
     // An empty record and a missing one both give no endpoint and no failure, so only the
     // reads tell the stall's published record from the till's absent one.
-    let expected: BTreeMap<String, &str> = apps
-        .iter()
-        .zip(["found", "found", "missing"])
-        .map(|(app, outcome)| {
-            let path = format!("{records}{}.json", zbase32_encode(&app.app_id()));
-            (path, outcome)
-        })
-        .collect();
     let answered: BTreeMap<String, &str> = reads
         .iter()
         .map(|(path, outcome)| ((*path).to_owned(), *outcome))
@@ -815,15 +817,16 @@ async fn publishing_join(lab: &Lab) -> TestResult {
     let calls = lab
         .calls_of(JOIN_PUBLISHING_APP.name)
         .ok_or("join_publishing_app was not measured")?;
-    let records = format!(
-        "/{}/pub/pubky-dispatch/v1/apps/",
-        zbase32_encode(&shop.identity())
+    let record = format!(
+        "/{}{}",
+        zbase32_encode(&shop.identity()),
+        app_record_path(&shop.app_id())
     );
     let published = calls.iter().any(|call| {
         matches!(&call.kind, CallKind::Net(net)
             if net.callee == Callee::OwnHomeserver
                 && net.method == "PUT"
-                && net.path.starts_with(&records)
+                && net.path == record
                 && net.answer.as_ref().is_some_and(|answer| answer.outcome == "written"))
     });
     assert!(
