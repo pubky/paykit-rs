@@ -755,6 +755,17 @@ fn test_billing_period_at_returns_the_period_containing_a_time() -> TestResult {
         period_at(&monthly, 1_774_915_200_000)?,
         Some((1_774_915_200_000, 1_777_507_200_000))
     );
+
+    // Anchored at 00:00 but starting at 00:30, every hour: the first period starts at the
+    // anchor, before starts_at, and holds every time from 00:00 (Paykit wire 4.4).
+    let offset = crate::Recurrence {
+        anchor: 1_767_225_600_000,
+        ..anchored(1, RecurrenceUnit::Hour, 1_767_227_400_000, None)
+    };
+    let first = Some((1_767_225_600_000, 1_767_229_200_000));
+    assert_eq!(period_at(&offset, 1_767_225_600_000)?, first);
+    assert_eq!(period_at(&offset, offset.starts_at - 1)?, first);
+    assert_eq!(period_at(&offset, 1_767_225_600_000 - 1)?, None);
     Ok(())
 }
 
