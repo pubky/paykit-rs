@@ -5,8 +5,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 use paykit_sdk::rail::Behaviour;
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration, RequestRef};
+use paykit_sdk::{
+    PayOptions, PayOutcome, Paykit, PaykitConfig, PeriodPrice, RailDeclaration, RequestRef,
+};
 use pubky_dispatch_client::app::HomeserverReader;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::{StoreError, TransportError};
@@ -3809,10 +3812,22 @@ async fn aging_wallet(
     RequestRef,
 ) {
     let (store, app_id, request) = with_a_request(w).await;
+    let (reads, wallet) = aging_wallet_on(w, &store, app_id, held, observed_then).await;
+    (store, reads, wallet, request)
+}
+
+/// As [`aging_wallet`], for the wallet `app_id` on `store`, whatever it holds.
+async fn aging_wallet_on(
+    w: &Arc<World>,
+    store: &Arc<HookedStore>,
+    app_id: [u8; 16],
+    held: Option<Arc<SlowDispatch>>,
+    observed_then: impl AsyncFnOnce(&mut Paykit),
+) -> (Arc<ScriptedIdentityReads>, Paykit) {
     let mut observing = w
         .load_with(
             &w.alice,
-            Arc::clone(&store) as Arc<dyn StateStore>,
+            Arc::clone(store) as Arc<dyn StateStore>,
             app_id,
             Arc::clone(&w.clock),
             day_window(),
@@ -3825,7 +3840,7 @@ async fn aging_wallet(
         Arc::clone(&w.homeserver),
         Arc::clone(&w.clock),
     ));
-    let mut env = w.env(&w.alice, Arc::clone(&store) as Arc<dyn StateStore>);
+    let mut env = w.env(&w.alice, Arc::clone(store) as Arc<dyn StateStore>);
     env.clock = Arc::clone(&w.clock) as Arc<dyn Clock>;
     env.homeserver = Arc::clone(&reads) as Arc<dyn HomeserverReader>;
     if let Some(held) = held {
@@ -3841,7 +3856,7 @@ async fn aging_wallet(
     .await
     .unwrap();
     w.clock.set_ms(observed + 10 * 60_000 - 20);
-    (store, reads, wallet, request)
+    (reads, wallet)
 }
 
 /// A commit that takes 25 ms, ageing the copy past its ten minutes, then runs `during`.
@@ -4075,6 +4090,52 @@ async fn test_final_check_payee_copy_aged_at_the_fence_with_an_equivocating_answ
 }
 
 #[tokio::test]
+async fn test_final_check_payee_copy_aged_at_the_fence_with_a_late_answer_removing_the_app_refused()
+{
+    let w = Arc::new(World::new());
+    // Bob publishes a newer identity.json, and alice's wallet takes only his Homeserver's
+    // copy of it, at a version her last lookup of his Dispatch didn't see. Then his shop
+    // app is removed on his Dispatch only: his Homeserver still serves the copy listing it.
+    // The pay gate looks his Dispatch up, his Homeserver unreadable then, and the lookup
+    // runs on, held.
+    let slow = held_dispatch(&w);
+    let bob = w.bob_id();
+    let changing = Arc::clone(&w);
+    let (store, reads, mut wallet, request) = aging_wallet(
+        &w,
+        Some(Arc::clone(&slow)),
+        async move |observing: &mut Paykit| {
+            publish_newer(&changing, |body| body.record_max_age = Some(86_400));
+            drop(
+                observing
+                    .app_mut()
+                    .begin_identity_lookup(&bob, true)
+                    .await
+                    .unwrap(),
+            );
+            revoke_shop_on_the_dispatch_only(&changing);
+        },
+    )
+    .await;
+    reads.then(bob, 0, true);
+    // The Dispatch answers while the stop at the fence writes the entry back to
+    // `Attempted`: the client takes that answer, under its version floor, and the retry's
+    // gate judges the copy without the shop app, not the Homeserver's older one (Dispatch
+    // spec 4.3; Paykit spec 4, 7.2).
+    store.on_paying(aging_commit(&w, &store, reads, false, move |_, store| {
+        store.on_attempted(Box::new(move || slow.release()));
+    }));
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    failed_unpaid(&w, &mut wallet, outcome, |inner| {
+        matches!(inner, paykit_sdk::Refusal::Destination(_))
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn test_final_check_payee_copy_aged_at_the_fence_read_again_with_the_own_app_removed() {
     let w = Arc::new(World::new());
     let removing = Arc::clone(&w);
@@ -4191,4 +4252,108 @@ async fn test_final_check_payee_copy_aging_before_a_staged_final_check_keeps_the
     assert_eq!(left_pending(&w, &mut wallet, held, true).await, attempt_id);
     let funded = wallet.fund_staged_attempt(attempt_id).await;
     paid_once(&w, &funded);
+}
+
+// ---------------------------------------------------------------------------------------
+// The payee's copy turning ten minutes old during an automatic first handoff
+
+/// Alice's wallet subscribed to bob's monthly request, carried in a message, as
+/// [`aging_wallet`] has it: her copy of his identity.json is 20 ms short of its ten minutes.
+/// Returns the request and its first Billing Period, which her policy pays.
+async fn aging_subscriber(
+    w: &Arc<World>,
+) -> (
+    Arc<HookedStore>,
+    Arc<ScriptedIdentityReads>,
+    Paykit,
+    RequestRef,
+    PeriodRef,
+) {
+    let store = Arc::new(HookedStore::default());
+    let mut subscriber = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let app_id = subscriber.app_id();
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let recurrence =
+        Recurrence::new(AnchoredRule::new(now, 1, Unit::Month).unwrap(), now, None).unwrap();
+    let period = PeriodRef::from(recurrence.periods(1).unwrap().remove(0));
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("1", now).with_recurrence(recurrence),
+    )
+    .await;
+    subscriber.receive(None).await.unwrap();
+    subscriber.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    drop(subscriber);
+    let (reads, wallet) = aging_wallet_on(w, &store, app_id, None, async |_| {}).await;
+    (store, reads, wallet, request, period)
+}
+
+/// Alice's policy pays `period` of `request`.
+async fn by_policy(
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    period: &PeriodRef,
+) -> paykit_sdk::Result<PayOutcome> {
+    Box::pin(wallet.pay_period_automatically(request, period, PeriodPrice::RequestedAmount))
+        .await
+        .outcome
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aging_at_an_automatic_fence_is_paid() {
+    let w = Arc::new(World::new());
+    let (store, reads, mut wallet, request, period) = aging_subscriber(&w).await;
+    // The stop at the fence writes the entry back to `Attempted`, and the retry runs the
+    // automatic checks again, the shared reads of the deny list and the records included
+    // (Paykit spec 7.2, 8.1): nothing changed, and the period is paid once.
+    let written_back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&written_back);
+    store.on_paying(aging_commit(&w, &store, reads, false, move |_, store| {
+        store.on_attempted(Box::new(move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+    }));
+    let outcome = by_policy(&mut wallet, &request, &period).await;
+    paid_once(&w, &outcome);
+    assert!(written_back.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_at_an_automatic_fence_with_the_payee_blocked_not_paid() {
+    let w = Arc::new(World::new());
+    let mut manager = w
+        .join(
+            &w.alice,
+            "manager",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    let (store, reads, mut wallet, request, period) = aging_subscriber(&w).await;
+    // While the stop at the fence writes the entry back to `Attempted`, another own app
+    // blocks bob: only the retry's automatic checks read the deny list after that, and
+    // nothing is paid (Paykit spec 8.1).
+    let bob = w.bob_id();
+    store.on_paying(aging_commit(&w, &store, reads, false, move |_, store| {
+        store.on_attempted(Box::new(move || {
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async move { manager.block(&bob).await.unwrap() })
+            })
+            .join()
+            .unwrap();
+        }));
+    }));
+    let outcome = by_policy(&mut wallet, &request, &period).await;
+    left_pending(&w, &mut wallet, outcome, false).await;
 }
