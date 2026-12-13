@@ -3871,7 +3871,7 @@ fn aging_commit(
 /// 25 ms, then runs `during`: the one that journals the acceptance, before the final payment
 /// check, or with `at_paying` the one that journals `Paying`, before the fence. With
 /// `unreadable`, bob's Dispatch answers nothing, and from that commit on his Homeserver's
-/// identity.json can't be read.
+/// identity.json can't be read; the payment is shown to have tried both of those reads.
 async fn copy_aging_mid_pay(
     w: &Arc<World>,
     at_paying: bool,
@@ -3880,7 +3880,7 @@ async fn copy_aging_mid_pay(
 ) -> (paykit_sdk::Result<PayOutcome>, Paykit) {
     let held = unreadable.then(|| held_dispatch(w));
     let (store, reads, mut wallet, request) = aging_wallet(w, held, async |_| {}).await;
-    let hook = aging_commit(w, &store, reads, unreadable, during);
+    let hook = aging_commit(w, &store, Arc::clone(&reads), unreadable, during);
     if at_paying {
         store.on_paying(hook);
     } else {
@@ -3890,6 +3890,12 @@ async fn copy_aging_mid_pay(
         .pay_request(&request, PayOptions::default())
         .await
         .outcome;
+    if unreadable {
+        // Both failing reads were taken by the payment: a read of bob's identity.json now
+        // finds no failing step left in the script, and goes through.
+        let after = reads.get(w.bob_id(), IDENTITY_PATH.to_string()).await;
+        assert!(matches!(after, Ok(Some(_))), "{after:?}");
+    }
     (outcome, wallet)
 }
 
