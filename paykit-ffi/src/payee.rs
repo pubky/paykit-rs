@@ -658,7 +658,9 @@ impl NativeWallet {
 
     /// Check the proof against its destination, amount and time limits. Return the method's
     /// verified payment time in Unix milliseconds, or no time for an unconfirmed payment
-    /// or a settlement credited elsewhere (Paykit spec 8.1, 8.4).
+    /// or a settlement credited elsewhere (Paykit spec 8.1, 8.4). For the second, the wallet
+    /// raises the `SettlementCreditedElsewhere` notice, naming this record and its proof, so a
+    /// host can tell the two apart (Paykit spec 8.1 step 4).
     pub async fn verify_payment(&self, record: Vec<u8>) -> Result<Option<u64>, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| Box::pin(async move { Ok(app.verify_payment(&record).await?) }))
@@ -667,7 +669,10 @@ impl NativeWallet {
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
     /// existing receipt ID on repeat, or no ID for an unconfirmed or already credited settlement.
-    /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire 4.11).
+    /// For a settlement already credited to another occurrence, the wallet raises the
+    /// `SettlementCreditedElsewhere` notice, so a host can tell the two apart (Paykit spec 8.1
+    /// step 4). A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
+    /// 4.11).
     pub async fn confirm_payment(
         &self,
         record: Vec<u8>,
