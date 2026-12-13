@@ -171,6 +171,12 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_orphaned_attemp
     let w = World::new();
     let (mut wallet, request, attempt, obligation) =
         the_phone_hangs_for(&w, 25 * crate::common::HOUR_MS).await;
+    // The orphaned attempt is shown before the deadline: the request may be paid, not
+    // expired.
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
     let refused = wallet
         .pay_request(&request, PayOptions::default())
         .await
@@ -782,6 +788,60 @@ async fn test_wallets_open_attempt_of_the_other_within_its_orphan_age_is_being_h
     assert_eq!(
         refused.refusal(),
         Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
+    // The phone's attempt hangs, well within its orphan age, and then the phone is removed
+    // from the identity: its open attempt is orphaned at once (Dispatch spec 10.2), so the
+    // wallet shows that the request may already be paid, and refuses to pay with no doubt
+    // to confirm until the orphan is reconciled (Paykit spec 7.1, 7.3).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.clock.advance_ms(1000);
+    let phone_id = phone.app_id();
+    let now = w.clock.now_ms();
+    w.alice
+        .next_doc(|body| {
+            body.apps.retain(|a| a.app_id != phone_id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: phone_id,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    w.clock.advance_ms(1000);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
         "{refused:?}"
     );
     assert_eq!(w.rail.executions(&attempt), 1);
