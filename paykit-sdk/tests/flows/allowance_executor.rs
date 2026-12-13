@@ -7465,13 +7465,22 @@ async fn first_read_of_a_settled_tombstone(receipted: bool) {
     assert!(claim.view.tombstone && claim.entries.is_empty());
     world.rail.set_history_payer(payer.identity());
     let calls = world.rail.all_pay_calls().len();
+    let facts = format!("jf/{}", attempt_id.to_text());
     if receipted {
-        for _ in 0..2 {
+        for read in ["the first read", "a later read"] {
             let usage = Box::pin(payer.reconcile_allowance(&key))
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(usage.lifetime().as_str(), "12");
+            // Once corroborated, the sighting keeps the settled claim's signed `done`, strong
+            // enough that later reads skip the tombstoned claim.
+            let sighted = crate::local_state::held_json(&payer, &facts).await;
+            assert_eq!(
+                sighted["d"]["paid_seen"]["source"],
+                json!({ "kind": "signed_done" }),
+                "{read}: {sighted}"
+            );
         }
         Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
         assert_eq!(world.rail.all_pay_calls().len(), calls + 1);
@@ -7480,6 +7489,13 @@ async fn first_read_of_a_settled_tombstone(receipted: bool) {
     for read in ["the first read", "a later read"] {
         let usage = Box::pin(payer.reconcile_allowance(&key)).await.unwrap();
         assert!(usage.is_none(), "{read} counts {usage:?}");
+        // Uncorroborated, the sighting stays no stronger than the method's proof.
+        let sighted = crate::local_state::held_json(&payer, &facts).await;
+        assert_eq!(
+            sighted["d"]["paid_seen"]["source"],
+            json!({ "kind": "method_proof" }),
+            "{read}: {sighted}"
+        );
     }
     assert!(
         Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1"))
