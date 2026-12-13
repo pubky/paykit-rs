@@ -5,6 +5,8 @@
 mod first_handoff;
 #[path = "settlement_credit/quota.rs"]
 mod quota;
+#[path = "settlement_credit/reused_proof.rs"]
+mod reused_proof;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -106,6 +108,17 @@ fn invoice(endpoint_id: &str, payload: &str) -> TestResult<RequestDraft> {
         PaymentReference::new("invoice")?,
         RequestDestination::Endpoints(endpoints),
     ))
+}
+
+/// The notices `wallet` holds that a proof's settlement is credited to another occurrence
+/// (Paykit spec 8.1 step 4).
+async fn credited_elsewhere(wallet: &Paykit) -> TestResult<Vec<paykit_sdk::Notice>> {
+    Ok(wallet
+        .notices()
+        .await?
+        .into_iter()
+        .filter(|n| n.kind == paykit_sdk::NoticeKind::SettlementCreditedElsewhere)
+        .collect())
 }
 
 /// How many times [`paid_request`]'s buyer pays again after a payment held at the last check.
@@ -310,6 +323,10 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
     );
     let receipt = first_receipt?.ok_or("first seller wallet could not confirm the paid request")?;
     assert_eq!(second_receipt?, Some(receipt.clone()));
+    // Both credited the same occurrence: neither tells of a credit elsewhere.
+    for wallet in [&seller_wallet, &labelled] {
+        assert!(credited_elsewhere(wallet).await?.is_empty());
+    }
     buyer.receive(None).await?;
     let receipts = buyer.receipts(ReceiptsOf::Request(winner)).await?;
     assert_eq!(receipts.len(), 1);
@@ -343,6 +360,9 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         Box::pin(other_wallet.confirm_payment(&first_record)).await?,
         Some(receipt.clone())
     );
+    for wallet in [&reopened, &other_wallet] {
+        assert!(credited_elsewhere(wallet).await?.is_empty());
+    }
     let checks = rail.proof_checks();
     let id = rail
         .settlement_id(&checks[0].endpoint_id, &checks[0].proof)
@@ -531,6 +551,22 @@ async fn confirm_after_other_credit(
     assert_eq!(checks.len(), checked + 1);
     assert_eq!(checks[checked].attempt_id, proof.attempt_id);
     assert_eq!(checks[checked].proof, proof.proof);
+    // The bucket's mark decided it after the method's check, and the loser shows its user,
+    // once, that the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+    let signed = activity.proof.as_ref().ok_or("missing losing proof")?;
+    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
+        record: *losing_key,
+        proof: signed.hash(),
+    };
+    let told: Vec<_> = credited_elsewhere(loser)
+        .await?
+        .into_iter()
+        .filter(|n| n.settlement == Some(subject))
+        .collect();
+    let [notice] = told.as_slice() else {
+        return Err(format!("expected one credited-elsewhere notice, got {told:?}").into());
+    };
+    assert_eq!(notice.counterparty, Some(signed.sender()));
     let current = loser
         .app()
         .shared_record(losing_key)

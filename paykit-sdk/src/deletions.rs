@@ -250,6 +250,18 @@ impl CreditHold {
     }
 }
 
+/// What the verified receipts a payee app retained say of an occurrence's credit
+/// ([`Paykit::retained_credit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedCredit {
+    /// No retained receipt credits it or its settlement.
+    None,
+    /// A retained receipt credits this occurrence.
+    ThisOccurrence,
+    /// A retained receipt credits its settlement to another occurrence.
+    OtherOccurrence,
+}
+
 /// A signed receipt retained for the payee's payment history (Paykit spec 6).
 #[derive(Clone, Debug)]
 pub struct RetainedPayeeReceipt {
@@ -465,13 +477,23 @@ impl Paykit {
             })
     }
 
+    /// Which occurrence a verified receipt this app retained credits: `record`'s own, or
+    /// another holding a proof of `settlement` (Paykit spec 6, "Verified receipts", and 8.1
+    /// step 4). A receipt of `record` wins over another occurrence's, so every retained
+    /// receipt is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::HeldForUser`] when no matching receipt verifies and one whose signed
+    /// request is unavailable may.
     pub(crate) async fn retained_credit(
         &mut self,
         record: &[u8; 32],
         already_shown: Option<[u8; 32]>,
         settlement: Option<&[u8]>,
-    ) -> Result<bool> {
+    ) -> Result<RetainedCredit> {
         let mut incomplete = false;
+        let mut elsewhere = false;
         for (_, mut evidence) in self
             .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
             .await?
@@ -487,11 +509,17 @@ impl Paykit {
                 settlement.is_some_and(|settlement| self.credits_settlement(&activity, settlement));
             if same_occurrence || same_settlement {
                 match status {
-                    ReceiptBinding::Verified => return Ok(true),
+                    ReceiptBinding::Verified if same_occurrence => {
+                        return Ok(RetainedCredit::ThisOccurrence)
+                    }
+                    ReceiptBinding::Verified => elsewhere = true,
                     ReceiptBinding::MissingRequest => incomplete = true,
                     ReceiptBinding::Invalid => {}
                 }
             }
+        }
+        if elsewhere {
+            return Ok(RetainedCredit::OtherOccurrence);
         }
         if incomplete {
             return Err(
@@ -501,7 +529,7 @@ impl Paykit {
                 .into(),
             );
         }
-        Ok(false)
+        Ok(RetainedCredit::None)
     }
 
     /// The original verified receipts this app retained, including a receipt recovered
