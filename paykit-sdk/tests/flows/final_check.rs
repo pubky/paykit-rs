@@ -421,24 +421,35 @@ fn held_dispatch(w: &World) -> Arc<SlowDispatch> {
     Arc::new(SlowDispatch::new(Arc::clone(&w.router), BOB_ORIGIN))
 }
 
+/// Bob's signer publishes a newer identity.json, `change` applied, to his Homeserver and
+/// his Dispatch.
+fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
+    let doc = w.bob.sign_next(change).unwrap();
+    w.bob.dispatch().deliver_identity(&doc).unwrap();
+}
+
 /// Only bob's Dispatch sees the new identity document; the Homeserver still serves its predecessor.
 fn change_shop_on_the_dispatch_only(w: &World, change: impl FnOnce(&mut IdentityBody)) {
     let older = w.homeserver.file(w.bob_id(), IDENTITY_PATH).unwrap();
-    let doc = w.bob.sign_next(change).unwrap();
-    w.bob.dispatch().deliver_identity(&doc).unwrap();
+    publish_newer(w, change);
     w.homeserver.put(w.bob_id(), IDENTITY_PATH, older);
 }
 
-fn revoke_shop_on_the_dispatch_only(w: &World) {
+/// The change to bob's identity.json that removes his shop app, distrusted from now.
+fn shop_removed(w: &World) -> impl FnOnce(&mut IdentityBody) {
     let shop = w.bob.identity().app_keys("shop").app_id_bytes();
     let now = w.clock.now_ms();
-    change_shop_on_the_dispatch_only(w, |body| {
+    move |body| {
         body.apps.retain(|a| a.app_id != shop);
         body.removed.push(RemovedApp {
             app_id: shop,
             distrust_from: now,
         });
-    });
+    }
+}
+
+fn revoke_shop_on_the_dispatch_only(w: &World) {
+    change_shop_on_the_dispatch_only(w, shop_removed(w));
 }
 
 /// An idempotent rail without a history: a resume repeats the handoff, through the checks.
@@ -3850,13 +3861,6 @@ async fn copy_aging_mid_pay(
     (outcome, wallet)
 }
 
-/// Bob's signer publishes a newer identity.json, `change` applied, to his Homeserver and
-/// his Dispatch.
-fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
-    let doc = w.bob.sign_next(change).unwrap();
-    w.bob.dispatch().deliver_identity(&doc).unwrap();
-}
-
 /// The payment was made with one call of the payment method.
 fn paid_once(w: &World, outcome: &paykit_sdk::Result<PayOutcome>) {
     let Ok(PayOutcome::Paid { attempt_id, .. }) = outcome else {
@@ -3914,18 +3918,8 @@ async fn test_final_check_payee_copy_aged_and_unreadable_writes_the_attempt_fail
 #[tokio::test]
 async fn test_final_check_payee_copy_aged_read_again_without_the_app_refused() {
     let w = Arc::new(World::new());
-    let (outcome, mut wallet) = copy_aging_mid_pay(&w, false, false, |w| {
-        let shop = w.bob.identity().app_keys("shop").app_id_bytes();
-        let now = w.clock.now_ms();
-        publish_newer(w, |body| {
-            body.apps.retain(|a| a.app_id != shop);
-            body.removed.push(RemovedApp {
-                app_id: shop,
-                distrust_from: now,
-            });
-        });
-    })
-    .await;
+    let (outcome, mut wallet) =
+        copy_aging_mid_pay(&w, false, false, |w| publish_newer(w, shop_removed(w))).await;
     failed_unpaid(&w, &mut wallet, outcome, |inner| {
         matches!(inner, paykit_sdk::Refusal::Destination(_))
     })
