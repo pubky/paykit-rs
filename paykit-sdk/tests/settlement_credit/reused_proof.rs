@@ -22,6 +22,10 @@ struct ReusedProof {
     second_record: [u8; 32],
     /// The signed proof's hash in the first record.
     first_proof: [u8; 32],
+    /// `a`'s local store, to restore it in place.
+    a_store: Arc<MemoryStore>,
+    /// The shop's identity manager, to declare its provider lost.
+    shop_signer: Box<Signer>,
 }
 
 async fn reused_proof(world: &World) -> TestResult<ReusedProof> {
@@ -50,17 +54,18 @@ async fn reused_proof(world: &World) -> TestResult<ReusedProof> {
     )
     .await?;
     let request = || AppScopes::new().request().manage_contacts().build();
+    let a_store = Arc::new(MemoryStore::new());
     let (mut a, shop_signer) = join(
         world,
         shop_signer,
         "shop",
         "instance-a",
         request()?,
-        Arc::new(MemoryStore::new()),
+        Arc::clone(&a_store),
         &rail,
     )
     .await?;
-    let (mut b, _) = join(
+    let (mut b, shop_signer) = join(
         world,
         shop_signer,
         "shop",
@@ -135,6 +140,8 @@ async fn reused_proof(world: &World) -> TestResult<ReusedProof> {
         first_record,
         second_record,
         first_proof: signed.hash(),
+        a_store,
+        shop_signer: Box::new(shop_signer),
     })
 }
 
@@ -217,6 +224,7 @@ async fn losing_instance_told(world: &World) -> TestResult {
         first_record,
         second_record,
         first_proof,
+        ..
     } = Box::pin(reused_proof(world)).await?;
     let payer = buyer.identity();
     assert!(a.verify_payment(&first_record).await?.is_some());
@@ -345,6 +353,105 @@ async fn told_from_another_record_alone(world: &World) -> TestResult {
     assert!(a.app().protocol_scan("paykit", b"rc/").await?.is_empty());
     told_once(&a, first_record, first_proof, buyer.identity()).await?;
     assert!(credited_elsewhere(&b).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_settlement_credited_elsewhere_notice_not_raised_for_own_retained_receipt(
+) -> TestResult {
+    for backend in [Backend::Scripted, Backend::Service] {
+        let Some(world) = World::start(backend)? else {
+            continue;
+        };
+        let result = Box::pin(own_retained_receipt_not_told(&world)).await;
+        world.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
+/// A credits its record and retains the receipt; then its provider is lost, and the record
+/// comes back without that receipt. The retained receipt credits this very occurrence, so
+/// the record is not credited again, and nothing tells of a credit elsewhere (Paykit spec 6,
+/// "Verified receipts", and 8.1 step 4).
+async fn own_retained_receipt_not_told(world: &World) -> TestResult {
+    use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
+
+    let ReusedProof {
+        mut a,
+        b,
+        buyer,
+        second_app,
+        rail,
+        first,
+        first_record,
+        a_store,
+        shop_signer,
+        ..
+    } = Box::pin(reused_proof(world)).await?;
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.fixed_policy(),
+        ),
+        &natural_key::request_record(&a.identity(), &first.request_hash),
+    );
+    assert_eq!(a.app().record_key(&target)?, first_record);
+    let unreceipted = a
+        .app()
+        .shared_record(&first_record)
+        .await?
+        .ok_or("missing first record")?
+        .content
+        .value()
+        .ok_or("unreadable first record")?
+        .to_vec();
+    let before_credit = a.backup().await?;
+    assert!(
+        Box::pin(a.confirm_payment_with(&first_record, ReceiptDetails::new()))
+            .await?
+            .is_some()
+    );
+    assert_eq!(a.retained_payee_receipts().await?.len(), 1);
+    let app_id = a.app_id();
+    drop((a, b, buyer, second_app));
+    Box::pin(declare_shop_loss(world, shop_signer)).await?;
+    // A restores a backup taken before the credit in place: its retained receipt stays.
+    let restored = Box::pin(Paykit::restore(
+        world.app_env(a_store.clone()),
+        Default::default(),
+        &before_credit,
+        rail.clone(),
+        Arc::new(TestTimer),
+    ))
+    .await?;
+    drop(restored);
+    let mut a = Box::pin(Paykit::load(
+        world.app_env(a_store),
+        Default::default(),
+        app_id,
+        rail.clone(),
+        Arc::new(TestTimer),
+    ))
+    .await?;
+    Box::pin(follow_recovered_shop(&mut a)).await?;
+    // The record as it stood before the credit, as an upload of that older copy would bring
+    // it back.
+    a.app_mut()
+        .put_record(&target, &unreceipted, Vec::new())
+        .await?;
+    assert_eq!(a.retained_payee_receipts().await?.len(), 1);
+    let checks = rail.proof_checks().len();
+    assert!(a.verify_payment(&first_record).await?.is_none());
+    assert!(
+        Box::pin(a.confirm_payment_with(&first_record, ReceiptDetails::new()))
+            .await?
+            .is_none()
+    );
+    // The retained receipt decided it before the method's check.
+    assert_eq!(rail.proof_checks().len(), checks);
+    assert!(credited_elsewhere(&a).await?.is_empty());
+    assert_eq!(rail.all_executions().values().sum::<u64>(), 1);
     Ok(())
 }
 
