@@ -1110,14 +1110,11 @@ async fn test_conversion_automatic_cross_asset_payment_without_terms_refused() {
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why)) if why.contains("only by hand")),
-        "{refused:?}"
-    );
     // This refusal's text adds no citation, so its reason carries the one (Paykit spec 7.2
     // step 1).
     assert!(
-        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why)) if why.matches("Paykit spec 7.2 step 1:").count() == 1),
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why))
+            if why.contains("only by hand") && why.matches("Paykit spec 7.2 step 1:").count() == 1),
         "{refused:?}"
     );
     nothing_paid(&w, &wallet).await;
