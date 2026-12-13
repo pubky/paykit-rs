@@ -13,7 +13,7 @@ use pubky_dispatch_client::app::UserConfirmed;
 
 use crate::calls::{CallKind, Callee};
 use crate::lab::{on_scripted_backend, Lab, Parties};
-use crate::report::Action;
+use crate::report::{rounds, Action};
 use crate::scenarios::{invoice, read_all};
 use crate::TestResult;
 
@@ -132,7 +132,7 @@ async fn repeat(lab: &Lab, receipts: bool) -> TestResult {
             .count();
         let measured = Before {
             requests: before.len(),
-            rounds: (money.ms - span.start.ms) / 80,
+            rounds: rounds(money.ms.saturating_sub(span.start.ms)),
             claim_reads,
         };
         println!("payment {}: {measured:?}", payment + 1);
