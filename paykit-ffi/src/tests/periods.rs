@@ -794,6 +794,22 @@ fn test_billing_period_at_returns_none_outside_the_recurrence() -> TestResult {
     assert_eq!(period_at(&monthly, 0)?, None);
     let long = anchored(60, RecurrenceUnit::Year, 1_767_225_600_000, None);
     assert_eq!(period_at(&long, long.starts_at - 1)?, None);
+
+    // Yearly from 9998-01-01 to 9998-06-01: the last period ends at 9999-01-01, and times
+    // from then on, whose grid period would end past the latest time, are after the
+    // recurrence (Paykit spec 8.2, Paykit wire 4.4).
+    let late = anchored(
+        1,
+        RecurrenceUnit::Year,
+        253_339_228_800_000,
+        Some(253_352_275_200_000),
+    );
+    assert_eq!(
+        period_at(&late, late.starts_at)?,
+        Some((253_339_228_800_000, 253_370_764_800_000))
+    );
+    assert_eq!(period_at(&late, 253_370_764_800_000)?, None);
+    assert_eq!(period_at(&late, MAX_TIME_MS)?, None);
     Ok(())
 }
 
