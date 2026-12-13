@@ -498,15 +498,25 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
     }
     let shop = apps.first_mut().ok_or("the seller has no shop")?;
     Box::pin(admit_each_other(&mut wallet, shop)).await?;
-    Box::pin(shop.set_public_endpoints(endpoints("btc-lightning-bolt12", "lno1tips")?, None))
-        .await?;
-    let seller_id = shop.identity();
+    let tips = endpoints("btc-lightning-bolt12", "lno1tips")?;
+    Box::pin(shop.set_public_endpoints(tips.clone(), None)).await?;
+    let (seller_id, shop_app) = (shop.identity(), shop.app_id());
 
     let listed = Box::pin(lab.measure(&READ_PUBLIC_ENDPOINTS, async {
         Ok(Box::pin(wallet.public_endpoints(&seller_id, None)).await?)
     }))
     .await?;
+    // The stall's record is usable and lists no endpoints, and the till has no record, so no
+    // app fails and the one endpoint is the shop's (Paykit spec 4).
+    assert!(listed.failures.is_empty(), "{listed:?}");
     assert_eq!(listed.endpoints.len(), 1, "{listed:?}");
+    let shop_tips: BTreeMap<_, _> = listed
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.app_id == shop_app)
+        .map(|endpoint| (endpoint.endpoint_id.clone(), endpoint.payload.clone()))
+        .collect();
+    assert_eq!(shop_tips, tips, "{listed:?}");
     // One read of each app record the seller's identity.json lists. Only the reads of the
     // seller's app records count: an own-record upkeep the wallet runs is not this read.
     let calls = lab
