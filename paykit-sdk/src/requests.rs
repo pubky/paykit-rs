@@ -410,7 +410,8 @@ pub enum RequestStatus {
     Open,
     /// This app's attempt is open.
     BeingPaidHere,
-    /// "Being handled by your other wallet": another own app's attempt is open.
+    /// "Being handled by your other wallet": another own app's attempt is open and not
+    /// orphaned.
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, or a
     /// one-time request whose payer record lost its payment history to deletion (Paykit spec
@@ -2354,9 +2355,21 @@ impl Paykit {
         if let Some(view) = view {
             match view.status {
                 ClaimStatus::Settled => return Ok(RequestStatus::Paid),
+                ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
+                    return Ok(RequestStatus::BeingPaidHere);
+                }
                 ClaimStatus::Attempting => {
-                    return Ok(if view.owner == Some(self.app_id()) {
-                        RequestStatus::BeingPaidHere
+                    // Another own app's attempt stays open once orphaned, until it is
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
+                    // Dispatch wire 6.8). The kept view is aged on the highest service time
+                    // verified, from the local store only.
+                    let orphaned = self
+                        .app
+                        .claim_doubt(&obligation)
+                        .await?
+                        .is_some_and(|d| !d.orphaned.is_empty());
+                    return Ok(if orphaned {
+                        RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
                     });

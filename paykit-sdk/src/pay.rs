@@ -4178,6 +4178,25 @@ impl Paykit {
             ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
                 Err(Refusal::PaymentInProgress.into())
             }
+            // Another own app's attempt, open and orphaned in the view the Dispatch just
+            // rendered, stays open until reconciled (Paykit spec 7.1, 7.3; Dispatch wire 6.8).
+            // No doubt is given: no confirmation passes it, as the Dispatch takes a new
+            // attempt only on a FREE claim (Dispatch spec 10.2 row 1), so the user resolves
+            // the orphan through reconcile first.
+            ClaimStatus::Attempting
+                if view
+                    .attempts
+                    .iter()
+                    .any(|a| a.outcome == Outcome::Open && a.orphaned) =>
+            {
+                Err(Refusal::MayBePaid {
+                    reason: "Paykit spec 7.3: another own app's attempt is orphaned and is \
+                             reconciled first"
+                        .into(),
+                    doubt: None,
+                }
+                .into())
+            }
             ClaimStatus::Attempting => Err(Refusal::BeingHandledByOtherWallet.into()),
             ClaimStatus::Free => Ok(()),
         }
