@@ -182,13 +182,7 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_orphaned_attemp
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{refused:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&refused);
     wallet
         .resolve_attempt(
             &obligation,
@@ -367,13 +361,7 @@ async fn test_wallets_attempt_conflict_past_the_deadline_shows_the_others_orphan
     use pubky_dispatch_core::claims::ClaimStatus;
     let error =
         attempt_answered_past_the_deadline(Crossing::Claim(ClaimStatus::Attempting, true)).await;
-    assert!(
-        matches!(
-            error.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{error:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&error);
 }
 
 #[tokio::test]
@@ -701,13 +689,25 @@ async fn test_wallets_receipt_waits_for_its_proof_before_reading_an_unseen_claim
     );
 }
 
-/// The phone's payment hangs, and the phone never comes back; the wallet hears from its
-/// Dispatch `after_ms` later. Returns the wallet, the request, the phone's attempt and its
+/// Asserts that `refused` is "may already be paid" with no doubt the user may pay over.
+#[track_caller]
+fn assert_may_be_paid_with_no_doubt(refused: &paykit_sdk::PaykitError) {
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The phone's payment of a request to Alice hangs, both wallets having received the
+/// request. Returns the wallet, the phone, the request, the phone's attempt and its
 /// obligation.
-async fn the_phone_hangs_for(
+async fn the_phone_hangs(
     w: &World,
-    after_ms: u64,
 ) -> (
+    paykit_sdk::Paykit,
     paykit_sdk::Paykit,
     paykit_sdk::RequestRef,
     paykit_sdk::AttemptId,
@@ -727,9 +727,42 @@ async fn the_phone_hangs_for(
         .unwrap()
         .attempt_id();
     let obligation = phone.payments().await.unwrap()[0].obligation;
+    (wallet, phone, request, attempt, obligation)
+}
+
+/// The phone's payment hangs, and the phone never comes back; the wallet hears from its
+/// Dispatch `after_ms` later. Returns the wallet, the request, the phone's attempt and its
+/// obligation.
+async fn the_phone_hangs_for(
+    w: &World,
+    after_ms: u64,
+) -> (
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    paykit_sdk::AttemptId,
+    [u8; 32],
+) {
+    let (mut wallet, _phone, request, attempt, obligation) = the_phone_hangs(w).await;
     w.clock.advance_ms(after_ms);
     wallet.receive(None).await.unwrap();
     (wallet, request, attempt, obligation)
+}
+
+/// A second on, Alice's signer removes `app` from her `identity.json`, distrusted from
+/// then; another second passes.
+fn remove_from_alice(w: &World, app: [u8; 16]) {
+    w.clock.advance_ms(1000);
+    let now = w.clock.now_ms();
+    w.alice
+        .next_doc(|body| {
+            body.apps.retain(|a| a.app_id != app);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: app,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    w.clock.advance_ms(1000);
 }
 
 #[tokio::test]
@@ -750,13 +783,7 @@ async fn test_wallets_orphaned_attempt_of_the_other_shows_may_be_paid() {
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{refused:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&refused);
     assert_eq!(w.rail.executions(&attempt), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
     let report = wallet.reconcile().await.unwrap();
@@ -801,32 +828,8 @@ async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
     // wallet shows that the request may already be paid, and refuses to pay with no doubt
     // to confirm until the orphan is reconciled (Paykit spec 7.1, 7.3).
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let attempt = phone
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-        .attempt_id();
-    w.clock.advance_ms(1000);
-    let phone_id = phone.app_id();
-    let now = w.clock.now_ms();
-    w.alice
-        .next_doc(|body| {
-            body.apps.retain(|a| a.app_id != phone_id);
-            body.removed.push(pubky_dispatch_core::records::RemovedApp {
-                app_id: phone_id,
-                distrust_from: now,
-            });
-        })
-        .unwrap();
-    w.clock.advance_ms(1000);
+    let (mut wallet, phone, request, attempt, _) = the_phone_hangs(&w).await;
+    remove_from_alice(&w, phone.app_id());
     wallet.receive(None).await.unwrap();
     assert_eq!(
         wallet.request(&request).await.unwrap().status,
@@ -837,13 +840,7 @@ async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{refused:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&refused);
     assert_eq!(w.rail.executions(&attempt), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
 }
@@ -860,20 +857,7 @@ async fn the_wallet_sees_the_phone_hang(
     paykit_sdk::AttemptId,
     [u8; 32],
 ) {
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let attempt = phone
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-        .attempt_id();
-    let obligation = phone.payments().await.unwrap()[0].obligation;
+    let (mut wallet, phone, request, attempt, obligation) = the_phone_hangs(w).await;
     wallet.receive(None).await.unwrap();
     assert!(!kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
     assert_eq!(
@@ -930,19 +914,7 @@ async fn test_wallets_live_attempt_kept_before_its_app_is_removed_shows_may_be_p
     let w = World::new();
     let (mut wallet, phone, request, attempt, obligation) =
         the_wallet_sees_the_phone_hang(&w).await;
-    w.clock.advance_ms(1000);
-    let phone_id = phone.app_id();
-    let now = w.clock.now_ms();
-    w.alice
-        .next_doc(|body| {
-            body.apps.retain(|a| a.app_id != phone_id);
-            body.removed.push(pubky_dispatch_core::records::RemovedApp {
-                app_id: phone_id,
-                distrust_from: now,
-            });
-        })
-        .unwrap();
-    w.clock.advance_ms(1000);
+    remove_from_alice(&w, phone.app_id());
     wallet.receive(None).await.unwrap();
     assert!(!kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
     assert_eq!(
@@ -954,13 +926,7 @@ async fn test_wallets_live_attempt_kept_before_its_app_is_removed_shows_may_be_p
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{refused:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&refused);
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
@@ -1004,33 +970,6 @@ async fn test_wallets_live_attempt_of_an_app_the_wallet_has_not_seen_join_is_bei
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
-/// A monthly request for 1 btc from the start of the world's clock, and its first Billing
-/// Period.
-fn monthly_from_the_start() -> (paykit_sdk::RequestDraft, paykit_lib::periods::PeriodRef) {
-    use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
-    use pubky_dispatch_client::testing::START_MS;
-    let recurrence = Recurrence::new(
-        AnchoredRule::new(START_MS, 1, Unit::Month).unwrap(),
-        START_MS,
-        None,
-    )
-    .unwrap();
-    let january = recurrence.periods(1).unwrap()[0].into();
-    let mut endpoints = std::collections::BTreeMap::new();
-    endpoints.insert(
-        crate::common::endpoint("btc-lightning-bolt11"),
-        paykit_lib::PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
-    );
-    let draft = paykit_sdk::RequestDraft::new(
-        crate::common::btc("1"),
-        paykit_lib::PaymentReference::new("plan-1").unwrap(),
-        paykit_lib::bodies::RequestDestination::Endpoints(endpoints),
-    )
-    .with_proposal_expires_at_ms(START_MS + 24 * crate::common::HOUR_MS)
-    .with_recurrence(recurrence);
-    (draft, january)
-}
-
 #[tokio::test]
 async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_paid() {
     // The phone's automatic payment of January hangs past its orphan age: the period may
@@ -1043,9 +982,12 @@ async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_pai
     let mut shop = w.shop().await;
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
-    let (draft, january) = monthly_from_the_start();
+    let january = crate::periods::january();
     let request = shop
-        .send_request(w.alice_id(), draft)
+        .send_request(
+            w.alice_id(),
+            crate::periods::monthly(pubky_dispatch_client::testing::START_MS, None),
+        )
         .await
         .unwrap()
         .request
@@ -1067,25 +1009,13 @@ async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_pai
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            by_hand.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{by_hand:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&by_hand);
     let automatic = wallet
         .pay_period_automatically(&request, &january, paykit_sdk::PeriodPrice::RequestedAmount)
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            automatic.refusal(),
-            Some(Refusal::MayBePaid { doubt: None, .. })
-        ),
-        "{automatic:?}"
-    );
+    assert_may_be_paid_with_no_doubt(&automatic);
     assert_eq!(w.rail.executions(&attempt), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
 }
