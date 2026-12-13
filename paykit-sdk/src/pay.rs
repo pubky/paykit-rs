@@ -1928,6 +1928,10 @@ pub(crate) enum FinalCheck {
     Pay,
     /// Not now: nothing is paid and the attempt stays open.
     Hold,
+    /// Not now, as [`FinalCheck::Hold`], for a first handoff that every check but one lets
+    /// go: the payee's copy of `identity.json`, for a destination a verified message carries,
+    /// is no longer read in the last 10 minutes ([`Paykit::handoff`] may read it again).
+    AgedCopy,
     /// A repeat past the idempotency retention, one that might not complete before its
     /// attempt is orphaned, or one under an Allowance that has expired: never made, and the
     /// attempt stays "may be paid".
@@ -5788,7 +5792,7 @@ impl Paykit {
                     staged_window: Some((orphan_after_s, (read_service_ms, read_instant))),
                 },
                 acceptance,
-                Some(&claim),
+                None,
             )
         })
         .await
@@ -6195,9 +6199,12 @@ impl Paykit {
     /// `claim` is the view a first handoff's pay gate judged its attempt on, `None` for a
     /// repeat. A first handoff that the final payment check or the fence holds only because
     /// the payer's copy of the payee's `identity.json`, for a destination a verified message
-    /// carries, passed its 10 minutes during the pay is run again once, from `Attempted`:
-    /// the pay gate on `claim`, which reads the copy again, then the final payment check,
-    /// `Paying` and the fence, all within the pre-handoff budget (Paykit spec 7.2).
+    /// carries, passed its 10 minutes during the pay ([`FinalCheck::AgedCopy`]) is run again
+    /// once, from `Attempted`: the pay gate on `claim`, which reads the copy again, then the
+    /// final payment check, `Paying` and the fence, all within the pre-handoff budget
+    /// (Paykit spec 7.2). A staged attempt whose commit stage has run isn't: held, it stays
+    /// pending with its commit kept, for [`Paykit::fund_staged_attempt`] to read the copy
+    /// again.
     #[allow(clippy::too_many_arguments)] // `claim` is the pay gate's, for that one retry.
     async fn handoff(
         &mut self,
@@ -6217,8 +6224,9 @@ impl Paykit {
             idempotency_key: attempt_id,
             payment_reference: entry.payment_reference.clone(),
         };
-        // The one retry this call may still make, with the claim view its pay gate judges.
-        let mut retry = claim;
+        // The one retry this call may still make, with the claim view its pay gate judges;
+        // none for a staged attempt whose commit stage has run, which a hold leaves staged.
+        let mut retry = claim.filter(|_| !entry.commit_pending);
         loop {
             // Nothing is submitted unless the final payment check passes. Held, the attempt
             // stays open for a resume to decide: a first handoff is still `Attempted` then,
@@ -6241,14 +6249,9 @@ impl Paykit {
                     }
                     match on_heap(|| self.payment_fence(&entry, judged, by, confirmed, kind)).await
                     {
-                        Ok((FinalCheck::Pay, _)) => break,
-                        Ok((stopped, judged)) => match retry.take() {
-                            Some(claim)
-                                if stopped == FinalCheck::Hold
-                                    && self.held_for_an_aged_copy(
-                                        &entry, &judged, by, confirmed, kind,
-                                    )? =>
-                            {
+                        Ok(FinalCheck::Pay) => break,
+                        Ok(stopped) => match retry.take() {
+                            Some(claim) if stopped == FinalCheck::AgedCopy => {
                                 // Back to `Attempted`, as a stop at the fence leaves it, a
                                 // refused kept answer writing the attempt `failed`.
                                 let refused = on_heap(|| {
@@ -6276,13 +6279,10 @@ impl Paykit {
                         }
                     }
                 }
-                FinalCheck::Hold => match retry.take() {
-                    Some(claim)
-                        if self.held_for_an_aged_copy(&entry, &judged, by, confirmed, kind)? =>
-                    {
-                        claim
-                    }
-                    _ => return Ok(PayOutcome::Pending { attempt_id }),
+                FinalCheck::Hold => return Ok(PayOutcome::Pending { attempt_id }),
+                FinalCheck::AgedCopy => match retry.take() {
+                    Some(claim) => claim,
+                    None => return Ok(PayOutcome::Pending { attempt_id }),
                 },
                 // The method may have forgotten the key, the repeat may not complete in time,
                 // or its Allowance has expired: the repeat isn't made, and the attempt stays
@@ -6386,7 +6386,9 @@ impl Paykit {
             (Handoff::First { .. }, stopped) => {
                 on_heap(|| self.stopped_at_the_fence(entry, stopped, staged_flags)).await
             }
-            (Handoff::Repeat { .. }, FinalCheck::Hold) => Ok(PayOutcome::Pending { attempt_id }),
+            (Handoff::Repeat { .. }, FinalCheck::Hold | FinalCheck::AgedCopy) => {
+                Ok(PayOutcome::Pending { attempt_id })
+            }
             (Handoff::Repeat { .. }, _) => Ok(PayOutcome::Uncertain { attempt_id }),
         }
     }
@@ -8257,9 +8259,9 @@ impl Paykit {
     /// 1 to 6 again, with no await after them before the call. Anything but
     /// [`FinalCheck::Pay`]: nothing is paid. A first handoff held only because the payee's
     /// copy for a destination a verified message carries passed its 10 minutes during the
-    /// pay runs the pay gate, which reads the copy again, and these checks once more
-    /// ([`Paykit::handoff`]); any other hold stays for a resume. Returns the payee's copy the
-    /// checks judged, for the fence.
+    /// pay ([`FinalCheck::AgedCopy`]) runs the pay gate, which reads the copy again, and
+    /// these checks once more ([`Paykit::handoff`]); any other hold stays for a resume.
+    /// Returns the payee's copy the checks judged, for the fence.
     pub(crate) async fn final_payment_check(
         &mut self,
         entry: &JournalEntry,
@@ -8601,7 +8603,6 @@ impl Paykit {
     /// destination can use a late Dispatch confirmation of the exact signed seller identity
     /// already checked. Taking it awaits storage, so read the payer's state again. A
     /// public endpoint needs its app record checked too, and a repeat may already have paid.
-    /// Returns the payee's copy the checks judged, with their decision.
     async fn payment_fence(
         &mut self,
         entry: &JournalEntry,
@@ -8609,7 +8610,7 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<UserConfirmed>,
         kind: Handoff,
-    ) -> Result<(FinalCheck, PeerIdentity)> {
+    ) -> Result<FinalCheck> {
         let mut may_take_answer = matches!(kind, Handoff::First { .. });
         loop {
             // A check that fails here, a payment by hand's fresh reads or the store, is the
@@ -8618,7 +8619,7 @@ impl Paykit {
             if self.handoff_held(entry, by, kind).await?
                 || on_heap(|| self.period_recovery_held(entry)).await?
             {
-                return Ok((FinalCheck::Hold, payee));
+                return Ok(FinalCheck::Hold);
             }
             // Whether the Dispatch's answer confirms the document checked, and whether it learned
             // anything at all: once finished, the answer carries the status of the newest
@@ -8629,11 +8630,10 @@ impl Paykit {
             });
             let Some((confirmed_document, learned_nothing)) = ready else {
                 // No await from these checks through to the call of the payment method.
-                let check = self.final_gates(entry, &payee, by, confirmed, kind)?;
-                return Ok((check, payee));
+                return self.final_gates(entry, &payee, by, confirmed, kind);
             };
             if !may_take_answer || entry.destination.source()? == DestinationSource::Public {
-                return Ok((FinalCheck::Hold, payee));
+                return Ok(FinalCheck::Hold);
             }
             match self.take_kept_lookup(&entry.payee).await? {
                 Ok(Some(answer)) => match fence_news(
@@ -8651,10 +8651,10 @@ impl Paykit {
                         may_take_answer = false;
                     }
                     FenceNews::None => may_take_answer = false,
-                    FenceNews::Holds => return Ok((FinalCheck::Hold, payee)),
+                    FenceNews::Holds => return Ok(FinalCheck::Hold),
                 },
-                Ok(None) => return Ok((FinalCheck::Hold, payee)),
-                Err(refusal) => return Ok((FinalCheck::Refused(refusal), payee)),
+                Ok(None) => return Ok(FinalCheck::Hold),
+                Err(refusal) => return Ok(FinalCheck::Refused(refusal)),
             }
         }
     }
@@ -8740,33 +8740,6 @@ impl Paykit {
             )
     }
 
-    /// Whether a first handoff the last check held may run the pay gate and the checks
-    /// again ([`Paykit::handoff`]): its destination is one a verified message carries, and
-    /// `judged`, the payee's copy that check judged, is no longer read in the last 10
-    /// minutes at the handoff's clock (Paykit spec 7.2). Called with no await after the
-    /// check, so the clock is the one the check would see.
-    fn held_for_an_aged_copy(
-        &self,
-        entry: &JournalEntry,
-        judged: &PeerIdentity,
-        by: Initiator,
-        confirmed: Option<UserConfirmed>,
-        kind: Handoff,
-    ) -> Result<bool> {
-        if !matches!(kind, Handoff::First { .. })
-            || Need::of(&entry.kept_carrier(&self.identity())?) != Need::FreshCopy
-        {
-            return Ok(false);
-        }
-        Ok(!payee_copy_usable(
-            self.handoff_time().0,
-            judged,
-            Need::FreshCopy,
-            by,
-            confirmed,
-        ))
-    }
-
     fn payee_source_current(
         &self,
         carrier: &Carrier,
@@ -8803,7 +8776,8 @@ impl Paykit {
 
     /// Checks 2 to 6 of the final payment check, with no await, on the clock now and the
     /// payee's copy `payee`, and for a first handoff the pre-handoff budget
-    /// ([`Paykit::within_budget`]).
+    /// ([`Paykit::within_budget`]). A first handoff that only check 3 holds, for a
+    /// destination a verified message carries, is [`FinalCheck::AgedCopy`].
     fn final_gates(
         &self,
         entry: &JournalEntry,
@@ -8938,13 +8912,18 @@ impl Paykit {
             .is_ok();
         // An alarm or a restore question raised during any await holds the payment back
         // (Dispatch spec 10.1, 12.4).
-        let clear = may_attempt
+        let clear_but_the_copy = may_attempt
             && destination
-            && self.payee_source_current(&carrier, payee, by, confirmed, now)
             && own_fresh
             && self.own_identity_authorizes(entry, now).is_ok();
-        Ok(if clear {
+        Ok(if !clear_but_the_copy {
+            FinalCheck::Hold
+        } else if self.payee_source_current(&carrier, payee, by, confirmed, now) {
             FinalCheck::Pay
+        } else if matches!(kind, Handoff::First { .. }) && Need::of(&carrier) == Need::FreshCopy {
+            // Held only for the copy's age: the copy this check judged passed its 10 minutes
+            // (Paykit spec 7.2), and a read of it again may let the payment go.
+            FinalCheck::AgedCopy
         } else {
             FinalCheck::Hold
         })
