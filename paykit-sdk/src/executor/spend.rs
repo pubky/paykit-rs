@@ -1155,6 +1155,17 @@ mod tests {
             { "amount_limit": "5", "payment_count_limit": null, "period": week }
         ]);
         assert_eq!(never_fits(two, "6"), Some(LimitKind::PeriodAmount));
+        // One period failing both ways names its amount limit, taken before its count.
+        let both = serde_json::json!([
+            { "amount_limit": "5", "payment_count_limit": 0, "period": day }
+        ]);
+        assert_eq!(never_fits(both, "6"), Some(LimitKind::PeriodAmount));
+        // Two periods that each never fit: the first one is named.
+        let first_wins = serde_json::json!([
+            { "amount_limit": null, "payment_count_limit": 0, "period": day },
+            { "amount_limit": "5", "payment_count_limit": null, "period": week }
+        ]);
+        assert_eq!(never_fits(first_wins, "6"), Some(LimitKind::PeriodCount));
     }
 
     /// A payment over both a rolling count limit and the lifetime limit, with nothing
