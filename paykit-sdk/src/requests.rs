@@ -983,8 +983,10 @@ impl Paykit {
     ///
     /// Only a `None` for a settlement credited to another occurrence raises
     /// [`crate::NoticeKind::SettlementCreditedElsewhere`], naming this record and its proof,
-    /// once per record and proof (Paykit spec 8.1 step 4), so the host can tell it from a
-    /// payment the method doesn't confirm. The notice tells only that the settlement the
+    /// once per record and proof (Paykit spec 8.1 step 4), so the host can tell it from any
+    /// other `None`: a payment the method doesn't confirm, a proof outside the request's
+    /// terms, or an occurrence a retained receipt credits already while its record holds no
+    /// receipt. Those raise no notice. The notice tells only that the settlement the
     /// proof names is credited to another occurrence: the app may know that from its
     /// retained receipts or other records before its payment method checks this proof, so
     /// it doesn't say the proof is valid.
@@ -1524,11 +1526,12 @@ impl Paykit {
     /// Verify the proof in `record` and, when the payment method confirms it, send the
     /// payer a receipt (Paykit spec 8.1 step 4, Paykit wire 4.11), recorded in the record in
     /// the batch that queues it: a credit always leaves its receipt in the record. Returns
-    /// the receipt's `msg_id`, or `None` when the method doesn't confirm the payment, or
-    /// its settlement is credited to another occurrence already ([`Paykit::verify_payment`]).
-    /// Only the second raises [`crate::NoticeKind::SettlementCreditedElsewhere`], which
-    /// tells the two apart; on some paths the app knows it before the method checks the
-    /// proof.
+    /// the receipt's `msg_id`, or `None` when it credits nothing ([`Paykit::verify_payment`]).
+    /// Only a `None` whose settlement is credited to another occurrence already raises
+    /// [`crate::NoticeKind::SettlementCreditedElsewhere`]; on some paths the app knows it
+    /// before the method checks the proof. Any other `None` raises no notice and doesn't say
+    /// why: the method may not confirm the payment, the proof may fall outside the request's
+    /// terms, or a retained receipt may credit this occurrence already.
     ///
     /// # Errors
     ///
