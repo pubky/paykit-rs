@@ -281,8 +281,9 @@ jobs:
           target: google_apis
           script: gradle -p paykit-ffi/tests/android --no-daemon -Pbindings="$OUT/checkout/kotlin" -PjniLibs="$OUT/jniLibs" connectedAndroidTest
       # The same checkout at the device test's minSdk, 28. A Java or Android method added
-      # after API 28, in the test or in the shared host sources it compiles, passes on
-      # API 36 and fails only here.
+      # after API 28 on the path the checkout runs, in the test or the host code it calls,
+      # passes on API 36 and fails only here. ART fails a missing method only when it runs,
+      # so this does not check host code the device test never calls.
       - name: Run the wallet on an Android emulator at the minimum API level
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
