@@ -184,11 +184,12 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
 ///
 /// Auditing assumption: such a sighting was kept by an earlier read from a verified signed
 /// `done`, a payer proof on a dated write of the payer record or the method's paid history,
-/// never from a claim read alone, and a `done` entry counts spent whatever is seen. So the
-/// entry counts as sighted, as where its claim is gone: skipping its read can lift a hold a
-/// rebuilt or divergent view of the claim would raise, never lower the usage counted. A
-/// restored executor reconciles every entry against its claim (Paykit spec 8.3, Resuming
-/// the same executor), so it skips none.
+/// never from a claim read alone. A settled tombstone keeps only the standing of the
+/// method's proof until the payer record corroborates it (Paykit spec 8.3). A `done` entry
+/// counts spent whatever is seen, so the entry counts as sighted, as where its claim is
+/// gone: skipping its read can lift a hold a rebuilt or divergent view of the claim would
+/// raise, never lower the usage counted. A restored executor reconciles every entry against
+/// its claim (Paykit spec 8.3, Resuming the same executor), so it skips none.
 fn skips_claim_read(
     entry: &LedgerEntry,
     in_history: bool,
@@ -1155,8 +1156,17 @@ impl Paykit {
         // what the app has seen is kept for the obligation, not only while the claim, the
         // payer record or the SETTLED mark still shows it (Paykit spec 7.1, No new attempt
         // once paid).
+        //
+        // A settled tombstone keeps only the standing of the method's proof until the payer
+        // record corroborates it below, so no later read skips its claim
+        // ([`skips_claim_read`]) and a failed corroboration holds every read (Paykit spec 8.3).
+        let corroborating: std::collections::HashSet<_> = settled_payments
+            .iter()
+            .map(|payment| payment.attempt_id)
+            .collect();
+        let mut corroborated = Vec::new();
         for (id, obligation) in ledger_attempts(&ledger) {
-            let Some(source) = inventory_sighting(
+            let Some(shown) = inventory_sighting(
                 facts.get(&id).is_some_and(|fact| fact.paid),
                 claims.get(&id).map(|claim| claim.state),
                 unverified.get(&id).copied(),
@@ -1165,6 +1175,13 @@ impl Paykit {
                     .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Paid(_))),
             ) else {
                 continue;
+            };
+            let pending = corroborating.contains(&id);
+            let proof = crate::journal::PaidSource::MethodProof;
+            let source = if pending && shown.standing() > proof.standing() {
+                proof
+            } else {
+                shown
             };
             // An attempt already seen this way reads nothing more. Every sighting is written
             // with its name, in one commit, and a restore keeps a name either copy holds. A
@@ -1176,7 +1193,7 @@ impl Paykit {
                 Some(seen) => *seen,
                 None => self.held_sighting(&id, obligation).await?,
             };
-            if seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
+            if !pending && seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
                 continue;
             }
             // A claim the reservation verified without reading it is read for its
@@ -1195,6 +1212,9 @@ impl Paykit {
             let claim = read.as_ref().and_then(|read| read.view.deadline);
             let deadline = crate::state::named_deadline(lists, claim, own);
             self.saw_paid(&id, obligation, source, deadline).await?;
+            if pending {
+                corroborated.push((id, obligation, shown, deadline));
+            }
         }
         let mut sighted = self
             .sighted_of(&ledger, |entry| {
@@ -1423,6 +1443,10 @@ impl Paykit {
             .any(|entry| matches!(entry, Retired::Paid(_)))
         {
             return Ok(None);
+        }
+        // Each settled tombstone the payer record corroborated now keeps what it shows.
+        for (id, obligation, source, deadline) in corroborated {
+            self.saw_paid(&id, obligation, source, deadline).await?;
         }
         Ok(Some(result(
             counted,

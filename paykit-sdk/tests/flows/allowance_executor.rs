@@ -7367,6 +7367,130 @@ async fn test_executor_pays_after_compacting_reservation_key_retirement() {
 }
 
 #[tokio::test]
+async fn test_executor_holds_a_settled_tombstone_on_every_read_until_corroborated() {
+    // The payer record of the tombstone's payment is never dated: every read holds, not
+    // only the first (Paykit spec 8.3).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(first_read_of_a_settled_tombstone(false)))
+        .await;
+}
+
+#[tokio::test]
+async fn test_executor_pays_after_corroborating_a_settled_tombstone() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(first_read_of_a_settled_tombstone(true)))
+        .await;
+}
+
+/// A non-restored executor's first read with the method's history finds a `done` entry
+/// whose claim is a settled tombstone, its opening's key retired, and keeps no sighting of
+/// it from before. The read takes it as paid only once the payer record corroborates it
+/// with the method's proof on a dated write (Paykit spec 8.3; Dispatch spec 4.3).
+/// `receipted`: the shop's receipt rewrote that payer record in the current generation,
+/// which dates the proof; otherwise its only write is under the retired key.
+async fn first_read_of_a_settled_tombstone(receipted: bool) {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let second = Box::pin(crate::allowances::advance_allowance_generation(
+        &world, &mut payer,
+    ))
+    .await;
+    let generation = second.generation();
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    // One payment hangs at the method, so the ledger keeps an entry without an outcome;
+    // the next goes through at once. Both reservations are written in this generation.
+    let hanging = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "2",
+    ))
+    .await;
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Paid { attempt_id, .. } = paid else {
+        panic!("{paid:?}");
+    };
+
+    // The account-wide history is unavailable from here on, so no read with it sees the
+    // payment before its claim's opening is retired.
+    world.rail.set_history_payer(shop.identity());
+    let third = Box::pin(change_dropping(&world, &second, &mut payer, &[], [75; 32])).await;
+    // The hanging payment settles, and its outcome supersedes the ledger in this
+    // generation. The shop's receipts supersede the payer records it confirms.
+    world.rail.settle(&hanging, true);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    for outcome in &outcomes {
+        payer.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut shop)).await;
+    for sale in shop.payee_activity().await.unwrap() {
+        if !receipted && sale.request_hash == Some(request.request_hash) {
+            continue;
+        }
+        Box::pin(shop.confirm_payment(&sale.record))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    let (ledger, version) = only_ledger(&payer).await;
+    assert_eq!(version.generation, third.generation());
+    let entry = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(entry.outcome, Some(EntryOutcome::Done));
+
+    let _moved = Box::pin(change_dropping(
+        &world,
+        &third,
+        &mut payer,
+        &[generation],
+        [76; 32],
+    ))
+    .await;
+    let claim = payer
+        .app_mut()
+        .read_claim(&entry.obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(claim.view.tombstone && claim.entries.is_empty());
+    world.rail.set_history_payer(payer.identity());
+    let calls = world.rail.all_pay_calls().len();
+    if receipted {
+        for _ in 0..2 {
+            let usage = Box::pin(payer.reconcile_allowance(&key))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(usage.lifetime().as_str(), "12");
+        }
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+        assert_eq!(world.rail.all_pay_calls().len(), calls + 1);
+        return;
+    }
+    for read in ["the first read", "a later read"] {
+        let usage = Box::pin(payer.reconcile_allowance(&key)).await.unwrap();
+        assert!(usage.is_none(), "{read} counts {usage:?}");
+    }
+    assert!(
+        Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1"))
+            .await
+            .outcome
+            .is_err()
+    );
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
+}
+
+#[tokio::test]
 async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_when_paid() {
     // An Allowance attempt of 60 (under a 100 lifetime limit) hangs at the payment method and
     // is resolved failed on the claim by the user without a method answer. While pending at
