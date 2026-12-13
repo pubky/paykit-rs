@@ -275,6 +275,15 @@ pub fn billing_period_at(
         return Err(WalletError::invalid("at_ms"));
     }
     let recurrence = paykit_lib::periods::Recurrence::try_from(recurrence)?;
+    // A time before the first period has no period. Answer before the lookup, whose grid
+    // around such a time may start before the Unix epoch, which no wire time carries
+    // (Paykit wire 4.4). The first period was checked when the recurrence was built.
+    let first = recurrence
+        .first()
+        .map_err(|_| WalletError::invalid("recurrence"))?;
+    if at_ms < first.starts_at {
+        return Ok(None);
+    }
     let period = recurrence
         .lookup(at_ms)
         .map_err(|_| WalletError::invalid("at_ms"))?;

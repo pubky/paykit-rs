@@ -774,6 +774,15 @@ fn test_billing_period_at_returns_none_outside_the_recurrence() -> TestResult {
         Some((1_767_232_800_000, 1_767_236_400_000))
     );
     assert_eq!(period_at(&ending, 1_767_236_400_000)?, None);
+
+    // Times well before the first period, whose grid period would start before the Unix
+    // epoch, are still before the recurrence (Paykit spec 8.2, Paykit wire 4.4).
+    let half_past = anchored(1, RecurrenceUnit::Hour, 1_767_227_400_000, None);
+    assert_eq!(period_at(&half_past, 0)?, None);
+    let monthly = anchored(1, RecurrenceUnit::Month, 1_769_817_600_000, None);
+    assert_eq!(period_at(&monthly, 0)?, None);
+    let long = anchored(60, RecurrenceUnit::Year, 1_767_225_600_000, None);
+    assert_eq!(period_at(&long, long.starts_at - 1)?, None);
     Ok(())
 }
 
