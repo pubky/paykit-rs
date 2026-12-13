@@ -848,6 +848,46 @@ async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
+#[tokio::test]
+async fn test_wallets_live_attempt_of_an_app_the_wallet_has_not_seen_join_is_being_handled() {
+    // The wallet holds the request, and then the phone joins the identity and opens an
+    // attempt that hangs, well within its orphan age. The wallet hasn't read the feed since,
+    // so its copy of the identity doesn't list the phone yet. The attempt is still live, not
+    // orphaned (Dispatch spec 10.2): paying is refused as being handled by the other wallet,
+    // and the request shows the same (Paykit spec 7.1, 8.5).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.clock.advance_ms(1000);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
 /// A monthly request for 1 btc from the start of the world's clock, and its first Billing
 /// Period.
 fn monthly_from_the_start() -> (paykit_sdk::RequestDraft, paykit_lib::periods::PeriodRef) {
