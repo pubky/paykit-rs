@@ -845,6 +845,62 @@ async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
+#[tokio::test]
+async fn test_wallets_open_attempt_of_a_removed_app_reconciled_failed_then_deadline_refuses() {
+    // The removed phone's orphaned attempt is listed by reconcile, and the user resolves it
+    // `failed`, which an orphan whose owner isn't current allows (Paykit spec 7.3; Dispatch
+    // spec 10.2). Another own app's `failed` attempt still leaves a doubt the user confirms
+    // (Paykit spec 7.1); past the deadline, the confirmed payment is then refused as expired,
+    // and nothing more is paid.
+    let w = World::new();
+    let (mut wallet, phone, request, attempt, obligation) = the_phone_hangs(&w).await;
+    remove_from_alice(&w, phone.app_id());
+    wallet.receive(None).await.unwrap();
+    let report = wallet.reconcile().await.unwrap();
+    assert!(
+        report
+            .doubtful
+            .iter()
+            .any(|d| d.obligation == obligation && d.attempts == [attempt]),
+        "{:?}",
+        report.doubtful
+    );
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.clock.advance_ms(25 * crate::common::HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    let doubt = doubt_of(
+        &wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err(),
+    );
+    assert_eq!(doubt.other_app_failed, [attempt], "{doubt:?}");
+    let refused = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
 /// The phone's payment hangs and the wallet hears of it at once, keeping the claim view
 /// with the phone's attempt live. Returns the wallet, the phone, the request, the phone's
 /// attempt and its obligation.
