@@ -536,9 +536,11 @@ async fn confirm_after_other_credit(
         paykit_lib::records::ActivitySide::Payee,
     )?;
     assert!(activity.receipt.is_none());
-    let Some(paykit_lib::Body::PaymentProof(proof)) =
-        activity.proof.as_ref().map(|signed| signed.body())
-    else {
+    let signed = activity
+        .proof
+        .as_ref()
+        .ok_or("missing losing occurrence's proof")?;
+    let paykit_lib::Body::PaymentProof(proof) = signed.body() else {
         return Err("missing losing occurrence's proof".into());
     };
     let checked = rail.proof_checks().len();
@@ -553,7 +555,6 @@ async fn confirm_after_other_credit(
     assert_eq!(checks[checked].proof, proof.proof);
     // The bucket's mark decided it after the method's check, and the loser shows its user,
     // once, that the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
-    let signed = activity.proof.as_ref().ok_or("missing losing proof")?;
     let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
         record: *losing_key,
         proof: signed.hash(),
