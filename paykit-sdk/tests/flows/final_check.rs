@@ -14,7 +14,9 @@ use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, Write};
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use pubky_dispatch_core::records::{IdentityBody, RemovedApp, IDENTITY_PATH};
 
-use crate::common::{draft, request_from, SlowDispatch, World, BOB_ORIGIN};
+use crate::common::{
+    day_window, draft, request_from, ScriptedIdentityReads, SlowDispatch, World, BOB_ORIGIN,
+};
 
 type Hook = Box<dyn FnOnce() + Send>;
 
@@ -3776,4 +3778,166 @@ async fn test_late_paid_after_unknown_then_failed_kept_as_after_failed_across_a_
 #[tokio::test]
 async fn test_late_paid_after_unknown_then_failed_kept_as_after_failed_after_a_failed_read() {
     paid_after_unknown_then_failed_cut_off(false).await;
+}
+
+// ---------------------------------------------------------------------------------------
+// The payee's copy turning ten minutes old during a first handoff
+
+/// Alice pays bob's request, carried in a message, with her copy of his identity.json read
+/// 20 ms short of its ten minutes when the pay gate takes it. A commit after the gate takes
+/// 25 ms, then runs `during`: the one that journals the acceptance, before the final payment
+/// check, or with `at_paying` the one that journals `Paying`, before the fence. With
+/// `unreadable`, bob's Dispatch answers nothing, and from that commit on his Homeserver's
+/// identity.json can't be read.
+async fn copy_aging_mid_pay(
+    w: &Arc<World>,
+    at_paying: bool,
+    unreadable: bool,
+    during: impl FnOnce(&World) + Send + 'static,
+) -> (paykit_sdk::Result<PayOutcome>, Paykit) {
+    let (store, app_id, request) = with_a_request(w).await;
+    // Bob's copy is read, and kept in the store, before his Dispatch may be held.
+    let mut observing = w
+        .load_with(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+            day_window(),
+        )
+        .await;
+    let observed = observe_payee(w, &mut observing).await;
+    drop(observing);
+    let reads = Arc::new(ScriptedIdentityReads::new(
+        Arc::clone(&w.homeserver),
+        Arc::clone(&w.clock),
+    ));
+    let mut env = w.env(&w.alice, Arc::clone(&store) as Arc<dyn StateStore>);
+    env.clock = Arc::clone(&w.clock) as Arc<dyn Clock>;
+    env.homeserver = Arc::clone(&reads) as Arc<dyn HomeserverReader>;
+    if unreadable {
+        env.transport = held_dispatch(w) as Arc<dyn Transport>;
+    }
+    let mut wallet = Paykit::load(
+        env,
+        day_window(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    w.clock.set_ms(observed + 10 * 60_000 - 20);
+    let world = Arc::clone(w);
+    let hook: Hook = Box::new(move || {
+        world.clock.advance_ms(25);
+        if unreadable {
+            // The gate reads the copy, then reads it again to refresh it.
+            reads.then(world.bob_id(), 0, true);
+            reads.then(world.bob_id(), 0, true);
+        }
+        during(&world);
+    });
+    if at_paying {
+        store.on_paying(hook);
+    } else {
+        store.on_acceptance_journaled(hook);
+    }
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    (outcome, wallet)
+}
+
+/// Bob's signer publishes a newer identity.json, `change` applied, to his Homeserver and
+/// his Dispatch.
+fn publish_newer(w: &World, change: impl FnOnce(&mut IdentityBody)) {
+    let doc = w.bob.sign_next(change).unwrap();
+    w.bob.dispatch().deliver_identity(&doc).unwrap();
+}
+
+/// The payment was made with one call of the payment method.
+fn paid_once(w: &World, outcome: &paykit_sdk::Result<PayOutcome>) {
+    let Ok(PayOutcome::Paid { attempt_id, .. }) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.pay_calls(attempt_id), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+/// The attempt was written `failed` for `refusal` and the payment method never called.
+async fn failed_unpaid(
+    w: &World,
+    wallet: &mut Paykit,
+    outcome: paykit_sdk::Result<PayOutcome>,
+    refusal: impl FnOnce(&paykit_sdk::Refusal) -> bool,
+) {
+    let refused = outcome.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(inner)) if refusal(inner)
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let payment = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, paykit_sdk::Stage::Finished);
+    assert_eq!(w.rail.pay_calls(&payment.attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aging_before_the_final_check_is_paid() {
+    let w = Arc::new(World::new());
+    let (outcome, _) = copy_aging_mid_pay(&w, false, false, |_| {}).await;
+    paid_once(&w, &outcome);
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aging_at_the_fence_is_paid() {
+    let w = Arc::new(World::new());
+    let (outcome, _) = copy_aging_mid_pay(&w, true, false, |_| {}).await;
+    paid_once(&w, &outcome);
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_and_unreadable_writes_the_attempt_failed() {
+    let w = Arc::new(World::new());
+    let (outcome, mut wallet) = copy_aging_mid_pay(&w, false, true, |_| {}).await;
+    failed_unpaid(&w, &mut wallet, outcome, |inner| {
+        matches!(inner, paykit_sdk::Refusal::IdentityUnavailable(_))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_read_again_without_the_app_refused() {
+    let w = Arc::new(World::new());
+    let (outcome, mut wallet) = copy_aging_mid_pay(&w, false, false, |w| {
+        let shop = w.bob.identity().app_keys("shop").app_id_bytes();
+        let now = w.clock.now_ms();
+        publish_newer(w, |body| {
+            body.apps.retain(|a| a.app_id != shop);
+            body.removed.push(RemovedApp {
+                app_id: shop,
+                distrust_from: now,
+            });
+        });
+    })
+    .await;
+    failed_unpaid(&w, &mut wallet, outcome, |inner| {
+        matches!(inner, paykit_sdk::Refusal::Destination(_))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_final_check_payee_copy_aged_read_again_still_listing_the_app_is_paid() {
+    let w = Arc::new(World::new());
+    let (outcome, _) = copy_aging_mid_pay(&w, false, false, |w| {
+        publish_newer(w, |body| body.record_max_age = Some(86_400));
+    })
+    .await;
+    paid_once(&w, &outcome);
 }
