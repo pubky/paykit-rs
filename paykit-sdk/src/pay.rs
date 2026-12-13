@@ -3432,29 +3432,27 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Whether `attempt`'s facts already hold a sighting of `obligation` standing at least
-    /// as high as `source` ([`PaidSource::standing`]), which [`Paykit::saw_paid`] wouldn't
-    /// replace.
+    /// The sighting `attempt`'s facts hold ([`AttemptFacts::paid_seen`]), of `obligation`,
+    /// `None` where they hold none. A sighting standing at least as high as another source
+    /// ([`PaidSource::standing`]) is one [`Paykit::saw_paid`] wouldn't replace with it.
     ///
     /// # Errors
     ///
     /// A store failure; a corrupt store for a sighting of another obligation.
     ///
     /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
-    pub(crate) async fn sighting_held(
+    pub(crate) async fn held_sighting(
         &self,
         attempt: &AttemptId,
         obligation: [u8; 32],
-        source: crate::journal::PaidSource,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::journal::PaidSeen>> {
         match self
             .attempt_facts(attempt)
             .await?
             .and_then(|facts| facts.paid_seen)
         {
             Some(seen) if seen.obligation != obligation => Err(PaykitError::corrupt()),
-            Some(seen) => Ok(seen.source.standing() >= source.standing()),
-            None => Ok(false),
+            seen => Ok(seen),
         }
     }
 

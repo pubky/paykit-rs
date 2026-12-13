@@ -171,6 +171,37 @@ fn asks_after_reads(entry: &LedgerEntry, claim: Option<ClaimState>, in_history: 
     }
 }
 
+/// Whether a read with the method's history leaves `entry`'s claim, and its payer record,
+/// unread: only where the entry holds `done`, the history lists the attempt (`in_history`),
+/// the executor wasn't restored (`restored`), and this installation already keeps a
+/// sighting of the entry's obligation (`seen`) from a source independent of the method's
+/// own proof ([`crate::journal::PaidSource::standing`]). The count of a `done` entry
+/// doesn't depend on its claim (Paykit spec 8.3, Outcomes in the ledger), and Paykit spec
+/// 14 lists no read of each earlier payment's claim before money moves, so the claim is
+/// read once, on the first read with the method's history after the payment went through
+/// (a payment, an automatic acceptance or a reconciliation), which keeps the sighting, and
+/// not on every later one.
+///
+/// Auditing assumption: such a sighting was kept by an earlier read from a verified signed
+/// `done`, a payer proof on a dated write of the payer record or the method's paid history,
+/// never from a claim read alone, and a `done` entry counts spent whatever is seen. So the
+/// entry counts as sighted, as where its claim is gone: skipping its read can lift a hold a
+/// rebuilt or divergent view of the claim would raise, never lower the usage counted. A
+/// restored executor reconciles every entry against its claim (Paykit spec 8.3, Resuming
+/// the same executor), so it skips none.
+fn skips_claim_read(
+    entry: &LedgerEntry,
+    in_history: bool,
+    restored: bool,
+    seen: Option<&crate::journal::PaidSeen>,
+) -> bool {
+    entry.outcome == Some(EntryOutcome::Done)
+        && in_history
+        && !restored
+        && seen
+            .is_some_and(|seen| seen.obligation == entry.obligation && seen.source.standing() >= 2)
+}
+
 impl Paykit {
     /// The attempts `ledger` lists that this installation ever saw paid by a strong source,
     /// for the obligation the ledger holds ([`Paykit::paid_seen`]), of those the read asks for
@@ -920,12 +951,46 @@ impl Paykit {
         // An open claim reserves its entry even before handoff (Paykit spec 8.3).
         // Terminal entries only need a claim read when attributing a wallet attempt.
         let handed_off: HashMap<_, _> = inventory.iter().map(|d| (d.attempt_id, d)).collect();
+        // The sighting each `done` entry the history lists holds, read once from the local
+        // store, before anything below writes one: it decides which claims are read, and the
+        // sightings kept below read it again from here. A sighting of another obligation
+        // fails the read as corrupt, as it does wherever a sighting is read.
+        let mut held = HashMap::new();
+        if !checkpoint.restored {
+            for entry in ledger.entries.iter().filter(|entry| {
+                entry.outcome == Some(EntryOutcome::Done)
+                    && handed_off.contains_key(&entry.attempt_id)
+            }) {
+                let seen = self
+                    .held_sighting(&entry.attempt_id, entry.obligation)
+                    .await?;
+                held.insert(entry.attempt_id, seen);
+            }
+        }
+        // Each attempt, of those, whose claim and payer record aren't read again, and which
+        // counts as sighted ([`skips_claim_read`]). This rests on a `done` entry counting
+        // spent whatever is seen: the skip can lift a hold, never lower the usage counted
+        // (Paykit spec 8.3).
+        let settled: std::collections::HashSet<_> = ledger
+            .entries
+            .iter()
+            .filter(|entry| {
+                skips_claim_read(
+                    entry,
+                    handed_off.contains_key(&entry.attempt_id),
+                    checkpoint.restored,
+                    held.get(&entry.attempt_id).and_then(Option::as_ref),
+                )
+            })
+            .map(|entry| entry.attempt_id)
+            .collect();
         let mut settled_payments = Vec::new();
         let entries: Vec<_> = ledger
             .entries
             .iter()
             .filter(|entry| {
                 !claims.contains_key(&entry.attempt_id)
+                    && !settled.contains(&entry.attempt_id)
                     && (entry.outcome != Some(EntryOutcome::Done)
                         || handed_off.contains_key(&entry.attempt_id))
             })
@@ -1072,9 +1137,14 @@ impl Paykit {
                 }
             }
         }
-        let (facts, undated) =
-            Box::pin(self.allowance_outcomes(&ledger, &claims, &handed_off, &mut payer_history))
-                .await?;
+        let (facts, undated) = Box::pin(self.allowance_outcomes(
+            &ledger,
+            &claims,
+            &handed_off,
+            &settled,
+            &mut payer_history,
+        ))
+        .await?;
         let undated: std::collections::HashSet<_> = undated.into_iter().collect();
         // Every payment seen made by a strong source is kept the moment it is seen, and the
         // count reads first what was ever seen: a later read, an expired claim or a deleted
@@ -1102,7 +1172,11 @@ impl Paykit {
             // deadline plus 30 days, while a journal entry or the Allowance ledger keeps the
             // facts, as a backup can carry them: past that time the obligation can't be paid,
             // and naming it again from a claim that is gone would keep the key for good.
-            if self.sighting_held(&id, obligation, source).await? {
+            let seen = match held.get(&id) {
+                Some(seen) => *seen,
+                None => self.held_sighting(&id, obligation).await?,
+            };
+            if seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
                 continue;
             }
             // A claim the reservation verified without reading it is read for its
@@ -1122,15 +1196,17 @@ impl Paykit {
             let deadline = crate::state::named_deadline(lists, claim, own);
             self.saw_paid(&id, obligation, source, deadline).await?;
         }
-        let sighted = self
+        let mut sighted = self
             .sighted_of(&ledger, |entry| {
-                asks_after_reads(
-                    entry,
-                    claims.get(&entry.attempt_id).map(|claim| claim.state),
-                    handed_off.contains_key(&entry.attempt_id),
-                )
+                !settled.contains(&entry.attempt_id)
+                    && asks_after_reads(
+                        entry,
+                        claims.get(&entry.attempt_id).map(|claim| claim.state),
+                        handed_off.contains_key(&entry.attempt_id),
+                    )
             })
             .await?;
+        sighted.extend(&settled);
         let mut retired = if ledger.count == 0 {
             HashMap::new()
         } else {
@@ -2062,6 +2138,105 @@ mod tests {
             }
         }
         (terms, ledger, id)
+    }
+
+    /// A sighting of `obligation` from `source`, as an earlier read keeps it.
+    fn kept_sighting(
+        source: crate::journal::PaidSource,
+        obligation: [u8; 32],
+    ) -> crate::journal::PaidSeen {
+        crate::journal::PaidSeen {
+            source,
+            obligation,
+            first_seen_ms: 1_000,
+        }
+    }
+
+    /// The sources independent of the method's own proof, which keep a sighting for good.
+    const INDEPENDENT: [crate::journal::PaidSource; 3] = [
+        crate::journal::PaidSource::SignedDone,
+        crate::journal::PaidSource::PaidHistory,
+        crate::journal::PaidSource::PayerProof { dated: true },
+    ];
+
+    #[test]
+    fn test_allowance_claim_read_skips_a_done_entry_already_seen_paid() {
+        let (_, ledger, _) = sighting_ledger(Some(Some(EntryOutcome::Done)));
+        let entry = &ledger.entries[0];
+        for source in INDEPENDENT {
+            let seen = kept_sighting(source, entry.obligation);
+            assert!(
+                skips_claim_read(entry, true, false, Some(&seen)),
+                "{source:?}"
+            );
+            // An attempt the history doesn't list is read as before.
+            assert!(
+                !skips_claim_read(entry, false, false, Some(&seen)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowance_claim_read_keeps_an_entry_without_a_done_outcome() {
+        for outcome in [None, Some(EntryOutcome::Failed)] {
+            let (_, ledger, _) = sighting_ledger(Some(outcome));
+            let entry = &ledger.entries[0];
+            for source in INDEPENDENT {
+                let seen = kept_sighting(source, entry.obligation);
+                assert!(
+                    !skips_claim_read(entry, true, false, Some(&seen)),
+                    "{outcome:?} {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_allowance_claim_read_keeps_a_done_entry_seen_only_by_its_method_proof() {
+        use crate::journal::PaidSource;
+        let (_, ledger, _) = sighting_ledger(Some(Some(EntryOutcome::Done)));
+        let entry = &ledger.entries[0];
+        // The method's own proof, and the weak sources a record kept from before holds.
+        for source in [
+            PaidSource::MethodProof,
+            PaidSource::ClaimShowsDone,
+            PaidSource::PayerProof { dated: false },
+        ] {
+            let seen = kept_sighting(source, entry.obligation);
+            assert!(
+                !skips_claim_read(entry, true, false, Some(&seen)),
+                "{source:?}"
+            );
+        }
+        // No sighting at all.
+        assert!(!skips_claim_read(entry, true, false, None));
+    }
+
+    #[test]
+    fn test_allowance_claim_read_keeps_a_sighting_of_another_obligation() {
+        let (_, ledger, _) = sighting_ledger(Some(Some(EntryOutcome::Done)));
+        let entry = &ledger.entries[0];
+        for source in INDEPENDENT {
+            let seen = kept_sighting(source, [9; 32]);
+            assert!(
+                !skips_claim_read(entry, true, false, Some(&seen)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_allowance_claim_read_keeps_every_entry_of_a_restored_checkpoint() {
+        let (_, ledger, _) = sighting_ledger(Some(Some(EntryOutcome::Done)));
+        let entry = &ledger.entries[0];
+        for source in INDEPENDENT {
+            let seen = kept_sighting(source, entry.obligation);
+            assert!(
+                !skips_claim_read(entry, true, true, Some(&seen)),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]
