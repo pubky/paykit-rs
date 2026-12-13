@@ -787,3 +787,89 @@ async fn test_wallets_open_attempt_of_the_other_within_its_orphan_age_is_being_h
     assert_eq!(w.rail.executions(&attempt), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
 }
+
+/// A monthly request for 1 btc from the start of the world's clock, and its first Billing
+/// Period.
+fn monthly_from_the_start() -> (paykit_sdk::RequestDraft, paykit_lib::periods::PeriodRef) {
+    use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
+    use pubky_dispatch_client::testing::START_MS;
+    let recurrence = Recurrence::new(
+        AnchoredRule::new(START_MS, 1, Unit::Month).unwrap(),
+        START_MS,
+        None,
+    )
+    .unwrap();
+    let january = recurrence.periods(1).unwrap()[0].into();
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt11"),
+        paykit_lib::PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+    );
+    let draft = paykit_sdk::RequestDraft::new(
+        crate::common::btc("1"),
+        paykit_lib::PaymentReference::new("plan-1").unwrap(),
+        paykit_lib::bodies::RequestDestination::Endpoints(endpoints),
+    )
+    .with_proposal_expires_at_ms(START_MS + 24 * crate::common::HOUR_MS)
+    .with_recurrence(recurrence);
+    (draft, january)
+}
+
+#[tokio::test]
+async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_paid() {
+    // The phone's automatic payment of January hangs past its orphan age: the period may
+    // already be paid (Paykit spec 7.1), so the wallet's payment of it, by hand or by its
+    // automatic policy, is refused with no doubt to confirm until the orphan is reconciled
+    // (Paykit spec 7.3, 8.2), and nothing more is paid. The phone pays by policy, as a
+    // payment by hand would mark the period manual only and stop the wallet's policy first
+    // (Paykit spec 8.3).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let (draft, january) = monthly_from_the_start();
+    let request = shop
+        .send_request(w.alice_id(), draft)
+        .await
+        .unwrap()
+        .request
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_period_automatically(&request, &january, paykit_sdk::PeriodPrice::RequestedAmount)
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.clock.advance_ms(PAST_ORPHAN_MS);
+    wallet.receive(None).await.unwrap();
+    let by_hand = wallet
+        .pay_period(&request, &january, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            by_hand.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
+        "{by_hand:?}"
+    );
+    let automatic = wallet
+        .pay_period_automatically(&request, &january, paykit_sdk::PeriodPrice::RequestedAmount)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            automatic.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
+        "{automatic:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
