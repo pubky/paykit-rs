@@ -987,6 +987,43 @@ async fn test_wallets_live_attempt_kept_before_its_app_is_removed_shows_may_be_p
 }
 
 #[tokio::test]
+async fn test_wallets_attempt_the_dispatch_shows_orphaned_alone_shows_may_be_paid() {
+    // The Dispatch shows the phone's open attempt orphaned for a reason the wallet can't see
+    // itself, such as a claim rebuilt from an upload (Dispatch spec 10.2; Dispatch wire 6.8):
+    // the phone is still listed and the orphan age hasn't passed on the service time
+    // verified, so only the kept view's flag says so. The request may already be paid
+    // (Paykit spec 7.1, 7.3).
+    use pubky_dispatch_client::testing::Fault;
+    let w = World::new();
+    let (mut wallet, _phone, request, attempt, obligation) =
+        the_wallet_sees_the_phone_hang(&w).await;
+    let mut view = wallet
+        .app()
+        .claim_evidence(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    view.attempts
+        .iter_mut()
+        .find(|a| a.attempt_id == attempt.to_bytes())
+        .unwrap()
+        .orphaned = true;
+    w.alice.dispatch().fail_next(Fault::Replace {
+        path: "claims/".into(),
+        member: "claim".into(),
+        value: view.to_value(),
+    });
+    wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
 async fn test_wallets_live_attempt_of_an_app_the_wallet_has_not_seen_join_is_being_handled() {
     // The wallet holds the request, and then the phone joins the identity and opens an
     // attempt that hangs, well within its orphan age. The wallet hasn't read the feed since,
