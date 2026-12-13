@@ -72,6 +72,24 @@ func checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     precondition(open.status == .open && open.amount == Amount(asset: "btc", value: "7"))
     precondition(open.recurrence.every == 1 && open.recurrence.unit == .day && open.periods.isEmpty)
     precondition(open.paymentReference == "checkout-7" && open.record.count == 32 && !open.manualOnly)
+    // The host names the daily Billing Periods from the recurrence, anchored at its start (Paykit wire 4.4).
+    let recurrence = open.recurrence
+    guard let first = try billingPeriodAt(recurrence: recurrence, atMs: recurrence.startsAt) else {
+        preconditionFailure("missing first period")
+    }
+    precondition(first.startsAt == recurrence.startsAt && first.endsAt == recurrence.startsAt + 86_400_000)
+    let next = try billingPeriodAt(recurrence: recurrence, atMs: first.endsAt)
+    precondition(next?.startsAt == first.endsAt)
+    let before = try billingPeriodAt(recurrence: recurrence, atMs: recurrence.startsAt - 1)
+    precondition(before == nil)
+    var invalid = recurrence
+    invalid.every = 0
+    do {
+        _ = try billingPeriodAt(recurrence: invalid, atMs: recurrence.startsAt)
+        preconditionFailure("named a period of an invalid recurrence")
+    } catch WalletError.InvalidInput(let field) {
+        precondition(field == "recurrence")
+    }
     let acceptance = try await wallet.acceptSubscription(id: id, options: nil)
     let recorded = try await wallet.messageDelivery(msgId: acceptance.msgId)
     guard case .accepted = acceptance.delivery, UUID(uuidString: acceptance.msgId) != nil,

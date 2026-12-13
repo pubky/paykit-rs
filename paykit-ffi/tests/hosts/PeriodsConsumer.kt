@@ -58,6 +58,18 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
     check(listed.status == RecurringRequestStatus.OPEN && listed.amount == Amount("btc", "7"))
     check(listed.recurrence.every == 1uL && listed.recurrence.unit == RecurrenceUnit.DAY && listed.periods.isEmpty())
     check(listed.paymentReference == "checkout-7" && listed.record.size == 32 && !listed.manualOnly)
+    // The host names the daily Billing Periods from the recurrence, anchored at its start (Paykit wire 4.4).
+    val recurrence = listed.recurrence
+    val first = checkNotNull(billingPeriodAt(recurrence, recurrence.startsAt)) { "missing first period" }
+    check(first.startsAt == recurrence.startsAt && first.endsAt == recurrence.startsAt + 86_400_000uL)
+    check(billingPeriodAt(recurrence, first.endsAt)?.startsAt == first.endsAt)
+    check(billingPeriodAt(recurrence, recurrence.startsAt - 1uL) == null)
+    try {
+        billingPeriodAt(recurrence.copy(every = 0uL), recurrence.startsAt)
+        error("named a period of an invalid recurrence")
+    } catch (error: WalletException.InvalidInput) {
+        check(error.field == "recurrence")
+    }
     val acceptance = wallet.acceptSubscription(id, null)
     check(java.util.UUID.fromString(acceptance.msgId).version() == 4)
     check(acceptance.delivery is MessageDelivery.Accepted && wallet.messageDelivery(acceptance.msgId) == acceptance.delivery)

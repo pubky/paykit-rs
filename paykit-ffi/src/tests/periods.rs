@@ -7,8 +7,8 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, run},
 };
 use crate::{
-    AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery, NativeWallet,
-    PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
+    billing_period_at, AcceptOptions, BillingPeriod, ConversionRate, ListEndpoint, MessageDelivery,
+    NativeWallet, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentResult, PeriodDetails,
     PeriodPriceChoice, RecurrenceUnit, RecurringRequest, RecurringRequestStatus, RefusalKind,
     RequestId, RuntimeTimer, WalletError, WalletFailure, WalletScopes,
 };
@@ -23,7 +23,7 @@ use paykit_sdk::{
     AllowanceRole, AppScopes, Paykit, RequestDestination, RequestDraft, UserConfirmed,
 };
 use pubky_dispatch_client::store::MemoryStore;
-use pubky_dispatch_core::json::check_uuid_v4;
+use pubky_dispatch_core::{json::check_uuid_v4, time::MAX_TIME_MS};
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{
     collections::BTreeMap,
@@ -705,4 +705,118 @@ async fn running_pay(world: &World) -> TestResult {
 fn test_payments_resume_reports_a_pay_still_running() {
     run(Backend::Scripted, running_pay);
     run(Backend::Service, running_pay);
+}
+
+/// A binding recurrence anchored at its start.
+fn anchored(
+    every: u64,
+    unit: RecurrenceUnit,
+    starts_at: u64,
+    ends_at: Option<u64>,
+) -> crate::Recurrence {
+    crate::Recurrence {
+        every,
+        unit,
+        anchor: starts_at,
+        starts_at,
+        ends_at,
+    }
+}
+
+/// The bounds of the Billing Period at `at_ms`, if any.
+fn period_at(recurrence: &crate::Recurrence, at_ms: u64) -> TestResult<Option<(u64, u64)>> {
+    Ok(billing_period_at(recurrence.clone(), at_ms)?.map(|p| (p.starts_at, p.ends_at)))
+}
+
+#[test]
+fn test_billing_period_at_returns_the_period_containing_a_time() -> TestResult {
+    // 2026-01-01T00:00:00Z, every hour: 05:30 lies in 05:00 to 06:00 (Paykit wire 4.4).
+    let hourly = anchored(1, RecurrenceUnit::Hour, 1_767_225_600_000, None);
+    assert_eq!(
+        period_at(&hourly, 1_767_245_400_000)?,
+        Some((1_767_243_600_000, 1_767_247_200_000))
+    );
+    // The first period is the one at starts_at, and the next starts at its end.
+    let first = period_at(&hourly, hourly.starts_at)?.ok_or("no first period")?;
+    assert_eq!(first, (1_767_225_600_000, 1_767_229_200_000));
+    assert_eq!(
+        period_at(&hourly, first.1)?,
+        Some((1_767_229_200_000, 1_767_232_800_000))
+    );
+
+    // 2026-01-31T00:00:00Z, every month: 2026-03-01 lies in Feb 28 to Mar 31, the boundary
+    // clamped to the month's last day and then stepped again from the anchor (Paykit wire 4.4).
+    let monthly = anchored(1, RecurrenceUnit::Month, 1_769_817_600_000, None);
+    assert_eq!(
+        period_at(&monthly, 1_772_323_200_000)?,
+        Some((1_772_236_800_000, 1_774_915_200_000))
+    );
+    assert_eq!(
+        period_at(&monthly, 1_774_915_200_000)?,
+        Some((1_774_915_200_000, 1_777_507_200_000))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_billing_period_at_returns_none_outside_the_recurrence() -> TestResult {
+    // Hourly from 00:00 to 02:30 on 2026-01-01 (Paykit wire 4.4, Paykit spec 8.2).
+    let ending = anchored(
+        1,
+        RecurrenceUnit::Hour,
+        1_767_225_600_000,
+        Some(1_767_234_600_000),
+    );
+    assert_eq!(period_at(&ending, 1_767_225_599_999)?, None);
+    // The last period is whole, so it ends after the recurrence's end.
+    assert_eq!(
+        period_at(&ending, 1_767_234_600_000)?,
+        Some((1_767_232_800_000, 1_767_236_400_000))
+    );
+    assert_eq!(period_at(&ending, 1_767_236_400_000)?, None);
+    Ok(())
+}
+
+#[test]
+fn test_billing_period_at_rejects_invalid_input() {
+    let start = 1_767_225_600_000;
+    let invalid = |recurrence: crate::Recurrence, at_ms: u64, expected: &str| {
+        let result = billing_period_at(recurrence, at_ms);
+        assert!(
+            matches!(&result, Err(WalletError::InvalidInput { field }) if field == expected),
+            "expected invalid {expected}"
+        );
+    };
+    invalid(
+        anchored(0, RecurrenceUnit::Hour, start, None),
+        start,
+        "recurrence",
+    );
+    invalid(
+        anchored(1, RecurrenceUnit::Hour, start, Some(start)),
+        start,
+        "recurrence",
+    );
+    let hourly = anchored(1, RecurrenceUnit::Hour, start, None);
+    invalid(hourly.clone(), MAX_TIME_MS + 1, "at_ms");
+    // The period at the latest wire time would end past it (Paykit wire 4.4).
+    invalid(hourly, MAX_TIME_MS, "at_ms");
+}
+
+async fn first_period_of_a_listed_request(world: &World) -> TestResult {
+    let w = Box::pin(Wallets::open(world, false)).await?;
+    let id = w.send_request("btc", true).await?;
+    let view = w.request(&id).await?;
+    // No period record exists yet, so the host names the period from the recurrence.
+    assert!(view.periods.is_empty());
+    let named = period_at(&view.recurrence, view.recurrence.starts_at)?;
+    let first = w.first()?;
+    assert_eq!(named, Some((first.starts_at, first.ends_at)));
+    w.close().await
+}
+
+#[test]
+fn test_billing_period_at_names_a_listed_request_first_period() {
+    run(Backend::Scripted, first_period_of_a_listed_request);
+    run(Backend::Service, first_period_of_a_listed_request);
 }

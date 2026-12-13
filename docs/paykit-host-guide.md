@@ -661,6 +661,15 @@ Missing details return `NoDestination`, and unsupported endpoints leave the peri
 After interruption, call `resume_payments`. Read the seller's receipt with
 `ReceiptsOf::Period` for the same request and period.
 
+Every payment call names an exact Billing Period. Get it from the request's recurrence; do
+not compute periods yourself (Paykit wire 4.4). A Rust host reads `RequestView::recurrence`
+and calls `paykit_lib::periods::Recurrence::lookup` with a time, or `first` or `periods`. A
+Kotlin or Swift host passes `RecurringRequest.recurrence` and a time to `billing_period_at`
+(`billingPeriodAt`), which returns the period containing that time, or none outside the
+recurrence. Pass the recurrence's `starts_at` for the first period and a period's `ends_at`
+for the next. The `periods` of either view list only the periods that already have a
+record.
+
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
 

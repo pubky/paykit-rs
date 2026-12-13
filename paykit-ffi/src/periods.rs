@@ -38,7 +38,8 @@ pub struct RecurringRequest {
     /// The recurrence defining this request's periods (Paykit wire 4.4).
     pub recurrence: Recurrence,
     /// The period records the payer holds, in period order. Each period is paid at the
-    /// request's amount (Paykit spec 8.2, Paykit wire 5.3).
+    /// request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
+    /// not listed: get it from [`billing_period_at`] with this request's `recurrence`.
     pub periods: Vec<PeriodView>,
 }
 
@@ -244,6 +245,40 @@ impl RecurringRequest {
                 .collect::<Result<_, _>>()?,
         })
     }
+}
+
+/// The request's Billing Period containing `at_ms`, in Unix milliseconds, or none when that
+/// time is before the first period or after the last (Paykit spec 8.2, Paykit wire 4.4). It
+/// reads no wallet and no clock.
+///
+/// A host moves between periods with it: the first period is the one at the recurrence's
+/// `starts_at`, the next is the one at a period's `ends_at`, and the previous is the one at
+/// a period's `starts_at` minus one. The last period is whole, so it may end after the
+/// recurrence's `ends_at` (Paykit wire 4.4).
+///
+/// The wallet still checks the named period, its start and the automatic payment window
+/// against verified service time when paying, so a host whose clock is wrong gets a refusal,
+/// never a wrong payment (Paykit spec 8.2).
+///
+/// # Errors
+///
+/// [`WalletError::InvalidInput`] with field `recurrence` for a recurrence the wire format
+/// refuses, such as `every` 0 or an `ends_at` not after `starts_at`, and with field `at_ms`
+/// for a time past the latest time the wire format carries, or whose period would end past
+/// it (Paykit wire 4.4).
+#[uniffi::export]
+pub fn billing_period_at(
+    recurrence: Recurrence,
+    at_ms: u64,
+) -> Result<Option<BillingPeriod>, WalletError> {
+    if at_ms > MAX_TIME_MS {
+        return Err(WalletError::invalid("at_ms"));
+    }
+    let recurrence = paykit_lib::periods::Recurrence::try_from(recurrence)?;
+    let period = recurrence
+        .lookup(at_ms)
+        .map_err(|_| WalletError::invalid("at_ms"))?;
+    Ok(period.map(|period| PeriodRef::from(period).into()))
 }
 
 /// A signed message and where its delivery stands. A kept batch goes at the wallet's next
