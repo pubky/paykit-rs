@@ -669,9 +669,11 @@ Kotlin or Swift host passes `RecurringRequest.recurrence` and a time to `billing
 recurrence. Pass the recurrence's `starts_at` for the first period and a period's `ends_at`
 for the next. The first period has no previous one, and may start at 0, so never step back
 from it. A payee can send a recurrence whose first or last period has a time outside the
-wire's range, so no message can name any of its periods: `first` and `lookup` then return
-an error, and `billing_period_at` returns none at every time. The `periods` of either view
-list only the periods that already have a record.
+wire's range, so no message can name any of its periods: `lookup` and `periods` then return
+an error, and `billing_period_at` returns none at every time. `first` returns an error only
+when the first period is out of range, and `last` only when the last one is, so a Rust host
+checks both before using either. The `periods` of either view list only the periods that
+already have a record.
 
 For a current period outside an Allowance, choose how
 the host may use the endpoint before calling `pay_period_automatically`.
