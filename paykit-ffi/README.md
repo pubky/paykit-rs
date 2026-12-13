@@ -6,9 +6,48 @@ React Native hosts use [`paykit-react-native/`](../paykit-react-native/), the `@
 
 Use a host-owned, protected store with process-wide and cross-process writer exclusion for each physical namespace. Implement key reads and an atomic, durable commit that verifies the exact owner in the same transaction. Report an unknown outcome when a commit may have applied. If acquisition may have applied before its answer was lost, report an unknown outcome. A release can be retried with the original token. It must leave a newer owner intact. A process exit must release its ownership. Keep signing material and the protected approval out of system backups and logs.
 
+No production `WalletStore` ships for Kotlin or Swift: the host writes one that meets the duties above. `EnrollmentStore` in `tests/hosts/WalletConsumer.kt` and `tests/hosts/WalletConsumer.swift` is an in-memory test double. It shows the calls, but it gives no durability, no protection and no cross-process exclusion. `DeviceStore` in `src/tests/storage.rs` is Rust test code: a SQLite file with a file lock per namespace for writer ownership, and no encryption.
+
 1. Save a random 16-byte enrollment reference, then call `beginEnrollment` for its App ID and public record path.
 2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
 3. Call `acceptApproval` with the user's selected identity and the original signed companion claim. It verifies the identity, the request, certificate and scope keys before committing the original result. An interrupted host reopens the same reference.
+
+## Enroll with the user's identity key
+
+Use this path when the host holds the user's Pubky identity secret key itself. There is then no external signer, and no Pubky auth request to copy values from. The host approves its own request (Paykit spec 3.1, 3.2, Dispatch spec 12.1).
+
+1. Save a random 16-byte enrollment reference. Call `beginEnrollment(reference)` for the App ID and `appRecordPath`.
+2. Make the four auth values below and keep them with the reference. Call `prepareEnrollment(reference, clientId, clientKey, capabilities, authSecret, scopes)`. It returns the `signedRequest`.
+3. Create the `WalletHost`. Call its `approveOwnEnrollment(identitySecret, dispatchOrigin, signedRequest, clientId, clientKey, capabilities, authSecret)`. It returns a `SelfEnrollmentApproval`.
+4. Call `acceptApproval(reference, identity, claim)` with the approval's `identity` and `claim`.
+5. Call `completeEnrollment(reference)` on the `WalletHost`.
+
+`SelfEnrollmentApproval` has three fields. `identity` is the 32-byte Ed25519 public key of the identity that approved. `claim` is the approval claim to pass to `acceptApproval`. `caps` is the Homeserver capabilities the approval granted (Dispatch spec 12.1).
+
+### The auth values
+
+An external signer reads `clientId`, `clientKey`, `capabilities` and `authSecret` from the Pubky auth request (Dispatch wire 3.9). A self-enrolling host makes them itself. Keep them with the enrollment reference: `prepareEnrollment`, `approveOwnEnrollment` and every retry must get the same four. A retry of `prepareEnrollment` with other values returns `EnrollmentConflict`. `approveOwnEnrollment` with values that the signed request doesn't bind returns `ApprovalRefused`.
+
+- `clientId` is a string that names the app. Dispatch wire 3.9 defines it as the auth request's client ID.
+- `clientKey` is exactly 32 bytes. Dispatch wire 3.9 defines it as the auth request's client key. The bindings check only its length: another length is `InvalidInput` with field `auth client key`.
+- `capabilities`: pass `appRecordPath + ":rw"`, as the test hosts do. The rule is Dispatch wire 3.9 step 3. The value names only the app's own paths, each as `path:rw` and each once, joined by `,`. It always names the app's record. It may also name the app's backup folder. It never names a path that covers `identity.json` or the signer backup. On its first call for a reference, `prepareEnrollment` refuses any other value with `InvalidInput`, field `capabilities`. The bindings give only `appRecordPath`.
+- `authSecret` is 32 fresh bytes from the platform's secure random generator. Another length is `InvalidInput` with field `auth secret`. `prepareEnrollment` keeps it in the store with the pending request.
+
+### The identity secret and the Dispatch origin
+
+`identitySecret` is the user's 32-byte Pubky identity secret key. Another length is `InvalidInput` with field `identity secret`. Paykit clears its own copy when the call ends. It never stores the key, logs it or puts it in an error. Paykit doesn't clear the `ByteArray` or `Data` the host passed, or any copy the platform made of it: those are the host's. Clear them and keep them out of logs. The signer's records go in the host's `WalletStore`.
+
+`dispatchOrigin` has the form `https://host[:port]`, with no path, query, fragment, user information or trailing slash (Dispatch wire 3.3). Any other value is `InvalidInput` with field `dispatch origin`. Paykit sets no default origin. On first use for an identity, the call enrolls the identity at that Dispatch. It publishes the identity's `identity.json` and signer backup before it approves. An origin other than the one stored for the identity returns `EnrollmentConflict`.
+
+After a crash or a failure, repeat the call with the same `signedRequest` and `dispatchOrigin`. It resumes an unfinished step and returns the original claim.
+
+### When the identity already has a signer
+
+`approveOwnEnrollment` returns `SignerRestoreRequired` when the identity already has a Dispatch account or another signer installation. Ask the user to confirm that this device takes over signing. Then call `restoreOwnSigner(identitySecret)`, and call `approveOwnEnrollment` again (Dispatch spec 12.8). Never call `restoreOwnSigner` without that confirmation. Its `identitySecret` follows the same rules as above.
+
+### The Homeserver session
+
+The `WalletHomeserver` given to that `WalletHost` must act with a session of the identity. That session must read and write `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/signer-backup.json`. An app's grant never covers `identity.json` or the signer backup (Dispatch spec 3.4, Dispatch wire 3.9 step 3), so this is the identity's own session. Creating and keeping that session is the host's duty.
 
 ## Threads, waiting and the payment method
 
@@ -45,7 +84,37 @@ A failed operation says what to do next by its error case, and each of the six c
 
 The enrollment, restore and store failures keep their own cases, and so do four that carry no `WalletFailure`: `Closed` (the wallet was shut down), `Reentrant` (a callback called the wallet), `PaymentMethodWithoutLookup` (the method can't look up a payment) and `RuntimeUnavailable` (the bindings' runtime couldn't start). Codes are fixed with the first packaged release; a code a host doesn't know is handled by its case. The "Wallet errors" table of the [host guide](../docs/paykit-host-guide.md#wallet-errors) lists every code, where it comes from, its case and what the host does.
 
+Log a wallet error by matching its case (`when` in Kotlin, `switch` in Swift). Its generated description is redacted whatever the case: in Kotlin, `toString()` and `message` give `WalletException(<redacted>)`, and in Swift, `description` and `debugDescription` give `WalletError(<redacted>)`. For the six cases above, log `failure.code()` and `failure.context()`. For `InvalidInput`, log `field`: the field's name, never its contents. For `Storage`, log `failure`. For the other cases, log a name the host writes itself. The descriptions of `HomeserverException` and `StorageException` (`HomeserverError` and `StorageError` in Swift) aren't redacted. On Android, don't log class names: a shrinker such as R8 can rename them.
+
 A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`. Use `kind()` for its data. `reason()` is fixed text, the refusal's code and what its case means: the SDK's own refusal text can quote what the Dispatch or the network said, so it never leaves the bindings. For example, `IdentityUnavailable` means the wallet needs a fresh identity before it can resume a payment. A `Divergent` refusal identifies the affected records and versions. `attemptedFailure()` exposes the original refusal when an attempt failed before handoff. A failure from the Dispatch client can also carry a typed `dispatchRefusal`, including the generation requiring recovery. `KeptBatchesAhead` identifies the earlier batch and its answer window. The separate `keptBatch` field identifies a batch retained for this call. A refusal the bindings don't recognize has the code `unknown` and comes as `Permanent`: show it, and never retry or confirm it.
+
+## Answer the Homeserver callbacks
+
+`WalletHomeserver` has three calls: `get`, `put` and `delete`. Each gets an `identity` and a `path`.
+
+- `identity` is the 32-byte Ed25519 public key of the Pubky identity whose Homeserver the call is for. The host's Pubky client finds that Homeserver; Paykit doesn't.
+- `path` is the absolute path on that Homeserver. It starts with `/pub/` or `/priv/`. Pass it on as it is.
+
+Use that identity's authenticated session for every `put`, every `delete` and every `get` under `/priv/`. A `get` under `/pub/` may read publicly.
+
+Answer `get` with null only when the Homeserver confirmed that the file is absent (HTTP 404). Answer every other failure with a `HomeserverException` (`HomeserverError` in Swift), never with null:
+
+- An authentication or authorization refusal (HTTP 401 or 403) is `Refused`.
+- No answer in time is `Timeout`.
+- A Homeserver that could not be reached is `Unavailable`.
+- A body over the host's byte limit is `TooLarge`, with that limit.
+- Any other failure is an error too, never null.
+
+`put` replaces what is at the path. Answer it only once the write is durable. A `delete` of a file that isn't there succeeds. Answer `delete` only once the delete is durable.
+
+Paykit takes `Unavailable` and `Refused` to mean that nothing was sent. For a `put` or a `delete`, answer one of them only when the write did not take effect. Answer `Timeout` when it may have.
+
+Catch what the Pubky client throws and choose the case. Paykit takes anything else a callback throws as `Unavailable`, which means nothing was sent. So never let another exception escape a write that may have applied. The limit on how long Paykit waits for a Homeserver call is in "Threads, waiting and the payment method" above.
+
+A Homeserver failure reaches the wallet's caller in one of two ways:
+
+- From `approveOwnEnrollment` and `restoreOwnSigner`, a Homeserver failure, `Refused` included, comes as `RetryLater` with code `homeserver`. A `homeserver` failure there that persists can mean that the session lacks the paths in "The Homeserver session" above.
+- A Homeserver call made inside another wallet call goes through the Dispatch client. When it fails that call, it comes with a transport code of the "Wallet errors" table in the [host guide](../docs/paykit-host-guide.md#wallet-errors): `Unavailable` as `transport`, `Refused` as `transport_refused`, `Timeout` as `transport_no_answer` and `TooLarge` as `transport_answer_too_large`.
 
 ## Restore the wallet from a protected backup
 
@@ -87,7 +156,7 @@ paykit-ffi/generate-bindings.sh target/release/paykit-bindgen \
     target/release/libpaykit.dylib "$OUT"
 ```
 
-Generate into a fresh `OUT` folder whenever the generated names change: the Swift commands below compile `"$OUT"/swift/*.swift`, and an older generated file left beside the new one would be compiled with it. Otherwise pass `Paykit.swift` and `WalletRedaction.swift` explicitly. On Linux use `libpaykit.so` for generation. Use the generated Swift support files and Kotlin source together with their matching native library. Default descriptions redact approval requests, protected store values, payment journal entries and their related payment data. Read typed fields explicitly when displaying a payment to the user.
+Generate into a fresh `OUT` folder whenever the generated names change: the Swift commands below compile `"$OUT"/swift/*.swift`, and an older generated file left beside the new one would be compiled with it. Otherwise pass `Paykit.swift` and `WalletRedaction.swift` explicitly. On Linux use `libpaykit.so` for generation. Use the generated Swift support files and Kotlin source together with their matching native library. Default descriptions redact approval requests, protected store values, payment journal entries, their related payment data and wallet errors. Read typed fields explicitly when displaying a payment to the user.
 
 ### Android
 
