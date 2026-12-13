@@ -526,7 +526,7 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
         "/{}/pub/pubky-dispatch/v1/apps/",
         zbase32_encode(&seller_id)
     );
-    let reads: Vec<&str> = calls
+    let reads: Vec<(&str, &str)> = calls
         .iter()
         .filter_map(|call| match &call.kind {
             CallKind::Net(net)
@@ -534,12 +534,16 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
                     && net.method == "GET"
                     && net.path.starts_with(&records) =>
             {
-                Some(net.path.as_str())
+                let outcome = net
+                    .answer
+                    .as_ref()
+                    .map_or("unanswered", |answer| answer.outcome.as_str());
+                Some((net.path.as_str(), outcome))
             }
             _ => None,
         })
         .collect();
-    let distinct: BTreeSet<&str> = reads.iter().copied().collect();
+    let distinct: BTreeSet<&str> = reads.iter().map(|(path, _)| *path).collect();
     assert_eq!(
         (reads.len(), distinct.len()),
         (apps.len(), apps.len()),
@@ -548,6 +552,25 @@ async fn public_endpoint_several_apps(lab: &Lab) -> TestResult {
         reads.len(),
         distinct.len(),
         apps.len()
+    );
+    // An empty record and a missing one both give no endpoint and no failure, so only the
+    // reads tell the stall's published record from the till's absent one.
+    let expected: BTreeMap<String, &str> = apps
+        .iter()
+        .zip(["found", "found", "missing"])
+        .map(|(app, outcome)| {
+            let path = format!("{records}{}.json", zbase32_encode(&app.app_id()));
+            (path, outcome)
+        })
+        .collect();
+    let answered: BTreeMap<String, &str> = reads
+        .iter()
+        .map(|(path, outcome)| ((*path).to_owned(), *outcome))
+        .collect();
+    assert_eq!(
+        answered, expected,
+        "read_public_endpoints: the shop's and the stall's app records are found, the till's \
+         is missing"
     );
 
     let outcome = Box::pin(lab.measure(&PAY_PUBLIC_ENDPOINT_SEVERAL_APPS, async {
