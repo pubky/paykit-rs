@@ -659,6 +659,13 @@ impl NativeWallet {
     /// Check the proof against its destination, amount and time limits. Return the method's
     /// verified payment time in Unix milliseconds, or no time for an unconfirmed payment
     /// or a settlement credited elsewhere (Paykit spec 8.1, 8.4).
+    ///
+    /// It runs the same checks as `confirm_payment` and fails the same way, such as with
+    /// `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
+    /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). It writes
+    /// no receipt, but reads the settlement's bucket and can raise the `CreditNeedsUser` and
+    /// `SettlementBucketFull` notices. It can't carry the user's confirmation: only
+    /// `confirm_payment` with `ReceiptDetails` can.
     pub async fn verify_payment(&self, record: Vec<u8>) -> Result<Option<u64>, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| Box::pin(async move { Ok(app.verify_payment(&record).await?) }))
@@ -668,6 +675,12 @@ impl NativeWallet {
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
     /// existing receipt ID on repeat, or no ID for an unconfirmed or already credited settlement.
     /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire 4.11).
+    ///
+    /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
+    /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
+    /// (`NeedsUser`), as `verify_payment` does. Show the risk, and call again with
+    /// `maybe_credited_confirmed` or `unmarked_credit_confirmed` set in `ReceiptDetails` only
+    /// on the user's explicit confirmation.
     pub async fn confirm_payment(
         &self,
         record: Vec<u8>,
