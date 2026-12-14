@@ -334,8 +334,11 @@ Dispatch's directory for this upkeep, once after each load (Dispatch spec 4.2),
 and so returns one round trip later. For an app that publishes its record, the
 Dispatch client's read also checks the record's copy on the Homeserver, one
 more round trip: at the first receive after a load, then at most every 10
-minutes, or whenever a publication is owed. These reads come after the
-received messages are durable, so nothing is lost.
+minutes, or whenever a publication is owed. When no work on the record was
+left from before the load, these reads come after the received messages are
+durable, so nothing is lost. When a record delivery is still owed or a renewal
+waits to be taken, the directory read comes first, before any message is
+taken: if it fails, that receive fails with nothing received.
 
 While the store couldn't tell whether the last write of the record was applied,
 every receive sets `app_record_owed`: neither a receive's upkeep nor
