@@ -443,9 +443,21 @@ impl Lab {
         app_id: [u8; 16],
         store: Arc<MemoryStore>,
     ) -> TestResult<Paykit> {
+        Box::pin(self.load_with(owner, app, app_id, store, PaykitConfig::default())).await
+    }
+
+    /// [`Lab::load`], the app on `config`.
+    pub async fn load_with(
+        &self,
+        owner: &Owner,
+        app: &str,
+        app_id: [u8; 16],
+        store: Arc<MemoryStore>,
+        config: PaykitConfig,
+    ) -> TestResult<Paykit> {
         Ok(Box::pin(Paykit::load(
             self.env(owner, app, store)?,
-            PaykitConfig::default(),
+            config,
             app_id,
             self.rail.clone(),
             self.timer.clone(),

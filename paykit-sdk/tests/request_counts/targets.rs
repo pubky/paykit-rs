@@ -770,6 +770,35 @@ const JOIN_PUBLISHING_APP: Row = Row {
     },
 };
 
+/// "Latency is judged on a stated network profile for the user's own actions: [...] a first
+/// contact and a cold start" (Paykit spec 14; Paykit spec 18): a cold start has no count.
+/// Beyond the warm receive's feed read and durable batch, the app record's upkeep has the
+/// Dispatch client read the app's own directory entry once after a load (Dispatch spec 4.2,
+/// "The base after a load"), a call the design rule doesn't list.
+const RECEIVE_AFTER_LOAD: Row = Row {
+    action: "receive_after_load",
+    cite: "Paykit spec 14, 18",
+    target: Target::None {
+        why: "the spec names a cold start among the actions judged for latency but sets it no \
+              count of requests or rounds",
+    },
+};
+
+/// [`RECEIVE_AFTER_LOAD`], of a wallet that publishes its app record. "Latency is judged on
+/// a stated network profile for the user's own actions: [...] a first contact and a cold
+/// start" (Paykit spec 14; Paykit spec 18): a cold start has no count. Beyond the directory
+/// read, an app that publishes its record also reads the record's copy on its own
+/// Homeserver (Dispatch spec 4.2, "Where it lives"), which Section 14's list of Homeserver
+/// calls outside the critical path doesn't name.
+const RECEIVE_AFTER_LOAD_PUBLISHING: Row = Row {
+    action: "receive_after_load_publishing",
+    cite: "Paykit spec 14, 18",
+    target: Target::None {
+        why: "the spec names a cold start among the actions judged for latency but sets it no \
+              count of requests or rounds",
+    },
+};
+
 /// Every counted action's row.
 pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
@@ -808,6 +837,8 @@ pub const TARGETS: &[Row] = &[
     APPROVE_APP,
     JOIN_APP,
     JOIN_PUBLISHING_APP,
+    RECEIVE_AFTER_LOAD,
+    RECEIVE_AFTER_LOAD_PUBLISHING,
 ];
 
 /// The actions of [`TARGETS`] counted on the scripted backend only: the service never

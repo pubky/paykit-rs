@@ -10,11 +10,12 @@ use paykit_lib::identifiers::{
 };
 use paykit_lib::{Asset, Decimal, PaymentAmount};
 use paykit_sdk::{
-    MessageDelivery, PayOptions, PayOutcome, Paykit, RequestDraft, RequestRef, SentRequest,
+    AppScopes, MessageDelivery, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestDraft,
+    RequestRef, SentRequest,
 };
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 
-use crate::lab::{on_both_backends, Lab};
+use crate::lab::{admit_each_other, on_both_backends, Lab};
 use crate::report::Action;
 use crate::TestResult;
 
@@ -78,6 +79,12 @@ const LOAD_FRESH_HANDLE: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+const RECEIVE_AFTER_LOAD: Action = Action {
+    name: "receive_after_load",
+    what: "the wallet, closed after it received a seller's first request, is opened again from its store with Paykit::load and receives a request the seller sent while it was closed: the first receive after a load",
+    window: false,
+    store_bytes_vary: false,
+};
 const IDLE_FOREGROUND_10_MINUTES: Action = Action {
     name: "idle_foreground_10_minutes",
     what: "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer",
@@ -106,6 +113,19 @@ async fn test_request_counts_paying_requests_matches_observed() -> TestResult {
 #[tokio::test]
 async fn test_request_counts_loading_and_idling_match_observed() -> TestResult {
     on_both_backends(loading_and_idling).await
+}
+
+#[tokio::test]
+async fn test_request_counts_receive_after_load_matches_observed() -> TestResult {
+    on_both_backends(async |lab: &Lab| {
+        Box::pin(receive_after_load(
+            lab,
+            &RECEIVE_AFTER_LOAD,
+            PaykitConfig::default(),
+        ))
+        .await
+    })
+    .await
 }
 
 /// The shop's first request to the payer, received; a second, received; and a read with
@@ -220,6 +240,38 @@ async fn loading_and_idling(lab: &Lab) -> TestResult {
     }))
     .await?;
     Ok(())
+}
+
+/// Measure `action`: the wallet, on `config`, received the shop's first request and was
+/// closed; the shop sent a second while it was closed; the wallet is opened again from its
+/// store, and its first receive takes that second request.
+pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig) -> TestResult {
+    let mut payer = Box::pin(lab.enroll("payer")).await?;
+    let mut seller = Box::pin(lab.enroll("seller")).await?;
+    let (mut wallet, wallet_store) = Box::pin(lab.join_with(
+        &mut payer,
+        "wallet",
+        AppScopes::new().pay().manage_contacts().build()?,
+        config.clone(),
+    ))
+    .await?;
+    let (mut shop, _) = Box::pin(lab.join(
+        &mut seller,
+        "shop",
+        AppScopes::new().request().manage_contacts().build()?,
+    ))
+    .await?;
+    Box::pin(admit_each_other(&mut wallet, &mut shop)).await?;
+    Box::pin(request_received(&mut wallet, &mut shop, "order-1")).await?;
+    let payer_id = wallet.identity();
+    let app_id = wallet.app_id();
+    drop(wallet);
+
+    let draft = invoice("0.0003", "order-2", "lnbc-order-2")?;
+    let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
+    let mut wallet =
+        Box::pin(lab.load_with(&payer, "wallet", app_id, wallet_store, config)).await?;
+    Box::pin(receive_measured(lab, action, &mut wallet, &sent)).await
 }
 
 /// Measure `action`: the shop sends `draft` to `payer`, whose inbox accepts it.
