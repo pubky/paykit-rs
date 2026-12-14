@@ -15,6 +15,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 
+use crate::calls::{CallKind, Callee};
 use crate::lab::{admit_each_other, on_both_backends, Lab};
 use crate::report::Action;
 use crate::TestResult;
@@ -82,6 +83,13 @@ const LOAD_FRESH_HANDLE: Action = Action {
 const RECEIVE_AFTER_LOAD: Action = Action {
     name: "receive_after_load",
     what: "the wallet, closed after it received a seller's first request, is opened again from its store with Paykit::load and receives a request the seller sent while it was closed: the first receive after a load",
+    window: false,
+    store_bytes_vary: false,
+};
+/// The receive after [`RECEIVE_AFTER_LOAD`]'s, checked in the scenario rather than filed.
+const RECEIVE_NEXT_AFTER_LOAD: Action = Action {
+    name: "receive_next_after_load",
+    what: "the loaded wallet's next receive, of a request the seller sent just after the first",
     window: false,
     store_bytes_vary: false,
 };
@@ -271,7 +279,43 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
     let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
     let mut wallet =
         Box::pin(lab.load_with(&payer, "wallet", app_id, wallet_store, config)).await?;
-    Box::pin(receive_measured(lab, action, &mut wallet, &sent)).await
+    Box::pin(receive_measured(lab, action, &mut wallet, &sent)).await?;
+
+    // The directory read after a load is made once (Dispatch spec 4.2, "The base after a
+    // load"), and a publishing app checks its Homeserver copy at most once per 10 minutes:
+    // the next receive, moments later, makes only a warm receive's feed read and batch.
+    let draft = invoice("0.0003", "order-3", "lnbc-order-3")?;
+    let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
+    let (read, _, calls) = Box::pin(lab.measure_unfiled(&RECEIVE_NEXT_AFTER_LOAD, async {
+        Ok(Box::pin(wallet.receive(None)).await?)
+    }))
+    .await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    let requests: Vec<(Callee, &str, &str)> = calls
+        .iter()
+        .filter_map(|call| match &call.kind {
+            CallKind::Net(net) => Some((
+                net.callee,
+                net.method.as_str(),
+                net.path.rsplit('/').next().unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            (Callee::OwnDispatch, "GET", "feed"),
+            (Callee::OwnDispatch, "POST", "ops"),
+        ],
+        "{}: the next receive after a load",
+        action.name
+    );
+    Ok(())
 }
 
 /// Measure `action`: the shop sends `draft` to `payer`, whose inbox accepts it.
