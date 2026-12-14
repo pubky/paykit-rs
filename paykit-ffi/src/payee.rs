@@ -682,8 +682,10 @@ impl NativeWallet {
     /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
     /// (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
     /// while this record, or another of the same payer, is held as divergent. Show the risk,
-    /// and call again with `maybe_credited_confirmed` or `unmarked_credit_confirmed` set in
-    /// `ReceiptDetails` only on the user's explicit confirmation.
+    /// and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
+    /// that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
+    /// `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
+    /// double-credit check, so never set both for one confirmation.
     pub async fn confirm_payment(
         &self,
         record: Vec<u8>,
