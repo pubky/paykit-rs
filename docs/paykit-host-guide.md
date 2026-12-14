@@ -329,6 +329,17 @@ says nothing of these. Any other upkeep failure fails the receive. The record
 is tried again at the next receive that tries the upkeep, and
 `update_own_record` tries it at once and returns its outcome.
 
+The first receive after `Paykit::load` also reads the app's own entry in its
+Dispatch's directory for this upkeep, once after each load (Dispatch spec 4.2),
+and so returns one round trip later. For an app that publishes its record, the
+Dispatch client's read also checks the record's copy on the Homeserver, one
+more round trip: at the first receive after a load, then at most every 10
+minutes, or whenever a publication is owed. When no work on the record was
+left from before the load, these reads come after the received messages are
+durable, so nothing is lost: if the own Dispatch doesn't answer the directory
+read, the receive still returns what it received and sets `app_record_owed`,
+and the next receive reads the entry again.
+
 While the store couldn't tell whether the last write of the record was applied,
 every receive sets `app_record_owed`: neither a receive's upkeep nor
 `update_own_record` changes or renews the record until the app is loaded again
