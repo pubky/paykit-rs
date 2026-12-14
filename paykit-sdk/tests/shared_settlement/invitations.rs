@@ -5,7 +5,7 @@ use paykit_sdk::{MessageDelivery, Refusal, RequestStatus, SentRequest};
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::client::{Credentials, DispatchClient};
 use pubky_dispatch_client::transport::{Request, Response};
-use pubky_dispatch_core::enc::unb64_array;
+use pubky_dispatch_core::enc::{pubky_id, unb64_array};
 use std::sync::Mutex;
 
 #[tokio::test]
@@ -270,15 +270,23 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     ))
     .await?;
     let label = paykit_lib::Label::new("checkout")?;
-    // Each inbox append's invite code header and the status it was answered with.
-    let appends = Arc::new(Mutex::new(Vec::<(Option<String>, u16)>::new()));
-    let observed = Arc::clone(&appends);
+    // Every request to the buyer's Dispatch (`PUT /peers`, `GET /directory`, `POST /inbox`
+    // and the buyer's own calls), with its invite code header and the answer it got.
+    let account = format!("/v1/{}/", pubky_id(&buyer.identity()));
+    let calls = Arc::new(Mutex::new(Vec::<Call>::new()));
+    let observed = Arc::clone(&calls);
     world.distort(move |request, response| {
-        if request.method == "POST" && request.path_and_query.contains("/inbox?") {
-            observed.lock().unwrap().push((
-                request.header("Dispatch-Invite-Code").map(str::to_owned),
-                response.status,
-            ));
+        if request.path_and_query.contains(&account) {
+            let error = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("code")?.as_str().map(str::to_owned));
+            observed.lock().unwrap().push(Call {
+                method: request.method.clone(),
+                path: request.path_and_query.clone(),
+                invite_code: request.header("Dispatch-Invite-Code").map(str::to_owned),
+                status: response.status,
+                error,
+            });
         }
     });
 
@@ -306,6 +314,7 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     // A used-up or expired code admits no one (Dispatch spec 7).
     let (_shop_c_signer, mut shop_c) =
         Box::pin(labelled_seller(world, "shop-c", &label, &rail)).await?;
+    let sent = calls.lock().unwrap().len();
     let waiting = Box::pin(shop_c.send_request(
         buyer.identity(),
         request("admitted")?.with_invite_code(code.code.clone()),
@@ -315,9 +324,29 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
         waiting.delivery,
         MessageDelivery::WaitingForAdmission { .. }
     ));
+    // shop-c presented the code and was refused for it, by whichever request of the
+    // delivery went first; no request that presented it was taken.
+    {
+        let tried = &calls.lock().unwrap()[sent..];
+        assert!(
+            tried.iter().any(|call| {
+                call.invite_code.as_deref() == Some(code.code.as_str())
+                    && call.status == 403
+                    && call.error.as_deref() == Some("not_admitted")
+            }),
+            "no refused request presented the code: {tried:?}"
+        );
+        assert!(
+            tried
+                .iter()
+                .filter(|call| call.invite_code.is_some())
+                .all(|call| call.status == 403),
+            "a request that presented the code was taken: {tried:?}"
+        );
+    }
 
     buyer.allow_connect(&shop_c.identity()).await?;
-    let admitted = appends.lock().unwrap().len();
+    let admitted = calls.lock().unwrap().len();
     let mut delivery = None;
     for _ in 0..8 {
         world.advance_ms(60_000);
@@ -332,13 +361,18 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
         matches!(delivery, Some(MessageDelivery::Accepted { .. })),
         "request after admission: {delivery:?}"
     );
-    // The refused code is not presented again; the same message goes by ordinary
-    // admission (Dispatch spec 11).
-    let retries = appends.lock().unwrap()[admitted..].to_vec();
-    assert!(retries.iter().all(|(code, _)| code.is_none()));
+    // The refused code is not presented again by any request, identity delivery,
+    // directory read or append; the same message goes by ordinary admission (Dispatch
+    // spec 11).
+    let retries = calls.lock().unwrap()[admitted..].to_vec();
+    assert!(
+        retries.iter().all(|call| call.invite_code.is_none()),
+        "a request after admission presented a code: {retries:?}"
+    );
     assert!(retries
-        .last()
-        .is_some_and(|(_, status)| (200..300).contains(status)));
+        .iter()
+        .rfind(|call| call.method == "POST" && call.path.contains("/inbox?"))
+        .is_some_and(|call| (200..300).contains(&call.status)));
 
     let mut expected = Vec::new();
     if let Some(used) = &used {
@@ -346,6 +380,17 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     }
     expected.push((&waiting, None, "admitted"));
     Box::pin(read_invitations(&mut buyer, &expected, label.as_str())).await
+}
+
+/// A request to a Dispatch as the test saw it, and the answer it got.
+#[derive(Clone, Debug)]
+struct Call {
+    method: String,
+    path: String,
+    invite_code: Option<String>,
+    status: u16,
+    /// The error code of an error answer (Dispatch wire 7.6).
+    error: Option<String>,
 }
 
 fn request(reference: &str) -> TestResult<RequestDraft> {
