@@ -1548,9 +1548,10 @@ impl Paykit {
     /// record, or another of the same payer, was seen divergent and its user hasn't
     /// confirmed it as the refusal shows it, that it may hold a credit
     /// ([`crate::DivergentRecord::may_hold_credit`]), or the messages kept over it wait to
-    /// be written; [`Refusal::SettlementBucketFull`] when the Dispatch refuses the write of
-    /// the settlement's bucket without keeping the batch, unless the user confirmed an
-    /// unmarked credit (Paykit wire 5.7); [`PaykitError::SettlementNoticeUnavailable`] when
+    /// be written; [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked
+    /// credit, when the Dispatch refuses the write of the settlement's bucket without
+    /// keeping the batch, as for its size (`too_large`, Paykit wire 5.7);
+    /// [`PaykitError::SettlementNoticeUnavailable`] when
     /// a new bucket gets no record slot, the batch stays kept, and its warning can't be
     /// saved; [`PaykitError::Conflict`] when the record keeps changing under the write;
     /// [`Refusal::NotNow`] with [`crate::NotNowReason::CallAgain`] when the receipt's
