@@ -410,7 +410,8 @@ pub enum RequestStatus {
     Open,
     /// This app's attempt is open.
     BeingPaidHere,
-    /// "Being handled by your other wallet": another own app's attempt is open.
+    /// "Being handled by your other wallet": another own app's attempt is open and not
+    /// orphaned.
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, or a
     /// one-time request whose payer record lost its payment history to deletion (Paykit spec
@@ -2354,9 +2355,37 @@ impl Paykit {
         if let Some(view) = view {
             match view.status {
                 ClaimStatus::Settled => return Ok(RequestStatus::Paid),
+                ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
+                    return Ok(RequestStatus::BeingPaidHere);
+                }
                 ClaimStatus::Attempting => {
-                    return Ok(if view.owner == Some(self.app_id()) {
-                        RequestStatus::BeingPaidHere
+                    // Another own app's attempt stays open once orphaned, until it is
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
+                    // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
+                    // the kept view shows orphaned, whose owner the app's copy of
+                    // `identity.json` lists as removed, or whose orphan age has passed on the
+                    // highest service time verified, which the Dispatch has reached too. The
+                    // three clauses mirror the orphan rule of Dispatch spec 10.2 and Dispatch
+                    // wire 6.8 ("Orphaned"): owner not current, `now >= opened_at +
+                    // orphan_after`, or rebuilt from an upload, which only the view's flag
+                    // carries. The Dispatch's `Attempt::orphaned` encodes that rule, but on
+                    // the service's `Attempt` and a known `now`; the app holds an
+                    // `AttemptView` and may have verified no service time yet. The kept view
+                    // is rendered when the claim was last read, so neither a later removal nor
+                    // the passing age shows in its flag. An owner that copy doesn't list yet
+                    // may have just joined, and its attempt is still live.
+                    let doc = self.app.own_identity();
+                    let orphaned = view.attempts.iter().any(|a| {
+                        a.outcome == Outcome::Open
+                            && (a.orphaned
+                                || doc.lists_removed(&a.owner)
+                                || self.reached(Some(
+                                    a.opened_at
+                                        .saturating_add(a.orphan_after.saturating_mul(1000)),
+                                )))
+                    });
+                    return Ok(if orphaned {
+                        RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
                     });
