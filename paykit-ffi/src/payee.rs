@@ -665,9 +665,10 @@ impl NativeWallet {
     /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). A time
     /// from this call doesn't promise a credit: `confirm_payment` can also fail with
     /// `divergent` (`NeedsUser`), with `settlement_bucket_full` when the Dispatch refuses the
-    /// bucket's write, and with `conflict`. It writes no receipt, but reads the settlement's
-    /// bucket and can raise the `CreditNeedsUser` and `SettlementBucketFull` notices. It can't
-    /// carry the user's confirmation: only `confirm_payment` with `ReceiptDetails` can.
+    /// bucket's write for its size, and with `conflict`. It writes no receipt, but reads the
+    /// settlement's bucket and can raise the `CreditNeedsUser` and `SettlementBucketFull`
+    /// notices. It can't carry the user's confirmation: only `confirm_payment` with
+    /// `ReceiptDetails` can.
     pub async fn verify_payment(&self, record: Vec<u8>) -> Result<Option<u64>, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| Box::pin(async move { Ok(app.verify_payment(&record).await?) }))
