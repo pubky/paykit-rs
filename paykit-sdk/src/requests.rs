@@ -3474,3 +3474,193 @@ mod stop_order_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod selling_tests {
+    use paykit_lib::{Asset, Decimal, PaymentEndpointPayload};
+
+    use super::*;
+    use crate::testkit::Dispatches;
+
+    /// A one-time draft of 1 btc to a Lightning endpoint.
+    fn draft() -> RequestDraft {
+        let mut endpoints = std::collections::BTreeMap::new();
+        endpoints.insert(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+            PaymentEndpointPayload::new("lnbc1invoice").unwrap(),
+        );
+        RequestDraft::new(
+            PaymentAmount {
+                value: Decimal::new("1").unwrap(),
+                asset: Asset::new("btc").unwrap(),
+            },
+            PaymentReference::new("order-1").unwrap(),
+            RequestDestination::Endpoints(endpoints),
+        )
+    }
+
+    /// Alice's paying wallet, admitting bob.
+    async fn wallet(w: &Dispatches) -> Paykit {
+        let mut wallet = w
+            .join(
+                &w.alice,
+                "wallet",
+                crate::AppScopes::new().pay().build().unwrap(),
+            )
+            .await;
+        wallet
+            .app_mut()
+            .invite(&w.bob.identity().public())
+            .await
+            .unwrap();
+        wallet
+    }
+
+    /// Bob's shop, holding `paykit_request`.
+    async fn shop(w: &Dispatches) -> Paykit {
+        w.join(
+            &w.bob,
+            "shop",
+            crate::AppScopes::new().request().build().unwrap(),
+        )
+        .await
+    }
+
+    /// Bob's app holding `paykit_request:shop1` and `paykit_request:shop2`, and no plain
+    /// `paykit_request`.
+    async fn two_labels(w: &Dispatches) -> Paykit {
+        let scopes = crate::AppScopes::new()
+            .request_label(&Label::parse("shop1").unwrap())
+            .request_label(&Label::parse("shop2").unwrap())
+            .build()
+            .unwrap();
+        w.join(&w.bob, "shop", scopes).await
+    }
+
+    /// An app holding only labelled selling scopes, more than one, with no selling label
+    /// configured, sends nothing: no label is its own to pick (Paykit spec 3.1).
+    #[tokio::test]
+    async fn test_labels_multi_label_app_without_selling_label_is_refused() {
+        let w = Dispatches::new();
+        let mut wallet = wallet(&w).await;
+        let mut shop = two_labels(&w).await;
+        let refused = shop
+            .send_request(w.alice.identity().public(), draft())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused.refusal(), Some(Refusal::Label(_))),
+            "{refused:?}"
+        );
+        // Nothing written or queued.
+        assert!(shop.payee_activity().await.unwrap().is_empty());
+        assert!(shop
+            .app
+            .queued_messages(crate::protocol::BACKUP_NAME)
+            .await
+            .unwrap()
+            .is_empty());
+        let summary = wallet.receive(None).await.unwrap();
+        assert!(summary.applied.is_empty(), "{summary:?}");
+    }
+
+    /// The same app, configured with one of its labels, sends under that label (Paykit spec
+    /// 3.1).
+    #[tokio::test]
+    async fn test_labels_multi_label_app_sends_under_its_selling_label() {
+        let w = Dispatches::new();
+        let mut wallet = wallet(&w).await;
+        let mut shop = two_labels(&w).await;
+        shop.config.selling_label = Some(Label::parse("shop2").unwrap());
+        let request = shop
+            .send_request(w.alice.identity().public(), draft())
+            .await
+            .unwrap()
+            .request
+            .unwrap();
+        let sales = shop.payee_activity().await.unwrap();
+        assert_eq!(sales.len(), 1);
+        assert_eq!(sales[0].label.as_deref(), Some("shop2"));
+        wallet.receive(None).await.unwrap();
+        let view = wallet.request(&request).await.unwrap();
+        assert_eq!(view.label.as_deref(), Some("shop2"));
+    }
+
+    /// A payee's cancellation of a request the payer has cancelled already is refused, and
+    /// sends nothing: the record holds a cancellation from either side (Paykit spec 8.1).
+    #[tokio::test]
+    async fn test_requests_cancel_sent_request_refused_after_the_payers_cancellation() {
+        let w = Dispatches::new();
+        let mut wallet = wallet(&w).await;
+        let mut shop = shop(&w).await;
+        let request = shop
+            .send_request(w.alice.identity().public(), draft())
+            .await
+            .unwrap()
+            .request
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        wallet.cancel_request(&request, None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sales = shop.payee_activity().await.unwrap();
+        assert_eq!(sales[0].status, PayeeStatus::Cancelled);
+
+        let refused = shop
+            .cancel_sent_request(&sales[0].record, None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.refusal(), Some(&Refusal::Cancelled));
+        assert!(shop
+            .app
+            .queued_messages(crate::protocol::BACKUP_NAME)
+            .await
+            .unwrap()
+            .is_empty());
+        let summary = wallet.receive(None).await.unwrap();
+        assert!(summary.applied.is_empty(), "{summary:?}");
+    }
+
+    /// A proof that crosses the payee's cancellation still counts as payment: the record
+    /// shows it as received, and the payee credits it (Paykit spec 8.1, "Messages that
+    /// cross").
+    #[tokio::test]
+    async fn test_requests_proof_crossing_the_payees_cancellation_is_credited() {
+        let w = Dispatches::new();
+        let mut wallet = wallet(&w).await;
+        let mut shop = shop(&w).await;
+        // One payment method for both sides, so the payee's check finds the payer's payment.
+        shop.rail = std::sync::Arc::clone(&wallet.rail);
+        let request = shop
+            .send_request(w.alice.identity().public(), draft())
+            .await
+            .unwrap()
+            .request
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        let outcome = wallet
+            .pay_request(&request, crate::PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(
+            matches!(outcome, crate::PayOutcome::Paid { .. }),
+            "{outcome:?}"
+        );
+
+        // The payee cancels before it receives the proof.
+        let record = shop.payee_activity().await.unwrap()[0].record;
+        shop.cancel_sent_request(&record, None).await.unwrap();
+        shop.receive(None).await.unwrap();
+        let sales = shop.payee_activity().await.unwrap();
+        assert_eq!(sales[0].status, PayeeStatus::ProofReceived);
+        let held = shop.payee_record(&record).await.unwrap().1;
+        assert!(held.cancellation.is_some() && held.proof.is_some());
+
+        let receipt = shop.confirm_payment(&record).await.unwrap();
+        assert!(receipt.is_some());
+        assert_eq!(
+            shop.payee_activity().await.unwrap()[0].status,
+            PayeeStatus::Receipted
+        );
+    }
+}
