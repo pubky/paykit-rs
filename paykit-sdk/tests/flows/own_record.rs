@@ -2,6 +2,7 @@
 //! a payee app that publishes its record, with `expires_at` and renewal past half its
 //! lifetime, and the capabilities of a paying app.
 
+mod go_ahead;
 mod receive_upkeep;
 mod restored_publication;
 mod saved_edits;

@@ -1,0 +1,266 @@
+name: npm Package
+
+# Publishes @synonymdev/react-native-paykit with the prebuilt iOS XCFramework
+# and Android libraries. A manual run builds the same tag but only runs
+# `npm publish --dry-run`.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version or tag to dry-run (e.g., v0.2.0-rc1 or 0.2.0-rc1); nothing is published"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.versions.outputs.commit }}
+      version: ${{ steps.release.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The same tag rule as the Gradle Package workflow.
+      - name: Select the release tag
+        id: release
+        env:
+          REQUESTED: ${{ inputs.version || github.event.release.tag_name }}
+        run: |
+          set -eu
+          version="${REQUESTED#v}"
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-alpha\.[0-9]+|-rc[0-9]+)?$ ]] || {
+            echo "Expected a Paykit release version" >&2; exit 1;
+          }
+          if [[ $GITHUB_EVENT_NAME == release && $REQUESTED != "v$version" ]]; then
+            echo "The published release must use the v-prefixed package tag" >&2; exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          persist-credentials: false
+
+      # Checked before the builds. Every later job checks out this commit, so
+      # a tag moved during the run can't publish what wasn't checked.
+      - name: Check the package versions in the tag
+        id: versions
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -eu
+          workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          [[ $VERSION == "$workspace" ]] || { echo "Tag differs from workspace version $workspace" >&2; exit 1; }
+          package=$(python3 -c 'import json; print(json.load(open("paykit-react-native/package.json"))["version"])')
+          [[ $package == "$workspace" ]] || {
+            echo "React Native package version $package differs from workspace version $workspace" >&2; exit 1;
+          }
+          echo "commit=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
+
+  # No caches in this workflow: its artifacts are published, so it does not
+  # restore caches written by pull request jobs. Both builds use the
+  # production ubrn.config.yaml, never the test-wallet one.
+  ios:
+    name: Build iOS XCFramework
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: paykit-react-native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: paykit-react-native/.nvmrc
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # Only the XCFramework is uploaded: the `android` job generates the
+      # bindings that the package ships.
+      - name: Build Rust libraries and XCFramework
+        run: npm run build:ios:xcframework
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: react-native-ios
+          path: paykit-react-native/SynonymdevReactNativePaykitFramework.xcframework
+          if-no-files-found: error
+
+  android:
+    name: Build Android libraries
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: paykit-react-native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      # Same setup as the React Native workflow, with no Gradle cache.
+      - uses: ./.github/actions/rn-android-setup
+        with:
+          gradle-cache: 'false'
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: paykit-react-native/.nvmrc
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # Also generates and prepares the TypeScript and C++ bindings that the
+      # package ships.
+      - name: Build Rust libraries and bindings
+        run: npm run build:android
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: react-native-android
+          # Common root is paykit-react-native/, so the layout is kept.
+          path: |
+            paykit-react-native/android/src/main/jniLibs
+            paykit-react-native/src/generated
+            paykit-react-native/cpp/generated
+          if-no-files-found: error
+
+  # Builds lib/ and the tarball. This job runs dependency code (install
+  # scripts, bob, Babel, tsc), so it gets no OIDC token: only `publish`
+  # holds `id-token: write`, and it runs no dependency code.
+  package:
+    name: Pack the npm package
+    needs: [version, ios, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      node-version: ${{ steps.node.outputs.version }}
+    defaults:
+      run:
+        working-directory: paykit-react-native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: paykit-react-native/.nvmrc
+
+      # `publish` has no checkout, so it takes the Node version from here.
+      - name: Read the Node version
+        id: node
+        run: echo "version=$(tr -d '[:space:]' < .nvmrc)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: react-native-ios
+          path: paykit-react-native/SynonymdevReactNativePaykitFramework.xcframework
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: react-native-android
+          path: paykit-react-native
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      # Builds lib/ and fails if a native library or binding is missing,
+      # unprepared or from a test-wallet build.
+      - name: Check package contents
+        run: npm run pack:check
+
+      # Scripts are skipped: pack:check already built lib/.
+      - name: Pack
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: react-native-package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  # Publishes the tarball from `package` and nothing else: no checkout, no
+  # npm install and no package scripts, so no dependency code runs while
+  # this job can mint an OIDC token or holds the npm token.
+  publish:
+    name: Publish to npm
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # npm provenance attestation.
+      id-token: write
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ needs.package.outputs.node-version }}
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: react-native-package
+          path: ${{ runner.temp }}/package
+
+      # Prereleases go to the `next` dist-tag, so `latest` stays on a final
+      # release. Publishing a tarball runs no package scripts, and
+      # --ignore-scripts makes sure of it.
+      - name: Publish
+        shell: bash
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+          VERSION: ${{ needs.version.outputs.version }}
+          NODE_AUTH_TOKEN: ${{ github.event_name == 'release' && secrets.NPM_TOKEN || '' }}
+        run: |
+          set -euo pipefail
+          tarballs=("$RUNNER_TEMP"/package/*.tgz)
+          [ "${#tarballs[@]}" -eq 1 ] && [ -f "${tarballs[0]}" ] || {
+            echo "Expected exactly one package tarball" >&2; exit 1;
+          }
+          args=(--ignore-scripts)
+          if [[ "$VERSION" == *-* ]]; then
+            args+=(--tag next)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish "${tarballs[0]}" --dry-run "${args[@]}"
+          else
+            npm publish "${tarballs[0]}" --provenance --access public "${args[@]}"
+          fi

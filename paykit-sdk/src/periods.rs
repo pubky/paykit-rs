@@ -18,6 +18,7 @@
 //!   ([`PeriodView`]), each with its details, latest first.
 
 use std::collections::HashMap;
+use std::future::Future;
 
 use paykit_lib::bodies::{period_details_order, PaymentRequest, PeriodDetails};
 use paykit_lib::collections::Collection;
@@ -39,7 +40,10 @@ use crate::app_records::PublicAppFailure;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::journal::{JournalEntry, KeptAmount, KeptPeriod, Stage};
-use crate::pay::{BlockedPayment, Chosen, PayOptions, PayResult, Plan, Pricing};
+use crate::pay::{
+    BlockedPayment, Chosen, CommitOutcome, ExecutionMode, ExecutorAuthorizer, ExecutorContext,
+    ExecutorDecision, PayOptions, PayResult, Plan, Pricing, StagedAttempt, StagedCommit,
+};
 use crate::paykit::Paykit;
 use crate::receipts::{period_request_target, received_receipt, ReceivedReceipt};
 use crate::records::{conflict, KeptMessage};
@@ -1041,8 +1045,34 @@ impl Paykit {
     ) -> PayResult {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        self.pay_selected_period(request, period, PeriodPayer::User, options)
+        self.pay_selected_period(request, period, PeriodPayer::User, options, None, None)
             .await
+    }
+
+    /// Pay one Billing Period with a staged provider commit between attempt verification and
+    /// funding handoff (Paykit spec 7.2, 8.2).
+    pub async fn pay_period_staged<F, Fut>(
+        &mut self,
+        request: &RequestRef,
+        period: &PeriodRef,
+        options: PayOptions,
+        commit: F,
+    ) -> PayResult
+    where
+        F: FnOnce(StagedAttempt) -> Fut + Send,
+        Fut: Future<Output = CommitOutcome> + Send,
+    {
+        let _delivery = self.delivery_operation();
+        let commit: StagedCommit<'_> = Box::new(move |staged| Box::pin(commit(staged)));
+        self.pay_selected_period(
+            request,
+            period,
+            PeriodPayer::User,
+            options,
+            None,
+            Some(commit),
+        )
+        .await
     }
 
     /// Pay one Billing Period selected by the host's own recurring-payment policy (Paykit
@@ -1081,7 +1111,7 @@ impl Paykit {
             },
             PeriodPrice::AtRate(quote) => PayOptions::default().with_rate_authorized(quote.clone()),
         };
-        self.pay_selected_period(request, period, PeriodPayer::Policy, options)
+        self.pay_selected_period(request, period, PeriodPayer::Policy, options, None, None)
             .await
     }
 
@@ -1108,6 +1138,63 @@ impl Paykit {
             period,
             PeriodPayer::Executor,
             PayOptions::default(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Pay one Billing Period under the subscription's Allowance after consulting
+    /// `authorize` with the verified [`ExecutorContext`] (Paykit spec 8.2, 8.3).
+    pub async fn pay_period_under_allowance_with<A, AFut>(
+        &mut self,
+        request: &RequestRef,
+        period: &PeriodRef,
+        authorize: A,
+    ) -> PayResult
+    where
+        A: FnOnce(ExecutorContext) -> AFut + Send,
+        AFut: Future<Output = ExecutorDecision> + Send,
+    {
+        let _delivery = self.delivery_operation();
+        let authorize: ExecutorAuthorizer<'_> = Box::new(move |ctx| Box::pin(authorize(ctx)));
+        self.pay_selected_period(
+            request,
+            period,
+            PeriodPayer::Executor,
+            PayOptions::default(),
+            Some(authorize),
+            None,
+        )
+        .await
+    }
+
+    /// Pay one Billing Period under the subscription's Allowance with both an Executor
+    /// pre-execution authorization hook and a staged provider commit callback (Paykit spec
+    /// 7.2, 8.2, 8.3).
+    pub async fn pay_period_under_allowance_staged<A, AFut, F, Fut>(
+        &mut self,
+        request: &RequestRef,
+        period: &PeriodRef,
+        authorize: A,
+        commit: F,
+    ) -> PayResult
+    where
+        A: FnOnce(ExecutorContext) -> AFut + Send,
+        AFut: Future<Output = ExecutorDecision> + Send,
+        F: FnOnce(StagedAttempt) -> Fut + Send,
+        Fut: Future<Output = CommitOutcome> + Send,
+    {
+        let _delivery = self.delivery_operation();
+        let authorize: ExecutorAuthorizer<'_> = Box::new(move |ctx| Box::pin(authorize(ctx)));
+        let commit: StagedCommit<'_> = Box::new(move |staged| Box::pin(commit(staged)));
+        self.pay_selected_period(
+            request,
+            period,
+            PeriodPayer::Executor,
+            PayOptions::default(),
+            Some(authorize),
+            Some(commit),
         )
         .await
     }
@@ -1118,14 +1205,23 @@ impl Paykit {
         period: &PeriodRef,
         payer: PeriodPayer,
         options: PayOptions,
+        authorize: Option<ExecutorAuthorizer<'_>>,
+        commit: Option<StagedCommit<'_>>,
     ) -> PayResult {
         let mut public_failures = Vec::new();
         let plan = on_heap(|| {
-            self.plan_period_payment(request, period, payer, options, &mut public_failures)
+            self.plan_period_payment(
+                request,
+                period,
+                payer,
+                options,
+                authorize,
+                &mut public_failures,
+            )
         })
         .await;
         let outcome = match plan {
-            Ok(plan) => on_heap(|| self.execute(plan)).await,
+            Ok(plan) => on_heap(|| self.execute_with_commit(plan, commit)).await,
             Err(error) => Err(error),
         };
         self.finish_pay_result(outcome, public_failures).await
@@ -1136,7 +1232,8 @@ impl Paykit {
         request: &RequestRef,
         period: &PeriodRef,
         payer: PeriodPayer,
-        options: PayOptions,
+        mut options: PayOptions,
+        authorize: Option<ExecutorAuthorizer<'_>>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Plan> {
         self.refuse_held_back()?;
@@ -1342,16 +1439,16 @@ impl Paykit {
         }
         // The claim was read just before: the service time it verified is current.
         let mut conditions = vec![self.not_before(&period, &options)?];
-        let funding = if let Some(id) = funding_id {
+        let (funding_key, funding) = if let Some(id) = funding_id {
             let key = self
                 .app
                 .record_key(&crate::allowances::allowance_target(&request.payee, id))?;
             let reservation = Box::pin(self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
             reservation.request(&record, claim.as_ref(), Some(period.start_secs()))?;
-            Some(reservation)
+            (Some(key), Some(reservation))
         } else {
-            None
+            (None, None)
         };
         let allowance_endpoints = funding.as_ref().and_then(|under| under.endpoints());
         let per_period_destination = needs_period_destination(&body, period)?;
@@ -1397,6 +1494,97 @@ impl Paykit {
         )
         .into();
         let mut payee_identity = None;
+        if let (Some(hook), Some(key), Some(reservation)) =
+            (authorize, funding_key, funding.as_ref())
+        {
+            let accepted_endpoints = match (
+                body.accepted_payment_endpoint_identifiers.as_deref(),
+                allowance_endpoints,
+            ) {
+                (Some(req_ids), Some(term_ids)) => Some(
+                    req_ids
+                        .iter()
+                        .filter(|id| term_ids.contains(id))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                (req_ids, term_ids) => req_ids.or(term_ids).map(<[_]>::to_vec),
+            };
+            if accepted_endpoints.as_ref().is_some_and(Vec::is_empty) {
+                return Err(Refusal::Destination(
+                    "the request and Allowance share no permitted endpoint".into(),
+                )
+                .into());
+            }
+            reservation.check_window_and_asset(&body.amount)?;
+            let mut eligible = false;
+            for &candidate in destinations.iter().rev() {
+                let (rates, named) = if per_period_destination {
+                    (vec![candidate], None)
+                } else {
+                    (details.clone(), options.selected_period_rate())
+                };
+                let pricing = self
+                    .period_pricing(request, period, &body, rates, by, named)?
+                    .under_allowance();
+                match Box::pin(self.check_request_allowance_eligible(
+                    &request.payee,
+                    candidate,
+                    &body,
+                    &options,
+                    allowance_endpoints,
+                    &pricing,
+                    reservation,
+                    &mut payee_identity,
+                    public_failures,
+                ))
+                .await
+                {
+                    Ok(()) => {
+                        eligible = true;
+                        break;
+                    }
+                    Err(error)
+                        if per_period_destination
+                            && matches!(
+                                error.refusal(),
+                                Some(Refusal::NoDestination(_) | Refusal::UnsupportedEndpoint(_))
+                            ) =>
+                    {
+                        unavailable = error;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !eligible {
+                return Err(with_clock_note(unavailable, device_clock_behind));
+            }
+            let ctx = ExecutorContext {
+                request: *request,
+                period: Some(period),
+                allowance_id: reservation.id.clone(),
+                allowance_record_key: key,
+                amount: body.amount.clone(),
+                payment_reference: body.payment_reference.as_str().to_owned(),
+                metadata: body.metadata.clone(),
+                accepted_endpoints,
+                deadline_ms: deadline,
+                mode: ExecutionMode::BillingPeriodAllowance,
+            };
+            match hook(ctx).await {
+                ExecutorDecision::Allow(overrides) => {
+                    if let Some(endpoint) = overrides.endpoint {
+                        options.endpoint = Some(endpoint);
+                    }
+                    if let Some(orphan_after_s) = overrides.orphan_after_s {
+                        options.orphan_after_s = Some(orphan_after_s);
+                    }
+                }
+                ExecutorDecision::Refuse(why) => {
+                    return Err(Refusal::NotAutomatic(why).into());
+                }
+            }
+        }
         let Chosen {
             destination,
             carrier,
@@ -1504,6 +1692,9 @@ impl Paykit {
             rail_proof: None,
             paid_at_ms: None,
             offline: None,
+            commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             proof_msg_id: None,
             restored: false,
             journaled_at_ms: self.now(),
@@ -1539,6 +1730,7 @@ impl Paykit {
             end_hold,
             conditions,
             record_writes,
+            orphan_after_s: options.orphan_after_s,
         })
     }
 

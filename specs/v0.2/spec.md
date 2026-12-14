@@ -25,7 +25,7 @@ Paykit uses the terms of the Pubky Dispatch spec (its Terms): identity, signer, 
   - Payments between Pubky identities; Pubky is the only identity layer required.
   - About one round trip per action, independent of contact count or history size.
   - Several apps per identity, isolated by scope, sharing only what their scopes allow.
-  - Payment-method agnostic: the protocol never interprets rails, addresses, amounts' meaning, or proofs.
+  - Payment-method agnostic: Paykit defines normative per-identifier `asset`, `unit`, and `network` facts in [the Payment Endpoint Identifier specification](../payment-endpoint-identifier.md) and never executes a rail or interprets Payment Endpoint Payloads; proof formats and settlement IDs remain the payment method's (wire 1.5).
   - Feature agnostic: the Dispatch offers generic primitives (claims and shared records). Features such as Allowances are built in apps on those primitives.
   - An identity can move to another provider without the old operator's cooperation.
 - **Product restriction:**

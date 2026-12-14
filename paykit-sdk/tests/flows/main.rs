@@ -61,6 +61,7 @@ mod restore_held;
 mod restore_hold;
 mod resume;
 mod retained_receipts;
+mod routed_seams;
 mod spam;
 mod stored;
 mod unrequested;

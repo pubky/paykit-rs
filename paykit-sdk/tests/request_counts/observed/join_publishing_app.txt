@@ -1,0 +1,101 @@
+# Request counts of one action, as Paykit spec 14 measures its targets: written by
+# `cargo test -p paykit-sdk --test request_counts` (see request_counts.rs). Update it
+# only for an intended change, with PAYKIT_WRITE_REQUEST_COUNTS=1, and explain the
+# change in the pull request.
+
+action: join_publishing_app
+what: as join_app, but the app is the seller's shop, which holds paykit_pay, paykit_request and paykit_manage_contacts and publishes its app record on its Homeserver; clock: 1 second after its signer approved it, which is not counted
+latency: 80 ms per request
+
+totals
+  requests: 17
+  requests by callee: own-dispatch 13, peer-dispatch 0, own-homeserver 4, peer-homeserver 0
+  requests still open at the end: 0
+  virtual time: 1360 ms
+  rounds: 17
+  wire bytes: up 11470, down 16649
+  store calls: get 243, scan 158, commit 29, commit_if 0, acquire 0
+  store bytes: read 9226, scanned 0, written 49694
+  timers armed: none
+  rail calls: none
+
+marks
+  start: 0 ms, rounds 0, requests 0
+  user_sees_result: 1360 ms, rounds 17, requests 17
+  background_done: 1360 ms, rounds 17, requests 17
+
+store bytes scanned by key family
+  chain/: 0
+  claim/: 0
+  clcert/: 0
+  clread/: 0
+  duty/: 0
+  opq/: 0
+  opqm/: 0
+  out/: 0
+  owed/: 0
+  p/paykit/ac/: 0
+  p/paykit/ans/: 0
+  p/paykit/ao/: 0
+  p/paykit/ap/: 0
+  p/paykit/aq/: 0
+  p/paykit/ask/: 0
+  p/paykit/bd/: 0
+  p/paykit/bk/: 0
+  p/paykit/bl/: 0
+  p/paykit/bw/: 0
+  p/paykit/dt/: 0
+  p/paykit/dv/: 0
+  p/paykit/dw/: 0
+  p/paykit/en/: 0
+  p/paykit/end/: 0
+  p/paykit/eo/: 0
+  p/paykit/ex/: 0
+  p/paykit/fo/: 0
+  p/paykit/ha/: 0
+  p/paykit/hw/: 0
+  p/paykit/ir/: 0
+  p/paykit/kc/: 0
+  p/paykit/kw/: 0
+  p/paykit/lh/: 0
+  p/paykit/lrec/: 0
+  p/paykit/lv/: 0
+  p/paykit/mi/: 0
+  p/paykit/missed/: 0
+  p/paykit/nt/: 0
+  p/paykit/pd/: 0
+  p/paykit/pr/: 0
+  p/paykit/qs/: 0
+  p/paykit/ra/: 0
+  p/paykit/ri/: 0
+  p/paykit/sb/: 0
+  p/paykit/se/: 0
+  p/paykit/ud/: 0
+  proct/: 0
+  rcread/: 0
+  recp/: 0
+  rheld/: 0
+  sent/: 0
+  told/: 0
+
+calls in order
+  0 ms | mark start
+  round 1, 0 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 3957, down 1860
+  round 2, 80 ms | shop -> own-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> missing, up 0, down 0
+  round 3, 160 ms | shop -> own-homeserver PUT /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> written, up 1992, down 0
+  round 4, 240 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 272
+  round 5, 320 ms | shop -> own-dispatch POST /v1/{seller}/ops [ops] -> 200, up 3316, down 1038
+  round 6, 400 ms | shop -> own-homeserver GET /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> found, up 0, down 1992
+  round 7, 480 ms | shop -> own-homeserver PUT /{seller}/pub/pubky-dispatch/v1/apps/{seller/shop}.json -> written, up 2205, down 0
+  round 8, 560 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 53
+  round 9, 640 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 10, 720 ms | shop -> own-dispatch GET /v1/{seller}/directory [directory] -> 200, up 0, down 3547
+  round 11, 800 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 12, 880 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 13, 960 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 14, 1040 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 15, 1120 ms | shop -> own-dispatch GET /v1/{seller}/records?collection&limit [list_records] -> 200, up 0, down 34
+  round 16, 1200 ms | shop -> own-dispatch GET /v1/{seller}/allow [get_allow] -> 200, up 0, down 53
+  round 17, 1280 ms | shop -> own-dispatch GET /v1/{seller}/feed?after&limit [feed] -> 200, up 0, down 7630
+  1360 ms | mark user_sees_result
+  1360 ms | mark background_done

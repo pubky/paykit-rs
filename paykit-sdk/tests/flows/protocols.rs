@@ -9,38 +9,59 @@ use serde_json::json;
 
 use crate::common::World;
 
-/// Bob's app `name`, registered at his Dispatch with `scopes` and `permissions`, sends alice's
-/// `wallet` a `paykit.payment_request`. Returns whether the wallet dropped it at check 8 and
-/// whether it recorded the request.
-async fn request_from_app(scopes: &[&str], permissions: &[Permission]) -> (bool, bool) {
+/// Bob's app `app`, registered at his Dispatch with `scopes` and `permissions`, sends alice's
+/// `wallet` a `kind` with `body`. Returns the events of the wallet's receive and whether it
+/// recorded a request.
+async fn send_from_app(
+    scopes: &[&str],
+    permissions: &[Permission],
+    kind: &str,
+    body: serde_json::Map<String, serde_json::Value>,
+) -> (Vec<AppEvent>, bool) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let keys = w.bob.identity().app_keys("app");
     w.bob
         .register_app(&keys, &AppSpec::new(scopes).with_permissions(permissions))
         .unwrap();
+    w.inject(
+        &w.bob,
+        "app",
+        &w.alice,
+        &[wallet.app_id()],
+        kind,
+        Vec::new(),
+        body,
+    );
+    let summary = wallet.receive(None).await.unwrap();
+    let recorded = !wallet.requests().await.unwrap().is_empty();
+    (summary.report.events, recorded)
+}
+
+/// A `paykit.payment_request` body.
+fn request_body() -> serde_json::Map<String, serde_json::Value> {
     let body = json!({
         "amount": { "asset": "btc", "value": "1" },
         "payment_reference": "order-1",
         "proposal_expires_at": null,
         "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
     });
-    w.inject(
-        &w.bob,
-        "app",
-        &w.alice,
-        &[wallet.app_id()],
+    body.as_object().cloned().unwrap()
+}
+
+/// As [`send_from_app`], with a `paykit.payment_request`. Returns whether the wallet dropped
+/// it at check 8 and whether it recorded the request.
+async fn request_from_app(scopes: &[&str], permissions: &[Permission]) -> (bool, bool) {
+    let (events, recorded) = send_from_app(
+        scopes,
+        permissions,
         "paykit.payment_request",
-        Vec::new(),
-        body.as_object().cloned().unwrap(),
-    );
-    let summary = wallet.receive(None).await.unwrap();
-    let dropped = summary
-        .report
-        .events
+        request_body(),
+    )
+    .await;
+    let dropped = events
         .iter()
         .any(|e| matches!(e, AppEvent::MessageDropped { check: 8, .. }));
-    let recorded = !wallet.requests().await.unwrap().is_empty();
     (dropped, recorded)
 }
 
@@ -155,4 +176,50 @@ async fn test_protocols_local_writes_require_the_registered_owner() {
         wallet.app().protocol_scan("paykit", b"").await.unwrap(),
         before
     );
+}
+
+/// Asserts that `events` hold exactly one check-8 drop, whose reason is the Dispatch's one
+/// `invalid: ` in front of the rule starting `rule` (Dispatch wire 5.1 check 8).
+fn assert_one_check_8_drop_naming(events: &[AppEvent], rule: &str) {
+    let reasons: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::MessageDropped {
+                check: 8, reason, ..
+            } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons.len(), 1, "one check-8 drop: {reasons:?}");
+    let reason = reasons[0];
+    assert_eq!(reason.matches("invalid: ").count(), 1, "{reason}");
+    assert!(reason.starts_with(&format!("invalid: {rule}")), "{reason}");
+}
+
+#[tokio::test]
+async fn test_protocols_check_8_drop_reason_names_its_rule_once() {
+    // A Paykit kind recipients don't know, from a Paykit App of another identity, is dropped at
+    // check 8 (Paykit wire 4.1), and the reason names that rule once.
+    let (events, _) = send_from_app(
+        &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        &[Permission::ListsRead, Permission::ReplyAdd],
+        "paykit.no_such_kind",
+        serde_json::Map::new(),
+    )
+    .await;
+    assert_one_check_8_drop_naming(&events, "Paykit wire 4.1: ");
+}
+
+#[tokio::test]
+async fn test_protocols_check_8_scope_drop_reason_names_its_rule_once() {
+    // A chat-only app's payment_request is dropped at check 8: its scopes don't allow the kind
+    // (Paykit spec 3.3), and the reason names that rule once.
+    let (events, _) = send_from_app(
+        &["chat"],
+        &[Permission::ListsRead],
+        "paykit.payment_request",
+        request_body(),
+    )
+    .await;
+    assert_one_check_8_drop_naming(&events, "Paykit spec 3.3: ");
 }

@@ -47,7 +47,11 @@ done
 revision=$(git rev-parse --verify HEAD)
 work=$(mktemp -d)
 restore=false
-manifests=(Cargo.toml Cargo.lock paykit-ffi/bindings/android/gradle.properties)
+manifests=(
+    Cargo.toml Cargo.lock paykit-ffi/bindings/android/gradle.properties
+    paykit-react-native/package.json paykit-react-native/package-lock.json
+    paykit-react-native/example/package-lock.json
+)
 finish() {
     if [[ $restore == true ]]; then
         for path in "${manifests[@]}"; do cp "$work/$path" "$path"; done
@@ -66,6 +70,7 @@ fi
 
 python3 - "$release" "$bump" "$rc" <<'PY'
 from pathlib import Path
+import json
 import re
 import subprocess
 import sys
@@ -78,7 +83,10 @@ release, bump, rc = sys.argv[1:]
 cargo = Path("Cargo.toml")
 lock = Path("Cargo.lock")
 gradle = Path("paykit-ffi/bindings/android/gradle.properties")
-files = {path: path.read_text() for path in (cargo, lock, gradle)}
+npm = Path("paykit-react-native/package.json")
+npm_lock = Path("paykit-react-native/package-lock.json")
+example_lock = Path("paykit-react-native/example/package-lock.json")
+files = {path: path.read_text() for path in (cargo, lock, gradle, npm, npm_lock, example_lock)}
 workspace = tomllib.loads(files[cargo])["workspace"]
 old = workspace["package"]["version"]
 number = r"(0|[1-9][0-9]*)"
@@ -124,6 +132,16 @@ for member in workspace["members"]:
     entry = f'[[package]]\nname = "{package["name"]}"\nversion = "%s"\n'
     replace(lock, entry % old, entry % new)
 replace(gradle, f"\nversion={old}\n", f"\nversion={new}\n")
+# The React Native package's version, and its two copies in the lockfile.
+name = json.loads(files[npm])["name"]
+top = '{\n  "name": "%s",\n  "version": "%%s",\n' % name
+root = '"": {\n      "name": "%s",\n      "version": "%%s",\n' % name
+for path, entry in ((npm, top), (npm_lock, top), (npm_lock, root)):
+    replace(path, entry % old, entry % new)
+# The example app's lock entry for the packed package, which
+# `npm run example:refresh` would otherwise rewrite.
+packed = '"node_modules/%s": {\n      "version": "%%s",\n' % name
+replace(example_lock, packed % old, packed % new)
 if release == "true":
     print(f"Building v{new} from v{old}", flush=True)
     for path, contents in files.items():

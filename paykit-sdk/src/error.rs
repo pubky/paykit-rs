@@ -86,8 +86,8 @@ pub enum Refusal {
     /// payment (Paykit spec 7.2).
     #[error("already paid")]
     AlreadyPaid,
-    /// Another own app has an open attempt on the obligation: "being handled by your other
-    /// wallet" (Paykit spec 7.1, 8.5).
+    /// Another own app has an open attempt on the obligation that is not orphaned: "being
+    /// handled by your other wallet" (Paykit spec 7.1, 8.5).
     #[error("being handled by your other wallet")]
     BeingHandledByOtherWallet,
     /// The obligation may already be paid: an `unknown` or orphaned attempt, a next attempt
@@ -98,8 +98,11 @@ pub enum Refusal {
     /// is shown and may pay over: paying anyway carries it back
     /// ([`crate::PayOptions::with_may_be_paid_confirmed`]), and only that same doubt is
     /// passed. `None` for a reason no confirmation passes, such as a pinned deadline other
-    /// than the app's own, a claim that doesn't show this app's attempt open, or a
-    /// Billing Period with incomplete payment history after payer-provider loss.
+    /// than the app's own, a claim that doesn't show this app's attempt open, another own
+    /// app's orphaned open attempt, which is reconciled first, or a Billing Period with
+    /// incomplete payment history after payer-provider loss. Once that orphaned attempt is
+    /// reconciled as not paid, a request past its deadline is then refused
+    /// [`Refusal::DeadlinePassed`], after the user confirms any doubt that remains.
     #[error("may already be paid: {reason}")]
     MayBePaid {
         /// The rule that makes it doubtful.
@@ -257,7 +260,8 @@ pub enum Refusal {
     /// ([`crate::PayOptions::with_transfer_confirmed`]).
     #[error("Paykit spec 7.2 step 1: {reason}")]
     Transfer {
-        /// Which rule the transfer breaks.
+        /// Which rule the transfer breaks. It carries no section citation: the refusal's
+        /// text adds it.
         reason: String,
         /// The destination and what it would transfer.
         quote: Box<crate::TransferQuote>,

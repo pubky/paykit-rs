@@ -98,19 +98,26 @@ fn not_automatic(why: &str) -> crate::PaykitError {
     Refusal::NotAutomatic(why.into()).into()
 }
 
-/// Whether a payment of `value` never fits a period limit, whatever later outcomes do: a
-/// period that admits no payment, or the payment alone above a period's amount limit
-/// (Paykit spec 8.3).
+/// The first period limit a payment of `value` never fits, whatever later outcomes do: the
+/// payment alone above a period's amount limit, or a period that admits no payment (Paykit
+/// spec 8.3). Periods are taken in order, each one's amount before its count, as
+/// `check_limits` takes them (Paykit wire 5.5). `None` when every period may yet fit it.
 fn period_never_fits(
     terms: &paykit_lib::allowances::AllowanceTerms,
     value: &paykit_lib::Decimal,
-) -> bool {
-    terms.period_limits.iter().any(|period| {
-        period.payment_count_limit == Some(0)
-            || period
-                .amount_limit
-                .as_ref()
-                .is_some_and(|cap| value.scaled() > cap.scaled())
+) -> Option<LimitKind> {
+    terms.period_limits.iter().find_map(|period| {
+        if period
+            .amount_limit
+            .as_ref()
+            .is_some_and(|cap| value.scaled() > cap.scaled())
+        {
+            Some(LimitKind::PeriodAmount)
+        } else if period.payment_count_limit == Some(0) {
+            Some(LimitKind::PeriodCount)
+        } else {
+            None
+        }
     })
 }
 
@@ -169,25 +176,48 @@ fn waits(reason: crate::NotNowReason) -> crate::PaykitError {
 }
 
 /// The refusal of a payment the first failing `limit` has no room for (Paykit spec 8.3),
-/// given whether a period never fits it and where the lifetime limit leaves it.
-fn limit_refusal(limit: LimitKind, period_never: bool, room: LifetimeRoom) -> crate::PaykitError {
-    let why = format!("the {} limit has no room", limit.as_str());
+/// given the period limit it never fits, if any, and where the lifetime limit leaves it.
+/// A final refusal names the limit that makes it final, which need not be the first one
+/// failing in Paykit wire 5.5 order; a payment that waits names the first one failing.
+fn limit_refusal(
+    limit: LimitKind,
+    period_never: Option<LimitKind>,
+    room: LifetimeRoom,
+) -> crate::PaykitError {
+    let no_room =
+        |named: LimitKind| not_automatic(&format!("the {} limit has no room", named.as_str()));
     match limit {
-        LimitKind::PerPayment => not_automatic(&why),
+        LimitKind::PerPayment => no_room(limit),
         // Usage of other terms: no window or release mends it (Paykit spec 8.3).
         LimitKind::InconsistentUsage => execution_held(INCONSISTENT_USAGE).into(),
-        LimitKind::PeriodAmount | LimitKind::PeriodCount | LimitKind::Lifetime
-            if period_never || room == LifetimeRoom::Never =>
-        {
-            not_automatic(&why)
-        }
-        // A window rolling, or a reserved entry's outcome, gives the room back.
         LimitKind::PeriodAmount | LimitKind::PeriodCount | LimitKind::Lifetime => {
-            waits(crate::NotNowReason::AllowanceLimit {
-                limit: limit.as_str().into(),
-            })
+            // A period limit the payment never fits comes before the lifetime limit in
+            // Paykit wire 5.5 order, so it is the one named when both make it final.
+            match period_never.or((room == LifetimeRoom::Never).then_some(LimitKind::Lifetime)) {
+                Some(final_limit) => no_room(final_limit),
+                // A window rolling, or a reserved entry's outcome, gives the room back.
+                None => waits(crate::NotNowReason::AllowanceLimit {
+                    limit: limit.as_str().into(),
+                }),
+            }
         }
     }
+}
+
+/// Check a payment of `value` against the Allowance's limits (Paykit wire 5.5), refusing
+/// it as [`limit_refusal`] says when one has no room for it (Paykit spec 8.3).
+fn check_spend_limits(
+    terms: &paykit_lib::allowances::AllowanceTerms,
+    usage: &paykit_lib::allowances::Usage,
+    value: &paykit_lib::Decimal,
+) -> Result<()> {
+    check_limits(terms, usage, value).map_err(|limit| {
+        limit_refusal(
+            limit,
+            period_never_fits(terms, value),
+            lifetime_room(terms, usage, value),
+        )
+    })
 }
 
 /// Where an Allowance stands for a payment by this app as its executor (Paykit spec 8.3,
@@ -564,6 +594,43 @@ impl AllowanceReservation {
         self.checked.grant
     }
 
+    /// Check the Allowance's asset and active window before inspecting candidate endpoints
+    /// or invoking an Executor pre-execution hook (Paykit spec 8.3).
+    pub(crate) fn check_window_and_asset(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
+        let terms = &self.checked.terms;
+        let at = self.checked.at;
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
+        }
+        if self.expired() || terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
+            return Err(Refusal::AllowanceEnded.into());
+        }
+        if terms
+            .active_from
+            .as_ref()
+            .is_some_and(|from| at < from.ms())
+        {
+            return Err(terms_not_active());
+        }
+        Ok(())
+    }
+
+    /// Check whether a candidate rounded transfer `amount` satisfies the Allowance's asset
+    /// and spending limits before invoking an Executor pre-execution hook (Paykit spec 7.2,
+    /// 8.3). Revalidated with the chosen endpoint and transfer amount in
+    /// [`AllowanceReservation::reserve`].
+    pub(crate) fn check_amount_limits(&self, amount: &paykit_lib::PaymentAmount) -> Result<()> {
+        let terms = &self.checked.terms;
+        if amount.asset != terms.asset {
+            return Err(not_automatic(
+                "the transfer does not satisfy the Allowance terms",
+            ));
+        }
+        check_spend_limits(terms, &self.checked.usage, &amount.value)
+    }
+
     pub(crate) async fn reserve(
         self,
         app: &mut Paykit,
@@ -586,14 +653,7 @@ impl AllowanceReservation {
                     not_automatic("the transfer does not satisfy the Allowance terms")
                 }
             })?;
-        if let Err(limit) = check_limits(&checked.terms, &checked.usage, &amount.value) {
-            let room = lifetime_room(&checked.terms, &checked.usage, &amount.value);
-            return Err(limit_refusal(
-                limit,
-                period_never_fits(&checked.terms, &amount.value),
-                room,
-            ));
-        }
+        check_spend_limits(&checked.terms, &checked.usage, &amount.value)?;
         checked.ledger = reserved_ledger(
             &checked.terms,
             checked.ledger,
@@ -996,28 +1056,248 @@ mod tests {
             (LimitKind::Lifetime, "lifetime"),
         ] {
             assert_eq!(
-                refusal(limit, false, LifetimeRoom::Automatic),
+                refusal(limit, None, LifetimeRoom::Automatic),
                 Some(Refusal::NotNow(crate::NotNowReason::AllowanceLimit {
                     limit: name.into()
                 })),
                 "{limit:?}"
             );
-            // Nothing reserved could come back: no wait mends it.
+            // Nothing reserved could come back: no wait mends it, and the lifetime limit is
+            // what makes it final, whichever limit fails first.
             assert_eq!(
-                refusal(limit, false, LifetimeRoom::Never),
-                Some(Refusal::NotAutomatic(format!(
-                    "the {name} limit has no room"
-                ))),
+                refusal(limit, None, LifetimeRoom::Never),
+                Some(Refusal::NotAutomatic(
+                    "the lifetime limit has no room".into()
+                )),
                 "{limit:?}"
             );
         }
         // A period no payment of this size ever fits is final too.
         assert_eq!(
-            refusal(LimitKind::PeriodAmount, true, LifetimeRoom::Automatic),
+            refusal(
+                LimitKind::PeriodAmount,
+                Some(LimitKind::PeriodAmount),
+                LifetimeRoom::Automatic
+            ),
             Some(Refusal::NotAutomatic(
                 "the period_amount limit has no room".into()
             ))
         );
+    }
+
+    #[test]
+    fn test_spend_limit_refusal_names_a_period_limit_that_never_fits() {
+        let refusal =
+            |limit, period_never, room| limit_refusal(limit, period_never, room).refusal().cloned();
+        // The count limit fails first and rolls with its window; the amount limit the payment
+        // never fits makes the refusal final.
+        assert_eq!(
+            refusal(
+                LimitKind::PeriodCount,
+                Some(LimitKind::PeriodAmount),
+                LifetimeRoom::Automatic
+            ),
+            Some(Refusal::NotAutomatic(
+                "the period_amount limit has no room".into()
+            ))
+        );
+        // A period limit that never fits is named before the lifetime limit, the earlier
+        // one in Paykit wire 5.5 order.
+        assert_eq!(
+            refusal(
+                LimitKind::PeriodAmount,
+                Some(LimitKind::PeriodCount),
+                LifetimeRoom::Never
+            ),
+            Some(Refusal::NotAutomatic(
+                "the period_count limit has no room".into()
+            ))
+        );
+        // Nothing final: the payment waits, naming the first limit failing.
+        assert_eq!(
+            refusal(LimitKind::PeriodCount, None, LifetimeRoom::Automatic),
+            Some(Refusal::NotNow(crate::NotNowReason::AllowanceLimit {
+                limit: "period_count".into()
+            }))
+        );
+    }
+
+    #[test]
+    fn test_spend_period_never_fits_names_the_limit_or_none() {
+        use paykit_lib::allowances::AllowanceTerms;
+        use paykit_lib::Decimal;
+        let never_fits = |period_limits: serde_json::Value, value: &str| {
+            let terms = AllowanceTerms::from_json(&serde_json::json!({
+                "asset": "btc", "lifetime_amount_limit": "1000", "period_limits": period_limits,
+                "per_payment_amount": null, "active_from": null, "expires_at": null,
+                "allowed_payment_endpoint_identifiers": null
+            }))
+            .unwrap();
+            period_never_fits(&terms, &Decimal::parse(value).unwrap())
+        };
+        let day = serde_json::json!({ "kind": "rolling", "every": 1, "unit": "day" });
+        let capped = serde_json::json!([
+            { "amount_limit": "10", "payment_count_limit": 3, "period": day }
+        ]);
+        // At or below every amount cap, with room for a payment: nothing is final.
+        assert_eq!(never_fits(capped.clone(), "10"), None);
+        // Above a period's amount cap.
+        assert_eq!(never_fits(capped, "11"), Some(LimitKind::PeriodAmount));
+        // A period that admits no payment.
+        let none_admitted = serde_json::json!([
+            { "amount_limit": null, "payment_count_limit": 0, "period": day }
+        ]);
+        assert_eq!(never_fits(none_admitted, "1"), Some(LimitKind::PeriodCount));
+        // A first period with only a count limit, and a second whose cap is below the value.
+        let week = serde_json::json!({ "kind": "rolling", "every": 1, "unit": "week" });
+        let two = serde_json::json!([
+            { "amount_limit": null, "payment_count_limit": 2, "period": day },
+            { "amount_limit": "5", "payment_count_limit": null, "period": week }
+        ]);
+        assert_eq!(never_fits(two, "6"), Some(LimitKind::PeriodAmount));
+        // One period failing both ways names its amount limit, taken before its count.
+        let both = serde_json::json!([
+            { "amount_limit": "5", "payment_count_limit": 0, "period": day }
+        ]);
+        assert_eq!(never_fits(both, "6"), Some(LimitKind::PeriodAmount));
+        // Two periods that each never fit: the first one is named.
+        let first_wins = serde_json::json!([
+            { "amount_limit": null, "payment_count_limit": 0, "period": day },
+            { "amount_limit": "5", "payment_count_limit": null, "period": week }
+        ]);
+        assert_eq!(never_fits(first_wins, "6"), Some(LimitKind::PeriodCount));
+    }
+
+    /// A payment over both a rolling count limit and the lifetime limit, with nothing
+    /// reserved that could come back, is refused for good because of the lifetime limit, so
+    /// its reason names that limit (Paykit spec 8.3).
+    #[test]
+    fn test_spend_final_limit_refusal_names_the_limit_that_makes_it_final() {
+        use paykit_lib::allowances::{usage, AllowanceTerms, EntryOutcome, Ledger, LedgerEntry};
+        use paykit_lib::{AttemptId, Decimal};
+        // 1 to 1000 per payment, at most 2 payments per rolling 2 minutes, lifetime 300.
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "300",
+            "per_payment_amount": { "minimum": "1", "maximum": "1000" },
+            "period_limits": [{ "amount_limit": null, "payment_count_limit": 2,
+                "period": { "kind": "rolling", "every": 2, "unit": "minute" } }],
+            "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))
+        .unwrap();
+        let t0 = 1_000_000u64;
+        let entry = |id: u8| LedgerEntry {
+            obligation: [id; 32],
+            attempt_id: AttemptId::from_bytes([id; 16]),
+            value: Decimal::parse("100").unwrap(),
+            asset: paykit_lib::Asset::parse("btc").unwrap(),
+            at: t0,
+            outcome: Some(EntryOutcome::Done),
+        };
+        // Two payments of 100 done: count 2 of 2, lifetime 200 of 300.
+        let ledger = Ledger {
+            entries: vec![entry(1), entry(2)],
+            ..Ledger::empty(
+                [5; 32],
+                AllowanceId::parse("d0efffb7-191b-4709-b6c7-e343af5500b4").unwrap(),
+                [9; 32],
+            )
+        };
+        // The same check `check_amount_limits` and `reserve` make.
+        let decide = |at: u64, value: &str| {
+            let used = usage(&terms, &ledger, &Default::default(), at).unwrap();
+            check_spend_limits(&terms, &used, &Decimal::parse(value).unwrap())
+                .err()
+                .map(|refused| refused.refusal().cloned().unwrap())
+        };
+        let now = t0 + 1_000;
+        let later = t0 + 200_000;
+        let lifetime_final = Some(Refusal::NotAutomatic(
+            "the lifetime limit has no room".into(),
+        ));
+        // 100 now is over the count limit only: it waits for the window to roll.
+        assert_eq!(
+            decide(now, "100"),
+            Some(Refusal::NotNow(crate::NotNowReason::AllowanceLimit {
+                limit: "period_count".into()
+            }))
+        );
+        // Once the window has rolled, 100 fits and 200 is over the lifetime limit only.
+        assert_eq!(decide(later, "100"), None);
+        assert_eq!(decide(later, "200"), lifetime_final);
+        // 200 now is over both: the count limit fails first, but the lifetime limit is the
+        // one that makes the refusal final, so the reason names it.
+        assert_eq!(
+            decide(now, "200"),
+            lifetime_final,
+            "a final refusal names the limit that makes it final"
+        );
+    }
+
+    /// A payment over a used-up count limit in one period and over another period's amount
+    /// limit on its own is refused for good because of the amount limit, so its reason names
+    /// that limit, though the count limit fails first in Paykit wire 5.5 order (Paykit spec
+    /// 8.3).
+    #[test]
+    fn test_spend_final_limit_refusal_names_a_later_period_limit_that_never_fits() {
+        use paykit_lib::allowances::{usage, AllowanceTerms, EntryOutcome, Ledger, LedgerEntry};
+        use paykit_lib::{AttemptId, Decimal};
+        // At most 1 payment per rolling 2 minutes, at most 5 per rolling week, lifetime 1000.
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset": "btc", "lifetime_amount_limit": "1000", "per_payment_amount": null,
+            "period_limits": [
+                { "amount_limit": null, "payment_count_limit": 1,
+                    "period": { "kind": "rolling", "every": 2, "unit": "minute" } },
+                { "amount_limit": "5", "payment_count_limit": null,
+                    "period": { "kind": "rolling", "every": 1, "unit": "week" } }
+            ],
+            "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        }))
+        .unwrap();
+        let t0 = 1_000_000u64;
+        // One payment of 1 done: count 1 of 1 in the first period, 1 of 5 in the second.
+        let ledger = Ledger {
+            entries: vec![LedgerEntry {
+                obligation: [1; 32],
+                attempt_id: AttemptId::from_bytes([1; 16]),
+                value: Decimal::parse("1").unwrap(),
+                asset: paykit_lib::Asset::parse("btc").unwrap(),
+                at: t0,
+                outcome: Some(EntryOutcome::Done),
+            }],
+            ..Ledger::empty(
+                [5; 32],
+                AllowanceId::parse("d0efffb7-191b-4709-b6c7-e343af5500b4").unwrap(),
+                [9; 32],
+            )
+        };
+        // The same check `check_amount_limits` and `reserve` make.
+        let decide = |at: u64, value: &str| {
+            let used = usage(&terms, &ledger, &Default::default(), at).unwrap();
+            check_spend_limits(&terms, &used, &Decimal::parse(value).unwrap())
+                .err()
+                .map(|refused| refused.refusal().cloned().unwrap())
+        };
+        let now = t0 + 1_000;
+        let later = t0 + 200_000;
+        // 6 now: the first period's count limit fails first, but 6 never fits the second
+        // period's amount limit of 5, which makes the refusal final, so the reason names it.
+        assert_eq!(
+            decide(now, "6"),
+            Some(Refusal::NotAutomatic(
+                "the period_amount limit has no room".into()
+            ))
+        );
+        // 4 now is under the second cap: it waits for the first window, naming its count limit.
+        assert_eq!(
+            decide(now, "4"),
+            Some(Refusal::NotNow(crate::NotNowReason::AllowanceLimit {
+                limit: "period_count".into()
+            }))
+        );
+        // Once the first window has rolled, 4 fits.
+        assert_eq!(decide(later, "4"), None);
     }
 
     #[test]

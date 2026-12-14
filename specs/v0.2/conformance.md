@@ -2,6 +2,8 @@
 
 Run the applicable cases against the [protocol](spec.md) and [wire format](wire-format.md). A reference to a numbered section below refers to the Paykit specification unless it says “wire” or names the Dispatch. The [vector guide](vectors/README.md) gives inputs for byte-level checks. Cases involving time, storage, authorization or delivery require the corresponding wallet and service observations. See the [implementation table](implementation.md) for the published evidence.
 
+**Outside Paykit v0.2 conformance.** [`capabilities-and-routing.md`](capabilities-and-routing.md) is a non-normative draft and lies outside Paykit v0.2 conformance while it remains a draft. The route solver specification in [`specs/solver/solver-modes.md`](../solver/solver-modes.md) specifies the above-protocol `paykit-solver` library and also lies outside Paykit v0.2 conformance: a wallet that ranks routes differently, or uses no solver, is still a conforming Paykit v0.2 implementation.
+
 ## App records, authority and current identities
 
 ### Local app names

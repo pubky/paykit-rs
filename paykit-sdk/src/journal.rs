@@ -375,6 +375,21 @@ pub(crate) struct JournalEntry {
     /// Recording a public payment made without the payer's Dispatch (Paykit spec 8.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) offline: Option<OfflineRecording>,
+    /// A staged provider commit ran (or started) after this attempt was verified and left
+    /// the attempt awaiting commit resolution without releasing acceptance or calling the
+    /// payment method yet (Paykit spec 7.2). `resume_payments` keeps the attempt open
+    /// rather than failing it as unsubmitted until the host calls
+    /// [`crate::Paykit::fund_staged_attempt`] or [`crate::Paykit::fail_staged_attempt`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) commit_pending: bool,
+    /// The user explicitly confirmed paying a blocked payee for this staged attempt
+    /// (Paykit spec 8.1); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_blocked_confirmed: bool,
+    /// The user explicitly confirmed paying over an unconfirmed payee identity for this
+    /// staged attempt (Paykit spec 7.2); retained only while `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) staged_unconfirmed_identity: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
     /// Device time when journaled: the earliest a handoff could start.
@@ -768,15 +783,7 @@ impl JournalEntry {
                     Stage::Finished
                 };
             } else if !had_msg_id && self.proof_msg_id.is_some() && self.stage == Stage::RailPaid {
-                // A copy from before its outcome was written, which the record says sent its
-                // proof: finished as that outcome left it, nothing held for it any more.
-                self.step = None;
-                self.record_held = false;
-                self.stage = if self.owes_acceptance()? {
-                    Stage::AcceptanceOwed
-                } else {
-                    Stage::Finished
-                };
+                self.record_sent()?;
             }
         } else if facts.method_failed
             && matches!(
@@ -800,6 +807,9 @@ impl JournalEntry {
             && self.rail_proof.is_none()
             && !self.failed_before_call
             && !self.never_dispatched;
+        if self.stage != Stage::Attempted {
+            self.clear_staged_commit();
+        }
         Ok(self)
     }
 
@@ -818,6 +828,37 @@ impl JournalEntry {
             user_paid: self.user_paid,
             restored: self.restored,
         }
+    }
+
+    /// Keep another copy's record of the proof's send when this copy lacks it. The entries
+    /// must name one attempt and hold compatible proofs and payment times; no stage or other
+    /// member of the other entry is adopted (Paykit spec 7.2).
+    pub(crate) fn with_send_record(mut self, other: &Self) -> Result<Self> {
+        if self.proof_msg_id.is_some() || other.proof_msg_id.is_none() {
+            return Ok(self);
+        }
+        if self.attempt_id != other.attempt_id {
+            return Err(PaykitError::corrupt());
+        }
+        merge_immutable(self.rail_proof.as_ref(), other.rail_proof.as_ref())?;
+        merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
+        self.proof_msg_id = other.proof_msg_id.clone();
+        if self.stage == Stage::RailPaid {
+            self.record_sent()?;
+        }
+        Ok(self)
+    }
+
+    /// Finish a copy whose proof's send is now recorded, as its outcome left it.
+    fn record_sent(&mut self) -> Result<()> {
+        self.step = None;
+        self.record_held = false;
+        self.stage = if self.owes_acceptance()? {
+            Stage::AcceptanceOwed
+        } else {
+            Stage::Finished
+        };
+        Ok(())
     }
 }
 
@@ -915,6 +956,13 @@ pub(crate) enum OfflineRecording {
 }
 
 impl JournalEntry {
+    /// Clear the staged-commit pending marker and any staged manual confirmations bound to it.
+    pub(crate) fn clear_staged_commit(&mut self) {
+        self.commit_pending = false;
+        self.staged_blocked_confirmed = false;
+        self.staged_unconfirmed_identity = false;
+    }
+
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
     pub(crate) fn end_before_the_call(&mut self) {
         if self.allowance.is_some()
@@ -1215,6 +1263,20 @@ impl JournalEntry {
         {
             return bad();
         }
+        if self.commit_pending
+            && (self.stage != Stage::Attempted
+                || self.acceptance_released
+                || self.failed_by_method
+                || self.failed_before_call
+                || self.rail_proof.is_some())
+        {
+            return bad();
+        }
+        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity)
+            && (!self.commit_pending || !self.user_started)
+        {
+            return bad();
+        }
         if !members_hold(&self.members()) {
             return bad();
         }
@@ -1490,6 +1552,12 @@ impl JournalEntry {
         )
     }
 
+    /// Whether the entry is an active payment that blocks another attempt. A definitive
+    /// failure stays open only for outcome follow-up (Paykit spec 7.2).
+    pub(crate) fn payment_in_progress(&self) -> bool {
+        self.open() && self.stage != Stage::RailFailed && self.rail_proof.is_none()
+    }
+
     /// Whether the payment method's call may have been made for this entry ([`handed_off`]).
     pub(crate) fn may_have_handed_off(&self) -> bool {
         handed_off(self.stage, self.restored)
@@ -1529,6 +1597,9 @@ pub struct PaymentView {
     pub endpoint_id: PaymentEndpointIdentifier,
     /// Where it stands.
     pub stage: Stage,
+    /// Whether this verified attempt is waiting on a staged provider commit before funding
+    /// handoff ([`crate::Paykit::fund_staged_attempt`] / [`crate::Paykit::fail_staged_attempt`]).
+    pub commit_pending: bool,
     /// The entry came back from a backup.
     pub restored: bool,
     /// Whether the payment method reported this payment made: the journal holds its proof.
@@ -1569,6 +1640,7 @@ impl JournalEntry {
             rate: self.price.as_ref().map(KeptPrice::rate).transpose()?,
             endpoint_id: self.destination.endpoint_id()?,
             stage: self.stage,
+            commit_pending: self.commit_pending,
             restored: self.restored,
             paid_by_method: self.rail_proof.is_some(),
             record_held: self.record_held,
@@ -1638,6 +1710,9 @@ mod tests {
             paid_at_ms: None,
             proof_msg_id: None,
             offline: None,
+            commit_pending: false,
+            staged_blocked_confirmed: false,
+            staged_unconfirmed_identity: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,
