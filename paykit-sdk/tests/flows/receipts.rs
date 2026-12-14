@@ -618,9 +618,12 @@ async fn test_requested_receipt_without_a_claim_expires_from_its_original_accept
 }
 
 /// Alice's wallet and bob's shop, the shop holding alice's proof of its paid request. The
-/// fake rail's proof names a settlement, so a credit writes a new settlement bucket.
+/// fake rail's proof names a settlement, so a credit writes its settlement bucket: a new
+/// bucket, or with `marked_bucket` one that already holds the mark of another settlement
+/// the shop credited for an earlier paid request.
 async fn proved_request(
     w: &World,
+    marked_bucket: bool,
 ) -> (
     paykit_sdk::Paykit,
     paykit_sdk::Paykit,
@@ -630,7 +633,31 @@ async fn proved_request(
 ) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let settlement = if marked_bucket {
+        let [earlier, settlement] = settlements_in_one_bucket(&shop);
+        let (_, earlier, _) = paid_request(w, &mut wallet, &mut shop, Some(earlier)).await;
+        assert!(shop.confirm_payment(&earlier).await.unwrap().is_some());
+        Some(settlement)
+    } else {
+        None
+    };
+    let (request, record, attempt) = paid_request(w, &mut wallet, &mut shop, settlement).await;
+    (wallet, shop, request, record, attempt)
+}
+
+/// The shop's request that alice's wallet pays, in `settlement` when given, and the shop's
+/// payee record holding the proof.
+async fn paid_request(
+    w: &World,
+    wallet: &mut paykit_sdk::Paykit,
+    shop: &mut paykit_sdk::Paykit,
+    settlement: Option<[u8; 32]>,
+) -> (RequestRef, [u8; 32], paykit_lib::AttemptId) {
+    if let Some(settlement) = settlement {
+        w.rail
+            .next(paykit_sdk::rail::Behaviour::InSettlement(settlement));
+    }
+    let request = request_from(shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     let attempt = wallet
         .pay_request(&request, PayOptions::default())
@@ -639,8 +666,34 @@ async fn proved_request(
         .unwrap()
         .attempt_id();
     shop.receive(None).await.unwrap();
-    let record = shop.payee_activity().await.unwrap()[0].record;
-    (wallet, shop, request, record, attempt)
+    let record = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|activity| activity.attempt_id == Some(attempt))
+        .unwrap()
+        .record;
+    (request, record, attempt)
+}
+
+/// Two fake rail settlements whose marks share one of the shop's settlement buckets
+/// (Paykit wire 1.5).
+fn settlements_in_one_bucket(shop: &paykit_sdk::Paykit) -> [[u8; 32]; 2] {
+    let bucket = |number: u64| {
+        let mut settlement = [0; 32];
+        settlement[24..].copy_from_slice(&number.to_be_bytes());
+        let proof = json!({ "rail": "fake", "tx": format!("{number:064x}") });
+        let id = paykit_sdk::rail::fake_settlement_id(proof.as_object().unwrap()).unwrap();
+        let tag = settlement_tag(shop.app().naming_key(), &id);
+        (settlement, settlement_bucket(&tag))
+    };
+    let (first, number) = bucket(1);
+    let (second, _) = (2..100_000)
+        .map(bucket)
+        .find(|(_, other)| *other == number)
+        .unwrap();
+    [first, second]
 }
 
 /// Bob's Dispatch answers the shop's next operation batch with `code`, signed, applying
@@ -719,17 +772,19 @@ async fn proof_bucket(shop: &paykit_sdk::Paykit, record: &[u8; 32]) -> u16 {
     settlement_bucket(&settlement_tag(shop.app().naming_key(), &id))
 }
 
-/// A credit batch that writes a new bucket, refused for the Dispatch quota `limit`, stays
-/// kept with its receipt and mark, and is sent again once room frees (Dispatch spec 6.4).
-/// No credit of the proof is made by hand meanwhile, also when the user confirms an
-/// unmarked credit (Paykit wire 5.7).
-async fn quota_refused_credit_waits(limit: &str) {
+/// A credit batch that writes a new bucket, or with `marked_bucket` updates one holding
+/// another settlement's mark, refused for the Dispatch quota `limit`, stays kept with its
+/// receipt and mark, and is sent again once room frees (Dispatch spec 6.4). No credit of
+/// the proof is made by hand meanwhile, also when the user confirms an unmarked credit
+/// (Paykit wire 5.7).
+async fn quota_refused_credit_waits(limit: &str, marked_bucket: bool) {
     let w = World::new();
-    let (mut wallet, mut shop, request, record, attempt) = proved_request(&w).await;
+    let (mut wallet, mut shop, request, record, attempt) = proved_request(&w, marked_bucket).await;
     let number = proof_bucket(&shop, &record).await;
-    let key = bucket_key(&shop, number);
-    // Only a refused record slot for the new bucket warns of the bucket (Paykit wire 5.7).
-    let notices: Vec<_> = (limit == "record_keys")
+    let marks = bucket_marks(&shop, number).await;
+    assert_eq!(marks, usize::from(marked_bucket));
+    // Only a refused record slot for a new bucket warns of the bucket (Paykit wire 5.7).
+    let notices: Vec<_> = (limit == "record_keys" && !marked_bucket)
         .then_some(Some(SettlementSubject::Bucket(number)))
         .into_iter()
         .collect();
@@ -764,11 +819,11 @@ async fn quota_refused_credit_waits(limit: &str) {
     assert_eq!(batches_sent_since(&w, log), 1);
     assert_eq!(w.bob.dispatch().applied().len(), applied);
     assert_eq!(
-        shop.payee_activity().await.unwrap()[0].status,
+        payee_status(&shop, &record).await,
         PayeeStatus::ProofReceived
     );
     assert_eq!(stored_receipt(&shop, &record).await, None);
-    assert!(shop.app().shared_record(&key).await.unwrap().is_none());
+    assert_eq!(bucket_marks(&shop, number).await, marks);
     assert!(matches!(
         shop.app().kept_batch(original).await.unwrap(),
         Some(KeptBatchStatus::Kept { .. })
@@ -800,16 +855,7 @@ async fn quota_refused_credit_waits(limit: &str) {
         stored_receipt(&shop, &record).await,
         Some(receipt.msg_id.clone())
     );
-    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
-    let bucket = SettlementBucket::bind(
-        held.content.value().unwrap(),
-        number,
-        &shop.identity(),
-        shop.app().naming_key(),
-        &key,
-    )
-    .unwrap();
-    assert_eq!(bucket.marks().len(), 1);
+    assert_eq!(bucket_marks(&shop, number).await, marks + 1);
     let queued = queued_receipts(&shop).await;
     assert!(
         queued.iter().all(|queued| queued.msg_id == receipt.msg_id),
@@ -819,6 +865,35 @@ async fn quota_refused_credit_waits(limit: &str) {
     shop.flush().await.unwrap();
     assert_eq!(received_receipt(&mut wallet, request).await, receipt.msg_id);
     assert_eq!(w.rail.executions(&attempt), 1);
+}
+
+/// The marks in the shop's settlement bucket `number`, none while it is absent.
+async fn bucket_marks(shop: &paykit_sdk::Paykit, number: u16) -> usize {
+    let key = bucket_key(shop, number);
+    let Some(held) = shop.app().shared_record(&key).await.unwrap() else {
+        return 0;
+    };
+    SettlementBucket::bind(
+        held.content.value().unwrap(),
+        number,
+        &shop.identity(),
+        shop.app().naming_key(),
+        &key,
+    )
+    .unwrap()
+    .marks()
+    .len()
+}
+
+/// The status of the shop's payee record `record`.
+async fn payee_status(shop: &paykit_sdk::Paykit, record: &[u8; 32]) -> PayeeStatus {
+    shop.payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|activity| activity.record == *record)
+        .unwrap()
+        .status
 }
 
 /// The receipts the shop has queued for delivery.
@@ -837,8 +912,10 @@ async fn queued_receipts(
 #[tokio::test]
 async fn test_settlement_credit_confirmed_by_hand_waits_while_a_quota_refusal_is_kept() {
     // The record quota, which warns of the new bucket, and the storage quota, which doesn't.
-    Box::pin(quota_refused_credit_waits("record_keys")).await;
-    Box::pin(quota_refused_credit_waits("storage")).await;
+    Box::pin(quota_refused_credit_waits("record_keys", false)).await;
+    Box::pin(quota_refused_credit_waits("storage", false)).await;
+    // A put that updates an existing bucket takes no new record slot: no warning.
+    Box::pin(quota_refused_credit_waits("record_keys", true)).await;
 }
 
 #[tokio::test]
@@ -846,7 +923,7 @@ async fn test_settlement_credit_after_a_size_refusal_is_made_by_hand_without_a_m
     // A bucket write refused for its size is dropped, not kept: the proof is credited only
     // by hand, with a receipt and no mark, the host told once per bucket (Paykit wire 5.7).
     let w = World::new();
-    let (mut wallet, mut shop, request, record, attempt) = proved_request(&w).await;
+    let (mut wallet, mut shop, request, record, attempt) = proved_request(&w, false).await;
     let applied = w.bob.dispatch().applied().len();
     let log = w.router.log().len();
     refuse_next_batch(&w, ErrorCode::TooLarge, serde_json::Value::Null);
@@ -894,5 +971,94 @@ async fn test_settlement_credit_after_a_size_refusal_is_made_by_hand_without_a_m
     assert!(shop.app().shared_record(&key).await.unwrap().is_none());
     assert_eq!(bucket_full_notices(&shop).await.len(), 1);
     assert_eq!(received_receipt(&mut wallet, request).await, msg_id);
+    assert_eq!(w.rail.executions(&attempt), 1);
+
+    Box::pin(receipt_only_credit_waits_for_quota()).await;
+}
+
+/// A receipt-only batch made by hand after a size refusal, refused in turn for the storage
+/// quota, stays kept: no receipt is stored or sent, and no other credit of the proof is
+/// made by hand until it applies once room frees (Paykit wire 5.7, Dispatch spec 6.4).
+async fn receipt_only_credit_waits_for_quota() {
+    let w = World::new();
+    let (mut wallet, mut shop, request, record, attempt) = proved_request(&w, false).await;
+    let number = proof_bucket(&shop, &record).await;
+    refuse_next_batch(&w, ErrorCode::TooLarge, serde_json::Value::Null);
+    let refused = shop.confirm_payment(&record).await.unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::SettlementBucketFull { bucket: number })
+    );
+
+    // Confirmed: the marked batch is refused for its size, then the receipt-only batch
+    // for the storage quota, which keeps it.
+    let full = json!({ "limit": "storage" });
+    let applied = w.bob.dispatch().applied().len();
+    let log = w.router.log().len();
+    refuse_next_batch(&w, ErrorCode::TooLarge, serde_json::Value::Null);
+    refuse_next_batch(&w, ErrorCode::QuotaExceeded, full.clone());
+    let confirmed = ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new());
+    let kept = shop
+        .confirm_payment_with(&record, confirmed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&kept, PaykitError::Client(AppError::Kept { .. })),
+        "{kept:?}"
+    );
+    assert_eq!(kept.code(), Some(ErrorCode::QuotaExceeded));
+    let receipt_only = kept.kept_batch().unwrap();
+    assert_eq!(batches_sent_since(&w, log), 2);
+    assert_eq!(w.bob.dispatch().applied().len(), applied);
+    assert_eq!(stored_receipt(&shop, &record).await, None);
+    let markers = shop.app().protocol_scan("paykit", b"ri/").await.unwrap();
+    let [(_, marked)] = markers.as_slice() else {
+        panic!("expected the receipt-only batch's marker: {markers:?}");
+    };
+    assert_eq!(marked.as_slice(), receipt_only);
+    let receipts = queued_receipts(&shop).await;
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected the receipt-only batch's receipt only: {receipts:?}");
+    };
+    assert_eq!(receipt.kept_batch, Some(receipt_only));
+
+    // While the quota is still full, a confirmed call sends only the kept batch again and
+    // makes no other credit by hand.
+    let log = w.router.log().len();
+    refuse_next_batch(&w, ErrorCode::QuotaExceeded, full);
+    let confirmed = ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new());
+    let waiting = shop
+        .confirm_payment_with(&record, confirmed)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&waiting, PaykitError::Client(AppError::Ahead { ahead, .. })
+            if ahead.batch_id == receipt_only),
+        "{waiting:?}"
+    );
+    assert_eq!(waiting.code(), Some(ErrorCode::QuotaExceeded));
+    assert_eq!(batches_sent_since(&w, log), 1);
+    assert_eq!(w.bob.dispatch().applied().len(), applied);
+    assert_eq!(stored_receipt(&shop, &record).await, None);
+    assert_eq!(queued_receipts(&shop).await, receipts);
+
+    // Room frees: the confirmed call applies the kept batch and returns its receipt, with
+    // no mark written.
+    let confirmed = ReceiptDetails::new().with_unmarked_credit_confirmed(UserConfirmed::new());
+    assert_eq!(
+        shop.confirm_payment_with(&record, confirmed).await.unwrap(),
+        Some(receipt.msg_id.clone())
+    );
+    assert!(matches!(
+        shop.app().kept_batch(receipt_only).await.unwrap(),
+        Some(KeptBatchStatus::Applied { .. })
+    ));
+    assert_eq!(
+        stored_receipt(&shop, &record).await,
+        Some(receipt.msg_id.clone())
+    );
+    assert_eq!(bucket_marks(&shop, number).await, 0);
+    shop.flush().await.unwrap();
+    assert_eq!(received_receipt(&mut wallet, request).await, receipt.msg_id);
     assert_eq!(w.rail.executions(&attempt), 1);
 }
