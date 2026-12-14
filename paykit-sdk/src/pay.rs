@@ -3432,29 +3432,27 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// Whether `attempt`'s facts already hold a sighting of `obligation` standing at least
-    /// as high as `source` ([`PaidSource::standing`]), which [`Paykit::saw_paid`] wouldn't
-    /// replace.
+    /// The sighting `attempt`'s facts hold ([`AttemptFacts::paid_seen`]), of `obligation`,
+    /// `None` where they hold none. A sighting standing at least as high as another source
+    /// ([`PaidSource::standing`]) is one [`Paykit::saw_paid`] wouldn't replace with it.
     ///
     /// # Errors
     ///
     /// A store failure; a corrupt store for a sighting of another obligation.
     ///
     /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
-    pub(crate) async fn sighting_held(
+    pub(crate) async fn held_sighting(
         &self,
         attempt: &AttemptId,
         obligation: [u8; 32],
-        source: crate::journal::PaidSource,
-    ) -> Result<bool> {
+    ) -> Result<Option<crate::journal::PaidSeen>> {
         match self
             .attempt_facts(attempt)
             .await?
             .and_then(|facts| facts.paid_seen)
         {
             Some(seen) if seen.obligation != obligation => Err(PaykitError::corrupt()),
-            Some(seen) => Ok(seen.source.standing() >= source.standing()),
-            None => Ok(false),
+            seen => Ok(seen),
         }
     }
 
@@ -4177,6 +4175,25 @@ impl Paykit {
             ClaimStatus::Settled => Err(Refusal::AlreadyPaid.into()),
             ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
                 Err(Refusal::PaymentInProgress.into())
+            }
+            // Another own app's attempt, open and orphaned in the view the Dispatch just
+            // rendered, stays open until reconciled (Paykit spec 7.1, 7.3; Dispatch wire 6.8).
+            // No doubt is given: no confirmation passes it, as the Dispatch takes a new
+            // attempt only on a FREE claim (Dispatch spec 10.2 row 1), so the user resolves
+            // the orphan through reconcile first.
+            ClaimStatus::Attempting
+                if view
+                    .attempts
+                    .iter()
+                    .any(|a| a.outcome == Outcome::Open && a.orphaned) =>
+            {
+                Err(Refusal::MayBePaid {
+                    reason: "Paykit spec 7.3: another own app's attempt is orphaned and is \
+                             reconciled first"
+                        .into(),
+                    doubt: None,
+                }
+                .into())
             }
             ClaimStatus::Attempting => Err(Refusal::BeingHandledByOtherWallet.into()),
             ClaimStatus::Free => Ok(()),
@@ -5121,7 +5138,7 @@ impl Paykit {
         let payload = destination.payload()?;
         let transfer = self.rail.transfer(&endpoint_id, &payload, amount);
         let reason = transfer_refused(&transfer, amount)
-            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY));
+            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY_RULE));
         let Some(reason) = reason else {
             return Ok(TransferBound::Asked {});
         };
@@ -5175,7 +5192,7 @@ impl Paykit {
             Some(TransferBound::Asked {}) | None => None,
         };
         let reason = transfer_refused(&transfer, &amount)
-            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY));
+            .or_else(|| by_hand.then_some(conversion::BY_HAND_ONLY_RULE));
         // Amounts compare as values, whatever their spelling (Paykit wire 1.2).
         let as_confirmed = match confirmed {
             Some(kept_amount) => {
