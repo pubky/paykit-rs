@@ -593,6 +593,38 @@ const RECORD_PUBLIC_PAYMENT_LATE: Row = Row {
     },
 };
 
+/// Section 14's table has no row for reading a payee's public endpoints. Its design rule
+/// allows "at most one call to each Pubky Dispatch involved" and says "The only other calls
+/// allowed are the background and parallel Homeserver calls listed in Section 14", and that
+/// list doesn't name the reads of the payee's `identity.json` and of each of its app records
+/// (Paykit spec 4), which this action makes one after another.
+const READ_PUBLIC_ENDPOINTS: Row = Row {
+    action: "read_public_endpoints",
+    cite: "Paykit spec 14, design rule",
+    target: Target::None {
+        why: "Section 14 has no row for reading a payee's public endpoints, and its design \
+              rule doesn't list the sequential Homeserver reads of the payee's identity.json \
+              and of each of its app records",
+    },
+};
+
+/// [`PAY_PUBLIC_ENDPOINT`] to a payee with several apps, right after
+/// [`READ_PUBLIC_ENDPOINTS`]. "Paying a public endpoint" asks to measure the lookup and to
+/// compare the sequential requests before handoff with and without it, and sets no ceiling
+/// (Paykit spec 14). Its design rule says "The only other calls allowed are the background
+/// and parallel Homeserver calls listed in Section 14", and that list doesn't name the reads
+/// of each of the payee's app records before handoff, which this action makes one after
+/// another.
+const PAY_PUBLIC_ENDPOINT_SEVERAL_APPS: Row = Row {
+    action: "pay_public_endpoint_several_apps",
+    cite: "Paykit spec 14, design rule; Paying a public endpoint",
+    target: Target::None {
+        why: "the spec sets a public payment no ceiling, and its design rule doesn't list \
+              the sequential Homeserver reads of each of the payee's app records before \
+              handoff",
+    },
+};
+
 /// "Reserve and publish a Private Payment List | A read of the own counter record, then
 /// one batch with the conditional counter write and the signed list, then the recipient's
 /// delivery calls" (Paykit spec 14). To a recipient the shop has sent to before, the
@@ -722,6 +754,22 @@ const JOIN_APP: Row = Row {
     },
 };
 
+/// [`JOIN_APP`], of an app that publishes its app record. "New app catch-up | 1 list call
+/// per collection, then the feed" (Paykit spec 14) counts the catch-up by collection, with
+/// no rounds. The design rule says "The only other calls allowed are the background and
+/// parallel Homeserver calls listed in Section 14", and that list doesn't name the
+/// sequential reads and writes of the app record on the app's own Homeserver at its join
+/// (Dispatch spec 12.1).
+const JOIN_PUBLISHING_APP: Row = Row {
+    action: "join_publishing_app",
+    cite: "Paykit spec 14, design rule; New app catch-up",
+    target: Target::None {
+        why: "the spec counts a new app's catch-up by collection with no rounds, and its \
+              design rule doesn't list the sequential Homeserver reads and writes of the app \
+              record a publishing app makes at its join",
+    },
+};
+
 /// Every counted action's row.
 pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
@@ -748,6 +796,8 @@ pub const TARGETS: &[Row] = &[
     PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP,
     PAY_PUBLIC_ENDPOINT_DISPATCH_UNREACHABLE,
     RECORD_PUBLIC_PAYMENT_LATE,
+    READ_PUBLIC_ENDPOINTS,
+    PAY_PUBLIC_ENDPOINT_SEVERAL_APPS,
     PUBLISH_LIST_TO,
     PROPOSE_ALLOWANCE,
     ACCEPT_ALLOWANCE,
@@ -757,6 +807,7 @@ pub const TARGETS: &[Row] = &[
     RESTORE_AND_RECONCILE,
     APPROVE_APP,
     JOIN_APP,
+    JOIN_PUBLISHING_APP,
 ];
 
 /// The actions of [`TARGETS`] counted on the scripted backend only: the service never

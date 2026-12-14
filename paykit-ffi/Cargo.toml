@@ -29,7 +29,9 @@ path = "tests/hosts/issuer.rs"
 async-trait = "0.1"
 paykit-sdk = { path = "../paykit-sdk" }
 paykit-lib = { workspace = true, features = ["signer"] }
-pubky-dispatch-client = { workspace = true, features = ["tokio"] }
+# The workspace dependency turns the client's default features off; this crate uses the native
+# HTTPS transport (`HttpTransport`), so it names `http` itself.
+pubky-dispatch-client = { workspace = true, features = ["http", "tokio"] }
 pubky-dispatch-core.workspace = true
 pubky-dispatch-harness = { workspace = true, optional = true }
 pubky-dispatch-signer.workspace = true
