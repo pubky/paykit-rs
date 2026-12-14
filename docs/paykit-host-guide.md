@@ -41,6 +41,8 @@ roles this app needs. A request scope covers every sale, while `requestLabels`
 limits the app to the named labels. The SDK derives required scopes and Dispatch
 permissions. Keep the same scope set and authentication request when resuming
 a pending enrollment (Paykit spec 3.1, 3.2).
+A host that holds the identity key approves its own request with
+`approveOwnEnrollment`. The `paykit-ffi` README gives the steps.
 
 Pass an optional `WalletConfig` to `WalletHost` for join, load and restore.
 Each omitted setting keeps the SDK default. Use `sellingLabel` for the label on
@@ -795,6 +797,8 @@ A shared record the Dispatch shows divergent pauses the payments, credits and or
 ### Replacing the signer
 
 The wallet that holds the identity key can restore the signer on a new installation with `Signer::restore_new`, on the user's confirmation, from the identity key in the new installation's keyring and the signer's encrypted backup on the Homeserver; exporting the key and importing it there are the wallet's. Once the old installation sees its successor, `Signer::status` reports `ManagedBy` with the new installation: show which installation signs now, and stop offering signer actions on the old one.
+
+In the Kotlin and Swift bindings, make this restore with `restoreOwnSigner`. Call it after `approveOwnEnrollment` returns `SignerRestoreRequired`, and only on the user's confirmation.
 
 ## Notices and errors
 
