@@ -770,8 +770,9 @@ const JOIN_PUBLISHING_APP: Row = Row {
     },
 };
 
-/// The issue that tracks the extra reads of the first receive after a load.
-const RECEIVE_AFTER_LOAD_ISSUE: &str = "pubky/paykit-rs#918";
+/// The issue that tracks removing, in the Dispatch client, the extra reads of the first
+/// receive after a load.
+const RECEIVE_AFTER_LOAD_ISSUE: &str = "pubky/pubky-dispatch#565";
 
 /// "Receive a message | Delivered on the open long-poll; the shared record batch makes it
 /// durable in 1 round trip" (Paykit spec 14). The load before it, a cold start that Paykit

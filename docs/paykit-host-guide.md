@@ -338,9 +338,7 @@ minutes, or whenever a publication is owed. When no work on the record was
 left from before the load, these reads come after the received messages are
 durable, so nothing is lost: if the own Dispatch doesn't answer the directory
 read, the receive still returns what it received and sets `app_record_owed`,
-and the next receive reads the entry again. When a record delivery is still
-owed or a renewal waits to be taken, the directory read comes first, before any
-message is taken: if it fails, that receive fails with nothing received.
+and the next receive reads the entry again.
 
 While the store couldn't tell whether the last write of the record was applied,
 every receive sets `app_record_owed`: neither a receive's upkeep nor
