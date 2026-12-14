@@ -112,7 +112,10 @@ pub struct RequestDraft {
     pub metadata: Option<Map<String, Value>>,
     /// An invitation to present when delivering this request to the payer's Dispatch
     /// (Dispatch spec 7). It is transport data, outside the signed payment request body,
-    /// and grants no payment approval. `None` uses ordinary admission.
+    /// and grants no payment approval. `None` uses ordinary admission. Once a delivery that
+    /// presented the code is answered `403 not_admitted`, later tries present no code: the
+    /// request is delivered only by ordinary admission, and arrives with no invitation
+    /// reference (Dispatch spec 11).
     pub invite_code: Option<String>,
 }
 
@@ -237,6 +240,9 @@ impl RequestDraft {
 
     /// Present `code` when the Dispatch delivers this request. Queuing and retrying keep
     /// the same signed request; the code is not payment consent (Dispatch spec 7, 11).
+    /// Once a delivery that presented the code is answered `403 not_admitted`, later tries
+    /// present no code: the request is delivered only by ordinary admission, and arrives
+    /// with no invitation reference (Dispatch spec 11).
     #[must_use]
     pub fn with_invite_code(mut self, code: String) -> Self {
         self.invite_code = Some(code);

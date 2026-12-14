@@ -5,7 +5,7 @@ use paykit_sdk::{MessageDelivery, Refusal, RequestStatus, SentRequest};
 use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::client::{Credentials, DispatchClient};
 use pubky_dispatch_client::transport::{Request, Response};
-use pubky_dispatch_core::enc::unb64_array;
+use pubky_dispatch_core::enc::{pubky_id, unb64_array};
 use std::sync::Mutex;
 
 #[tokio::test]
@@ -79,19 +79,6 @@ async fn delivered_requests(world: &World, restore_creator: bool) -> TestResult 
         &rail,
     ))
     .await?;
-    let request = |reference: &str| -> TestResult<RequestDraft> {
-        Ok(RequestDraft::new(
-            PaymentAmount {
-                asset: Asset::new("btc")?,
-                value: Decimal::new("0.00025")?,
-            },
-            PaymentReference::new(reference)?,
-            RequestDestination::Endpoints(BTreeMap::from([(
-                PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
-                PaymentEndpointPayload::new("invoice")?,
-            )])),
-        ))
-    };
     // Holding the payer's code does not let another app of the seller act as a payee.
     let mut payer_only = Box::pin(join(
         world,
@@ -244,6 +231,239 @@ async fn delivered_requests(world: &World, restore_creator: bool) -> TestResult 
     assert!(rail.all_pay_calls().is_empty());
     assert!(rail.all_executions().is_empty());
     Ok(())
+}
+
+#[tokio::test]
+async fn test_request_with_used_up_invite_code_is_delivered_after_admission() -> TestResult {
+    // From a seller the payer admits only later, and from one it admits already.
+    refused_code_requests(false, false).await?;
+    refused_code_requests(false, true).await
+}
+
+#[tokio::test]
+async fn test_request_with_expired_invite_code_is_delivered_after_admission() -> TestResult {
+    refused_code_requests(true, false).await
+}
+
+async fn refused_code_requests(expired: bool, admitted_first: bool) -> TestResult {
+    for backend in [Backend::Scripted, Backend::Service] {
+        let Some(world) = World::start(backend)? else {
+            continue;
+        };
+        let result = Box::pin(delivered_after_admission(&world, expired, admitted_first)).await;
+        world.close().await?;
+        result?;
+    }
+    Ok(())
+}
+
+async fn delivered_after_admission(
+    world: &World,
+    expired: bool,
+    admitted_first: bool,
+) -> TestResult {
+    let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
+    let mut buyer_signer =
+        Box::pin(setup_identity(world, "buyer", "https://buyer.payment.test")).await?;
+    let mut buyer = Box::pin(join(
+        world,
+        &mut buyer_signer,
+        "buyer",
+        "wallet",
+        AppScopes::new().pay().manage_contacts().build()?,
+        Arc::new(MemoryStore::new()),
+        &rail,
+    ))
+    .await?;
+    let label = paykit_lib::Label::new("checkout")?;
+    // Every request to the buyer's Dispatch (`PUT /peers`, `GET /directory`, `POST /inbox`
+    // and the buyer's own calls), with its invite code header and the answer it got.
+    let account = format!("/v1/{}/", pubky_id(&buyer.identity()));
+    let calls = Arc::new(Mutex::new(Vec::<Call>::new()));
+    let observed = Arc::clone(&calls);
+    world.distort(move |request, response| {
+        if request.path_and_query.contains(&account) {
+            let error = serde_json::from_slice::<serde_json::Value>(&response.body)
+                .ok()
+                .and_then(|body| body.get("code")?.as_str().map(str::to_owned));
+            observed.lock().unwrap().push(Call {
+                method: request.method.clone(),
+                path: request.path_and_query.clone(),
+                invite_code: request.header("Dispatch-Invite-Code").map(str::to_owned),
+                status: response.status,
+                error,
+            });
+        }
+    });
+
+    let life = if expired { 60_000 } else { 3_600_000 };
+    let code = buyer
+        .app_mut()
+        .register_invite_code(world.now_ms() + life, 1)
+        .await?;
+    let used = if expired {
+        world.advance_ms(120_000);
+        None
+    } else {
+        // shop-b uses the code's only use.
+        let (_shop_b_signer, mut shop_b) =
+            Box::pin(labelled_seller(world, "shop-b", &label, &rail)).await?;
+        let used = Box::pin(shop_b.send_request(
+            buyer.identity(),
+            request("used")?.with_invite_code(code.code.clone()),
+        ))
+        .await?;
+        assert!(matches!(used.delivery, MessageDelivery::Accepted { .. }));
+        Some(used)
+    };
+
+    // A used-up or expired code admits no one (Dispatch spec 7).
+    let (_shop_c_signer, mut shop_c) =
+        Box::pin(labelled_seller(world, "shop-c", &label, &rail)).await?;
+    if admitted_first {
+        // The payer already admits shop-c, as a returning customer it allowed.
+        buyer.allow_connect(&shop_c.identity()).await?;
+    }
+    let sent = calls.lock().unwrap().len();
+    let waiting = Box::pin(shop_c.send_request(
+        buyer.identity(),
+        request("admitted")?.with_invite_code(code.code.clone()),
+    ))
+    .await?;
+    assert!(matches!(
+        waiting.delivery,
+        MessageDelivery::WaitingForAdmission { .. }
+    ));
+    {
+        let tried = &calls.lock().unwrap()[sent..];
+        if admitted_first {
+            // Admitted otherwise, shop-c's identity delivery and directory read are
+            // served; only the append, which presents the code, needs a usable one and is
+            // refused (Dispatch spec 7, Redeeming).
+            let refused: Vec<&Call> = tried
+                .iter()
+                .filter(|call| !(200..300).contains(&call.status))
+                .collect();
+            assert!(
+                matches!(
+                    refused.as_slice(),
+                    [call] if call.method == "POST"
+                        && call.path.contains("/inbox?")
+                        && call.invite_code.as_deref() == Some(code.code.as_str())
+                        && call.status == 403
+                        && call.error.as_deref() == Some("not_admitted")
+                ),
+                "the refused request was not the append that presented the code: {tried:?}"
+            );
+        } else {
+            // shop-c presented the code and was refused for it, by whichever request of
+            // the delivery went first; no request that presented it was taken.
+            assert!(
+                tried.iter().any(|call| {
+                    call.invite_code.as_deref() == Some(code.code.as_str())
+                        && call.status == 403
+                        && call.error.as_deref() == Some("not_admitted")
+                }),
+                "no refused request presented the code: {tried:?}"
+            );
+            assert!(
+                tried
+                    .iter()
+                    .filter(|call| call.invite_code.is_some())
+                    .all(|call| call.status == 403),
+                "a request that presented the code was taken: {tried:?}"
+            );
+        }
+    }
+
+    if !admitted_first {
+        buyer.allow_connect(&shop_c.identity()).await?;
+    }
+    // From here on the payer does nothing more to let the request in.
+    let admitted = calls.lock().unwrap().len();
+    let mut delivery = None;
+    for _ in 0..8 {
+        world.advance_ms(60_000);
+        shop_c.receive(None).await?;
+        shop_c.flush().await?;
+        delivery = shop_c.message_delivery(&waiting.msg_id).await?;
+        if matches!(delivery, Some(MessageDelivery::Accepted { .. })) {
+            break;
+        }
+    }
+    assert!(
+        matches!(delivery, Some(MessageDelivery::Accepted { .. })),
+        "request after admission: {delivery:?}"
+    );
+    // The refused code is not presented again by any request, identity delivery,
+    // directory read or append; the same message goes by ordinary admission (Dispatch
+    // spec 11).
+    let retries = calls.lock().unwrap()[admitted..].to_vec();
+    assert!(
+        retries.iter().all(|call| call.invite_code.is_none()),
+        "a request after admission presented a code: {retries:?}"
+    );
+    assert!(retries
+        .iter()
+        .rfind(|call| call.method == "POST" && call.path.contains("/inbox?"))
+        .is_some_and(|call| (200..300).contains(&call.status)));
+
+    let mut expected = Vec::new();
+    if let Some(used) = &used {
+        expected.push((used, Some(code.code_hash), "used"));
+    }
+    expected.push((&waiting, None, "admitted"));
+    Box::pin(read_invitations(&mut buyer, &expected, label.as_str())).await
+}
+
+/// A request to a Dispatch as the test saw it, and the answer it got.
+#[derive(Clone, Debug)]
+struct Call {
+    method: String,
+    path: String,
+    invite_code: Option<String>,
+    status: u16,
+    /// The error code of an error answer (Dispatch wire 7.6).
+    error: Option<String>,
+}
+
+fn request(reference: &str) -> TestResult<RequestDraft> {
+    Ok(RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("0.00025")?,
+        },
+        PaymentReference::new(reference)?,
+        RequestDestination::Endpoints(BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new("invoice")?,
+        )])),
+    ))
+}
+
+async fn labelled_seller(
+    world: &World,
+    name: &str,
+    label: &paykit_lib::Label,
+    rail: &Arc<FakeRail>,
+) -> TestResult<(Signer, Paykit)> {
+    let mut signer = Box::pin(setup_identity(
+        world,
+        name,
+        &format!("https://{name}.payment.test"),
+    ))
+    .await?;
+    let seller = Box::pin(join(
+        world,
+        &mut signer,
+        name,
+        "seller",
+        AppScopes::new().request_label(label).build()?,
+        Arc::new(MemoryStore::new()),
+        rail,
+    ))
+    .await?;
+    Ok((signer, seller))
 }
 
 async fn read_invitations(
