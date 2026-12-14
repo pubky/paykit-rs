@@ -1110,8 +1110,11 @@ async fn test_conversion_automatic_cross_asset_payment_without_terms_refused() {
         .await
         .outcome
         .unwrap_err();
+    // This refusal's text adds no citation, so its reason carries the one (Paykit spec 7.2
+    // step 1).
     assert!(
-        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why)) if why.contains("only by hand")),
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(why))
+            if why.contains("only by hand") && why.matches("Paykit spec 7.2 step 1:").count() == 1),
         "{refused:?}"
     );
     nothing_paid(&w, &wallet).await;
@@ -1238,4 +1241,33 @@ async fn test_conversion_same_asset_payment_without_terms_pays_automatically() {
         panic!("{outcome:?}")
     };
     assert_eq!(w.rail.paid_amount(&attempt_id), Some(usd("10")));
+}
+
+#[tokio::test]
+async fn test_conversion_by_hand_transfer_refusal_cites_its_section_once() {
+    // A request without conversion terms, paid by hand to an endpoint of another asset or of
+    // no asset that can be told, is refused with `Refusal::Transfer` (Paykit spec 7.2 step
+    // 1). Its text cites that section once, and its reason, like the others, cites none.
+    for endpoint_id in ["eur-sepa-iban", "lightning"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let (_shop, request) = unconverted_request(&w, &mut wallet, endpoint_id, "payload").await;
+        let refused = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err();
+        let Some(refusal @ Refusal::Transfer { reason, .. }) = refused.refusal() else {
+            panic!("{endpoint_id}: {refused:?}")
+        };
+        let text = refusal.to_string();
+        assert_eq!(
+            text.matches("Paykit spec 7.2 step 1:").count(),
+            1,
+            "{endpoint_id}: {text}"
+        );
+        assert!(!reason.contains("Paykit spec"), "{endpoint_id}: {reason}");
+        assert!(reason.contains("only by hand"), "{endpoint_id}: {reason}");
+        nothing_paid(&w, &wallet).await;
+    }
 }

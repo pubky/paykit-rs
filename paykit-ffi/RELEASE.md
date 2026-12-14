@@ -23,9 +23,11 @@ publish workflow runs only for a release a maintainer publishes, or by hand.
   repository `pubky/paykit-rs`, workflow `npm-publish.yml`, with `npm publish`
   allowed), or save a granular access token for the `@synonymdev` scope as the
   `NPM_TOKEN` repository secret.
-- There is no `Package.swift` at the repository root until the first release: a
-  release build adds it, with that release's tag and archive checksum, and the
-  release commit carries it with the generated Swift sources.
+- The `Package.swift` at the repository root is written by a release build, with
+  that release's tag and archive checksum, and the release commit carries it with
+  the generated Swift sources. It names the last release that was built. Swift
+  Package Manager can resolve it only once that tag's GitHub release is published
+  with the archive attached (see [Publish](#publish)).
 
 ## Prerequisites
 
@@ -65,7 +67,7 @@ version. For a release, choose one command from the following table.
 Add `--rc` to a patch or minor bump to start that version at `-rc1`. The build
 refuses a version that doesn't come after the current one, such as a candidate
 of a version already final.
-The three crates inherit the workspace version. The build updates the exact
+The workspace crates inherit the workspace version. The build updates the exact
 workspace dependency, lockfile, Android version and the React Native package's
 version in `paykit-react-native/package.json`, `package-lock.json` and
 `example/package-lock.json` together, and stops if any of them isn't the
@@ -93,11 +95,11 @@ minification. An app that minifies should run its own build against the AAR.
 | --- | --- |
 | Gradle 9.9.0 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml`, `build_android.sh` |
 | Android Gradle plugin 9.3.0 | `bindings/android/lib/build.gradle.kts`, `.github/workflows/packages.yml`, `tests/android/build.gradle.kts` |
-| JNA 5.17.0, kotlinx-coroutines 1.10.2 | `bindings/android/lib/build.gradle.kts`, `tests/android/build.gradle.kts`, `tests/hosts/build.gradle.kts` |
-| compileSdk 36, minSdk 28 | `bindings/android/lib/build.gradle.kts`, `.github/workflows/packages.yml`, `build_android.sh` (`--platform 28`, `android-36`) |
+| JNA 5.17.0, kotlinx-coroutines 1.10.2 | `bindings/android/lib/build.gradle.kts`, `tests/android/build.gradle.kts`, `tests/hosts/build.gradle.kts`, `README.md` |
+| compileSdk 36, minSdk 28 | `bindings/android/lib/build.gradle.kts`, `.github/workflows/packages.yml`, `build_android.sh` (`--platform 28`, `android-36`), `README.md` |
 | cargo-ndk 4.1.2 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml`, `build_android.sh` |
 | JDK 17 | `.github/workflows/packages.yml`, `.github/workflows/gradle-publish.yml`, `.github/workflows/ci.yml` |
-| iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml` |
+| iOS 15 | `build_ios.sh` (`IPHONEOS_DEPLOYMENT_TARGET`), `swift/Package.release.swift`, `swift/Package.swift`, `tests/Package.swift`, `.github/workflows/packages.yml`, `README.md` |
 | Swift tools 5.9 | `swift/Package.release.swift`, `swift/Package.swift`, `.github/workflows/packages.yml` |
 | React Native minSdk 28 | `paykit-react-native/ubrn.config.yaml` and `ubrn.test-wallet.config.yaml` (`apiLevel`), `paykit-react-native/android/gradle.properties`, `paykit-react-native/example/android/build.gradle` |
 | React Native iOS 15 | `paykit-react-native/package.json` (`build:ios:xcframework`, `build:ios:test-wallet`) |

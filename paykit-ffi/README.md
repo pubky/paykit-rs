@@ -45,7 +45,7 @@ A failed operation says what to do next by its error case, and each of the six c
 
 The enrollment, restore and store failures keep their own cases, and so do four that carry no `WalletFailure`: `Closed` (the wallet was shut down), `Reentrant` (a callback called the wallet), `PaymentMethodWithoutLookup` (the method can't look up a payment) and `RuntimeUnavailable` (the bindings' runtime couldn't start). Codes are fixed with the first packaged release; a code a host doesn't know is handled by its case. The "Wallet errors" table of the [host guide](../docs/paykit-host-guide.md#wallet-errors) lists every code, where it comes from, its case and what the host does.
 
-A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`. Use `kind()` for its data. `reason()` is fixed text, the refusal's code and what its case means: the SDK's own refusal text can quote what the Dispatch or the network said, so it never leaves the bindings. For example, `IdentityUnavailable` means the wallet needs a fresh identity before it can resume a payment. A `Divergent` refusal identifies the affected records and versions. `attemptedFailure()` exposes the original refusal when an attempt failed before handoff. A failure from the Dispatch client can also carry a typed `dispatchRefusal`, including the generation requiring recovery. `KeptBatchesAhead` identifies the earlier batch and its answer window. The separate `keptBatch` field identifies a batch retained for this call. A refusal the bindings don't recognize has the code `unknown` and comes as `Permanent`: show it, and never retry or confirm it.
+A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`. Use `kind()` for its data. `reason()` is fixed text, the refusal's code and what its case means: the SDK's own refusal text can quote what the Dispatch or the network said, so it never leaves the bindings. For example, `IdentityUnavailable` means the wallet needs a fresh identity before it can resume a payment. A `Divergent` refusal identifies the affected records and versions. `attemptedFailure()` exposes the original refusal when an attempt failed before handoff. A failure from the Dispatch client can also carry a typed `dispatchRefusal`, including the generation requiring recovery. `KeptBatchesAhead` identifies the earlier batch and its answer window. With no `keptBatch`, it means that batch's resend failed first and the Dispatch client kept and sent nothing of this call: the failure comes as `NotSent`, unless its case is `Recovery`, under the code of what the resend met, and the case governs. Call `receive`, then make the call again if it is still needed. A pay that failed this way can leave its attempt open in the journal: call `resumePayments` after `receive` and before paying again. Until then, a pay of the same request or Billing Period is refused with `payment_in_progress`; a payment without a request is not refused and starts a new attempt. The separate `keptBatch` field identifies a batch retained for this call. A refusal the bindings don't recognize has the code `unknown` and comes as `Permanent`: show it, and never retry or confirm it.
 
 ## Restore the wallet from a protected backup
 
@@ -53,6 +53,7 @@ Ask whether the source device is still in the user's possession or known to have
 
 1. Run the normal foreground `receive`. Follow additional pages and handle its recovery or availability notices. `restoreState` reports the current cursor verdict, any questioned registrations and whether reconciliation continues. After interruption, load the same App ID and read this state again.
 2. Show the questioned registrations to the user and ask whether the original device ran after the backup. Call `confirmRestoredRegistrations` with the displayed numbers only if the user recognizes them. Otherwise, `refuseRestoredRegistrations` stops the app and requests revocation. Read the resulting alarm. If the question changed, show its current registrations before asking again.
+   The question is non-empty only when the app has a receive key registration made after the backup's newest receive key, under a key the restored app doesn't hold (Dispatch spec 12.4). Each one is either the original device's own, as when it rotated its receive key after the backup, or one made with a copy of the app's signing key (Dispatch spec 3.6). The wallet can't tell which, and neither does the time since the backup, so the user is asked. These bindings use the default rotation interval, a day; the [host guide](../docs/paykit-host-guide.md#restoring-a-backup) gives the full rule.
    A receive can also report `AccountEvent.RecordBaseUnread`: the read couldn't take the record the Dispatch holds for the app, and the app's record isn't changed or published until one does (Dispatch spec 4.2). Each later `receive` looks again. Show the user the newest `RecordBaseUnread`, whatever its cause. Only when that cause is `EntryUnverified` may the user choose to go on from the record this device holds: pass `buildOnHeldRecord` the `id` of the `WalletEvent` that carried that report, the one the user answered, and never call it unasked. The [host guide](../docs/paykit-host-guide.md) says when that choice ends and is asked again.
 3. Call `reconcile` and show any doubtful payments. If `payerSkipped` is set, the payer pass still needs the proper certificate and record coverage. Show the user that an uncertain attempt may already have paid, using its `attemptId()` for display. After the user chooses paid, failed or unknown, pass the same handle to `resolveConfirmedAttempt` with that resolution. An absent receipt alone cannot establish failure.
 
@@ -105,17 +106,44 @@ Generate into a fresh `OUT` folder whenever the generated names change: the Swif
 
 ### Android
 
-Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
+The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
 
 ```sh
 cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" build --locked --release -p paykit-ffi --lib
 ```
 
-Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Package JNA's Android AAR and Kotlin coroutines in the consuming application. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+
+The library module compiles the generated Kotlin, so it declares JNA and Kotlin coroutines itself:
+
+```kotlin
+dependencies {
+    api("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+}
+```
+
+Use JNA's `@aar` artifact: it carries JNA's Android native library, `libjnidispatch.so`, and the plain jar does not. JNA is an `api` dependency because public constructors of the generated classes take a JNA `Pointer`. The generated Kotlin uses coroutines internally, so an application whose own code uses coroutines declares `kotlinx-coroutines-android` as well.
+
+JNA's AAR carries `libjnidispatch.so` for more ABIs than a host usually builds `libpaykit.so` for. Without an ABI filter, the application can install on a device whose ABI has no `libpaykit.so`, and then fail when it loads the library. In the application module, set `abiFilters` to exactly the ABIs in `$OUT/jniLibs`:
+
+```kotlin
+android {
+    defaultConfig {
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+}
+```
+
+JNA finds native functions, callback methods and structure fields by name, and its AAR ships no keep rules. If the host minifies with R8 or ProGuard, copy [`bindings/android/lib/consumer-rules.pro`](bindings/android/lib/consumer-rules.pro) into the host's project. Name the copy in `consumerProguardFiles` in a library module, or in `proguardFiles` in an application module. No check in this repository runs a minified build, so these rules are not exercised here. Before releasing the application, run its minified build and exercise the wallet's callbacks.
+
+A host can use the packaged AAR instead of building the bindings. A release publishes it as `com.synonym:paykit-android:<version>` to GitHub Packages at `https://maven.pkg.github.com/pubky/paykit-rs`, as [RELEASE.md](RELEASE.md) describes. Replace `<version>` with a published v0.2 release. GitHub Packages requires credentials even to read a package: a GitHub user name and a token with the `read:packages` scope. Keep the token out of source control. The AAR requires API 28 or later (`minSdk = 28`), carries `libpaykit.so` for arm64-v8a, armeabi-v7a and x86_64, carries the rules in `consumer-rules.pro`, and brings JNA as a compile dependency. Set the application's `abiFilters` to those ABIs or a subset of them. The AAR's POM gives `kotlinx-coroutines-android` runtime scope, so an application whose own code uses coroutines declares that dependency itself.
 
 ### Apple
 
-Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
+The Swift package requires iOS 15 or later. Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
 
 ```sh
 cargo build --locked --release -p paykit-ffi --lib --target aarch64-apple-ios

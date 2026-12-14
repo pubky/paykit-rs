@@ -102,11 +102,23 @@ pub(crate) enum Priced {
     Unusable(&'static str),
 }
 
+/// The rule that a payment of a request without conversion terms to an endpoint of another
+/// asset is made only by hand (Paykit spec 7.2 step 1), without its citation.
+macro_rules! by_hand_only_rule {
+    () => {
+        "a request without conversion terms promises no rate, so an endpoint of another asset \
+         is paid only by hand, on its user's confirmation of what the method would transfer"
+    };
+}
+
 /// Why a payment of a request without conversion terms to an endpoint of another asset is
-/// made only by hand (Paykit spec 7.2 step 1).
-pub(crate) const BY_HAND_ONLY: &str = "Paykit spec 7.2 step 1: a request without conversion \
-     terms promises no rate, so an endpoint of another asset is paid only by hand, on its \
-     user's confirmation of what the method would transfer";
+/// made only by hand (Paykit spec 7.2 step 1), with its citation: the reason of a refusal
+/// whose text adds none ([`crate::Refusal::UnsupportedEndpoint`]).
+pub(crate) const BY_HAND_ONLY: &str = concat!("Paykit spec 7.2 step 1: ", by_hand_only_rule!());
+
+/// [`BY_HAND_ONLY`] without its citation: the reason of a [`crate::Refusal::Transfer`],
+/// whose text cites Paykit spec 7.2 step 1 itself.
+pub(crate) const BY_HAND_ONLY_RULE: &str = by_hand_only_rule!();
 
 /// The fixed rates of conversion terms `conversion`: the rates of a request whose
 /// conversion terms are `fixed`, `None` for none or `per_period`.

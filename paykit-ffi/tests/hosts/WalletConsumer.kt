@@ -10,6 +10,15 @@ import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+/** Ascending byte order: bytes compare unsigned, and a key comes before its extensions. */
+private fun compareKeys(a: ByteArray, b: ByteArray): Int {
+    for (i in 0 until minOf(a.size, b.size)) {
+        val order = (a[i].toInt() and 0xff).compareTo(b[i].toInt() and 0xff)
+        if (order != 0) return order
+    }
+    return a.size.compareTo(b.size)
+}
+
 /** Enrollment needs only the store. A Homeserver or payment call here fails the test. */
 internal class EnrollmentStore : WalletStore {
     enum class AnswerFailure { UNAVAILABLE, UNKNOWN_BEFORE_COMMIT, UNKNOWN_AFTER_COMMIT }
@@ -58,8 +67,8 @@ internal class EnrollmentStore : WalletStore {
             .filter { it.key.first == namespace }
             .map { StoreEntry(Base64.getDecoder().decode(it.key.second), it.value.copyOf()) }
             .filter { it.key.size >= prefix.size && prefix.indices.all { i -> prefix[i] == it.key[i] } }
-            .filter { after == null || java.util.Arrays.compareUnsigned(it.key, after) > 0 }
-            .sortedWith { a, b -> java.util.Arrays.compareUnsigned(a.key, b.key) }
+            .filter { after == null || compareKeys(it.key, after) > 0 }
+            .sortedWith { a, b -> compareKeys(a.key, b.key) }
             .take(limit.toLong().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).toList()
 
     @Synchronized override fun acquire(namespace: String, owner: ByteArray): Boolean {
@@ -295,7 +304,24 @@ private suspend fun acknowledgeRecovery(issuer: String, cleared: Boolean) {
     }
 }
 
+/** The test store scans in ascending byte order and returns only keys after `after`. */
+private fun checkScanOrder() {
+    val store = EnrollmentStore()
+    val owner = byteArrayOf(1)
+    fun key(vararg bytes: Int) = ByteArray(bytes.size) { bytes[it].toByte() }
+    check(store.acquire("order", owner))
+    val keys = listOf(key(0x7f), key(0xff), key(0x01, 0x00), key(0x80), key(0x01))
+    check(store.commitIf("order", owner, keys.map { StoreWrite.Put(it, byteArrayOf()) }))
+    fun scans(after: ByteArray?, vararg expected: ByteArray) =
+        store.scan("order", byteArrayOf(), after, 10u).map { it.key }.let { found ->
+            found.size == expected.size && found.zip(expected).all { (a, b) -> a.contentEquals(b) }
+        }
+    check(scans(null, key(0x01), key(0x01, 0x00), key(0x7f), key(0x80), key(0xff)))
+    check(scans(key(0x7f), key(0x80), key(0xff)))
+}
+
 fun main() = runBlocking {
+    checkScanOrder()
     val store = EnrollmentStore()
     val reference = ByteArray(16) { 7 }
     val clientKey = ByteArray(32) { 8 }

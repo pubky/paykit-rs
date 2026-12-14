@@ -250,6 +250,60 @@ impl CreditHold {
     }
 }
 
+/// What the verified receipts a payee app retained say of an occurrence's credit
+/// ([`Paykit::retained_credit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedCredit {
+    /// No retained receipt credits it or its settlement.
+    None,
+    /// A retained receipt credits this occurrence.
+    ThisOccurrence,
+    /// A retained receipt credits its settlement to another occurrence.
+    OtherOccurrence,
+}
+
+/// The retained receipts that name an occurrence or its settlement, taken in scan order
+/// ([`Paykit::retained_credit`]).
+#[derive(Default)]
+struct RetainedScan {
+    elsewhere: bool,
+    incomplete: bool,
+}
+
+impl RetainedScan {
+    /// Takes one matching receipt. Returns the answer once a verified receipt of the
+    /// occurrence itself settles it: that wins over any other occurrence's receipt.
+    fn add(&mut self, same_occurrence: bool, status: ReceiptBinding) -> Option<RetainedCredit> {
+        match status {
+            ReceiptBinding::Verified if same_occurrence => {
+                return Some(RetainedCredit::ThisOccurrence)
+            }
+            ReceiptBinding::Verified => self.elsewhere = true,
+            ReceiptBinding::MissingRequest => self.incomplete = true,
+            ReceiptBinding::Invalid => {}
+        }
+        None
+    }
+
+    /// The answer once every retained receipt is taken without a verified receipt of the
+    /// occurrence itself. Another occurrence's verified receipt wins over one whose signed
+    /// request is unavailable.
+    fn finish(self) -> Result<RetainedCredit> {
+        if self.elsewhere {
+            return Ok(RetainedCredit::OtherOccurrence);
+        }
+        if self.incomplete {
+            return Err(
+                Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
+                    "the signed request of a retained receipt is unavailable",
+                ))
+                .into(),
+            );
+        }
+        Ok(RetainedCredit::None)
+    }
+}
+
 /// A signed receipt retained for the payee's payment history (Paykit spec 6).
 #[derive(Clone, Debug)]
 pub struct RetainedPayeeReceipt {
@@ -465,13 +519,22 @@ impl Paykit {
             })
     }
 
+    /// Which occurrence a verified receipt this app retained credits: `record`'s own, or
+    /// another holding a proof of `settlement` (Paykit spec 6, "Verified receipts", and 8.1
+    /// step 4). A receipt of `record` wins over another occurrence's, so every retained
+    /// receipt is checked.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::HeldForUser`] when no matching receipt verifies and one whose signed
+    /// request is unavailable may.
     pub(crate) async fn retained_credit(
         &mut self,
         record: &[u8; 32],
         already_shown: Option<[u8; 32]>,
         settlement: Option<&[u8]>,
-    ) -> Result<bool> {
-        let mut incomplete = false;
+    ) -> Result<RetainedCredit> {
+        let mut scan = RetainedScan::default();
         for (_, mut evidence) in self
             .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
             .await?
@@ -486,22 +549,12 @@ impl Paykit {
             let same_settlement =
                 settlement.is_some_and(|settlement| self.credits_settlement(&activity, settlement));
             if same_occurrence || same_settlement {
-                match status {
-                    ReceiptBinding::Verified => return Ok(true),
-                    ReceiptBinding::MissingRequest => incomplete = true,
-                    ReceiptBinding::Invalid => {}
+                if let Some(credit) = scan.add(same_occurrence, status) {
+                    return Ok(credit);
                 }
             }
         }
-        if incomplete {
-            return Err(
-                Refusal::HeldForUser(crate::HeldForUserReason::RecordUnreadable(
-                    "the signed request of a retained receipt is unavailable",
-                ))
-                .into(),
-            );
-        }
-        Ok(false)
+        scan.finish()
     }
 
     /// The original verified receipts this app retained, including a receipt recovered
@@ -537,5 +590,103 @@ impl Paykit {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scans `matches`, each a receipt naming the occurrence (`true`) or another occurrence
+    /// with its settlement (`false`), as [`Paykit::retained_credit`] takes them.
+    fn scanned(matches: &[(bool, ReceiptBinding)]) -> Result<RetainedCredit> {
+        let mut scan = RetainedScan::default();
+        for &(same_occurrence, status) in matches {
+            if let Some(credit) = scan.add(same_occurrence, status) {
+                return Ok(credit);
+            }
+        }
+        scan.finish()
+    }
+
+    fn held_for_user(result: Result<RetainedCredit>) -> bool {
+        matches!(
+            result,
+            Err(PaykitError::Refused(Refusal::HeldForUser(
+                crate::HeldForUserReason::RecordUnreadable(_)
+            )))
+        )
+    }
+
+    #[test]
+    fn test_retained_credit_own_receipt_wins_over_another_occurrence() {
+        // A receipt of the occurrence itself credits it, whichever is scanned first: the
+        // settlement isn't credited elsewhere (Paykit spec 6, "Verified receipts").
+        for matches in [
+            [
+                (false, ReceiptBinding::Verified),
+                (true, ReceiptBinding::Verified),
+            ],
+            [
+                (true, ReceiptBinding::Verified),
+                (false, ReceiptBinding::Verified),
+            ],
+        ] {
+            assert_eq!(scanned(&matches).ok(), Some(RetainedCredit::ThisOccurrence));
+        }
+        assert_eq!(
+            scanned(&[
+                (true, ReceiptBinding::MissingRequest),
+                (true, ReceiptBinding::Verified)
+            ])
+            .ok(),
+            Some(RetainedCredit::ThisOccurrence)
+        );
+    }
+
+    #[test]
+    fn test_retained_credit_another_occurrence_wins_over_an_unavailable_request() {
+        // Another occurrence's verified receipt names where the settlement is credited, so a
+        // receipt whose signed request is unavailable holds nothing (Paykit spec 8.1 step 4).
+        for matches in [
+            [
+                (true, ReceiptBinding::MissingRequest),
+                (false, ReceiptBinding::Verified),
+            ],
+            [
+                (false, ReceiptBinding::Verified),
+                (false, ReceiptBinding::MissingRequest),
+            ],
+        ] {
+            assert_eq!(
+                scanned(&matches).ok(),
+                Some(RetainedCredit::OtherOccurrence)
+            );
+        }
+    }
+
+    #[test]
+    fn test_retained_credit_unavailable_request_alone_is_held_for_the_user() {
+        assert!(held_for_user(scanned(&[(
+            true,
+            ReceiptBinding::MissingRequest
+        )])));
+        assert!(held_for_user(scanned(&[
+            (false, ReceiptBinding::MissingRequest),
+            (true, ReceiptBinding::Invalid),
+        ])));
+    }
+
+    #[test]
+    fn test_retained_credit_none_without_a_verified_receipt() {
+        assert_eq!(scanned(&[]).ok(), Some(RetainedCredit::None));
+        assert_eq!(
+            scanned(&[
+                (true, ReceiptBinding::Invalid),
+                (false, ReceiptBinding::Invalid)
+            ])
+            .ok(),
+            Some(RetainedCredit::None)
+        );
     }
 }

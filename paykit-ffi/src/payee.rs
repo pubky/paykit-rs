@@ -657,8 +657,12 @@ impl NativeWallet {
     }
 
     /// Check the proof against its destination, amount and time limits. Return the method's
-    /// verified payment time in Unix milliseconds, or no time for an unconfirmed payment
-    /// or a settlement credited elsewhere (Paykit spec 8.1, 8.4).
+    /// verified payment time in Unix milliseconds, or no time when this call credits nothing
+    /// (Paykit spec 8.1, 8.4). Only no time for a settlement credited to another occurrence
+    /// raises the `SettlementCreditedElsewhere` notice, naming this record and its proof
+    /// (Paykit spec 8.1 step 4). No time without that notice doesn't say why: the method may
+    /// not confirm the payment, the proof may fall outside the request's terms, or a retained
+    /// receipt may credit this occurrence already.
     ///
     /// `confirm_payment` runs every check this call runs, so either can fail with
     /// `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
@@ -676,8 +680,11 @@ impl NativeWallet {
     }
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
-    /// existing receipt ID on repeat, or no ID for an unconfirmed or already credited settlement.
-    /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire 4.11).
+    /// existing receipt ID on repeat, or no ID when this call credits nothing. Only a settlement
+    /// already credited to another occurrence raises the `SettlementCreditedElsewhere` notice
+    /// (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
+    /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
+    /// 4.11).
     ///
     /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
     /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
