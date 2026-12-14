@@ -53,6 +53,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the XCFramework archive
         run: paykit-ffi/build_ios.sh
+      - name: Check committed Swift sources against generated sources
+        run: |
+          set -eu
+          for name in Paykit.swift WalletRedaction.swift; do
+            cmp -s "paykit-ffi/bindings/ios/$name" "paykit-ffi/dist/ios/Sources/Paykit/$name" || {
+              echo "$name differs from the freshly generated source" >&2
+              exit 1
+            }
+          done
       - name: Compile a Swift consumer of the archive
         run: |
           set -eu

@@ -39,7 +39,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
     name: Tests
@@ -100,7 +100,7 @@ jobs:
             fi
           fi
           PAYKIT_REQUEST_COUNTS_SUMMARY="$GITHUB_STEP_SUMMARY" \
-            cargo test --workspace --all-features --test request_counts -- --test-threads=6 \
+            cargo test --locked --workspace --all-features --test request_counts -- --test-threads=6 \
             2>&1 | tee "$log" || status=$?
           if [ -f "${PAYKIT_REQUEST_COUNTS_ANNOTATIONS:-}" ]; then
             cat "$PAYKIT_REQUEST_COUNTS_ANNOTATIONS"
@@ -177,7 +177,7 @@ jobs:
       # every failing test, but not when a setup step failed (the counts step was then
       # skipped) or the run was cancelled.
       - if: ${{ !cancelled() && (success() || steps.request_counts.conclusion == 'failure') }}
-        run: cargo test --workspace --all-features -- --test-threads=6 --skip test_request_counts_
+        run: cargo test --locked --workspace --all-features -- --test-threads=6 --skip test_request_counts_
 
   doc:
     name: Docs
@@ -191,7 +191,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo doc --workspace --no-deps --all-features
+      - run: cargo doc --locked --workspace --no-deps --all-features
 
   msrv:
     name: MSRV (1.91.1)
@@ -203,7 +203,7 @@ jobs:
         with:
           toolchain: "1.91.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --workspace --all-features
+      - run: cargo check --locked --workspace --all-features
 
   # The generated Kotlin and Swift consumers drive the bindings the way a wallet
   # does. The plain consumers use the production library; the checkout consumers

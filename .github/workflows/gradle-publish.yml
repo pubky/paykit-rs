@@ -9,6 +9,10 @@ on:
         description: Release version or tag
         required: true
         type: string
+      commit:
+        description: Approved commit SHA (full 40 hex characters)
+        required: true
+        type: string
 
 # Publishing is a maintainer's decision: it runs only for a published release or by hand, never
 # for a push or a pull request, and only this job may write packages.
@@ -25,10 +29,12 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Select the release tag
+      - name: Select the release tag and approved commit
         id: release
         env:
           REQUESTED: ${{ inputs.version || github.event.release.tag_name }}
+          MANUAL_COMMIT: ${{ inputs.commit }}
+          RELEASE_COMMIT: ${{ github.event.release.target_commitish }}
         run: |
           set -eu
           version="${REQUESTED#v}"
@@ -38,12 +44,33 @@ jobs:
           if [[ $GITHUB_EVENT_NAME == release && $REQUESTED != "v$version" ]]; then
             echo "The published release must use the v-prefixed package tag" >&2; exit 1
           fi
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            commit=$MANUAL_COMMIT
+          elif [[ $GITHUB_EVENT_NAME == release ]]; then
+            commit=$RELEASE_COMMIT
+          else
+            echo "Unsupported publication event" >&2; exit 1
+          fi
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Expected the full 40-hex approved commit SHA" >&2; exit 1;
+          }
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.release.outputs.tag }}
           persist-credentials: false
+      - name: Verify the checked-out approved commit
+        env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          [[ $actual == "$EXPECTED_COMMIT" ]] || {
+            echo "Checked-out HEAD $actual does not equal approved commit $EXPECTED_COMMIT" >&2
+            exit 1
+          }
       - name: Check the package versions in the tag
         env:
           VERSION: ${{ steps.release.outputs.version }}

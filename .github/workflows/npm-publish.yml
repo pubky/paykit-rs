@@ -53,6 +53,21 @@ jobs:
           ref: refs/tags/${{ steps.release.outputs.tag }}
           persist-credentials: false
 
+      - name: Verify the checked-out approved commit
+        if: github.event_name == 'release'
+        env:
+          EXPECTED_COMMIT: ${{ github.event.release.target_commitish }}
+        run: |
+          set -eu
+          [[ $EXPECTED_COMMIT =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Expected the full 40-hex approved commit SHA" >&2; exit 1;
+          }
+          actual=$(git rev-parse HEAD)
+          [[ $actual == "$EXPECTED_COMMIT" ]] || {
+            echo "Checked-out HEAD $actual does not equal approved commit $EXPECTED_COMMIT" >&2
+            exit 1
+          }
+
       # Checked before the builds. Every later job checks out this commit, so
       # a tag moved during the run can't publish what wasn't checked.
       - name: Check the package versions in the tag
