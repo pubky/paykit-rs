@@ -37,6 +37,7 @@ use pubky_dispatch_core::ops::Condition;
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
+use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::pay::{BlockedPayment, WriteStamp};
@@ -537,7 +538,8 @@ pub enum PayeeStatus {
     /// Cancelled by either side.
     Cancelled,
     /// A proof is held, not credited: the payee verifies it by its own method. One whose
-    /// settlement credits another occurrence already stays so (Paykit spec 8.4).
+    /// settlement credits another occurrence already stays so (Paykit spec 8.4); the app
+    /// that finds this raises [`crate::NoticeKind::SettlementCreditedElsewhere`] for it.
     ProofReceived,
     /// Credited: the record holds the payee's receipt and the payer's proof it confirms.
     Receipted,
@@ -977,7 +979,18 @@ impl Paykit {
     /// too. Its proof stays in its record and gets no receipt. The settlement is the one the
     /// payment method names ([`crate::Rail::settlement_id`]): whether one transaction can
     /// pay two occurrences is the method's rule, not Paykit's. A proof without a receipt,
-    /// such as late evidence, credits nothing.
+    /// such as late evidence, credits nothing. When two occurrences present one
+    /// settlement, either may be credited.
+    ///
+    /// Only a `None` for a settlement credited to another occurrence raises
+    /// [`crate::NoticeKind::SettlementCreditedElsewhere`], naming this record and its proof,
+    /// once per record and proof (Paykit spec 8.1 step 4), so the host can tell it from any
+    /// other `None`: a payment the method doesn't confirm, a proof outside the request's
+    /// terms, or an occurrence a retained receipt credits already while its record holds no
+    /// receipt. Those raise no notice. The notice tells only that the settlement the
+    /// proof names is credited to another occurrence: the app may know that from its
+    /// retained receipts or other records before its payment method checks this proof, so
+    /// it doesn't say the proof is valid.
     ///
     /// # Errors
     ///
@@ -1232,9 +1245,17 @@ impl Paykit {
         let settlement_id = self
             .rail
             .settlement_id(&proof.payment_endpoint_identifier, &proof.proof);
+        // The settlement this proof names is credited to another occurrence: the record keeps
+        // the proof without a receipt, and the user is told, once per record and proof
+        // (Paykit spec 8.1 step 4). Before the method's check, this tells only where the
+        // settlement is credited, not that this proof is valid.
+        let credited_elsewhere = crate::SettlementSubject::CreditedElsewhere {
+            record: *record,
+            proof: proof_stored.hash(),
+        };
         let mut other_uncertain = false;
         if bound.receipt.is_none() {
-            if on_heap(|| {
+            match on_heap(|| {
                 self.retained_credit(
                     record,
                     bound.receipt.as_ref().map(|r| r.hash()),
@@ -1243,12 +1264,22 @@ impl Paykit {
             })
             .await?
             {
-                return Ok(None);
+                RetainedCredit::ThisOccurrence => return Ok(None),
+                RetainedCredit::OtherOccurrence => {
+                    self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                        .await?;
+                    return Ok(None);
+                }
+                RetainedCredit::None => {}
             }
             if let Some(settlement) = settlement_id.as_ref() {
                 match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await?
                 {
-                    OtherCredit::Credited => return Ok(None),
+                    OtherCredit::Credited => {
+                        self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                            .await?;
+                        return Ok(None);
+                    }
                     OtherCredit::CantTell => other_uncertain = true,
                     _ => {}
                 }
@@ -1345,7 +1376,11 @@ impl Paykit {
                         }
                         return Ok(None);
                     }
-                    SettlementCredit::AlreadyCredited => return Ok(None),
+                    SettlementCredit::AlreadyCredited => {
+                        self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                            .await?;
+                        return Ok(None);
+                    }
                     SettlementCredit::Write(write) => Some(*write),
                 }
             } else {
@@ -1492,8 +1527,12 @@ impl Paykit {
     /// Verify the proof in `record` and, when the payment method confirms it, send the
     /// payer a receipt (Paykit spec 8.1 step 4, Paykit wire 4.11), recorded in the record in
     /// the batch that queues it: a credit always leaves its receipt in the record. Returns
-    /// the receipt's `msg_id`, or `None` when the method doesn't confirm the payment, or
-    /// its settlement is credited to another occurrence already ([`Paykit::verify_payment`]).
+    /// the receipt's `msg_id`, or `None` when it credits nothing ([`Paykit::verify_payment`]).
+    /// Only a `None` whose settlement is credited to another occurrence already raises
+    /// [`crate::NoticeKind::SettlementCreditedElsewhere`]; on some paths the app knows it
+    /// before the method checks the proof. Any other `None` raises no notice and doesn't say
+    /// why: the method may not confirm the payment, the proof may fall outside the request's
+    /// terms, or a retained receipt may credit this occurrence already.
     ///
     /// # Errors
     ///
