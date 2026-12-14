@@ -989,10 +989,10 @@ impl Paykit {
     /// occurrence doesn't allow: before the request's `created_at` less the method's declared
     /// tolerance, after its payment deadline, or outside the validity of the destination or
     /// rates it was paid by, unless the record holds its receipt already; the rail's errors.
-    /// It shares its checks with [`Paykit::confirm_payment`] and refuses as that call does,
-    /// also with [`Refusal::SettlementBucketFull`] when the settlement's bucket can't take its
-    /// mark, [`Refusal::CreditHistoryLost`] when the record lost its credit history to a
-    /// delete, and [`Refusal::HeldForUser`] with
+    /// [`Paykit::confirm_payment`] runs these checks too, and refuses further as its own list
+    /// says. This call also refuses with [`Refusal::SettlementBucketFull`] when the
+    /// settlement's bucket can't take its mark, [`Refusal::CreditHistoryLost`] when the
+    /// record lost its credit history to a delete, and [`Refusal::HeldForUser`] with
     /// [`crate::HeldForUserReason::RecordUnreadable`] while the record's current write wasn't
     /// accepted. It reads the settlement's bucket and can raise
     /// [`crate::NoticeKind::CreditNeedsUser`] and [`crate::NoticeKind::SettlementBucketFull`].
