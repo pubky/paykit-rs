@@ -236,8 +236,7 @@ impl Paykit {
             // The receipt updates its checked live occurrence. Only the new bucket
             // needs another record slot (Paykit wire 5.7, Dispatch wire 6.4 and 9.3).
             // A quota refusal leaves this batch kept with its receipt and mark, sent
-            // again once room frees (Dispatch spec 6.4). No credit is made by hand for
-            // it, whatever `unmarked_confirmed` says (Paykit wire 5.7).
+            // again once room frees (Dispatch spec 6.4).
             if creates_bucket && refused_record_key(cause) {
                 if let Err(storage) = self
                     .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)

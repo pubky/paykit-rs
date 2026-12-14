@@ -691,6 +691,16 @@ fn bucket_key(shop: &paykit_sdk::Paykit, number: u16) -> [u8; 32] {
     SettlementBucket::record_key(number, &shop.identity(), shop.app().naming_key()).unwrap()
 }
 
+/// The message ID of the one receipt the wallet holds for `request` after a receive.
+async fn received_receipt(wallet: &mut paykit_sdk::Paykit, request: RequestRef) -> String {
+    wallet.receive(None).await.unwrap();
+    let received = wallet.receipts(ReceiptsOf::Request(request)).await.unwrap();
+    let [received] = received.as_slice() else {
+        panic!("expected one receipt: {received:?}");
+    };
+    received.msg_id.clone()
+}
+
 #[tokio::test]
 async fn test_settlement_credit_confirmed_by_hand_waits_while_a_quota_refusal_is_kept() {
     // A credit batch refused for the record quota stays kept with its receipt and mark, and
@@ -782,12 +792,7 @@ async fn test_settlement_credit_confirmed_by_hand_waits_while_a_quota_refusal_is
     .unwrap();
     assert_eq!(bucket.marks().len(), 1);
     shop.flush().await.unwrap();
-    wallet.receive(None).await.unwrap();
-    let received = wallet.receipts(ReceiptsOf::Request(request)).await.unwrap();
-    let [received] = received.as_slice() else {
-        panic!("expected one receipt: {received:?}");
-    };
-    assert_eq!(received.msg_id, receipt.msg_id);
+    assert_eq!(received_receipt(&mut wallet, request).await, receipt.msg_id);
     assert_eq!(w.rail.executions(&attempt), 1);
 }
 
@@ -843,11 +848,6 @@ async fn test_settlement_credit_after_a_size_refusal_is_made_by_hand_without_a_m
     let key = bucket_key(&shop, *number);
     assert!(shop.app().shared_record(&key).await.unwrap().is_none());
     assert_eq!(bucket_full_notices(&shop).await.len(), 1);
-    wallet.receive(None).await.unwrap();
-    let received = wallet.receipts(ReceiptsOf::Request(request)).await.unwrap();
-    let [received] = received.as_slice() else {
-        panic!("expected one receipt: {received:?}");
-    };
-    assert_eq!(received.msg_id, msg_id);
+    assert_eq!(received_receipt(&mut wallet, request).await, msg_id);
     assert_eq!(w.rail.executions(&attempt), 1);
 }
