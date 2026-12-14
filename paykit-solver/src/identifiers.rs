@@ -64,6 +64,18 @@ pub struct IdentifierFacts {
 }
 
 impl IdentifierFacts {
+    /// The rail segment of the identifier, such as `lightning` or `bitcoin`
+    /// (`specs/payment-endpoint-identifier.md` Section 5.2).
+    pub(crate) fn rail(&self) -> &'static str {
+        self.identifier.split('-').nth(1).unwrap_or_default()
+    }
+
+    /// The endpoint format segment of the identifier, such as `bolt11` or `p2tr`
+    /// (`specs/payment-endpoint-identifier.md` Section 5.3).
+    pub(crate) fn format(&self) -> &'static str {
+        self.identifier.split('-').nth(2).unwrap_or_default()
+    }
+
     /// Whether `proof_profile` settles a payment to this identifier given the payee's
     /// advertised route proof profiles from `paykit-features/1`
     /// (`specs/payment-endpoint-identifier.md` Section 7.4).
@@ -386,6 +398,23 @@ mod tests {
                 assert!(facts.direct_proofs.contains(&PROOF_BITCOIN_ONCHAIN_TXOUT));
             }
         }
+    }
+
+    #[test]
+    fn test_identifier_facts_segments_match_the_identifier() {
+        for facts in IdentifierTable::current().entries() {
+            assert!(id(facts.identifier).is_recommended_form());
+            assert_eq!(
+                format!("{}-{}-{}", facts.asset, facts.rail(), facts.format()),
+                facts.identifier
+            );
+            // An identifier that names a network names it as its rail.
+            assert!(facts.network.is_none_or(|network| network == facts.rail()));
+        }
+        let bolt11 = IdentifierTable::current()
+            .lookup(&id("btc-lightning-bolt11"))
+            .unwrap();
+        assert_eq!((bolt11.rail(), bolt11.format()), ("lightning", "bolt11"));
     }
 
     #[test]
