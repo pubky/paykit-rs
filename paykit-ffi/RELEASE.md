@@ -7,15 +7,17 @@ tags and check GitHub Releases, GitHub Packages and npm for the next unused
 version.
 
 A release, its tag and a package publication are the maintainers' decision.
-Nothing here runs by itself: the build scripts change only your checkout, and the
-publish workflow runs only for a release a maintainer publishes, or by hand.
+Nothing here runs by itself: the build scripts change only your checkout. Two
+workflows publish, Gradle Package and npm Package. Both run when a release is
+published, including a prerelease, and never for a draft or a tag push. A manual
+run of Gradle Package publishes; a manual run of npm Package is a dry run.
 
 ## Before the first release
 
 - Decide who may publish releases, and protect `v*` tags so only they can push them.
 - Enable GitHub Packages for the repository, and let its Actions workflows write
-  packages. The publish workflow then uses the automatic `GITHUB_TOKEN`; no other
-  secret is needed.
+  packages. The Gradle Package workflow then uses the automatic `GITHUB_TOKEN`;
+  no other secret is needed.
 - Confirm the package name `com.synonym:paykit-android` and the Swift package's
   release URL in `paykit-ffi/swift/Package.release.swift`.
 - Let the npm Package workflow publish `@synonymdev/react-native-paykit`: add
@@ -27,7 +29,8 @@ publish workflow runs only for a release a maintainer publishes, or by hand.
   that release's tag and archive checksum, and the release commit carries it with
   the generated Swift sources. It names the last release that was built. Swift
   Package Manager can resolve it only once that tag's GitHub release is published
-  with the archive attached (see [Publish](#publish)).
+  with the archive attached (see [Publish](#publish)). If that version was never
+  released, prepare it as [Build both packages](#build-both-packages) describes.
 
 ## Prerequisites
 
@@ -79,6 +82,15 @@ checksum, and copies the prepared Paykit.swift and WalletRedaction.swift into
 the versions are restored and neither is written. A build without `-r` changes no
 version and writes nothing outside the build folders.
 
+If the manifests already name a version that was built but never released, don't
+use `-r`: it always moves to a later version. Build with `paykit-ffi/build.sh all`,
+then copy the prepared Paykit.swift and WalletRedaction.swift from
+`paykit-ffi/dist/ios/Sources/Paykit/` into `paykit-ffi/bindings/ios/`. In the root
+`Package.swift`, check that the tag is `v` followed by the workspace version, and
+set the checksum to the output of
+`swift package compute-checksum paykit-ffi/dist/ios/Paykit.xcframework.zip`.
+Keep that exact archive for the release.
+
 The iOS build writes the release archive at
 `paykit-ffi/dist/ios/Paykit.xcframework.zip` and the prepared Swift sources under
 `paykit-ffi/dist/ios/Sources/Paykit/`. Keep this exact archive for upload.
@@ -110,10 +122,11 @@ minification. An app that minifies should run its own build against the AAR.
 
 ## Commit and tag
 
-1. Inspect the version changes and both generated Swift files. Run the workspace
-   format, Clippy, test and documentation checks.
-2. Stage Cargo.toml, Cargo.lock, Package.swift, the Android gradle.properties,
-   the React Native package.json and package-lock.json,
+1. Inspect the version changes and both generated Swift files. Update the
+   version's entry in CHANGELOG.md with its changes and the release date. Run
+   the workspace format, Clippy, test and documentation checks.
+2. Stage Cargo.toml, Cargo.lock, CHANGELOG.md, Package.swift, the Android
+   gradle.properties, the React Native package.json and package-lock.json,
    paykit-react-native/example/package-lock.json, and both generated Swift
    files. Create a signed commit with `git commit -S`.
 3. Verify the signatures of all commits in the PR range before pushing the
@@ -126,15 +139,17 @@ minification. An app that minifies should run its own build against the AAR.
 
 1. Run `swift package compute-checksum paykit-ffi/dist/ios/Paykit.xcframework.zip`
    and compare it with the checksum in the tagged Package.swift.
-2. Create a GitHub release for that tag, with `target_commitish` set to the full
-   lowercase 40-hex SHA of the approved release commit. Attach the exact verified
-   `Paykit.xcframework.zip` and publish the release. Both publish workflows read
-   the expected commit only from this field on a release run and refuse a branch
-   name, tag name, abbreviated SHA or any other value that is not a full
-   lowercase 40-hex SHA.
-3. The **Gradle Package** and **npm Package** workflows check out the tag and
-   fail before building unless `HEAD` exactly equals the approved commit. npm
-   resolves that checked-out commit once and uses it for every later checkout.
+2. Create a GitHub release for that tag as a draft, with `target_commitish` set
+   to the full lowercase 40-hex SHA of the approved release commit. Attach the
+   exact verified `Paykit.xcframework.zip` whose checksum you checked against
+   `Package.swift`. Mark an alpha or candidate as a prerelease, then publish the
+   release. Both publish workflows read the expected commit only from this field
+   on a release run and refuse a branch name, tag name, abbreviated SHA or any
+   other value that is not a full lowercase 40-hex SHA.
+3. Publishing starts both package workflows. The **Gradle Package** and **npm
+   Package** workflows check out the tag and fail before building unless `HEAD`
+   exactly equals the approved commit. npm resolves that checked-out commit once
+   and uses it for every later checkout.
 4. The **Gradle Package** workflow builds the AAR and publishes
    `com.synonym:paykit-android:$VERSION` to GitHub Packages. If publication has
    not occurred, manually dispatch it with both the version or tag and the full

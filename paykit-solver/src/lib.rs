@@ -7,7 +7,8 @@
 //! - [`rank`] orders candidates by the facts adapters supply ([`Candidate`]); it knows no provider
 //!   by name. The same function pre-ranks candidates before quoting, from indicative prices.
 //! - [`identifiers`] holds the versioned normative Payment Endpoint Identifier facts table
-//!   (`specs/payment-endpoint-identifier.md` Section 7).
+//!   (`specs/payment-endpoint-identifier.md` Section 7), which [`mod@plan`], [`bitcoin`] and
+//!   [`token`] all take an identifier's asset, network and smallest unit from.
 //! - [`mod@plan`] runs Stage A/B hard eligibility gates, discovery short-circuiting, mode-specific
 //!   RFQ discovery, and single-route confirmed execution over host-supplied adapters.
 //! - [`bitcoin`] holds the Bitcoin rail checks and the direct and service-leg candidates moved

@@ -7,9 +7,12 @@
 //! with a service.
 //! [`route_payment`] ranks them and returns the route the review screen shows.
 //!
-//! The rail segment of an on-chain Payment Endpoint Identifier names the network the apps publish
-//! for (`bitcoin`, `testnet`, `signet`, `regtest`), so an endpoint for another network is never
-//! paid. Testnet4 has neither a rail nor a BOLT11 currency, so a Testnet4 wallet routes nothing.
+//! Which identifiers are Bitcoin's, the network each names and the smallest unit each is paid in
+//! come from the normative identifier facts table ([`crate::identifiers`]): an endpoint whose
+//! identifier it doesn't list is never paid. An on-chain identifier names the network the apps
+//! publish for (`bitcoin`, `testnet`, `signet`, `regtest`), so an endpoint for another network is
+//! never paid. Testnet4 has neither a rail nor a BOLT11 currency, so a Testnet4 wallet routes
+//! nothing.
 
 use std::fmt;
 use std::str::FromStr;
@@ -21,6 +24,7 @@ use paykit_lib::{
 };
 
 use crate::destination::destination;
+use crate::identifiers::{IdentifierFacts, IdentifierTable};
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
     SolverError, TrustPolicy,
@@ -32,13 +36,9 @@ pub use ::bitcoin::Network;
 /// block interval.
 pub const BITCOIN_CONFIRMATION_S: u64 = 600;
 
-/// Lightning Payment Endpoint Identifiers in the order a wallet pays them when several can: an
-/// invoice for the exact amount first, then an offer, then an LNURL.
-const LIGHTNING_PREFERENCE: [&str; 3] = [
-    "btc-lightning-bolt11",
-    "btc-lightning-bolt12",
-    "btc-lightning-lnurl",
-];
+/// Lightning endpoint formats in the order a wallet pays them when several can: an invoice for
+/// the exact amount first, then an offer, then an LNURL.
+const LIGHTNING_PREFERENCE: [&str; 3] = ["bolt11", "bolt12", "lnurl"];
 
 /// On-chain address types in the order a wallet pays them when several are published.
 const ONCHAIN_PREFERENCE: [&str; 4] = ["p2tr", "p2wpkh", "p2sh", "p2pkh"];
@@ -229,16 +229,33 @@ pub fn network_label(network: Network) -> Option<&'static str> {
     }
 }
 
-/// The wallet's on-chain Payment Endpoint Identifiers, in the order it prefers to pay them.
-fn onchain_identifiers(network: Network) -> Vec<String> {
-    network_label(network)
-        .map(|rail| {
-            ONCHAIN_PREFERENCE
-                .iter()
-                .map(|kind| format!("btc-{rail}-{kind}"))
-                .collect()
-        })
-        .unwrap_or_default()
+/// The normative facts of a `btc` endpoint's identifier
+/// (`specs/payment-endpoint-identifier.md` Section 7); `None` for an identifier the table does not
+/// list, which no candidate pays.
+fn facts(endpoint: &Endpoint) -> Option<&'static IdentifierFacts> {
+    IdentifierTable::current()
+        .lookup(&endpoint.identifier)
+        .filter(|facts| facts.asset == "btc")
+}
+
+/// The facts of a Lightning endpoint's identifier: one that names no network, on the `lightning`
+/// rail.
+fn lightning_facts(endpoint: &Endpoint) -> Option<&'static IdentifierFacts> {
+    facts(endpoint).filter(|facts| facts.network.is_none() && facts.rail() == "lightning")
+}
+
+/// The facts of an on-chain endpoint's identifier for `network`: one that names that network.
+fn onchain_facts(endpoint: &Endpoint, network: Network) -> Option<&'static IdentifierFacts> {
+    let named = network_label(network)?;
+    facts(endpoint).filter(|facts| facts.network == Some(named))
+}
+
+/// `amount_msat` rounded up once to the smallest unit of the identifier (Paykit spec 7.2 step 1),
+/// in millisatoshis: unchanged over Lightning, a whole satoshi on chain. `None` for a unit finer
+/// than a millisatoshi.
+fn paid_msat(amount_msat: u64, facts: &IdentifierFacts) -> Option<u128> {
+    let step = 10u128.checked_pow(11u32.checked_sub(facts.unit)?)?;
+    u128::from(amount_msat).div_ceil(step).checked_mul(step)
 }
 
 /// The invoice currency of `network`, spelled out: `Currency::from` has no Testnet4 arm, so it
@@ -267,12 +284,10 @@ pub fn lightning_payable(
     let Some(currency) = invoice_currency(network) else {
         return false;
     };
-    match endpoint.identifier.as_str() {
-        "btc-lightning-lnurl" => !endpoint.payload.as_str().trim().is_empty(),
-        "btc-lightning-bolt12" => {
-            bolt12_payable(endpoint.payload.as_str(), amount_msat, network, now_ms)
-        }
-        "btc-lightning-bolt11" => {
+    match lightning_facts(endpoint).map(IdentifierFacts::format) {
+        Some("lnurl") => !endpoint.payload.as_str().trim().is_empty(),
+        Some("bolt12") => bolt12_payable(endpoint.payload.as_str(), amount_msat, network, now_ms),
+        Some("bolt11") => {
             let Ok(invoice) = Bolt11Invoice::from_str(endpoint.payload.as_str().trim()) else {
                 return false;
             };
@@ -419,20 +434,20 @@ fn truncated_u64(bytes: &[u8]) -> Option<u64> {
         .then(|| bytes.iter().fold(0u64, |v, b| v << 8 | u64::from(*b)))
 }
 
-/// The endpoints among `endpoints` with one of `identifiers` that `payable` accepts, best first:
-/// single-use before reusable, since both cost the same from one balance, then in the order of
-/// `identifiers`.
+/// The endpoints among `endpoints` whose identifier's facts `rail` finds, with a format in
+/// `preference`, that `payable` accepts, best first: single-use before reusable, since both cost
+/// the same from one balance, then in the order of `preference`.
 fn ordered<'a>(
     endpoints: &'a [Endpoint],
-    identifiers: &[String],
+    rail: impl Fn(&Endpoint) -> Option<&'static IdentifierFacts>,
+    preference: &[&str],
     payable: impl Fn(&Endpoint) -> bool,
 ) -> Vec<&'a Endpoint> {
     let mut found: Vec<(bool, usize, &Endpoint)> = endpoints
         .iter()
         .filter_map(|e| {
-            let rank = identifiers
-                .iter()
-                .position(|id| id == e.identifier.as_str())?;
+            let format = rail(e)?.format();
+            let rank = preference.iter().position(|kind| *kind == format)?;
             payable(e).then_some((e.reusable, rank, e))
         })
         .collect();
@@ -446,31 +461,26 @@ fn lightning_endpoints(
     network: Network,
     now_ms: u64,
 ) -> Vec<&Endpoint> {
-    let identifiers = LIGHTNING_PREFERENCE.map(String::from);
-    ordered(endpoints, &identifiers, |e| {
+    ordered(endpoints, lightning_facts, &LIGHTNING_PREFERENCE, |e| {
         lightning_payable(e, amount_msat, network, now_ms)
     })
 }
 
 fn onchain_endpoints(endpoints: &[Endpoint], network: Network) -> Vec<&Endpoint> {
-    ordered(endpoints, &onchain_identifiers(network), |e| {
-        onchain_payable(e, network)
-    })
+    ordered(
+        endpoints,
+        |e| onchain_facts(e, network),
+        &ONCHAIN_PREFERENCE,
+        |e| onchain_payable(e, network),
+    )
 }
 
-/// Whether an on-chain endpoint can be paid on `network`: its identifier is one of the wallet's
-/// on-chain identifiers for `network`, and its payload parses as an address for `network` of the
-/// type the identifier names. A Taproot address must also carry a valid x-only output key.
+/// Whether an on-chain endpoint can be paid on `network`: the identifier facts table lists its
+/// identifier for `network`, and its payload parses as an address for `network` of the type the
+/// identifier names. A Taproot address must also carry a valid x-only output key.
 pub fn onchain_payable(endpoint: &Endpoint, network: Network) -> bool {
     use ::bitcoin::{Address, AddressType};
-    let Some(rail) = network_label(network) else {
-        return false;
-    };
-    let expected = match endpoint
-        .identifier
-        .as_str()
-        .strip_prefix(&format!("btc-{rail}-"))
-    {
+    let expected = match onchain_facts(endpoint, network).map(IdentifierFacts::format) {
         Some("p2tr") => AddressType::P2tr,
         Some("p2wpkh") => AddressType::P2wpkh,
         Some("p2sh") => AddressType::P2sh,
@@ -539,8 +549,6 @@ pub(crate) const QUOTE_FRESHNESS_S: u64 = 5;
 /// `request.excluded_routes` or is not admitted by `request.trust` is left out.
 pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Candidate, Route)> {
     let amount = request.amount_msat;
-    // What on chain and service legs deliver: the amount rounded up once to a whole satoshi.
-    let onchain_sat = amount.div_ceil(1_000);
     let endpoints = &request.endpoints;
     let mut out = vec![];
     let direct = [
@@ -561,18 +569,6 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         let Some(balance) = balance else {
             continue;
         };
-        let paid_msat = if rail == "onchain" {
-            u128::from(onchain_sat) * 1_000
-        } else {
-            u128::from(amount)
-        };
-        if u128::from(balance.spendable_msat) < paid_msat {
-            continue;
-        }
-        let Ok(amount_msat) = u64::try_from(paid_msat) else {
-            continue;
-        };
-        let gross_msat = paid_msat + u128::from(balance.fee_msat);
         // The best endpoint on the rail whose route has not already failed.
         let Some((endpoint, id)) = payable
             .into_iter()
@@ -584,6 +580,18 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
         else {
             continue;
         };
+        // What the endpoint is paid: the amount rounded up once to its identifier's smallest
+        // unit, a millisatoshi over Lightning and a whole satoshi on chain.
+        let Some(paid_msat) = facts(endpoint).and_then(|facts| paid_msat(amount, facts)) else {
+            continue;
+        };
+        if u128::from(balance.spendable_msat) < paid_msat {
+            continue;
+        }
+        let Ok(amount_msat) = u64::try_from(paid_msat) else {
+            continue;
+        };
+        let gross_msat = paid_msat + u128::from(balance.fee_msat);
         let candidate = Candidate {
             route_id: id.clone(),
             group: Group::Direct,
@@ -612,9 +620,13 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
                 .zip(now_ms.checked_add(QUOTE_FRESHNESS_S * 1_000))
                 .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms)
         });
+        // What a leg delivers: the amount rounded up once to its endpoint's smallest unit, a
+        // whole satoshi on chain.
+        let owed_msat =
+            onchain_facts(&leg.endpoint, network).and_then(|facts| paid_msat(amount, facts));
         if !endpoints.contains(&leg.endpoint)
             || !onchain_payable(&leg.endpoint, network)
-            || leg.delivered_sat != onchain_sat
+            || owed_msat != Some(u128::from(leg.delivered_sat) * 1_000)
             || leg.debit_sat < leg.delivered_sat
             || !live
         {
@@ -1483,6 +1495,47 @@ mod tests {
         request.amount_msat = u64::MAX / 1_000 * 1_000;
         request.onchain.as_mut().unwrap().fee_msat = u64::MAX;
         assert!(matches!(route(request), Route::Direct { .. }));
+    }
+
+    #[test]
+    fn test_route_pays_each_identifier_the_table_lists_at_its_unit() {
+        // 20,000.1 sats, to an endpoint that names no amount.
+        let pay = |endpoint: Endpoint, network| {
+            let mut paid = request(&[], 30_000, 30_000, vec![]);
+            paid.amount_msat = 20_000_100;
+            paid.endpoints = vec![endpoint];
+            route_payment(&paid, Mode::Cheapest, &Policy::default(), network, NOW_MS).unwrap()
+        };
+        let table = IdentifierTable::current();
+        for facts in table.entries().filter(|facts| facts.asset == "btc") {
+            let network = match facts.network {
+                Some("bitcoin") => Network::Bitcoin,
+                Some("testnet") => Network::Testnet,
+                Some("signet") => Network::Signet,
+                _ => Network::Regtest,
+            };
+            let mut endpoint = endpoint(facts.identifier);
+            if facts.format() == "bolt11" {
+                endpoint.payload = pl(&bolt11(Currency::Regtest, None, 3_600));
+            }
+            let Route::Direct { amount_msat, .. } = pay(endpoint, network) else {
+                panic!("{} is not paid", facts.identifier);
+            };
+            // To the millisatoshi at unit 11, rounded up to a whole satoshi at unit 8.
+            let expected = if facts.unit == 11 {
+                20_000_100
+            } else {
+                20_001_000
+            };
+            assert_eq!(amount_msat, expected, "{}", facts.identifier);
+        }
+        // An identifier the table does not list is not paid, whatever its payload.
+        for unlisted in ["btc-testnet4-p2tr", "btc-lightning-keysend"] {
+            assert!(matches!(
+                pay(endpoint(unlisted), Network::Regtest),
+                Route::None { .. }
+            ));
+        }
     }
 
     #[test]

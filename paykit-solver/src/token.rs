@@ -16,7 +16,11 @@
 //!
 //! Each source pays the requested amount rounded up once to its endpoint's smallest unit (Paykit
 //! spec 7.2 step 1, capabilities-and-routing Gate 7), so a Payee who publishes one asset on rails
-//! of different precision is paid the right amount on each. The adapter validates no payload: the
+//! of different precision is paid the right amount on each. An identifier's asset and smallest
+//! unit come from the normative identifier facts table ([`crate::identifiers`]) where it lists the
+//! identifier; table version 1 lists no token identifier, so until one does they come from the
+//! identifier's asset segment and the host's [`Request::units`]
+//! (`specs/payment-endpoint-identifier.md` Section 7.3). The adapter validates no payload: the
 //! host leaves out an endpoint whose payload its rail can't pay, as it does a balance it can't
 //! spend.
 
@@ -28,6 +32,7 @@ use paykit_lib::{
 
 use crate::bitcoin::{Endpoint, QUOTE_FRESHNESS_S};
 use crate::destination::destination;
+use crate::identifiers::IdentifierTable;
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
     SolverError, TrustPolicy,
@@ -80,7 +85,8 @@ pub struct ServiceLeg {
     /// The Payee endpoint the service delivers to. It must be one the Payee published.
     pub endpoint: Endpoint,
     /// What the Payee receives: the request's amount rounded up once to the endpoint's
-    /// smallest unit in [`Request::units`].
+    /// smallest unit: the identifier facts table's, or [`Request::units`]' for an identifier it
+    /// does not list.
     pub delivered: PaymentAmount,
     /// What funds the delivery from the wallet's balance on the service, one amount per asset,
     /// which may be other assets than the delivered one (sats for USDT, say). Its parts in the
@@ -120,8 +126,9 @@ pub struct Request {
     /// can't parse. Keep an endpoint the wallet has no direct rail for: a service leg may pay it.
     pub endpoints: Vec<Endpoint>,
     /// The smallest unit of the requested asset at each Payment Endpoint Identifier the Payee
-    /// publishes (capabilities-and-routing Gate 7). An endpoint whose identifier has no unit
-    /// here is paid by no candidate.
+    /// publishes that the normative identifier facts table does not list (capabilities-and-routing
+    /// Gate 7). An endpoint whose identifier has a unit in neither is paid by no candidate; the
+    /// table's unit is used for an identifier it lists, whatever is here.
     pub units: Vec<EndpointUnit>,
     /// The wallet's balances that pay token rails directly.
     pub balances: Vec<DirectBalance>,
@@ -225,28 +232,40 @@ fn segments(endpoint: &Endpoint) -> Option<(&str, &str, &str)> {
     Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
-/// The rail and format of a token endpoint that pays `asset`: the identifier's asset segment is
-/// `asset`, its rail is not Lightning, and it has a payload.
-fn pays<'a>(endpoint: &'a Endpoint, asset: &str) -> Option<(&'a str, &'a str)> {
-    segments(endpoint)
-        .filter(|(a, rail, _)| *a == asset && *rail != "lightning")
-        .map(|(_, rail, format)| (rail, format))
+/// The rail and format of a token endpoint that pays `asset`: the identifier's asset, from
+/// `table` where it lists the identifier and from its asset segment otherwise, is `asset`, its
+/// rail is not Lightning, and it has a payload.
+fn pays<'a>(
+    table: &IdentifierTable,
+    endpoint: &'a Endpoint,
+    asset: &str,
+) -> Option<(&'a str, &'a str)> {
+    let (named, rail, format) = segments(endpoint)?;
+    let paid = table
+        .lookup(&endpoint.identifier)
+        .map_or(named, |facts| facts.asset);
+    (paid == asset && rail != "lightning").then_some((rail, format))
 }
 
-/// The request's amount rounded up once to `endpoint`'s smallest unit in `request.units`
-/// (Paykit spec 7.2 step 1), or `None` with no unit for its identifier, past 18 digits or on
-/// overflow.
-fn rounded(request: &Request, endpoint: &Endpoint) -> Option<PaymentAmount> {
-    let unit = request
-        .units
-        .iter()
-        .find(|unit| unit.identifier == endpoint.identifier)?;
-    match amount_for_endpoint(
-        &request.amount,
-        None,
-        &endpoint.identifier,
-        unit.fraction_digits,
-    ) {
+/// The request's amount rounded up once to `endpoint`'s smallest unit (Paykit spec 7.2 step 1):
+/// the one `table` gives its identifier, or for an identifier it doesn't list the one in
+/// `request.units`. `None` with no unit for the identifier, past 18 digits or on overflow.
+fn rounded(
+    table: &IdentifierTable,
+    request: &Request,
+    endpoint: &Endpoint,
+) -> Option<PaymentAmount> {
+    let fraction_digits = match table.lookup(&endpoint.identifier) {
+        Some(facts) => facts.unit,
+        None => {
+            request
+                .units
+                .iter()
+                .find(|unit| unit.identifier == endpoint.identifier)?
+                .fraction_digits
+        }
+    };
+    match amount_for_endpoint(&request.amount, None, &endpoint.identifier, fraction_digits) {
         Ok(EndpointAmount::RequestedAsset(paid)) => Some(paid),
         _ => None,
     }
@@ -307,12 +326,22 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
 /// balance of the requested asset that covers the amount and its fees, a direct candidate to its
 /// cheapest published endpoint of that asset on its rail, then, in `MostPrivate` where it is
 /// dearer, one to its cheapest single-use one, and a routed one per service leg that delivers
-/// exactly the amount, rounded up to the endpoint's smallest unit in `request.units`, to a
+/// exactly the amount, rounded up to the endpoint's smallest unit (see [`Request::units`]), to a
 /// published endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in
 /// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms`, is in
 /// `request.excluded_routes` or is not admitted by `request.trust` is left out. A zero or `btc`
 /// amount has none.
 pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate, Route)> {
+    candidates_in(&IdentifierTable::current(), request, mode, now_ms)
+}
+
+/// [`candidates`], with identifier facts from `table`.
+fn candidates_in(
+    table: &IdentifierTable,
+    request: &Request,
+    mode: Mode,
+    now_ms: u64,
+) -> Vec<(Candidate, Route)> {
     let amount = &request.amount;
     let asset = amount.asset.as_str();
     let mut out = vec![];
@@ -334,7 +363,7 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
             .endpoints
             .iter()
             .filter(|e| {
-                pays(e, asset).is_some_and(|(rail, format)| {
+                pays(table, e, asset).is_some_and(|(rail, format)| {
                     rail == balance.rail && balance.formats.iter().any(|f| f == format)
                 })
             })
@@ -347,8 +376,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 if request.excluded_routes.contains(&id) {
                     return None;
                 }
-                let paid =
-                    rounded(request, e).filter(|paid| balance.spendable.value >= paid.value)?;
+                let paid = rounded(table, request, e)
+                    .filter(|paid| balance.spendable.value >= paid.value)?;
                 let spend = merged(std::iter::once(&paid).chain(&balance.fees))?;
                 Some((e, id, paid, spend))
             })
@@ -400,8 +429,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms)
         });
         if !request.endpoints.contains(&leg.endpoint)
-            || pays(&leg.endpoint, asset).is_none()
-            || rounded(request, &leg.endpoint).as_ref() != Some(&leg.delivered)
+            || pays(table, &leg.endpoint, asset).is_none()
+            || rounded(table, request, &leg.endpoint).as_ref() != Some(&leg.delivered)
             || !debit_covers(leg)
             || !live
         {
@@ -895,6 +924,54 @@ mod tests {
             };
             assert_eq!(to, whole);
         }
+    }
+
+    #[test]
+    fn test_token_takes_unit_and_asset_from_the_table_where_it_lists_the_identifier() {
+        use crate::identifiers::IdentifierFacts;
+        // A later table version lists the endpoint's identifier at two fraction digits; the
+        // host says six.
+        const fn listed(asset: &'static str) -> IdentifierFacts {
+            IdentifierFacts {
+                identifier: "usdt-arbitrum-address",
+                added_in: 2,
+                asset,
+                unit: 2,
+                network: Some("arbitrum"),
+                direct_proofs: &[],
+                route_proofs: &[],
+            }
+        }
+        const LATER: &[IdentifierFacts] = &[listed("usdt")];
+        const OTHER_ASSET: &[IdentifierFacts] = &[listed("usdc")];
+        let later = IdentifierTable::with_entries(2, LATER);
+        let mut paid = request(vec![balance("6")], vec![]);
+        paid.amount = amount("5.001", "usdt");
+        let direct = |table: &IdentifierTable, request: &Request| match candidates_in(
+            table,
+            request,
+            Mode::Cheapest,
+            NOW_MS,
+        )
+        .as_slice()
+        {
+            [(_, Route::Direct { amount, .. })] => Some(amount.clone()),
+            _ => None,
+        };
+        // A reader of that version rounds to the table's unit, whatever the host's is.
+        assert_eq!(direct(&later, &paid), Some(amount("5.01", "usdt")));
+        // A reader that does not see the entry, as with table version 1, rounds to the host's.
+        let older = IdentifierTable::with_entries(1, LATER);
+        for table in [older, IdentifierTable::current()] {
+            assert_eq!(direct(&table, &paid), Some(amount("5.001", "usdt")));
+        }
+        // The table, not the identifier's spelling, says which asset a listed identifier pays.
+        let other_asset = IdentifierTable::with_entries(2, OTHER_ASSET);
+        assert_eq!(direct(&other_asset, &paid), None);
+        // With no unit from the host, only an identifier the table lists is paid.
+        paid.units.clear();
+        assert_eq!(direct(&later, &paid), Some(amount("5.01", "usdt")));
+        assert_eq!(direct(&IdentifierTable::current(), &paid), None);
     }
 
     #[test]

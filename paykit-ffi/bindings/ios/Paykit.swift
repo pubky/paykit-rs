@@ -1400,6 +1400,18 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
      * A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
      * 4.11).
+     *
+     * It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
+     * `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
+     * (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
+     * while this record, or another of the same payer, is held as divergent. Show the risk,
+     * and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
+     * that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
+     * `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
+     * double-credit check, so set each one only after the user confirms the risk its own
+     * refusal names. When calling again for the same record, keep every flag the user has
+     * already confirmed for it: one credit can need both, as when the bucket is full and an
+     * earlier credit can't be ruled out.
      */
     func confirmPayment(record: Data, details: ReceiptDetails?) async throws  -> String?
     
@@ -1860,6 +1872,16 @@ public protocol NativeWalletProtocol: AnyObject, Sendable {
      * (Paykit spec 8.1 step 4). No time without that notice doesn't say why: the method may
      * not confirm the payment, the proof may fall outside the request's terms, or a retained
      * receipt may credit this occurrence already.
+     *
+     * `confirm_payment` runs every check this call runs, so either can fail with
+     * `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
+     * `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). A time
+     * from this call doesn't promise a credit: `confirm_payment` can also fail with
+     * `divergent` (`NeedsUser`), with `settlement_bucket_full` when the Dispatch refuses the
+     * bucket's write for its size, and with `conflict`. It writes no receipt, but reads the
+     * settlement's bucket and can raise the `CreditNeedsUser` and `SettlementBucketFull`
+     * notices. It can't carry the user's confirmation: only `confirm_payment` with
+     * `ReceiptDetails` can.
      */
     func verifyPayment(record: Data) async throws  -> UInt64?
     
@@ -2468,6 +2490,18 @@ open func confirmNotPaidBeforeLoss(payment: PaymentBeforeLoss)async throws   {
      * (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
      * A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
      * 4.11).
+     *
+     * It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
+     * `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
+     * (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
+     * while this record, or another of the same payer, is held as divergent. Show the risk,
+     * and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
+     * that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
+     * `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
+     * double-credit check, so set each one only after the user confirms the risk its own
+     * refusal names. When calling again for the same record, keep every flag the user has
+     * already confirmed for it: one credit can need both, as when the bucket is full and an
+     * earlier credit can't be ruled out.
      */
 open func confirmPayment(record: Data, details: ReceiptDetails?)async throws  -> String?  {
     return
@@ -3889,6 +3923,16 @@ open func updateOwnRecord()async throws  -> PublicationState  {
      * (Paykit spec 8.1 step 4). No time without that notice doesn't say why: the method may
      * not confirm the payment, the proof may fall outside the request's terms, or a retained
      * receipt may credit this occurrence already.
+     *
+     * `confirm_payment` runs every check this call runs, so either can fail with
+     * `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
+     * `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). A time
+     * from this call doesn't promise a credit: `confirm_payment` can also fail with
+     * `divergent` (`NeedsUser`), with `settlement_bucket_full` when the Dispatch refuses the
+     * bucket's write for its size, and with `conflict`. It writes no receipt, but reads the
+     * settlement's bucket and can raise the `CreditNeedsUser` and `SettlementBucketFull`
+     * notices. It can't carry the user's confirmation: only `confirm_payment` with
+     * `ReceiptDetails` can.
      */
 open func verifyPayment(record: Data)async throws  -> UInt64?  {
     return
@@ -12961,7 +13005,9 @@ public struct Recurrence {
      */
     public var startsAt: UInt64
     /**
-     * The exclusive end of the recurrence, in Unix milliseconds, if given (Paykit wire 4.4).
+     * The end of the recurrence, in Unix milliseconds, if given. The last Billing Period is
+     * the one containing the instant just before it, whole, so it may end after this time
+     * (Paykit wire 4.4).
      */
     public var endsAt: UInt64?
 
@@ -12981,7 +13027,9 @@ public struct Recurrence {
          * An instant in the first period, in Unix milliseconds (Paykit wire 4.4).
          */startsAt: UInt64, 
         /**
-         * The exclusive end of the recurrence, in Unix milliseconds, if given (Paykit wire 4.4).
+         * The end of the recurrence, in Unix milliseconds, if given. The last Billing Period is
+         * the one containing the instant just before it, whole, so it may end after this time
+         * (Paykit wire 4.4).
          */endsAt: UInt64?) {
         self.every = every
         self.unit = unit
@@ -13121,7 +13169,8 @@ public struct RecurringRequest {
     public var recurrence: Recurrence
     /**
      * The period records the payer holds, in period order. Each period is paid at the
-     * request's amount (Paykit spec 8.2, Paykit wire 5.3).
+     * request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
+     * not listed: get it from [`billing_period_at`] with this request's `recurrence`.
      */
     public var periods: [PeriodView]
 
@@ -13166,7 +13215,8 @@ public struct RecurringRequest {
          */recurrence: Recurrence, 
         /**
          * The period records the payer holds, in period order. Each period is paid at the
-         * request's amount (Paykit spec 8.2, Paykit wire 5.3).
+         * request's amount (Paykit spec 8.2, Paykit wire 5.3). A period with no record yet is
+         * not listed: get it from [`billing_period_at`] with this request's `recurrence`.
          */periods: [PeriodView]) {
         self.id = id
         self.record = record
@@ -28807,6 +28857,41 @@ private func uniffiForeignFutureFree(handle: UInt64) {
 public func uniffiForeignFutureHandleCountPaykit() -> Int {
     UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.count
 }
+/**
+ * The request's Billing Period containing `at_ms`, in Unix milliseconds, or none when that
+ * time is before the first period or after the last (Paykit spec 8.2, Paykit wire 4.4). It
+ * reads no wallet and no clock.
+ *
+ * A host moves between periods with it: the first period is the one at the recurrence's
+ * `starts_at`, and the next is the one at a period's `ends_at`. Every period but the first
+ * has a previous one, at its `starts_at` minus one. The first has none, and may start at 0,
+ * so a host stops there rather than subtract below it. The last period is whole, so it may
+ * end after the recurrence's `ends_at` (Paykit wire 4.4).
+ *
+ * A payee may send a recurrence the wire format accepts whose first or last period has a
+ * time outside the wire's range, so that no message can name any of its periods. The
+ * wallet lists such a request, and this returns none for it at every time (Paykit wire
+ * 4.4).
+ *
+ * The wallet still checks the named period, its start and the automatic payment window
+ * against verified service time when paying, so a host whose clock is wrong gets a refusal,
+ * never a wrong payment (Paykit spec 8.2).
+ *
+ * # Errors
+ *
+ * [`WalletError::InvalidInput`] with field `recurrence` for a recurrence the wire format
+ * refuses, such as `every` 0, a time past the latest time the wire format carries or an
+ * `ends_at` not after `starts_at`, and with field `at_ms` for a time past that latest
+ * time, or whose period would end past it (Paykit wire 4.4).
+ */
+public func billingPeriodAt(recurrence: Recurrence, atMs: UInt64)throws  -> BillingPeriod?  {
+    return try  FfiConverterOptionTypeBillingPeriod.lift(try rustCallWithError(FfiConverterTypeWalletError_lift) {
+    uniffi_paykit_fn_func_billing_period_at(
+        FfiConverterTypeRecurrence_lower(recurrence),
+        FfiConverterUInt64.lower(atMs),$0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -28822,6 +28907,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_paykit_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_paykit_checksum_func_billing_period_at() != 43337) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_allowancehold_record() != 20838) {
         return InitializationResult.apiChecksumMismatch
@@ -28904,7 +28992,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_confirm_not_paid_before_loss() != 43774) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_confirm_payment() != 55379) {
+    if (uniffi_paykit_checksum_method_nativewallet_confirm_payment() != 7456) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_confirm_restored_registrations() != 29860) {
@@ -29096,7 +29184,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_paykit_checksum_method_nativewallet_update_own_record() != 61043) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_paykit_checksum_method_nativewallet_verify_payment() != 32063) {
+    if (uniffi_paykit_checksum_method_nativewallet_verify_payment() != 15089) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_paykit_checksum_method_nativewallet_withdraw_list_from() != 19634) {
