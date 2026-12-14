@@ -165,7 +165,8 @@
 //! payer's own Dispatch unreachable; a Private Payment List published; an Allowance
 //! proposed, accepted and paid under, once and for a Billing Period; the payer's follow-ups
 //! until the receipt is visible; a restore; and an app's enrolment, its signer's approval
-//! counted too (`approve_app`).
+//! counted too (`approve_app`). It also counts the join of an app that publishes its app
+//! record, and a payee with three apps whose public endpoints are read and then paid.
 //!
 //! # Outside the count
 //!
