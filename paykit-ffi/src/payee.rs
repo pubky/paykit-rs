@@ -97,7 +97,9 @@ pub struct Recurrence {
     pub anchor: u64,
     /// An instant in the first period, in Unix milliseconds (Paykit wire 4.4).
     pub starts_at: u64,
-    /// The exclusive end of the recurrence, in Unix milliseconds, if given (Paykit wire 4.4).
+    /// The end of the recurrence, in Unix milliseconds, if given. The last Billing Period is
+    /// the one containing the instant just before it, whole, so it may end after this time
+    /// (Paykit wire 4.4).
     pub ends_at: Option<u64>,
 }
 
