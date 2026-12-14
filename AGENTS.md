@@ -1,14 +1,14 @@
 # Repository Guidelines (Paykit v0.2)
 
 ## Branch, Specs and Vocabulary
-- The `v0.2` branch holds only Paykit v0.2 code. `master` holds v0.1 and the Paykit v0.2 spec. Work on feature branches cut from `v0.2`, with PRs into `v0.2`.
+- `master` holds the Paykit v0.2 code and the Paykit v0.2 spec. Paykit v0.1 is no longer on it; it is kept under the `v0.1.*` tags. Work on feature branches cut from `master`, with PRs into `master`.
 - **Paykit v0.2 is one protocol on the Pubky Dispatch.** Two specs define it:
   - **The Pubky Dispatch spec**, in `pubky/pubky-dispatch` under `spec/`: identities and `identity.json`, app certificates and records, receive keys, Shared Data Keys and key bundles, envelopes and the signed message frame, admission, the feed and the chain, claims and shared records, the HTTP API, push, export and import, and identity management. It knows nothing of payments.
-  - **The Paykit spec**, in `specs/v0.2/` (on `master`, merged into `v0.2`): what Paykit adds on the Dispatch. That is its scopes and the Dispatch permissions each needs, its message kinds and bodies, its collections and their policies, the payment flows, Allowances, recurring requests and labelled selling scopes.
+  - **The Paykit spec**, in `specs/v0.2/`: what Paykit adds on the Dispatch. That is its scopes and the Dispatch permissions each needs, its message kinds and bodies, its collections and their policies, the payment flows, Allowances, recurring requests and labelled selling scopes.
   - In each, the spec decides behaviour, the wire format decides bytes, and the vectors are normative: every implementation reproduces every file of its set byte for byte. Paykit's set is `specs/v0.2/vectors/`; the Dispatch's set is `spec/vectors/` in `pubky/pubky-dispatch`, and is tested there.
 - **Paykit never redefines the Dispatch's formats.** Where Paykit relies on a Dispatch rule, cite it and use the Dispatch crates; don't restate or re-implement it here.
 - **The spec wins.** Where the code and a spec disagree, the spec is right: fix the code, or stop and raise a spec change. Never diverge from either spec silently.
-- **Spec changes come first.** A spec change goes in its own PR, before any code that depends on it: to `spec/` in `pubky/pubky-dispatch` for the Dispatch, or to `specs/v0.2/` on `master` for Paykit, which `v0.2` then takes by merging `master`. Vectors are regenerated only through such a change.
+- **Spec changes come first.** A spec change goes in its own PR, before any code that depends on it: to `spec/` in `pubky/pubky-dispatch` for the Dispatch, or to `specs/v0.2/` for Paykit. Vectors are regenerated only through such a change.
 - `./THESAURUS.md` is the authority for Paykit domain language and says which terms are the Dispatch's. Use it before naming public APIs, docs sections, files, types, fields, endpoints, events or components.
 
 ## Project Structure & Module Organization
@@ -35,7 +35,7 @@
   Depend on them as git dependencies pinned to a commit (`rev`). Never vendor or copy them into this repository.
 - **Dependencies point one way:** Paykit depends on the Dispatch, never the reverse. `paykit-sdk` builds on `paykit-lib`; `paykit-lib` depends on no Paykit crate. Something that a protocol other than payments would also need belongs in the Dispatch, through a Dispatch spec change, not here.
 - In each crate, `src/lib.rs` is the public re-export facade and feature modules under `src/` hold the implementation. Name modules after protocol sections (`scopes`, `kinds`, `collections`, `allowances`).
-- Language bindings come later, in their own workstream. Keep the SDK API easy to bind: plain owned types, no lifetimes in public structs, async only at the edges, and explicit structs and enums rather than loosely typed maps.
+- The language bindings are built on the SDK: `paykit-ffi` for Swift and Kotlin, and `paykit-react-native`, generated from `paykit-ffi`. Keep the SDK API easy to bind: plain owned types, no lifetimes in public structs, async only at the edges, and explicit structs and enums rather than loosely typed maps.
 
 ## Build, Test, and Development Commands
 - `cargo fmt --all` : required before submitting changes.
@@ -98,7 +98,7 @@ These rules apply to everything that goes into this repository: code, comments, 
 ## Commit & Pull Request Guidelines
 - Use imperative, present-tense commit titles of at most 72 characters (e.g., `Add the Paykit scope and permission table`).
 - Each PR describes its motivation, lists its protocol impact, and cites the Paykit and Dispatch sections it implements; include the `cargo fmt`, `cargo clippy` and `cargo test` results, or say what was skipped.
-- Highlight changes to public structs, enums, error codes or scope strings, so the language bindings can follow when they are built.
+- Highlight changes to public structs, enums, error codes or scope strings, so the language bindings can follow.
 - A PR that moves the pinned `pubky-dispatch` commit says why, and what changed in the Dispatch crates it uses.
 - A PR that changes a file under `paykit-sdk/tests/request_counts/observed/` or the targets table (`paykit-sdk/tests/request_counts/targets.rs`) has a `Performance impact` entry: which action changed, by how many requests and rounds, and why.
 
