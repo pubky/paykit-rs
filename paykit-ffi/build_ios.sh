@@ -30,7 +30,7 @@ archive=Paykit.xcframework.zip
 # and the platform every object in it was built for (2 is iOS, 7 the iOS simulator).
 check_slice() {
     local slice="$work/package/$framework/$1" archs=$2 platform=$3 found arch
-    for file in libpaykit.a Headers/PaykitFFI.h Headers/module.modulemap; do
+    for file in libpaykit.a Headers/PaykitFFI/PaykitFFI.h Headers/PaykitFFI/module.modulemap; do
         require_file "$slice/$file"
     done
     found=$(xcrun lipo -archs "$slice/libpaykit.a" | tr ' ' '\n' | LC_ALL=C sort | xargs)
