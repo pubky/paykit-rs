@@ -92,17 +92,44 @@ Generate into a fresh `OUT` folder whenever the generated names change: the Swif
 
 ### Android
 
-Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
+The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
 
 ```sh
 cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" build --locked --release -p paykit-ffi --lib
 ```
 
-Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Package JNA's Android AAR and Kotlin coroutines in the consuming application. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+
+The library module compiles the generated Kotlin, so it declares JNA and Kotlin coroutines itself:
+
+```kotlin
+dependencies {
+    api("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+}
+```
+
+Use JNA's `@aar` artifact: it carries JNA's Android native library, `libjnidispatch.so`, and the plain jar does not. JNA is an `api` dependency because public constructors of the generated classes take a JNA `Pointer`. The generated Kotlin uses coroutines internally, so an application whose own code uses coroutines declares `kotlinx-coroutines-android` as well.
+
+JNA's AAR carries `libjnidispatch.so` for more ABIs than a host usually builds `libpaykit.so` for. Without an ABI filter, the application can install on a device whose ABI has no `libpaykit.so`, and then fail when it loads the library. In the application module, set `abiFilters` to exactly the ABIs in `$OUT/jniLibs`:
+
+```kotlin
+android {
+    defaultConfig {
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+}
+```
+
+JNA finds native functions, callback methods and structure fields by name, and its AAR ships no keep rules. If the host minifies with R8 or ProGuard, copy [`bindings/android/lib/consumer-rules.pro`](bindings/android/lib/consumer-rules.pro) into the host's project. Name the copy in `consumerProguardFiles` in a library module, or in `proguardFiles` in an application module. No check in this repository runs a minified build, so these rules are not exercised here. Before releasing the application, run its minified build and exercise the wallet's callbacks.
+
+A host can use the packaged AAR instead of building the bindings. A release publishes it as `com.synonym:paykit-android:<version>` to GitHub Packages at `https://maven.pkg.github.com/pubky/paykit-rs`, as [RELEASE.md](RELEASE.md) describes. Replace `<version>` with a published v0.2 release. GitHub Packages requires credentials even to read a package: a GitHub user name and a token with the `read:packages` scope. Keep the token out of source control. The AAR requires API 28 or later (`minSdk = 28`), carries `libpaykit.so` for arm64-v8a, armeabi-v7a and x86_64, carries the rules in `consumer-rules.pro`, and brings JNA as a compile dependency. Set the application's `abiFilters` to those ABIs or a subset of them. The AAR's POM gives `kotlinx-coroutines-android` runtime scope, so an application whose own code uses coroutines declares that dependency itself.
 
 ### Apple
 
-Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
+The Swift package requires iOS 15 or later. Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
 
 ```sh
 cargo build --locked --release -p paykit-ffi --lib --target aarch64-apple-ios
