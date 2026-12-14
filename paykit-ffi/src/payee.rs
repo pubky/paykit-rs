@@ -685,7 +685,10 @@ impl NativeWallet {
     /// and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
     /// that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
     /// `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
-    /// double-credit check, so never set both for one confirmation.
+    /// double-credit check, so set each one only after the user confirms the risk its own
+    /// refusal names. When calling again for the same record, keep every flag the user has
+    /// already confirmed for it: one credit can need both, as when the bucket is full and an
+    /// earlier credit can't be ruled out.
     pub async fn confirm_payment(
         &self,
         record: Vec<u8>,
