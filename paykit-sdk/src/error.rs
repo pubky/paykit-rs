@@ -257,7 +257,8 @@ pub enum Refusal {
     /// ([`crate::PayOptions::with_transfer_confirmed`]).
     #[error("Paykit spec 7.2 step 1: {reason}")]
     Transfer {
-        /// Which rule the transfer breaks.
+        /// Which rule the transfer breaks. It carries no section citation: the refusal's
+        /// text adds it.
         reason: String,
         /// The destination and what it would transfer.
         quote: Box<crate::TransferQuote>,
