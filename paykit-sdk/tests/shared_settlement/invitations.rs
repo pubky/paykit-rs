@@ -79,19 +79,6 @@ async fn delivered_requests(world: &World, restore_creator: bool) -> TestResult 
         &rail,
     ))
     .await?;
-    let request = |reference: &str| -> TestResult<RequestDraft> {
-        Ok(RequestDraft::new(
-            PaymentAmount {
-                asset: Asset::new("btc")?,
-                value: Decimal::new("0.00025")?,
-            },
-            PaymentReference::new(reference)?,
-            RequestDestination::Endpoints(BTreeMap::from([(
-                PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
-                PaymentEndpointPayload::new("invoice")?,
-            )])),
-        ))
-    };
     // Holding the payer's code does not let another app of the seller act as a payee.
     let mut payer_only = Box::pin(join(
         world,
@@ -283,19 +270,6 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     ))
     .await?;
     let label = paykit_lib::Label::new("checkout")?;
-    let request = |reference: &str| -> TestResult<RequestDraft> {
-        Ok(RequestDraft::new(
-            PaymentAmount {
-                asset: Asset::new("btc")?,
-                value: Decimal::new("0.00025")?,
-            },
-            PaymentReference::new(reference)?,
-            RequestDestination::Endpoints(BTreeMap::from([(
-                PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
-                PaymentEndpointPayload::new("invoice")?,
-            )])),
-        ))
-    };
     // Each inbox append's invite code header and the status it was answered with.
     let appends = Arc::new(Mutex::new(Vec::<(Option<String>, u16)>::new()));
     let observed = Arc::clone(&appends);
@@ -372,6 +346,20 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     }
     expected.push((&waiting, None, "admitted"));
     Box::pin(read_invitations(&mut buyer, &expected, label.as_str())).await
+}
+
+fn request(reference: &str) -> TestResult<RequestDraft> {
+    Ok(RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("0.00025")?,
+        },
+        PaymentReference::new(reference)?,
+        RequestDestination::Endpoints(BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new("invoice")?,
+        )])),
+    ))
 }
 
 async fn labelled_seller(
