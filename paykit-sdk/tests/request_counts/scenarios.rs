@@ -15,7 +15,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{WaitPace, Woken, MAX_WAIT_SECONDS};
 
-use crate::calls::{CallKind, Callee};
+use crate::calls::{Call, CallKind, Callee};
 use crate::lab::{admit_each_other, on_both_backends, Lab};
 use crate::report::Action;
 use crate::TestResult;
@@ -93,6 +93,14 @@ const RECEIVE_NEXT_AFTER_LOAD: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+/// The receive after a first receive after a load whose directory read the own Dispatch
+/// didn't answer, checked in the scenario rather than filed.
+const RECEIVE_AFTER_UNANSWERED_DIRECTORY: Action = Action {
+    name: "receive_after_unanswered_directory",
+    what: "the loaded wallet's next receive, after the own Dispatch didn't answer the first one's directory read",
+    window: false,
+    store_bytes_vary: false,
+};
 const IDLE_FOREGROUND_10_MINUTES: Action = Action {
     name: "idle_foreground_10_minutes",
     what: "the loaded wallet idles in the foreground for 10 minutes, on the host loop of feed waits; counted on the scripted backend only, as the service holds each wait on a real timer",
@@ -134,6 +142,11 @@ async fn test_request_counts_receive_after_load_matches_observed() -> TestResult
         .await
     })
     .await
+}
+
+#[tokio::test]
+async fn test_request_counts_unanswered_directory_after_load_leaves_record_owed() -> TestResult {
+    on_both_backends(directory_unanswered_after_load).await
 }
 
 /// The shop's first request to the payer, received; a second, received; and a read with
@@ -254,6 +267,93 @@ async fn loading_and_idling(lab: &Lab) -> TestResult {
 /// closed; the shop sent a second while it was closed; the wallet is opened again from its
 /// store, and its first receive takes that second request.
 pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig) -> TestResult {
+    let (mut wallet, mut shop, sent) = Box::pin(loaded_with_request_waiting(lab, config)).await?;
+    let payer_id = wallet.identity();
+    let read =
+        Box::pin(lab.measure(action, async { Ok(Box::pin(wallet.receive(None)).await?) })).await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    // The counts pinned are those of an upkeep of the app record that went through: an
+    // upkeep that fails leaves the receive standing and only reports the record owed
+    // ([`directory_unanswered_after_load`]).
+    assert_eq!(read.app_record_owed, None, "{}: {read:?}", action.name);
+
+    // The directory read after a load is made once (Dispatch spec 4.2, "The base after a
+    // load"), and a publishing app checks its Homeserver copy at most once per 10 minutes:
+    // the next receive, moments later, makes only a warm receive's feed read and batch.
+    let draft = invoice("0.0003", "order-3", "lnbc-order-3")?;
+    let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
+    let (read, _, calls) = Box::pin(lab.measure_unfiled(&RECEIVE_NEXT_AFTER_LOAD, async {
+        Ok(Box::pin(wallet.receive(None)).await?)
+    }))
+    .await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    assert_eq!(
+        net_requests(&calls),
+        [
+            (Callee::OwnDispatch, "GET", "feed"),
+            (Callee::OwnDispatch, "POST", "ops"),
+        ],
+        "{}: the next receive after a load",
+        action.name
+    );
+    Ok(())
+}
+
+/// The own Dispatch doesn't answer the directory read of the first receive after a load
+/// (Dispatch spec 4.2, "The base after a load"): that receive still takes the request
+/// waiting and reports the app record owed, and the next receive reads the directory again
+/// and brings the record up to date.
+async fn directory_unanswered_after_load(lab: &Lab) -> TestResult {
+    let (mut wallet, mut shop, sent) =
+        Box::pin(loaded_with_request_waiting(lab, PaykitConfig::default())).await?;
+    let payer_id = wallet.identity();
+    lab.world.unreachable("GET", "/directory");
+    let read = Box::pin(wallet.receive(None)).await?;
+    assert_eq!(
+        lab.world.faults_left(),
+        0,
+        "the first receive after a load read no directory"
+    );
+    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    assert!(
+        read.app_record_owed
+            .as_deref()
+            .is_some_and(|owed| owed.contains("didn't answer")),
+        "{read:?}"
+    );
+
+    let draft = invoice("0.0003", "order-3", "lnbc-order-3")?;
+    let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
+    let (read, _, calls) = Box::pin(
+        lab.measure_unfiled(&RECEIVE_AFTER_UNANSWERED_DIRECTORY, async {
+            Ok(Box::pin(wallet.receive(None)).await?)
+        }),
+    )
+    .await?;
+    assert!(read.applied.contains(&sent.msg_id), "{read:?}");
+    assert_eq!(read.app_record_owed, None, "{read:?}");
+    assert!(
+        net_requests(&calls).contains(&(Callee::OwnDispatch, "GET", "directory")),
+        "the next receive read no directory: {calls:?}"
+    );
+    Ok(())
+}
+
+/// The wallet, on `config`, received the shop's first request and was closed; the shop sent
+/// a second while it was closed; the wallet is opened again from its store. Returns the
+/// loaded wallet, the shop, and the second request, waiting for the wallet's receive.
+async fn loaded_with_request_waiting(
+    lab: &Lab,
+    config: PaykitConfig,
+) -> TestResult<(Paykit, Paykit, SentRequest)> {
     let mut payer = Box::pin(lab.enroll("payer")).await?;
     let mut seller = Box::pin(lab.enroll("seller")).await?;
     let (mut wallet, wallet_store) = Box::pin(lab.join_with(
@@ -277,34 +377,14 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
 
     let draft = invoice("0.0003", "order-2", "lnbc-order-2")?;
     let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
-    let mut wallet =
-        Box::pin(lab.load_with(&payer, "wallet", app_id, wallet_store, config)).await?;
-    let read =
-        Box::pin(lab.measure(action, async { Ok(Box::pin(wallet.receive(None)).await?) })).await?;
-    assert!(
-        read.applied.contains(&sent.msg_id),
-        "{}: {read:?}",
-        action.name
-    );
-    // The counts pinned are those of an upkeep of the app record that went through: an
-    // upkeep that fails leaves the receive standing and only reports the record owed.
-    assert_eq!(read.app_record_owed, None, "{}: {read:?}", action.name);
+    let wallet = Box::pin(lab.load_with(&payer, "wallet", app_id, wallet_store, config)).await?;
+    Ok((wallet, shop, sent))
+}
 
-    // The directory read after a load is made once (Dispatch spec 4.2, "The base after a
-    // load"), and a publishing app checks its Homeserver copy at most once per 10 minutes:
-    // the next receive, moments later, makes only a warm receive's feed read and batch.
-    let draft = invoice("0.0003", "order-3", "lnbc-order-3")?;
-    let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
-    let (read, _, calls) = Box::pin(lab.measure_unfiled(&RECEIVE_NEXT_AFTER_LOAD, async {
-        Ok(Box::pin(wallet.receive(None)).await?)
-    }))
-    .await?;
-    assert!(
-        read.applied.contains(&sent.msg_id),
-        "{}: {read:?}",
-        action.name
-    );
-    let requests: Vec<(Callee, &str, &str)> = calls
+/// Each network request of `calls`, in order: its callee, its method, and the last segment
+/// of its path.
+fn net_requests(calls: &[Call]) -> Vec<(Callee, &str, &str)> {
+    calls
         .iter()
         .filter_map(|call| match &call.kind {
             CallKind::Net(net) => Some((
@@ -314,17 +394,7 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
             )),
             _ => None,
         })
-        .collect();
-    assert_eq!(
-        requests,
-        [
-            (Callee::OwnDispatch, "GET", "feed"),
-            (Callee::OwnDispatch, "POST", "ops"),
-        ],
-        "{}: the next receive after a load",
-        action.name
-    );
-    Ok(())
+        .collect()
 }
 
 /// Measure `action`: the shop sends `draft` to `payer`, whose inbox accepts it.
