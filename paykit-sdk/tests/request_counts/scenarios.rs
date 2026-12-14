@@ -279,7 +279,16 @@ pub async fn receive_after_load(lab: &Lab, action: &Action, config: PaykitConfig
     let sent = Box::pin(shop.send_request(payer_id, draft)).await?;
     let mut wallet =
         Box::pin(lab.load_with(&payer, "wallet", app_id, wallet_store, config)).await?;
-    Box::pin(receive_measured(lab, action, &mut wallet, &sent)).await?;
+    let read =
+        Box::pin(lab.measure(action, async { Ok(Box::pin(wallet.receive(None)).await?) })).await?;
+    assert!(
+        read.applied.contains(&sent.msg_id),
+        "{}: {read:?}",
+        action.name
+    );
+    // The counts pinned are those of an upkeep of the app record that went through: an
+    // upkeep that fails leaves the receive standing and only reports the record owed.
+    assert_eq!(read.app_record_owed, None, "{}: {read:?}", action.name);
 
     // The directory read after a load is made once (Dispatch spec 4.2, "The base after a
     // load"), and a publishing app checks its Homeserver copy at most once per 10 minutes:
