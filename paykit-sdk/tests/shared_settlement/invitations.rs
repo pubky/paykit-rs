@@ -235,27 +235,33 @@ async fn delivered_requests(world: &World, restore_creator: bool) -> TestResult 
 
 #[tokio::test]
 async fn test_request_with_used_up_invite_code_is_delivered_after_admission() -> TestResult {
-    refused_code_requests(false).await
+    // From a seller the payer admits only later, and from one it admits already.
+    refused_code_requests(false, false).await?;
+    refused_code_requests(false, true).await
 }
 
 #[tokio::test]
 async fn test_request_with_expired_invite_code_is_delivered_after_admission() -> TestResult {
-    refused_code_requests(true).await
+    refused_code_requests(true, false).await
 }
 
-async fn refused_code_requests(expired: bool) -> TestResult {
+async fn refused_code_requests(expired: bool, admitted_first: bool) -> TestResult {
     for backend in [Backend::Scripted, Backend::Service] {
         let Some(world) = World::start(backend)? else {
             continue;
         };
-        let result = Box::pin(delivered_after_admission(&world, expired)).await;
+        let result = Box::pin(delivered_after_admission(&world, expired, admitted_first)).await;
         world.close().await?;
         result?;
     }
     Ok(())
 }
 
-async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
+async fn delivered_after_admission(
+    world: &World,
+    expired: bool,
+    admitted_first: bool,
+) -> TestResult {
     let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
     let mut buyer_signer =
         Box::pin(setup_identity(world, "buyer", "https://buyer.payment.test")).await?;
@@ -314,6 +320,10 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
     // A used-up or expired code admits no one (Dispatch spec 7).
     let (_shop_c_signer, mut shop_c) =
         Box::pin(labelled_seller(world, "shop-c", &label, &rail)).await?;
+    if admitted_first {
+        // The payer already admits shop-c, as a returning customer it allowed.
+        buyer.allow_connect(&shop_c.identity()).await?;
+    }
     let sent = calls.lock().unwrap().len();
     let waiting = Box::pin(shop_c.send_request(
         buyer.identity(),
@@ -324,28 +334,52 @@ async fn delivered_after_admission(world: &World, expired: bool) -> TestResult {
         waiting.delivery,
         MessageDelivery::WaitingForAdmission { .. }
     ));
-    // shop-c presented the code and was refused for it, by whichever request of the
-    // delivery went first; no request that presented it was taken.
     {
         let tried = &calls.lock().unwrap()[sent..];
-        assert!(
-            tried.iter().any(|call| {
-                call.invite_code.as_deref() == Some(code.code.as_str())
-                    && call.status == 403
-                    && call.error.as_deref() == Some("not_admitted")
-            }),
-            "no refused request presented the code: {tried:?}"
-        );
-        assert!(
-            tried
+        if admitted_first {
+            // Admitted otherwise, shop-c's identity delivery and directory read are
+            // served; only the append, which presents the code, needs a usable one and is
+            // refused (Dispatch spec 7, Redeeming).
+            let refused: Vec<&Call> = tried
                 .iter()
-                .filter(|call| call.invite_code.is_some())
-                .all(|call| call.status == 403),
-            "a request that presented the code was taken: {tried:?}"
-        );
+                .filter(|call| !(200..300).contains(&call.status))
+                .collect();
+            assert!(
+                matches!(
+                    refused.as_slice(),
+                    [call] if call.method == "POST"
+                        && call.path.contains("/inbox?")
+                        && call.invite_code.as_deref() == Some(code.code.as_str())
+                        && call.status == 403
+                        && call.error.as_deref() == Some("not_admitted")
+                ),
+                "the refused request was not the append that presented the code: {tried:?}"
+            );
+        } else {
+            // shop-c presented the code and was refused for it, by whichever request of
+            // the delivery went first; no request that presented it was taken.
+            assert!(
+                tried.iter().any(|call| {
+                    call.invite_code.as_deref() == Some(code.code.as_str())
+                        && call.status == 403
+                        && call.error.as_deref() == Some("not_admitted")
+                }),
+                "no refused request presented the code: {tried:?}"
+            );
+            assert!(
+                tried
+                    .iter()
+                    .filter(|call| call.invite_code.is_some())
+                    .all(|call| call.status == 403),
+                "a request that presented the code was taken: {tried:?}"
+            );
+        }
     }
 
-    buyer.allow_connect(&shop_c.identity()).await?;
+    if !admitted_first {
+        buyer.allow_connect(&shop_c.identity()).await?;
+    }
+    // From here on the payer does nothing more to let the request in.
     let admitted = calls.lock().unwrap().len();
     let mut delivery = None;
     for _ in 0..8 {
