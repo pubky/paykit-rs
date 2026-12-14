@@ -1508,7 +1508,13 @@ impl Paykit {
     /// record, or another of the same payer, was seen divergent and its user hasn't
     /// confirmed it as the refusal shows it, that it may hold a credit
     /// ([`crate::DivergentRecord::may_hold_credit`]), or the messages kept over it wait to
-    /// be written.
+    /// be written; [`Refusal::SettlementBucketFull`] when the Dispatch refuses the write of
+    /// the settlement's bucket without keeping the batch, unless the user confirmed an
+    /// unmarked credit (Paykit wire 5.7); [`PaykitError::SettlementNoticeUnavailable`] when
+    /// a new bucket gets no record slot, the batch stays kept, and its warning can't be
+    /// saved; [`PaykitError::Conflict`] when the record keeps changing under the write;
+    /// [`Refusal::NotNow`] with [`crate::NotNowReason::CallAgain`] when the receipt's
+    /// message ID was already used in the record.
     pub async fn confirm_payment(&mut self, record: &[u8; 32]) -> Result<Option<String>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
