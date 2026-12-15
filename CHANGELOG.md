@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased v0.2]
+
+- The iOS XCFramework keeps its header and module map in a `PaykitFFI`
+  folder again, as 0.1 did, so an app can link it beside another static
+  XCFramework whose module map sits at the top, such as bitkit-core's.
+  0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+
 ## [0.2.0-rc1] - 2026-12-14
 
 First published build of Paykit v0.2, for integration work. It is not a
