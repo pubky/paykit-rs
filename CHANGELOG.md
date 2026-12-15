@@ -14,6 +14,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   folder again, as 0.1 did, so an app can link it beside another static
   XCFramework whose module map sits at the top, such as bitkit-core's.
   0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+- `NativeWallet.payWithoutRequest` pays a contact without a request, to the
+  Private Payment List it shared or, when the user chose them, its public
+  endpoints, and `NativeWallet.payeePublicEndpoints` reads a payee's public
+  endpoints to offer that choice (Paykit spec 4, 8.4).
 
 ## [0.2.0-rc1] - 2026-12-14
 

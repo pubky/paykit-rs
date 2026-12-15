@@ -88,6 +88,16 @@ impl Account {
             ..Self::open(root, clock)
         }
     }
+    /// The payload `pay` was handed for `attempt`, if it was called for it.
+    pub fn payload(&self, attempt: &str) -> Option<String> {
+        super::storage::connect(&self.file)
+            .query_row(
+                "SELECT payload FROM payments WHERE attempt = ?1",
+                [attempt],
+                |r| r.get(0),
+            )
+            .ok()
+    }
     pub fn count(&self) -> usize {
         super::storage::connect(&self.file)
             .query_row("SELECT count(*) FROM payments", [], |r| r.get(0))

@@ -200,7 +200,6 @@ pub enum PublicFailureKind {
 }
 impl From<paykit_sdk::PayResult> for PaymentResult {
     fn from(r: paykit_sdk::PayResult) -> Self {
-        use paykit_sdk::app_records::PublicAppFailureReason as F;
         Self {
             decision: match r.outcome {
                 Ok(outcome) => PaymentDecision::Outcome {
@@ -210,21 +209,23 @@ impl From<paykit_sdk::PayResult> for PaymentResult {
                     error: error.into(),
                 },
             },
-            public_failures: r
-                .public_failures
-                .into_iter()
-                .map(|f| PublicEndpointFailure {
-                    app_id: f.app_id.into(),
-                    reason: f.reason.to_string(),
-                    kind: match f.reason {
-                        F::Homeserver(_) => PublicFailureKind::Homeserver,
-                        F::Refused(_) => PublicFailureKind::Refused,
-                        F::Expired(_) => PublicFailureKind::Expired,
-                        F::OverBound => PublicFailureKind::OverBound,
-                        _ => PublicFailureKind::Other,
-                    },
-                })
-                .collect(),
+            public_failures: r.public_failures.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<paykit_sdk::app_records::PublicAppFailure> for PublicEndpointFailure {
+    fn from(f: paykit_sdk::app_records::PublicAppFailure) -> Self {
+        use paykit_sdk::app_records::PublicAppFailureReason as F;
+        Self {
+            app_id: f.app_id.into(),
+            reason: f.reason.to_string(),
+            kind: match f.reason {
+                F::Homeserver(_) => PublicFailureKind::Homeserver,
+                F::Refused(_) => PublicFailureKind::Refused,
+                F::Expired(_) => PublicFailureKind::Expired,
+                F::OverBound => PublicFailureKind::OverBound,
+                _ => PublicFailureKind::Other,
+            },
         }
     }
 }
