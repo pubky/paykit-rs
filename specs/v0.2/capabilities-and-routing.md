@@ -598,8 +598,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      the lockup. Its own idempotency is the funding method's: a Lightning payment of the same hold
      invoice can't be made twice, and the on-chain wallet keeps the lockup transaction under the
      attempt ID, so a repeat broadcasts the same transaction. For a submarine swap the adapter
-     builds and signs the lockup and commits its txid to the record's `observed.funding_txid`, fenced at
-     the funding deadline (item 2), before it calls `fund_staged_attempt`, and `Rail::pay` only broadcasts that stored transaction; a fee
+     builds and signs the lockup and commits its txid to the record's `observed.funding_txid`, in a first
+     write fenced at the funding deadline (item 2), before it calls `fund_staged_attempt`, and `Rail::pay` only broadcasts that stored transaction; a fee
      bump commits its new txid the same way first (swap spec Section 6). The transfer checked in
      Paykit spec 7.2 step 1 is the payee's exact amount, which the swap delivers (swap spec Section
      7.1); the swap's fees and the claim fee budget fall under the solver's fee cap (Section 3.2,
@@ -643,8 +643,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        started (`funding_started`, or a submarine `observed.funding_txid`) while the funding
        deadline hasn't passed by the Dispatch's time: nothing may have been funded yet, and a
        `Pending` answer would release the payee's acceptance. Past the deadline it answers
-       `Failed` (item 6). On a record filled from an upload (`uploaded`), a contract without
-       that evidence answers `Pending` instead, since the upload may predate the write.
+       `Failed` (item 6). On a record filled from an upload or rebuilt after a provider loss
+       (`uploaded`, `recovered`, or an upload as its current version), a contract without that
+       evidence answers `Pending` instead: the upload may predate the write, and a rebuilt
+       record never holds it.
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
@@ -686,13 +688,18 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      key yet, an upload in progress, an unmarked rebuilt record) covers other own apps'
      attempts too, since `Rail::payment` doesn't say who made an attempt. Once the SDK passes
      the attempt's maker, which it already reads (`shown.owner` in `pending_at_method`), the
-     adapter answers `Unavailable` only for attempts its own app made
-     ([#962](https://github.com/pubky/paykit-rs/issues/962)).
+     adapter answers `Unavailable` only for attempts whose maker's certificate holds the `swap`
+     scope, since only those apps write `swap.swaps` and so only their attempts can be swaps
+     ([#962](https://github.com/pubky/paykit-rs/issues/962)); attempts of other own apps get
+     their own methods' answers.
 
      For an Executor's allowance (`Rail::allowance_history`, Paykit spec 8.3), the swap adapter
      reports each swap's handoff at the exact amount delivered to the payee, `paykit.pay_to`'s
-     amount on a reverse swap and the payee invoice's amount on a submarine swap, never the
-     swap's fees, and answers `None` while it can't read `swap.swaps` in full.
+     amount on a reverse swap and the quote's `amount_sat` (the payee invoice's amount, kept
+     in `compacted` too) on a submarine swap, never the swap's fees. It answers `None`, so the
+     Executor treats the history as incomplete, whenever it can't read `swap.swaps` in full or
+     would answer `Unavailable` above for any swap's attempt (an upload in progress, an
+     unmarked rebuilt record, a funding history it can't read now).
 
      The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
      `RailDeclaration`) the values below. The SDK reads one declaration for the wallet's `Rail`,
@@ -719,7 +726,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          (item 3), or the contract's funding deadline passed unfunded (item 2);
        - a read's service time is past the contract's funding deadline and the record shows no
          funding started (`funding_started`, or a submarine `observed.funding_txid`), on a
-         record never filled from an upload (`uploaded`, item 5): it can never be funded;
+         record never filled from an upload or rebuilt after a provider loss (item 5): it can never
+         be funded;
        - the user confirmed the swap never ran (`user_resolved`), on the wallet evidence item 5
          requires.
      - The leg was funded, but nothing can pay the payee. These never set `unfunded`:
@@ -737,7 +745,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        invoice has expired with no lockup ever seen on chain, or a reverse swap whose hold invoice
        has expired with no lockup ever seen and no claim possibly broadcast, in both with no
        `observed.funding_txid` recorded, which counts only on a record never filled from an
-       upload; a reverse lockup that a
+       upload or rebuilt; a reverse lockup that a
        conflicting transaction with 6 confirmations invalidated counts as never seen). The hold
        invoice may have been paid and be failing back, but no claim can reveal the preimage any
        more.
