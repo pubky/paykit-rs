@@ -97,6 +97,19 @@ async fn test_other_app_failed_attempt_not_listed_here_holds_automatic_payment()
 }
 
 #[tokio::test]
+async fn test_other_app_failed_attempt_is_asked_about_with_its_maker() {
+    // The method learns which own app made the attempt it is asked about: the app that
+    // made it, never the app asking.
+    let w = World::new();
+    let (first, mut second, request, attempt) = failed_by_another_app(&w).await;
+    held_automatically(&w, &mut second, &request, attempt).await;
+    let makers = w.rail.makers_asked(&attempt);
+    assert!(!makers.is_empty(), "the history was asked");
+    assert!(makers.iter().all(|m| *m == first.app_id()), "{makers:?}");
+    assert!(!makers.contains(&second.app_id()), "{makers:?}");
+}
+
+#[tokio::test]
 async fn test_other_app_failed_attempt_answered_failed_here_still_holds() {
     // Only the making app's own answer clears it: a Failed answer from the paying app's
     // history doesn't.
