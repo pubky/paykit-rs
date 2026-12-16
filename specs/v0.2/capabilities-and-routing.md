@@ -569,8 +569,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        record with a `server_time_in` condition ending at the quote's `valid_until` (Pubky
        Dispatch wire 6.3), so the Dispatch refuses it once the quote has expired, by the
        Dispatch's own clock. A contract whose write is refused is never funded. Once a verified
-       answer shows the write committed, the adapter calls `Paykit::fund_staged_attempt`, which
-       checks the attempt still has room before its `orphan_after`. Until that write commits
+       answer shows the write committed, and the funding-started evidence below has committed,
+       the adapter calls `Paykit::fund_staged_attempt`, which checks the attempt still has room before its `orphan_after`. Until that write commits
        the swap isn't funded, so another own app or a restored wallet always finds the contract
        of a swap that may be funded, and can derive its lockup.
      - Funding is bounded by the contract's funding deadline, not by `valid_until`: the owner
@@ -706,9 +706,11 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      Executor treats the history as incomplete, whenever it can't read `swap.swaps` in full or
      would answer `Unavailable` above for any swap's attempt (an upload in progress, an
      unmarked rebuilt record, a funding history it can't read now). A swap that item 6 fails
-     as "Nothing was funded" is not listed, whatever its record holds, as Paykit spec 8.3 says
-     of a handoff that never happened; a swap the adapter can't yet tell funded or not makes
-     the answer `None`; and a swap's attempt is listed once, as the swap's handoff,
+     as "Nothing was funded" is not listed, as Paykit spec 8.3 says of a handoff that never
+     happened: one with no funding started, or with `unfunded` set without `timed_out` (the
+     funder stopped before the handoff, or the funding deadline passed). A swap with funding
+     started and `timed_out` set is listed, since its leg may have been handed off; a swap
+     the adapter can't yet tell funded or not makes the answer `None`; and a swap's attempt is listed once, as the swap's handoff,
      never again under the method that funded it.
 
      The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
@@ -751,6 +753,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          and no output paying `paykit.pay_to`'s exact address and amount (swap spec Section 6,
          Several devices).
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
+       with `timed_out`
        under swap spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose
        invoice has expired with no lockup ever seen on chain, or a reverse swap whose hold invoice
        has expired with no lockup ever seen and no claim possibly broadcast, in both with no
