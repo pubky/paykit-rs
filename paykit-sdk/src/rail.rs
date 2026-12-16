@@ -533,6 +533,10 @@ pub trait Rail: Send + Sync {
     /// The method's history of the handoff under `idempotency_key`, with its proof and
     /// verified payment time; `None` when the history shows none (Paykit spec 7.2, 7.3).
     ///
+    /// The SDK asks only through [`Rail::payment_by`], whose default calls this. A `Rail`
+    /// that wraps another forwards [`Rail::payment_by`] too, or the inner method never learns
+    /// the attempt's maker.
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the history can't be read now.
@@ -545,6 +549,15 @@ pub trait Rail: Send + Sync {
     /// app that wrote the attempt, from the claim's `attempt` record or this app's journal.
     /// A method that can tell from the maker that an attempt isn't its own, such as one only
     /// some own apps can make, overrides this; the default asks [`Rail::payment`].
+    ///
+    /// An override uses the maker only to narrow what it can't place. An attempt it can
+    /// show isn't its own, the maker never having used the method, it leaves to the wallet's
+    /// other methods, which a `Rail` routing among methods asks; it never answers `Ok(None)`
+    /// for it on that ground alone, since for this app's own attempt the SDK reads `None`
+    /// within the history's retention as never started and writes it `failed`, freeing the
+    /// claim for a second payment. A maker it can't account for, a removed app included,
+    /// counts as one that may have used it: the method answers from its history when it can
+    /// read it, and [`RailError::Unavailable`] only while it can't place the attempt.
     ///
     /// # Errors
     ///

@@ -294,6 +294,12 @@ async fn test_other_app_failed_attempt_written_failed_by_a_third_app_holds() {
     let mut second = w.wallet("second").await;
     second.receive(None).await.unwrap();
     held_automatically(&w, &mut second, &request, attempt).await;
+    // The method is asked about the attempt with its maker's ID, not the ID of the app that
+    // wrote the failure.
+    let makers = w.rail.makers_asked(&attempt);
+    assert!(!makers.is_empty(), "the history was asked");
+    assert!(makers.iter().all(|m| *m == maker), "{makers:?}");
+    assert!(!makers.contains(&third.app_id()), "{makers:?}");
 }
 
 #[tokio::test]
