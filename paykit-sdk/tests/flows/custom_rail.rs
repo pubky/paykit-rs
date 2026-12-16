@@ -152,6 +152,21 @@ impl Rail for LedgerRail {
         })
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        // A wrapper that changes the answer does so in both methods.
+        Box::pin(async move {
+            Ok(self
+                .fake
+                .payment_by(idempotency_key, maker)
+                .await?
+                .map(|o| self.outcome(idempotency_key, o)))
+        })
+    }
+
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         let mut check = check;
         check.proof = self.to_fake(&check.proof);

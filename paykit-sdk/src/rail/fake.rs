@@ -80,6 +80,7 @@ struct Inner {
     unavailable_lookups: Vec<AttemptId>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
+    lookups: Vec<AttemptId>,
     next_proof: Option<Map<String, Value>>,
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
@@ -152,6 +153,11 @@ impl FakeRail {
             .filter(|(k, _)| k == key)
             .map(|(_, maker)| *maker)
             .collect()
+    }
+
+    /// How many times the SDK asked for the history of `key`, through either method.
+    pub fn lookups_asked(&self, key: &AttemptId) -> usize {
+        self.lock().lookups.iter().filter(|k| *k == key).count()
     }
 
     /// Bind this rail instance to one payer for account-wide enumeration after restore.
@@ -636,6 +642,7 @@ impl Rail for FakeRail {
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         let mut inner = self.lock();
+        inner.lookups.push(idempotency_key);
         if inner.refused_lookups.contains(&idempotency_key) {
             drop(inner);
             return Box::pin(async {
@@ -813,6 +820,7 @@ mod tests {
             rail.payment(key).await.unwrap()
         );
         assert_eq!(rail.makers_asked(&key), vec![[7; 16]]);
+        assert_eq!(rail.lookups_asked(&key), 2);
     }
 
     #[tokio::test]
@@ -822,6 +830,7 @@ mod tests {
         let key = AttemptId::from_bytes([8; 16]);
         assert!(rail.payment(key).await.unwrap().is_some());
         assert!(rail.makers_asked(&key).is_empty());
+        assert_eq!(rail.lookups_asked(&key), 1);
     }
 
     #[test]

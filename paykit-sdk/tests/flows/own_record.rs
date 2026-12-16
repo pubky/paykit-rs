@@ -1334,6 +1334,17 @@ impl paykit_sdk::Rail for ShiftingRail {
         self.fake.payment(idempotency_key)
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.payment_by(idempotency_key, maker)
+    }
+
     fn verify(
         &self,
         check: paykit_sdk::rail::ProofCheck,

@@ -535,7 +535,8 @@ pub trait Rail: Send + Sync {
     ///
     /// The SDK asks only through [`Rail::payment_by`], whose default calls this. A `Rail`
     /// that wraps another forwards [`Rail::payment_by`] too, or the inner method never learns
-    /// the attempt's maker.
+    /// the attempt's maker; a wrapper that changes the answer, such as one converting the
+    /// proof, changes it in both methods.
     ///
     /// # Errors
     ///
@@ -550,14 +551,19 @@ pub trait Rail: Send + Sync {
     /// A method that can tell from the maker that an attempt isn't its own, such as one only
     /// some own apps can make, overrides this; the default asks [`Rail::payment`].
     ///
-    /// An override uses the maker only to narrow what it can't place. An attempt it can
-    /// show isn't its own, the maker never having used the method, it leaves to the wallet's
-    /// other methods, which a `Rail` routing among methods asks; it never answers `Ok(None)`
-    /// for it on that ground alone, since for this app's own attempt the SDK reads `None`
-    /// within the history's retention as never started and writes it `failed`, freeing the
-    /// claim for a second payment. A maker it can't account for, a removed app included,
-    /// counts as one that may have used it: the method answers from its history when it can
-    /// read it, and [`RailError::Unavailable`] only while it can't place the attempt.
+    /// An override uses the maker only to narrow what it can't place. A `Rail` routing among
+    /// the wallet's methods checks the maker before it asks each one: it skips a method the
+    /// maker never used and answers from the rest, so a method a maker never used isn't asked
+    /// about its attempts.
+    ///
+    /// A method never answers `Ok(None)` for an attempt on the ground that its maker never
+    /// used it. For this app's own attempt, the SDK reads `None` within the history's
+    /// retention as never started and writes it `failed`, freeing the claim for a second
+    /// payment. A maker it can't account for, a removed app included, counts as one that may
+    /// have used it. The method answers from its history when it can read it, and
+    /// [`RailError::Unavailable`] while it can't place the attempt or can't yet answer for it
+    /// safely, such as a swap whose contract it reads but whose funding isn't recorded yet
+    /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
     ///
     /// # Errors
     ///
