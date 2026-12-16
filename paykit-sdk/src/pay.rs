@@ -3993,8 +3993,8 @@ impl Paykit {
     ) -> Result<(Vec<AttemptId>, Vec<AttemptId>)> {
         let me = self.app_id();
         // The `failed` attempts, each with whether another own app made it, and the
-        // `unknown` ones, for which only a Paid answer counts.
-        let asked: Vec<(AttemptId, bool, bool)> = view
+        // `unknown` ones, for which only a Paid answer counts, each with its maker.
+        let asked: Vec<(AttemptId, bool, bool, [u8; 16])> = view
             .map(|view| {
                 view.attempts
                     .iter()
@@ -4002,7 +4002,7 @@ impl Paykit {
                     .map(|shown| {
                         let failed = shown.outcome == Outcome::Failed;
                         let id = AttemptId::from_bytes(shown.attempt_id);
-                        (id, failed, shown.owner != me)
+                        (id, failed, shown.owner != me, shown.owner)
                     })
                     .collect()
             })
@@ -4019,11 +4019,11 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
-        for (attempt, failed, other_app) in asked {
+        for (attempt, failed, other_app, maker) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
             let mut answer = if declaration.history {
-                self.rail.payment(attempt).await?
+                self.rail.payment_by(attempt, maker).await?
             } else {
                 None
             };
@@ -7692,7 +7692,11 @@ impl Paykit {
     /// (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let declaration = self.rail.declaration();
-        match self.rail.payment(entry.attempt()?).await? {
+        match self
+            .rail
+            .payment_by(entry.attempt()?, self.app_id())
+            .await?
+        {
             Some(RailOutcome::Paid(_))
                 if entry.restored && !declaration.history_survives_restore =>
             {
@@ -7947,7 +7951,7 @@ impl Paykit {
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
-            let answer = match self.rail.payment(attempt_id).await {
+            let answer = match self.rail.payment_by(attempt_id, self.app_id()).await {
                 Ok(answer) => answer,
                 Err(error) => {
                     let error = PaykitError::from(error);
@@ -8024,7 +8028,7 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let history =
             declaration.history && (!entry.restored || declaration.history_survives_restore);
-        if let Some(outcome) = self.rail.payment(attempt_id).await? {
+        if let Some(outcome) = self.rail.payment_by(attempt_id, self.app_id()).await? {
             let stale_paid = entry.restored
                 && !declaration.history_survives_restore
                 && matches!(&outcome, RailOutcome::Paid(_));

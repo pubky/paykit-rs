@@ -402,7 +402,7 @@ impl Paykit {
                     // and 4). A payment whose destination the records can't tell stays
                     // doubtful: its proof can't be written. After a restore, so does Paid
                     // history the method declares does not survive one.
-                    let outcome = self.rail.payment(id).await?;
+                    let outcome = self.rail.payment_by(id, me).await?;
                     match outcome {
                         Some(RailOutcome::Paid(_) | RailOutcome::Pending) | None
                             if restored && !history_survives_restore =>

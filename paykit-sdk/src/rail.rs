@@ -541,6 +541,23 @@ pub trait Rail: Send + Sync {
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>>;
 
+    /// [`Rail::payment`] for an attempt the SDK knows `maker` made: the App ID of the own
+    /// app that wrote the attempt, from the claim's `attempt` record or this app's journal.
+    /// A method that can tell from the maker that an attempt isn't its own, such as one only
+    /// some own apps can make, overrides this; the default asks [`Rail::payment`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Rail::payment`].
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        let _ = maker;
+        self.payment(idempotency_key)
+    }
+
     /// Read the complete history of this payer's wallet accounts, across installations,
     /// methods and manual or automatic paths (Paykit spec 8.3). Start at the accounts'
     /// creation and include closed accounts, unresolved handoffs and later corrections
