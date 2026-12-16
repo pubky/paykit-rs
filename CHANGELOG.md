@@ -108,8 +108,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   unsigned, so 144 of the 255 checksum checks threw `UniFFI API checksum
   mismatch` in `UniffiLib` static initialization and every later call failed
   with `NoClassDefFoundError` (mozilla/uniffi-rs#2740). `build_android.sh` pins
-  the Gobley revision that widens those carriers to `Int`; the Kotlin API is
-  unchanged. Swift and React Native bindings are not affected.
+  the Gobley revision that widens those carriers to `Int`, and compares only
+  the low 16 bits of each checksum, because 32-bit x86 sets only `%ax` and
+  the upper bits of the `Int` can be stale; the Kotlin API is unchanged.
+  Swift and React Native bindings are not affected.
 - FFI-created Pubky clients use their configured HTTP PKARR relays without
   direct DHT waits, reducing mobile profile signup latency. Initial identity
   refresh runs in the existing app-publication storage operation. Signup,

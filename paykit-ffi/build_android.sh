@@ -266,6 +266,13 @@ gobley-uniffi-bindgen \
 echo "Moving Kotlin files to final location..."
 find "$TMP_DIR" -name "*.kt" -exec mv {} "$BASE_DIR/" \;
 ./postprocess_bindings.sh "$BASE_DIR"/*.kt
+# The Int checksum carrier can hold stale upper bits on 32-bit x86, where the
+# native code sets only %ax; compare the low 16 bits only.
+perl -pi -e 's/if \((uniffi_paykit_checksum_\w+\(\)) != (\d+)\) \{/if (($1 and 0xFFFF) != $2) {/' "$BASE_DIR"/*.kt
+if grep -hE 'if \(uniffi_paykit_checksum_' "$BASE_DIR"/*.kt | grep -q .; then
+    echo "Error: unmasked UniFFI checksum comparison in the Kotlin bindings" >&2
+    exit 1
+fi
 while IFS= read -r type; do
     [ -n "$type" ] || continue
     grep -Fq "override fun toString(): kotlin.String = \"$type(<redacted>)\"" "$BASE_DIR/paykit.common.kt"
