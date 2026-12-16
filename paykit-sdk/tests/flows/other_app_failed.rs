@@ -107,6 +107,7 @@ async fn test_other_app_failed_attempt_is_asked_about_with_its_maker() {
     assert!(!makers.is_empty(), "the history was asked");
     assert!(makers.iter().all(|m| *m == first.app_id()), "{makers:?}");
     assert!(!makers.contains(&second.app_id()), "{makers:?}");
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
 }
 
 #[tokio::test]
@@ -129,6 +130,8 @@ async fn test_own_pending_attempt_is_asked_about_with_this_apps_id() {
     let makers = w.rail.makers_asked(&attempt);
     assert!(!makers.is_empty(), "the history was asked");
     assert!(makers.iter().all(|m| *m == first.app_id()), "{makers:?}");
+    // Every lookup named the maker: none went through `payment` alone.
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
 }
 
 #[tokio::test]
@@ -300,6 +303,7 @@ async fn test_other_app_failed_attempt_written_failed_by_a_third_app_holds() {
     assert!(!makers.is_empty(), "the history was asked");
     assert!(makers.iter().all(|m| *m == maker), "{makers:?}");
     assert!(!makers.contains(&third.app_id()), "{makers:?}");
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
 }
 
 #[tokio::test]

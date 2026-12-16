@@ -792,6 +792,11 @@ async fn assert_entry_less_doubtful(
 fn asked_as(w: &World, attempt: &AttemptId, maker: [u8; 16]) -> usize {
     let makers = w.rail.makers_asked(attempt);
     assert!(makers.iter().all(|m| *m == maker), "{makers:?}");
+    assert_eq!(
+        makers.len(),
+        w.rail.lookups_asked(attempt),
+        "a lookup named no maker"
+    );
     makers.len()
 }
 
@@ -3382,6 +3387,20 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
                 Box::pin(async { Ok(None) })
             } else {
                 self.inner.payment(idempotency_key)
+            }
+        }
+        fn payment_by<'a>(
+            &'a self,
+            idempotency_key: paykit_lib::AttemptId,
+            maker: [u8; 16],
+        ) -> pubky_dispatch_client::transport::BoxFuture<
+            'a,
+            Result<Option<paykit_sdk::RailOutcome>, paykit_sdk::RailError>,
+        > {
+            if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
+                Box::pin(async { Ok(None) })
+            } else {
+                self.inner.payment_by(idempotency_key, maker)
             }
         }
         fn verify<'a>(
