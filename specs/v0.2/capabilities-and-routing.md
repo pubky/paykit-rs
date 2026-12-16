@@ -635,7 +635,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        6, Departures). A missing contract counts as evidence only on a record whose current version
        the Dispatch accepted as a write, never on one filled from an upload after a provider loss
        (Pubky Dispatch spec 12.6 step 3), which carries no proof, nor on one with `user_resolved`
-       set. The adapter never answers `Ok(None)` for a swap's attempt.
+       set. A compacted record answers from `compacted` even as an upload: only a final record is
+       compacted, so one compacted with no contract and no refusal shows the quote expired with
+       nothing funded. The adapter never answers `Ok(None)` for a swap's attempt.
      - An attempt that neither the adapter's store nor a complete, readable listing of
        `swap.swaps` names isn't a swap's: the wallet's other methods answer for it. While the
        app can't list or read `swap.swaps` (it holds no `swap` scope key yet, or a record is
@@ -651,7 +653,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        `Failed` (item 6). On a record filled from an upload or rebuilt after a provider loss
        (`uploaded`, `recovered`, or an upload as its current version), a contract without that
        evidence answers `Pending` instead: the upload may predate the write, and a rebuilt
-       record never holds it.
+       record never holds it. A record holding `user_resolved: true` whose attempt the adapter
+       has answered `Failed` keeps that answer when a contract is recovered later, unless the
+       record shows evidence of payment (swap spec Section 6, Several devices).
      - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
