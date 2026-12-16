@@ -266,11 +266,13 @@ gobley-uniffi-bindgen \
 echo "Moving Kotlin files to final location..."
 find "$TMP_DIR" -name "*.kt" -exec mv {} "$BASE_DIR/" \;
 ./postprocess_bindings.sh "$BASE_DIR"/*.kt
-# The Int checksum carrier can hold stale upper bits on 32-bit x86, where the
-# native code sets only %ax; compare the low 16 bits only.
+# The Int checksum carrier can hold stale upper bits on x86 and x86_64, where
+# the native code sets only %ax; compare the low 16 bits only.
 perl -pi -e 's/if \((uniffi_paykit_checksum_\w+\(\)) != (\d+)\) \{/if (($1 and 0xFFFF) != $2) {/' "$BASE_DIR"/*.kt
-if grep -hE 'if \(uniffi_paykit_checksum_' "$BASE_DIR"/*.kt | grep -q .; then
-    echo "Error: unmasked UniFFI checksum comparison in the Kotlin bindings" >&2
+CHECKSUM_FNS=$(cat "$BASE_DIR"/*.kt | grep -cE 'external fun uniffi_paykit_checksum_' || true)
+MASKED_CHECKS=$(cat "$BASE_DIR"/*.kt | grep -cE 'if \(\(uniffi_paykit_checksum_[a-z0-9_]+\(\) and 0xFFFF\) != [0-9]+\) \{' || true)
+if [ "$CHECKSUM_FNS" -eq 0 ] || [ "$MASKED_CHECKS" -ne "$CHECKSUM_FNS" ]; then
+    echo "Error: $MASKED_CHECKS of $CHECKSUM_FNS UniFFI checksum comparisons are masked in the Kotlin bindings" >&2
     exit 1
 fi
 while IFS= read -r type; do
