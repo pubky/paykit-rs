@@ -515,7 +515,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
   commit stage belongs to the swap adapter, the funding handoff to the paying method
   (`Rail::pay`), and the completion evidence to the paying method's history (`Rail::payment`).
   The provider's word decides none of them. "The swap spec" is the swap protocol,
-  [`../swap/spec.md`](../swap/spec.md), the fourth draft of `pubky-swap#142`.
+  [`../swap/spec.md`](../swap/spec.md).
   1. **Open the attempt with the swap's horizon.** `execute` calls the staged form of the payment,
      which writes and verifies the `attempt` before anything reaches the provider, with the
      horizon `h` as the attempt's `orphan_after`:
@@ -575,8 +575,12 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        of a swap that may be funded, and can derive its lockup.
      - Funding is bounded by the contract's funding deadline, not by `valid_until`: the owner
        funds within `fund_within_secs` of the contract's acceptance, in both directions (swap
-       spec Section 5, Funding deadline), which `h` budgets. Past it the adapter never calls
-       `fund_staged_attempt`; it sets `unfunded` in the record and fails the attempt.
+       spec Section 5, Funding deadline), which `h` budgets. Before it calls
+       `fund_staged_attempt` it commits the record's funding-started evidence (`funding_started`
+       on a reverse swap, `observed.funding_txid` on a submarine swap, item 3) in a write fenced
+       at that deadline (swap spec Section 6). Past it, or when that write is refused, the
+       adapter never calls `fund_staged_attempt`; it sets `unfunded` in the record and fails the
+       attempt.
      - Besides a refused record write and a passed funding deadline (above), the adapter calls
        `Paykit::fail_staged_attempt` only on proof that no swap exists and nothing was funded,
        after writing that proof into the record and seeing a verified answer, so a restored
@@ -594,8 +598,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      the lockup. Its own idempotency is the funding method's: a Lightning payment of the same hold
      invoice can't be made twice, and the on-chain wallet keeps the lockup transaction under the
      attempt ID, so a repeat broadcasts the same transaction. For a submarine swap the adapter
-     builds and signs the lockup and commits its txid to the record's `observed.funding_txid` before
-     it calls `fund_staged_attempt`, and `Rail::pay` only broadcasts that stored transaction; a fee
+     builds and signs the lockup and commits its txid to the record's `observed.funding_txid`, fenced at
+     the funding deadline (item 2), before it calls `fund_staged_attempt`, and `Rail::pay` only broadcasts that stored transaction; a fee
      bump commits its new txid the same way first (swap spec Section 6). The transfer checked in
      Paykit spec 7.2 step 1 is the payee's exact amount, which the swap delivers (swap spec Section
      7.1); the swap's fees and the claim fee budget fall under the solver's fee cap (Section 3.2,
@@ -635,7 +639,13 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - `Err(RailError::Unavailable)` while the record holds neither a contract nor a refusal and
        `valid_until` hasn't passed: the commit may still be answered, and a `Pending` answer
        would release the payee's acceptance for a swap that may not exist.
-     - `Pending` for a swap with a contract until it is `Paid` or `Failed`, however long:
+     - `Err(RailError::Unavailable)` for a swap with a contract whose record shows no funding
+       started (`funding_started`, or a submarine `observed.funding_txid`) while the funding
+       deadline hasn't passed by the Dispatch's time: nothing may have been funded yet, and a
+       `Pending` answer would release the payee's acceptance. Past the deadline it answers
+       `Failed` (item 6). On a record filled from an upload (`uploaded`), a contract without
+       that evidence answers `Pending` instead, since the upload may predate the write.
+     - `Pending` for a swap whose funding started until it is `Paid` or `Failed`, however long:
        absence of a payment on chain or in a Lightning history can't prove a funded leg won't
        land, since a restored wallet may not hold the history and an unconfirmed lockup can
        still confirm.
@@ -672,14 +682,17 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        `bitcoin-bolt11-preimage` proof. Once a preimage is known, the owner never refunds the
        lockup, even while the provider hasn't claimed it.
 
-     Two gaps stay open until `paykit-sdk` changes, and are open questions for this section:
-     - Every `Unavailable` answer above for an attempt the adapter can't place (no `swap` scope
-       key yet, an upload in progress, an unmarked rebuilt record) covers other own apps'
-       attempts too, since `Rail::payment` doesn't say who made an attempt. Should it?
-     - A restored entry whose device recorded the contract but stopped before `Rail::pay`
-       answers `Pending`, which releases the payee's acceptance though nothing was funded.
-       Should the SDK get an answer that keeps an attempt open without releasing acceptance, or
-       should the record carry a fenced "funding started" member?
+     Every `Unavailable` answer above for an attempt the adapter can't place (no `swap` scope
+     key yet, an upload in progress, an unmarked rebuilt record) covers other own apps'
+     attempts too, since `Rail::payment` doesn't say who made an attempt. Once the SDK passes
+     the attempt's maker, which it already reads (`shown.owner` in `pending_at_method`), the
+     adapter answers `Unavailable` only for attempts its own app made
+     ([#962](https://github.com/pubky/paykit-rs/issues/962)).
+
+     For an Executor's allowance (`Rail::allowance_history`, Paykit spec 8.3), the swap adapter
+     reports each swap's handoff at the exact amount delivered to the payee, `paykit.pay_to`'s
+     amount on a reverse swap and the payee invoice's amount on a submarine swap, never the
+     swap's fees, and answers `None` while it can't read `swap.swaps` in full.
 
      The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
      `RailDeclaration`) the values below. The SDK reads one declaration for the wallet's `Rail`,
@@ -704,6 +717,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
          contract in the record (item 2), outside uploads and `user_resolved` records (item 5);
        - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff
          (item 3), or the contract's funding deadline passed unfunded (item 2);
+       - a read's service time is past the contract's funding deadline and the record shows no
+         funding started (`funding_started`, or a submarine `observed.funding_txid`), on a
+         record never filled from an upload (`uploaded`, item 5): it can never be funded;
        - the user confirmed the swap never ran (`user_resolved`), on the wallet evidence item 5
          requires.
      - The leg was funded, but nothing can pay the payee. These never set `unfunded`:
@@ -719,7 +735,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - Past the timeout, nothing can pay the payee: any own app, the funder included, set `unfunded`
        under swap spec Section 6, "Final, then compacted, never deleted" (a submarine swap whose
        invoice has expired with no lockup ever seen on chain, or a reverse swap whose hold invoice
-       has expired with no lockup ever seen and no claim possibly broadcast; a reverse lockup that a
+       has expired with no lockup ever seen and no claim possibly broadcast, in both with no
+       `observed.funding_txid` recorded, which counts only on a record never filled from an
+       upload; a reverse lockup that a
        conflicting transaction with 6 confirmations invalidated counts as never seen). The hold
        invoice may have been paid and be failing back, but no claim can reveal the preimage any
        more.
