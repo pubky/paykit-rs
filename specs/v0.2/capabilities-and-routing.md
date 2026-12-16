@@ -611,9 +611,13 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      `RailError::Refused`) and has written `failed` for the attempt, the adapter writes that
      pre-funding stop into the `swap.swaps` record before anything else (its `unfunded`
      member). A hold or a transient stop, which leaves the attempt open, writes nothing; the
-     adapter funds later, within the deadlines of item 2, or not at all. So a restored wallet
-     answers `Failed` rather than `Pending` for a swap nothing funded. A crash between the
-     SDK's `failed` and that write leaves the swap `Pending` until the user resolves it.
+     adapter funds later, within the deadlines of item 2, or once the funding deadline has
+     passed sets `unfunded` (item 2). So a restored wallet answers `Failed` rather than
+     `Pending` for a swap nothing funded. A crash between the SDK's `failed` and that write
+     leaves the swap `Pending` until the user resolves it. Since the funding-started evidence
+     is committed before `fund_staged_attempt` (item 2), a hold, or a crash before `Rail::pay`,
+     likewise answers `Pending` until the funder sets `unfunded` or the user resolves it: the
+     payee's acceptance is released early, but nothing can be paid twice.
   4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
      and `Rail::payment` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
      pays the request.
@@ -640,8 +644,8 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - `Err(RailError::Unavailable)` while the record holds neither a contract nor a refusal and
        `valid_until` hasn't passed: the commit may still be answered, and a `Pending` answer
        would release the payee's acceptance for a swap that may not exist.
-     - `Err(RailError::Unavailable)` for a swap with a contract whose record shows no funding
-       started (`funding_started`, or a submarine `observed.funding_txid`) while the funding
+     - `Err(RailError::Unavailable)` for a swap with a contract, not yet `Paid` or `Failed` as
+       below, whose record shows no funding started (`funding_started`, or a submarine `observed.funding_txid`) while the funding
        deadline hasn't passed by the Dispatch's time: nothing may have been funded yet, and a
        `Pending` answer would release the payee's acceptance. Past the deadline it answers
        `Failed` (item 6). On a record filled from an upload or rebuilt after a provider loss
@@ -701,10 +705,10 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      in `compacted` too) on a submarine swap, never the swap's fees. It answers `None`, so the
      Executor treats the history as incomplete, whenever it can't read `swap.swaps` in full or
      would answer `Unavailable` above for any swap's attempt (an upload in progress, an
-     unmarked rebuilt record, a funding history it can't read now). A swap that failed before
-     its handoff (a refusal, a quote expired with no contract, or `unfunded` with no funding
-     started on a record never uploaded or rebuilt) is not listed, as Paykit spec 8.3 says of a
-     handoff that never happened, and a swap's attempt is listed once, as the swap's handoff,
+     unmarked rebuilt record, a funding history it can't read now). A swap that item 6 fails
+     as "Nothing was funded" is not listed, whatever its record holds, as Paykit spec 8.3 says
+     of a handoff that never happened; a swap the adapter can't yet tell funded or not makes
+     the answer `None`; and a swap's attempt is listed once, as the swap's handoff,
      never again under the method that funded it.
 
      The swap method declares (Paykit spec 7.2, "What a payment method declares"; `paykit-sdk`
