@@ -14,7 +14,7 @@ JNILIBS_DIR="$ANDROID_LIB_DIR/lib/src/main/jniLibs"
 NATIVE_DEBUG_SYMBOLS_ZIP="$ANDROID_LIB_DIR/native-debug-symbols.zip"
 
 echo "Installing gobley-uniffi-bindgen fork..."
-GOBLEY_REV="82a0f93ad552d0c45e185f728f14c3c60b1ed707"
+GOBLEY_REV="9bf3be0cfc39c1cc7a3853cc9f0a0dee79eb0f75"
 cargo install --git https://github.com/ovitrif/gobley.git --rev "$GOBLEY_REV" gobley-uniffi-bindgen --locked --force
 
 # Install the cargo-ndk version used by the mobile release scripts.
