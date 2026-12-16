@@ -526,7 +526,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
 - **Paying order and recovery link (`Paykit spec 7.2, 7.3`; `pubky-swap#142` Section 10):** a
   swap pays through the `paykit-sdk` staged seam (`#884`), in three parts with three owners: the
   commit stage belongs to the swap adapter, the funding handoff to the paying method
-  (`Rail::pay`), and the completion evidence to the paying method's history (`Rail::payment`).
+  (`Rail::pay`), and the completion evidence to the paying method's history (`Rail::payment_by`).
   The provider's word decides none of them. "The swap spec" is the swap protocol,
   [`../swap/spec.md`](../swap/spec.md).
   1. **Open the attempt with the swap's horizon.** `execute` calls the staged form of the payment,
@@ -632,9 +632,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      likewise answers `Pending` until the funder sets `unfunded` or the user resolves it: the
      payee's acceptance is released early, but nothing can be paid twice.
   4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
-     and `Rail::payment` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
+     and `Rail::payment_by` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
      pays the request.
-  5. **Completion comes from the paying method's history.** `Rail::payment(attempt_id)` answers
+  5. **Completion comes from the paying method's history.** `Rail::payment_by(attempt_id, maker)` answers
      from the swap adapter's own store, the `swap.swaps` record that names the attempt, the
      owner's own funding history and the chain. The wallet has one `Rail`, and the SDK asks it
      about every `failed` or `unknown` attempt on a claim, whatever method made it (Paykit spec
@@ -706,15 +706,16 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        `bitcoin-bolt11-preimage` proof. Once a preimage is known, the owner never refunds the
        lockup, even while the provider hasn't claimed it.
 
-     Every `Unavailable` answer above for an attempt the adapter can't place (no `swap` scope
-     key yet, an upload in progress, an unmarked rebuilt record) covers other own apps'
-     attempts too, since `Rail::payment` doesn't say who made an attempt. Once the SDK passes
-     the attempt's maker, which it already reads (`shown.owner` in `pending_at_method`), the
-     adapter can leave to the wallet's other methods an attempt whose maker it can show never
-     held the `swap` scope (from that app's certificates, Pubky Dispatch spec 8.2), since only
-     apps holding `swap` write `swap.swaps`
-     ([#962](https://github.com/pubky/paykit-rs/issues/962)). A maker it can't account for, a
-     removed app included, counts as holding `swap`, so it still answers `Unavailable`.
+     The SDK asks about an attempt through `Rail::payment_by`, with the attempt's maker: the
+     App ID of the own app that wrote it, from the claim's `attempt` record or the app's
+     journal. Every `Unavailable` answer above for an attempt the adapter can't place (no
+     `swap` scope key yet, an upload in progress, an unmarked rebuilt record) is limited by
+     it: the adapter leaves to the wallet's other methods an attempt whose maker it can show
+     never held the `swap` scope (from that app's certificates, Pubky Dispatch spec 8.2),
+     since only apps holding `swap` write `swap.swaps`. It never answers `Ok(None)` for such
+     an attempt, which the SDK reads as never started and writes `failed`. A maker it can't
+     account for, a removed app included, counts as holding `swap`, so it still answers
+     `Unavailable`.
 
      For an Executor's allowance (`Rail::allowance_history`, Paykit spec 8.3), the swap adapter
      reports each swap's handoff at the exact amount delivered to the payee, `paykit.pay_to`'s
@@ -792,7 +793,7 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      keys and preimages from `owner_ref` + seed, and reconciles the linked Paykit `attempt_id`.
      `fund_staged_attempt` and `fail_staged_attempt` refuse a restored journal entry, so a
      restored wallet never funds a commit staged before its backup: such an attempt resolves
-     through `Rail::payment(attempt_id)` at each resume and reconcile (item 5), or by the user.
+     through `Rail::payment_by(attempt_id, maker)` at each resume and reconcile (item 5), or by the user.
      For a swap whose record was lost with a Dispatch provider (Pubky Dispatch spec 12.6), or a
      swap made outside Paykit, the `swap.list_request` listing fallback rebuilds swaps in both
      directions from the listed quote and commit, recording the contract as `recovered`, which
