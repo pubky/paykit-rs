@@ -639,7 +639,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      owner's own funding history and the chain. The wallet has one `Rail`, and the SDK asks it
      about every `failed` or `unknown` attempt on a claim, whatever method made it (Paykit spec
      7.2), so the swap adapter answers only for attempts it can place. The SDK reads `Ok(None)`
-     within the history's retention as "never started" and writes `failed`, and reads `Pending`
+     within the history's retention as "never started" and writes `failed` (for an entry
+     restored from a backup, only when the `Rail` declares its history survives a restore),
+     and reads `Pending`
      as "running" and releases the payee's acceptance (Paykit spec 7.2 step 2), so for a swap's
      attempt the adapter answers:
      - `Failed` only as item 6 says. Its evidence lives on the owner's Dispatch, so a restored
@@ -718,8 +720,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      may purge. It never answers `Ok(None)` for such an attempt: the adapter can't tell which
      path asks, and for an attempt this app journaled, within the history's retention, both
      the resume and the offline outcome read `None` as never started and fail the attempt,
-     the resume writing it `failed` on the claim. A
-     maker it can't account for, a removed app included, counts as holding `swap`, and so
+     the resume writing it `failed` on the claim; for an entry restored from a backup, they
+     do so only when the method declares that its history survives a restore. A maker it
+     can't account for, a removed app included, counts as holding `swap`, and so
      does one with an earlier certificate the adapter can't read: it still answers
      `Unavailable`.
 
