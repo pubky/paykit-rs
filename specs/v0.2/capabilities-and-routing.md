@@ -711,10 +711,16 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      journal. Every `Unavailable` answer above for an attempt the adapter can't place (no
      `swap` scope key yet, an upload in progress, an unmarked rebuilt record) is limited by
      it: the adapter leaves to the wallet's other methods an attempt whose maker it can show
-     never held the `swap` scope (from that app's certificates, Pubky Dispatch spec 8.2),
-     since only apps holding `swap` write `swap.swaps`. It never answers `Ok(None)` for such
-     an attempt, which the SDK reads as never started and writes `failed`. A maker it can't
-     account for, a removed app included, counts as holding `swap`, so it still answers
+     never held the `swap` scope, since only apps holding `swap` write `swap.swaps`. Showing
+     it takes every certificate the maker held under its App ID (Pubky Dispatch spec 3.2,
+     4.3): the current certificate alone doesn't show it, since a renewal may have dropped
+     `swap` and left the earlier certificate only as a hash in `renewed`, which the signer
+     may purge. It never answers `Ok(None)` for such an attempt: the adapter can't tell which
+     path asks, and for an attempt this app journaled, within the history's retention, both
+     the resume and the offline outcome read `None` as never started and fail the attempt,
+     the resume writing it `failed` on the claim. A
+     maker it can't account for, a removed app included, counts as holding `swap`, and so
+     does one with an earlier certificate the adapter can't read: it still answers
      `Unavailable`.
 
      For an Executor's allowance (`Rail::allowance_history`, Paykit spec 8.3), the swap adapter
