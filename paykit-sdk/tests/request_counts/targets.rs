@@ -116,12 +116,12 @@ const WARM_PAY: Cost = Cost {
 /// What a warm payment costs today until money can move, and why.
 const WARM_PAY_GAP: KnownGap = KnownGap {
     measured: Cost {
-        requests: 6,
-        rounds: 6,
+        requests: 5,
+        rounds: 5,
     },
     reason: "the own `identity.json` read takes a round of its own instead of running beside \
              the claim read, and the request record is read once before the `attempt` batch \
-             and twice after it (`GET records`)",
+             and once after it (`GET records`)",
     tracking: Some(PAY_PATH_ISSUE),
 };
 
@@ -281,8 +281,8 @@ const PAY_REQUEST_FIRST_PAYEE: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 8,
-                rounds: 7,
+                requests: 7,
+                rounds: 6,
             },
             reason: "beyond the warm payment's extra rounds, the seller's `identity.json` read \
                      and the seller's Dispatch's copy of it (`GET identity`) come before the \
@@ -308,8 +308,8 @@ const PAY_REQUEST_STALE_PAYEE: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 9,
-                rounds: 8,
+                requests: 8,
+                rounds: 7,
             },
             reason: "beyond the warm payment's extra rounds, the deny list read (`GET allow`) \
                      and the seller's `identity.json` reads from its Homeserver and its \
@@ -477,8 +477,8 @@ const PAY_REQUEST_STALE_PEER_IDENTITY: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 8,
-                rounds: 7,
+                requests: 7,
+                rounds: 6,
             },
             reason: "beyond the warm payment's extra rounds, the seller's `identity.json` read \
                      and the seller's Dispatch's copy of it (`GET identity`) come before the \
@@ -503,8 +503,8 @@ const PAY_REQUEST_STALE_LISTS: Row = Row {
         },
         known_gap: Some(KnownGap {
             measured: Cost {
-                requests: 7,
-                rounds: 7,
+                requests: 6,
+                rounds: 6,
             },
             reason: WARM_PAY_GAP.reason,
             tracking: Some(PAY_PATH_ISSUE),

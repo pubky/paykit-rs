@@ -5913,12 +5913,14 @@ async fn test_executor_expired_allowance_repeats_no_handoff() {
 }
 
 #[tokio::test]
-async fn test_executor_holds_a_period_whose_record_diverges_after_paying_is_journaled() {
+async fn test_executor_period_record_divergent_after_paying_is_journaled_too_late() {
     use crate::period_payments::{diverge_at_paying, period_key, StageStore};
     use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
 
     // Right after the executor journals the period's `Paying`, a view shows its period
-    // record divergent: the handoff is held and the rail is never called (Paykit spec 6).
+    // record divergent: after the one round of reads, too late for the handoff, which goes;
+    // the outcome waits for the user to confirm the record (Paykit spec 6; Paykit spec 14,
+    // Payment checks).
     let base = std::sync::Arc::new(StageStore::default());
     let storage = std::sync::Arc::clone(&base)
         as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>;
@@ -5950,10 +5952,10 @@ async fn test_executor_holds_a_period_whose_record_diverges_after_paying_is_jour
         .outcome
         .unwrap();
     assert!(
-        matches!(outcome, paykit_sdk::PayOutcome::Pending { .. }),
+        matches!(outcome, paykit_sdk::PayOutcome::RecordDivergent { .. }),
         "{outcome:?}"
     );
-    assert!(world.rail.all_executions().is_empty());
+    assert_eq!(world.rail.all_executions().len(), 1);
     assert!(base.fired(), "the record diverged after Paying");
 }
 

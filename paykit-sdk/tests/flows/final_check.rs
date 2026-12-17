@@ -40,7 +40,6 @@ struct HookedStore {
     fail_queueing: std::sync::atomic::AtomicBool,
     queueing_next: std::sync::atomic::AtomicBool,
     paying_hook: Mutex<Option<Hook>>,
-    deny_hook: Mutex<Option<Hook>>,
     lookup_hook: Mutex<Option<(Vec<u8>, Hook)>>,
     attempted_hook: Mutex<Option<Hook>>,
     stop_at_outbox: std::sync::atomic::AtomicBool,
@@ -130,11 +129,6 @@ impl HookedStore {
 impl StateStore for HookedStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let value = self.inner.get(ns, key)?;
-        if key == b"p/paykit/dl" {
-            if let Some(hook) = self.deny_hook.lock().unwrap().take() {
-                hook();
-            }
-        }
         Ok(value)
     }
 
@@ -1804,122 +1798,6 @@ async fn test_acceptance_queued_once_the_call_is_made() {
         .is_some());
 }
 
-/// Alice's wallet holding bob's one-time request, its payment's fence unable to read the
-/// request record: once `Paying` is journaled, the next record read, the fence's, can't
-/// reach the dispatch. With `failed_write_fails`, the next write, the one that would record
-/// the attempt failed, can't either. Returns the wallet, the request, the refusal and
-/// whether `Paying` was journaled before it.
-async fn fence_unread(
-    w: &World,
-    failed_write_fails: bool,
-) -> (paykit_sdk::Paykit, RequestRef, paykit_sdk::PaykitError) {
-    use pubky_dispatch_client::testing::Fault;
-    let (store, app_id, request) = with_a_request(w).await;
-    let paying = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen = Arc::clone(&paying);
-    let dispatch = w.alice.dispatch().clone();
-    store.on_paying(Box::new(move || {
-        seen.store(true, std::sync::atomic::Ordering::SeqCst);
-        dispatch.fail_next(Fault::Unreachable {
-            path: "/records/".into(),
-            after: 0,
-        });
-        if failed_write_fails {
-            dispatch.fail_next(Fault::Unreachable {
-                path: "/ops".into(),
-                after: 0,
-            });
-        }
-    }));
-    let mut wallet = w
-        .load_on_clock(
-            &w.alice,
-            Arc::clone(&store) as Arc<dyn StateStore>,
-            app_id,
-            Arc::clone(&w.clock),
-        )
-        .await;
-    let refused = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        paying.load(std::sync::atomic::Ordering::SeqCst),
-        "the fence was reached: {refused:?}"
-    );
-    assert!(w.rail.all_pay_calls().is_empty(), "{refused:?}");
-    (wallet, request, refused)
-}
-
-#[tokio::test]
-async fn test_fence_read_failure_writes_the_attempt_failed_and_a_new_payment_pays_once() {
-    // The fence's read failing, after `Paying` and just before the payment method's call, is
-    // the caller's error, not a pending payment: nothing was submitted, so the attempt is
-    // written failed with the Dispatch's error as its cause, and a new payment goes at once
-    // (Paykit spec 7.2 step 1).
-    let w = World::new();
-    let (mut wallet, request, refused) = fence_unread(&w, false).await;
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::AttemptFailed(why))
-                if matches!(**why, paykit_sdk::Refusal::DispatchUnavailable(_))
-        ),
-        "{refused:?}"
-    );
-    let paid = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
-}
-
-#[tokio::test]
-async fn test_fence_read_failure_with_the_failed_write_failing_waits_for_a_resume() {
-    // As above, but the write that would record the attempt failed can't reach the Dispatch
-    // either: the attempt stays known unsubmitted and the Dispatch's error is returned. A new
-    // payment is refused as in progress until a resume writes the attempt failed; then it
-    // pays once.
-    let w = World::new();
-    let (mut wallet, request, refused) = fence_unread(&w, true).await;
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::DispatchUnavailable(_))
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(
-        wallet.payments().await.unwrap().remove(0).stage,
-        paykit_sdk::Stage::Attempted
-    );
-    let again = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap_err();
-    assert!(
-        matches!(
-            again.refusal(),
-            Some(paykit_sdk::Refusal::PaymentInProgress)
-        ),
-        "{again:?}"
-    );
-    wallet.resume_payments().await.unwrap();
-    let paid = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
-    assert_eq!(w.rail.all_executions().len(), 1);
-    assert_eq!(w.rail.all_pay_calls().values().sum::<u64>(), 1);
-}
-
 // ---------------------------------------------------------------------------------------
 // The pre-handoff budget and the floor of `orphan_after`
 
@@ -2725,22 +2603,14 @@ async fn test_acceptance_of_a_made_payment_restored_bare_is_placed_at_the_first_
 
 #[derive(Clone, Copy)]
 enum DenyBoundary {
-    Commit,
-    LocalRead,
+    Read,
     Unavailable,
 }
 
-/// A user payment whose deny copy expires immediately before handoff.
+/// A user payment whose deny copy is due again when it is paid (Paykit spec 8.1, 14):
+/// another app has blocked the payee meanwhile, and the read the copy's age calls for shows
+/// it. With [`DenyBoundary::Unavailable`], the Dispatch can't serve that read.
 async fn manual_deny_boundary(
-    change: Option<fn(&mut paykit_sdk::BlockedPayment)>,
-    boundary: DenyBoundary,
-) -> (World, PayOutcome) {
-    let (w, outcome) = manual_deny_boundary_result(change, boundary).await;
-    (w, outcome.unwrap())
-}
-
-/// [`manual_deny_boundary`], with the call's result as it is.
-async fn manual_deny_boundary_result(
     change: Option<fn(&mut paykit_sdk::BlockedPayment)>,
     boundary: DenyBoundary,
 ) -> (World, paykit_sdk::Result<PayOutcome>) {
@@ -2798,32 +2668,28 @@ async fn manual_deny_boundary_result(
     wallet.unblock(&w.bob_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
     phone.block(&w.bob_id()).await.unwrap();
-    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS - 1);
-    let clock = Arc::clone(&w.clock);
-    let dispatch = w.alice.dispatch().clone();
-    let local = Arc::clone(&store);
-    store.on_paying(Box::new(move || {
-        if matches!(boundary, DenyBoundary::LocalRead) {
-            *local.deny_hook.lock().unwrap() = Some(Box::new(move || clock.advance_ms(1)));
-        } else {
-            clock.advance_ms(1);
-        }
-        if matches!(boundary, DenyBoundary::Unavailable) {
-            dispatch.fail_next(pubky_dispatch_client::testing::Fault::Error {
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    if matches!(boundary, DenyBoundary::Unavailable) {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
                 path: "/allow".into(),
                 code: pubky_dispatch_core::http::ErrorCode::Unavailable,
                 current: serde_json::Value::Null,
             });
-        }
-    }));
+    }
     let outcome = wallet.pay_request(&request, options).await.outcome;
     (w, outcome)
 }
 
 #[tokio::test]
 async fn test_final_check_manual_handoff_refreshes_the_deny_copy_at_ten_minutes() {
-    let (w, outcome) = manual_deny_boundary(None, DenyBoundary::Commit).await;
-    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
+    let (w, outcome) = manual_deny_boundary(None, DenyBoundary::Read).await;
+    let refused = outcome.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::Blocked { .. })),
+        "{refused:?}"
+    );
     assert!(w.rail.all_executions().is_empty());
 }
 
@@ -2842,38 +2708,37 @@ async fn test_final_check_manual_handoff_binds_every_confirmed_payment_field() {
         },
     ];
     for (i, change) in changes.into_iter().enumerate() {
-        let (w, outcome) = manual_deny_boundary(Some(change), DenyBoundary::Commit).await;
+        let (w, outcome) = manual_deny_boundary(Some(change), DenyBoundary::Read).await;
         assert_eq!(
-            matches!(outcome, PayOutcome::Paid { .. }),
+            matches!(outcome, Ok(PayOutcome::Paid { .. })),
             i == 0,
             "{i}: {outcome:?}"
         );
+        if i != 0 {
+            let refused = outcome.unwrap_err();
+            assert!(
+                matches!(refused.refusal(), Some(paykit_sdk::Refusal::Blocked { .. })),
+                "{i}: {refused:?}"
+            );
+        }
         assert_eq!(w.rail.all_executions().is_empty(), i != 0, "{i}");
     }
 }
 
 #[tokio::test]
 async fn test_final_check_manual_confirmation_cannot_replace_a_due_deny_read() {
-    // The deny list due again can't be read just before the call: the user's confirmation of
-    // the blocked payee doesn't stand in for it. The attempt is written failed with the read's
-    // failure as its cause, and nothing is paid.
-    let (w, outcome) = manual_deny_boundary_result(Some(|_| {}), DenyBoundary::Unavailable).await;
+    // The deny list due again can't be read: the user's confirmation of the blocked payee
+    // doesn't stand in for it. The payment is refused with the read's failure, and nothing is
+    // paid.
+    let (w, outcome) = manual_deny_boundary(Some(|_| {}), DenyBoundary::Unavailable).await;
     let refused = outcome.unwrap_err();
     assert!(
         matches!(
             refused.refusal(),
-            Some(paykit_sdk::Refusal::AttemptFailed(why))
-                if matches!(**why, paykit_sdk::Refusal::DispatchUnavailable(_))
+            Some(paykit_sdk::Refusal::DispatchUnavailable(_))
         ),
         "{refused:?}"
     );
-    assert!(w.rail.all_executions().is_empty());
-}
-
-#[tokio::test]
-async fn test_final_check_manual_deny_age_is_judged_after_the_local_read() {
-    let (w, outcome) = manual_deny_boundary(None, DenyBoundary::LocalRead).await;
-    assert!(matches!(outcome, PayOutcome::Pending { .. }), "{outcome:?}");
     assert!(w.rail.all_executions().is_empty());
 }
 
@@ -4757,11 +4622,10 @@ async fn test_handoff_window_repeat_before_the_payment_deadline_made_once() {
 }
 
 #[tokio::test]
-async fn test_handoff_window_cancellation_between_the_rounds_written_failed() {
-    // A waiting attempt goes on. Its final check reads the request open; right after that
-    // read, the payee cancels and another own app records it. The fence after `Paying`
-    // reads the record again: the wait ends `failed`, and nothing is paid (Paykit spec 7.2
-    // step 1, 8.1).
+async fn test_handoff_window_cancellation_after_the_one_read_too_late() {
+    // A waiting attempt goes on. Its final check reads the request open, once; right after
+    // that read, the payee cancels and another own app records it: too late for this
+    // payment, which goes (Paykit spec 7.2 step 1, 8.1, 14).
     let w = World::new();
     let store = Arc::new(HookedStore::default());
     let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
@@ -4809,15 +4673,8 @@ async fn test_handoff_window_cancellation_between_the_rounds_written_failed() {
             .unwrap();
         });
     }));
-    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    let paid = wallet.fund_staged_attempt(attempt_id).await.unwrap();
     assert!(reads.fired());
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::AttemptFailed(inner))
-                if **inner == paykit_sdk::Refusal::Cancelled
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }

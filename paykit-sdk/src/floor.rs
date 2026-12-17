@@ -22,15 +22,13 @@
 //! - **Applied before every automatic attempt:** no app pays a one-time request dated before
 //!   the floor plus the tolerance automatically, whatever its record holds. Read after the
 //!   app's read of the feed, the floor is at least every raise applied before an entry the
-//!   app took, so this one holds whatever the order of the apps' reads. And immediately
-//!   before each automatic handoff the record is read again from the Dispatch, with the deny
-//!   list and the request record, twice, and the handoff holds unless the second reads show
-//!   the very writes the first did (`Paykit::automatic_handoff_held`): a raise the app's
-//!   copy doesn't hold yet, applied before the attempt's commit, after it, or between those
-//!   reads, still holds the handoff. A first handoff journals `Paying` after one such
-//!   check, and makes it once more after that commit, with no await between the second
-//!   reads and the payment method's call (`Paykit::handoff`). A raise after the second
-//!   read of the floor is too late for that payment.
+//!   app took, so this one holds whatever the order of the apps' reads. And once before each
+//!   automatic handoff the record is read again from the Dispatch, after the deny list, and
+//!   with the request record (`Paykit::automatic_handoff_held`; Paykit spec 14, Payment
+//!   checks): a raise the app's copy doesn't hold yet, applied before the attempt's commit or
+//!   after it, still holds the handoff. A first handoff makes this read after its attempt's
+//!   batch and before it journals `Paying`; a repeat, before the repeat. A raise after that
+//!   read is too late for that payment.
 //! - **Unknown holds:** while the floor can't be read (the payer's records not listed yet, a
 //!   value sealed under a key not held, a value that doesn't read or an unauthenticated delete
 //!   with none seen before), every one-time request counts as dated before it.
