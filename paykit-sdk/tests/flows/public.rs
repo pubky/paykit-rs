@@ -2814,3 +2814,54 @@ async fn test_public_required_app_refuses_another_list_app() {
         .unwrap();
     assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
 }
+
+#[tokio::test]
+async fn test_public_endpoint_changed_keeps_the_newer_record_across_a_restart() {
+    // Refused as changed, the payment kept the newer record it compared. Restarted, the
+    // wallet is served the older record again: it isn't taken as current, the wallet still
+    // answers from the newer one, and the reviewed payload isn't paid on the older copy
+    // (Paykit spec 4, 8.4; Dispatch spec 4.2).
+    let w = World::new();
+    let storage = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let original = publish(&w, tip_jar(), expires);
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = one_endpoint("btc-lightning-bolt12", "lno1replaced");
+    publish_at(&w, replaced, w.clock.now_ms() + 1, expires);
+    let id = reviewed.endpoint_id.as_str().to_owned();
+    let payment = bound_to(&w, reviewed.app_id, &id, reviewed.payload_hash());
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert_eq!(
+        refusal,
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PublicEndpointChanged)
+    );
+    drop(wallet);
+
+    let mut wallet = w
+        .load_on_clock(&w.alice, storage, app_id, std::sync::Arc::clone(&w.clock))
+        .await;
+    wallet.receive(None).await.unwrap();
+    serve(&w, &original);
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints;
+    assert_eq!(current.len(), 1, "{current:?}");
+    assert_eq!(current[0].payload.as_str(), "lno1replaced");
+    let payment = bound_to(&w, reviewed.app_id, &id, reviewed.payload_hash());
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert_eq!(
+        refusal,
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PublicEndpointChanged)
+    );
+}
