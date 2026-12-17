@@ -356,26 +356,31 @@ impl Paykit {
                     &mut failures,
                 ))
                 .await?;
+                // Before any write, a record that verified now and changes the selected
+                // endpoint is refused as the read that planned the payment would have
+                // refused it; anything else keeps the destination's refusal below.
+                let change = match &checked {
+                    Ok((_, records))
+                        if before_attempt
+                            && !records.iter().any(|r| {
+                                record_carries(payee, destination, &r.record, None, self.clocks())
+                                    .is_ok()
+                            })
+                            && !failures.iter().any(|failure| {
+                                failure.app_id == destination.app_id
+                                    && matches!(failure.reason, PublicAppFailureReason::Expired(_))
+                            }) =>
+                    {
+                        public_change(destination, records)?
+                    }
+                    _ => None,
+                };
+                if let Some(refusal) = change {
+                    return Ok(Err(refusal));
+                }
                 match checked {
                     Ok((checked, records)) if records.iter().any(|r|
                         record_carries(payee, destination, &r.record, None, self.clocks()).is_ok()) => identity = checked,
-                    Ok((_, records)) if before_attempt && !failures.iter().any(|failure| {
-                        failure.app_id == destination.app_id
-                            && matches!(failure.reason, PublicAppFailureReason::Expired(_))
-                    }) => {
-                        let id = destination.endpoint_id()?;
-                        let offered = records.iter().any(|usable| {
-                            usable.record.body().app_id == destination.app_id
-                                && usable.member.public_endpoints.contains_key(&id)
-                        });
-                        return Ok(Err(if offered {
-                            Refusal::HeldForUser(crate::HeldForUserReason::PublicEndpointChanged)
-                        } else {
-                            Refusal::NoDestination(
-                                "Paykit spec 8.4: the payee app no longer offers the selected public endpoint".into(),
-                            )
-                        }));
-                    }
                     // A record the read found expired keeps its reason, a device clock behind
                     // the service's time included (Paykit spec 7.2).
                     Ok(_) => return Ok(Err(Refusal::Destination(
@@ -780,6 +785,39 @@ pub(crate) fn period_endpoint_matches(
 /// record of the app the destination names, whose Paykit member reads and lists the
 /// endpoint with its payload, that is before any signed deadline and whose `updated_at`
 /// isn't ahead of the payer's clock.
+/// How the selected app's records read now change the public endpoint `destination`
+/// selected (Paykit spec 8.4): another payload under its identifier is
+/// [`crate::HeldForUserReason::PublicEndpointChanged`], and a record that no longer offers
+/// the identifier is [`Refusal::NoDestination`]. `None` when no record of the app was read,
+/// or one offers the same payload and failed only on its time limits.
+fn public_change(
+    destination: &Destination,
+    records: &[crate::app_records::UsableRecord],
+) -> Result<Option<Refusal>> {
+    let id = destination.endpoint_id()?;
+    let mut read = false;
+    for usable in records
+        .iter()
+        .filter(|usable| usable.record.body().app_id == destination.app_id)
+    {
+        read = true;
+        match usable.member.public_endpoints.get(&id) {
+            Some(payload) if payload.as_str() != destination.payload => {
+                return Ok(Some(Refusal::HeldForUser(
+                    crate::HeldForUserReason::PublicEndpointChanged,
+                )))
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+    }
+    Ok(read.then(|| {
+        Refusal::NoDestination(
+            "Paykit spec 8.4: the payee app no longer offers the selected public endpoint".into(),
+        )
+    }))
+}
+
 fn record_carries(
     payee: &[u8; 32],
     destination: &Destination,

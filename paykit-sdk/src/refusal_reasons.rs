@@ -229,7 +229,9 @@ pub enum HeldForUserReason {
     AnswerOutcomeUnknown,
     /// A public payment named the payload the user reviewed
     /// ([`crate::PayOptions::expected_payload_hash`]), and the record read at payment time
-    /// offers another one under that app and identifier: the payee replaced it since. No
+    /// offers another one under that app and identifier: the payee replaced it since. A
+    /// public payment without one gets it too when the record, read again before any write,
+    /// offers another payload than the one the payment was planned on. No
     /// attempt, activity record or journal entry was made and nothing was handed to the
     /// payment method; the newer signed record is kept, so an older copy isn't taken as
     /// current after a restart. The host reads the payee's public endpoints again, shows the

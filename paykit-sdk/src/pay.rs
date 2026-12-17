@@ -1162,7 +1162,7 @@ fn first_handoff_hold(held: Held) -> FirstHold {
 /// The payee app a request's payment that isn't to its own endpoints selects: the one it
 /// requires, else `list_app`. A `list_app` naming another app than the one the request
 /// requires is the caller's mistake, never paid to either (Paykit spec 8.1, 8.4).
-fn selected_app(
+pub(crate) fn selected_app(
     destination: &RequestDestination,
     options: &PayOptions,
 ) -> Result<Option<[u8; 16]>> {
