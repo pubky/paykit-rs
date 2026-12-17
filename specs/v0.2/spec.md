@@ -278,12 +278,12 @@ Every payment follows these steps, whether it pays a one-time request, a Billing
 
    - the method's longest time still fits before the attempt's orphan age;
    - the owner's own certificate hasn't expired;
+   - for a first handoff, the obligation's payment deadline, if it has one, hasn't passed by the device clock or by the highest service time the app has verified, since the payee would not credit the payment. A proposal expiry that passes after the `attempt` stops nothing: it bounds only when an attempt may start (Section 7.1);
    - for a first handoff, the allowance hasn't passed since the owner's view of the attempt: since it sent the request whose answer is the `attempt`'s, or since it began the latest renewal of that view (below).
 
-   To renew its view, the owner reads the claim and the request record again and goes through every check of this step anew, those of an executor included (Section 8.3). Reading the claim alone renews nothing. The claim must show the attempt open and current, and each of these stops the handoff:
+   To renew its view, the owner reads the claim and the request record again, or the payment's own record for a payment without a request (Section 8.4), and goes through every check of this step anew, those of an executor included (Section 8.3). Reading the claim alone renews nothing. The claim must show the attempt open and current, and either of these stops the handoff:
 
    - a rejection or cancellation that the record holds or the app keeps, as it stops a new attempt (Section 8.1);
-   - a payment deadline that has passed, since the payee would not credit the payment. A proposal expiry that passes after the `attempt` stops nothing: it bounds only when an attempt may start (Section 7.1);
    - a hold placed on the request or its Allowance since the `attempt`, for a restore or a `missed` item (below), until the user confirms as those rules say. The attempt may stay open for that confirmation while it still fits.
 
    An attempt that no longer fits, that a check refuses, or whose allowance passes with no renewal is never handed off: the owner submits nothing and writes `failed`. Only an attempt the journal shows waiting (below), or one held for the user's confirmation, stays open past the allowance. A repeat, which only an idempotent method allows (No second execution, below), isn't made once it no longer fits, and the attempt stays open as possibly paid. The owner's own revocation since that view isn't seen without a read; the user's confirmation that Pubky Dispatch spec, Section 10.2 rows 5 and 6 require before another app resolves the attempt, and the `possibly_duplicate` flag (Section 7.3), cover it.
