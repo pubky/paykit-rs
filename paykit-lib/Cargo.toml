@@ -30,3 +30,5 @@ thiserror.workspace = true
 [dev-dependencies]
 paykit-lib = { path = ".", features = ["test-vectors"] }
 pubky-dispatch-core = { workspace = true, features = ["test-vectors"] }
+# Reads Rust source as tokens for the purity checks (`tests/purity.rs`).
+proc-macro2 = "1"

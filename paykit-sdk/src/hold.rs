@@ -935,16 +935,6 @@ impl Paykit {
                 tx.put(&format!("{}{rest}", family.prefix()), &held)?;
             }
         }
-        // So is the raise of the block floor owed (`crate::floor`).
-        if let Some(mut pending) = self
-            .local_get::<crate::floor::PendingUnblocks>(key::BLOCK_FLOOR)
-            .await?
-        {
-            if pending.to_ms > bound {
-                pending.to_ms = bound;
-                tx.put(key::BLOCK_FLOOR, &pending)?;
-            }
-        }
         // A missed item's window and a restore's first list read have independent effects
         // even when their start times coincide.
         for (_, mut widening) in self

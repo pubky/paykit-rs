@@ -97,6 +97,44 @@ async fn test_other_app_failed_attempt_not_listed_here_holds_automatic_payment()
 }
 
 #[tokio::test]
+async fn test_other_app_failed_attempt_is_asked_about_with_its_maker() {
+    // The method learns which own app made the attempt it is asked about: the app that
+    // made it, never the app asking.
+    let w = World::new();
+    let (first, mut second, request, attempt) = failed_by_another_app(&w).await;
+    held_automatically(&w, &mut second, &request, attempt).await;
+    let makers = w.rail.makers_asked(&attempt);
+    assert!(!makers.is_empty(), "the history was asked");
+    assert!(makers.iter().all(|m| *m == first.app_id()), "{makers:?}");
+    assert!(!makers.contains(&second.app_id()), "{makers:?}");
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
+}
+
+#[tokio::test]
+async fn test_own_pending_attempt_is_asked_about_with_this_apps_id() {
+    // Resuming its own pending payment, an app names itself as the attempt's maker.
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut first = w.wallet("first").await;
+    request_from(&mut shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    first.receive(None).await.unwrap();
+    let request = first.requests().await.unwrap()[0].request;
+    w.rail.next(Behaviour::Hang);
+    let made = first
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let attempt = made.attempt_id();
+    first.resume_payments().await.unwrap();
+    let makers = w.rail.makers_asked(&attempt);
+    assert!(!makers.is_empty(), "the history was asked");
+    assert!(makers.iter().all(|m| *m == first.app_id()), "{makers:?}");
+    // Every lookup named the maker: none went through `payment` alone.
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
+}
+
+#[tokio::test]
 async fn test_other_app_failed_attempt_answered_failed_here_still_holds() {
     // Only the making app's own answer clears it: a Failed answer from the paying app's
     // history doesn't.
@@ -259,6 +297,13 @@ async fn test_other_app_failed_attempt_written_failed_by_a_third_app_holds() {
     let mut second = w.wallet("second").await;
     second.receive(None).await.unwrap();
     held_automatically(&w, &mut second, &request, attempt).await;
+    // The method is asked about the attempt with its maker's ID, not the ID of the app that
+    // wrote the failure.
+    let makers = w.rail.makers_asked(&attempt);
+    assert!(!makers.is_empty(), "the history was asked");
+    assert!(makers.iter().all(|m| *m == maker), "{makers:?}");
+    assert!(!makers.contains(&third.app_id()), "{makers:?}");
+    assert_eq!(makers.len(), w.rail.lookups_asked(&attempt));
 }
 
 #[tokio::test]

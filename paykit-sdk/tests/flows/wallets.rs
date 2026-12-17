@@ -129,7 +129,8 @@ async fn test_wallets_payment_crossing_the_others_rejection_past_the_deadline_sh
 async fn test_wallets_payment_past_the_deadline_shows_the_others_open_attempt() {
     // The phone's payment is in flight when the request's deadline passes. The wallet, which
     // has heard from its Dispatch since, pays: the claim it reads shows the phone's open
-    // attempt, and that is what it answers, not that the deadline passed.
+    // attempt, and that is what it answers, not that the deadline passed. The phone's attempt
+    // carries an orphan age of two days, so it is still live, not orphaned, 25 hours on.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
@@ -139,7 +140,10 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_open_attempt() 
     phone.receive(None).await.unwrap();
     w.rail.next(Behaviour::Hang);
     let outcome = phone
-        .pay_request(&request, PayOptions::default())
+        .pay_request(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+        )
         .await
         .outcome
         .unwrap();
@@ -158,10 +162,64 @@ async fn test_wallets_payment_past_the_deadline_shows_the_others_open_attempt() 
     );
 }
 
+#[tokio::test]
+async fn test_wallets_payment_past_the_deadline_shows_the_others_orphaned_attempt() {
+    // As above, but the phone's attempt has its default orphan age, so 25 hours on it is
+    // orphaned: the wallet answers that the request may already be paid, with no doubt to
+    // confirm, not that the deadline passed (Paykit spec 7.1, 7.3). Once the attempt is
+    // reconciled and the doubt it leaves is confirmed, the deadline refuses the payment.
+    let w = World::new();
+    let (mut wallet, request, attempt, obligation) =
+        the_phone_hangs_for(&w, 25 * crate::common::HOUR_MS).await;
+    // The orphaned attempt is shown before the deadline: the request may be paid, not
+    // expired.
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&refused);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let doubt = doubt_of(
+        &wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err(),
+    );
+    let refused = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
 /// What the Dispatch's `409` to the wallet's attempt carries, and what follows it.
 enum Crossing {
-    /// The claim, in `state`, with another app's attempt.
-    Claim(pubky_dispatch_core::claims::ClaimStatus),
+    /// The claim, in `state`, with another app's attempt, which the Dispatch shows orphaned
+    /// when the flag is set.
+    Claim(pubky_dispatch_core::claims::ClaimStatus, bool),
     /// No claim; then the request record can't be read again.
     RecordUnreadable,
     /// No claim; then the Dispatch holds no request record (`404`), though the wallet keeps
@@ -215,7 +273,7 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
     reads.then(w.alice_id(), 0, false);
     reads.then(w.bob_id(), 25 * crate::common::HOUR_MS, false);
     let current = match crossing {
-        Crossing::Claim(status) => {
+        Crossing::Claim(status, orphaned) => {
             let attempt_id = [9; 16];
             let other = [7; 16];
             let view = ClaimView {
@@ -236,7 +294,7 @@ async fn attempt_answered_past_the_deadline(crossing: Crossing) -> paykit_sdk::P
                     },
                     opened_at: now,
                     orphan_after: 86_400,
-                    orphaned: false,
+                    orphaned,
                     possibly_duplicate: false,
                     duplicate: false,
                     resolved_by: (status == pubky_dispatch_core::claims::ClaimStatus::Settled)
@@ -290,9 +348,20 @@ async fn test_wallets_attempt_conflict_past_the_deadline_shows_the_claim() {
         (ClaimStatus::Attempting, Refusal::BeingHandledByOtherWallet),
         (ClaimStatus::Settled, Refusal::AlreadyPaid),
     ] {
-        let error = attempt_answered_past_the_deadline(Crossing::Claim(status)).await;
+        let error = attempt_answered_past_the_deadline(Crossing::Claim(status, false)).await;
         assert_eq!(error.refusal(), Some(&expected), "{status:?}: {error:?}");
     }
+}
+
+#[tokio::test]
+async fn test_wallets_attempt_conflict_past_the_deadline_shows_the_others_orphaned_attempt() {
+    // The `409` carries the claim with another wallet's attempt open and orphaned: the
+    // request may already be paid, with no doubt to confirm until the attempt is reconciled
+    // (Paykit spec 7.1, 7.3), though the Dispatch answered past the deadline.
+    use pubky_dispatch_core::claims::ClaimStatus;
+    let error =
+        attempt_answered_past_the_deadline(Crossing::Claim(ClaimStatus::Attempting, true)).await;
+    assert_may_be_paid_with_no_doubt(&error);
 }
 
 #[tokio::test]
@@ -618,4 +687,571 @@ async fn test_wallets_receipt_waits_for_its_proof_before_reading_an_unseen_claim
         claim.view.attempt(&attempt_id.to_bytes()).unwrap().outcome,
         pubky_dispatch_core::claims::Outcome::Open
     );
+}
+
+/// Asserts that `refused` is "may already be paid" with no doubt the user may pay over.
+#[track_caller]
+fn assert_may_be_paid_with_no_doubt(refused: &paykit_sdk::PaykitError) {
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::MayBePaid { doubt: None, .. })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The phone's payment of a request to Alice hangs, both wallets having received the
+/// request. Returns the wallet, the phone, the request, the phone's attempt and its
+/// obligation.
+async fn the_phone_hangs(
+    w: &World,
+) -> (
+    paykit_sdk::Paykit,
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    paykit_sdk::AttemptId,
+    [u8; 32],
+) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = phone.payments().await.unwrap()[0].obligation;
+    (wallet, phone, request, attempt, obligation)
+}
+
+/// The phone's payment hangs, and the phone never comes back; the wallet hears from its
+/// Dispatch `after_ms` later. Returns the wallet, the request, the phone's attempt and its
+/// obligation.
+async fn the_phone_hangs_for(
+    w: &World,
+    after_ms: u64,
+) -> (
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    paykit_sdk::AttemptId,
+    [u8; 32],
+) {
+    let (mut wallet, _phone, request, attempt, obligation) = the_phone_hangs(w).await;
+    w.clock.advance_ms(after_ms);
+    wallet.receive(None).await.unwrap();
+    (wallet, request, attempt, obligation)
+}
+
+/// A second on, Alice's signer removes `app` from her `identity.json`, distrusted from
+/// then; another second passes.
+fn remove_from_alice(w: &World, app: [u8; 16]) {
+    w.clock.advance_ms(1000);
+    let now = w.clock.now_ms();
+    w.alice
+        .next_doc(|body| {
+            body.apps.retain(|a| a.app_id != app);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: app,
+                distrust_from: now,
+            });
+        })
+        .unwrap();
+    w.clock.advance_ms(1000);
+}
+
+#[tokio::test]
+async fn test_wallets_orphaned_attempt_of_the_other_shows_may_be_paid() {
+    // Past its orphan age the phone's open attempt is orphaned: the request may already be
+    // paid (Paykit spec 7.1), and the wallet shows that, not "being handled by your other
+    // wallet", a state that would never clear. Paying is refused with no doubt to confirm,
+    // as no new attempt is taken until the orphan is reconciled (Paykit spec 7.3), and
+    // reconcile lists it.
+    let w = World::new();
+    let (mut wallet, request, attempt, obligation) = the_phone_hangs_for(&w, PAST_ORPHAN_MS).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&refused);
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+    let report = wallet.reconcile().await.unwrap();
+    assert!(
+        report
+            .doubtful
+            .iter()
+            .any(|d| d.obligation == obligation && d.attempts == [attempt]),
+        "{:?}",
+        report.doubtful
+    );
+}
+
+#[tokio::test]
+async fn test_wallets_open_attempt_of_the_other_within_its_orphan_age_is_being_handled() {
+    // Before its orphan age the phone's open attempt is live: the wallet shows it as being
+    // handled by the other wallet, and refuses to pay for that.
+    let w = World::new();
+    let (mut wallet, request, attempt, _) = the_phone_hangs_for(&w, 4000 * 1000).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_open_attempt_of_a_removed_app_shows_may_be_paid() {
+    // The phone's attempt hangs, well within its orphan age, and then the phone is removed
+    // from the identity: its open attempt is orphaned at once (Dispatch spec 10.2), so the
+    // wallet shows that the request may already be paid, and refuses to pay with no doubt
+    // to confirm until the orphan is reconciled (Paykit spec 7.1, 7.3).
+    let w = World::new();
+    let (mut wallet, phone, request, attempt, _) = the_phone_hangs(&w).await;
+    remove_from_alice(&w, phone.app_id());
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&refused);
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_open_attempt_of_a_removed_app_reconciled_failed_then_deadline_refuses() {
+    // The removed phone's orphaned attempt is listed by reconcile, and the user resolves it
+    // `failed`, which an orphan whose owner isn't current allows (Paykit spec 7.3; Dispatch
+    // spec 10.2). Another own app's `failed` attempt still leaves a doubt the user confirms
+    // (Paykit spec 7.1); past the deadline, the confirmed payment is then refused as expired,
+    // and nothing more is paid.
+    let w = World::new();
+    let (mut wallet, phone, request, attempt, obligation) = the_phone_hangs(&w).await;
+    remove_from_alice(&w, phone.app_id());
+    wallet.receive(None).await.unwrap();
+    let report = wallet.reconcile().await.unwrap();
+    assert!(
+        report
+            .doubtful
+            .iter()
+            .any(|d| d.obligation == obligation && d.attempts == [attempt]),
+        "{:?}",
+        report.doubtful
+    );
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt,
+            paykit_sdk::Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.clock.advance_ms(25 * crate::common::HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    let doubt = doubt_of(
+        &wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err(),
+    );
+    assert_eq!(doubt.other_app_failed, [attempt], "{doubt:?}");
+    let refused = wallet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+/// The phone's payment hangs and the wallet hears of it at once, keeping the claim view
+/// with the phone's attempt live. Returns the wallet, the phone, the request, the phone's
+/// attempt and its obligation.
+async fn the_wallet_sees_the_phone_hang(
+    w: &World,
+) -> (
+    paykit_sdk::Paykit,
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    paykit_sdk::AttemptId,
+    [u8; 32],
+) {
+    let (mut wallet, phone, request, attempt, obligation) = the_phone_hangs(w).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    (wallet, phone, request, attempt, obligation)
+}
+
+/// Whether the claim view the wallet keeps shows `attempt` orphaned.
+async fn kept_view_shows_orphaned(
+    wallet: &paykit_sdk::Paykit,
+    obligation: &[u8; 32],
+    attempt: paykit_sdk::AttemptId,
+) -> bool {
+    wallet
+        .app()
+        .claim_evidence(obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt.to_bytes())
+        .unwrap()
+        .orphaned
+}
+
+#[tokio::test]
+async fn test_wallets_live_attempt_kept_past_its_orphan_age_shows_may_be_paid() {
+    // The wallet keeps the claim view while the phone's attempt is live. Past the orphan
+    // age, with nothing new to read, that kept view still shows the attempt live; its
+    // orphan age has passed on the service time verified, so the request may already be
+    // paid (Paykit spec 7.1, 7.3; Dispatch wire 6.8), before any payment re-reads the claim.
+    let w = World::new();
+    let (mut wallet, _phone, request, attempt, obligation) =
+        the_wallet_sees_the_phone_hang(&w).await;
+    w.clock.advance_ms(PAST_ORPHAN_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(!kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_live_attempt_kept_before_its_app_is_removed_shows_may_be_paid() {
+    // The wallet keeps the claim view while the phone's attempt is live, well within its
+    // orphan age, and then the phone is removed from the identity. The kept view still
+    // shows the attempt live, but the wallet's copy of the identity lists its owner as
+    // removed, so it is orphaned (Dispatch spec 10.2): the request may already be paid, as
+    // paying refuses (Paykit spec 7.1, 7.3).
+    let w = World::new();
+    let (mut wallet, phone, request, attempt, obligation) =
+        the_wallet_sees_the_phone_hang(&w).await;
+    remove_from_alice(&w, phone.app_id());
+    wallet.receive(None).await.unwrap();
+    assert!(!kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&refused);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_attempt_the_dispatch_shows_orphaned_alone_shows_may_be_paid() {
+    // The Dispatch shows the phone's open attempt orphaned for a reason the wallet can't see
+    // itself, such as a claim rebuilt from an upload (Dispatch spec 10.2; Dispatch wire 6.8):
+    // the phone is still listed and the orphan age hasn't passed on the service time
+    // verified, so only the kept view's flag says so. The request may already be paid
+    // (Paykit spec 7.1, 7.3).
+    use pubky_dispatch_client::testing::Fault;
+    let w = World::new();
+    let (mut wallet, _phone, request, attempt, obligation) =
+        the_wallet_sees_the_phone_hang(&w).await;
+    let mut view = wallet
+        .app()
+        .claim_evidence(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    view.attempts
+        .iter_mut()
+        .find(|a| a.attempt_id == attempt.to_bytes())
+        .unwrap()
+        .orphaned = true;
+    w.alice.dispatch().fail_next(Fault::Replace {
+        path: "claims/".into(),
+        member: "claim".into(),
+        value: view.to_value(),
+    });
+    wallet.app_mut().read_claim(&obligation).await.unwrap();
+    assert!(kept_view_shows_orphaned(&wallet, &obligation, attempt).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::MayBePaid
+    );
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_live_attempt_of_an_app_the_wallet_has_not_seen_join_is_being_handled() {
+    // The wallet holds the request, and then the phone joins the identity and opens an
+    // attempt that hangs, well within its orphan age. The wallet hasn't read the feed since,
+    // so its copy of the identity doesn't list the phone yet. The attempt is still live, not
+    // orphaned (Dispatch spec 10.2): paying is refused as being handled by the other wallet,
+    // and the request shows the same (Paykit spec 7.1, 8.5).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.clock.advance_ms(1000);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_orphaned_attempt_of_the_other_on_a_period_shows_may_be_paid() {
+    // The phone's automatic payment of January hangs past its orphan age: the period may
+    // already be paid (Paykit spec 7.1), so the wallet's payment of it, by hand or by its
+    // automatic policy, is refused with no doubt to confirm until the orphan is reconciled
+    // (Paykit spec 7.3, 8.2), and nothing more is paid. The phone pays by policy, as a
+    // payment by hand would mark the period manual only and stop the wallet's policy first
+    // (Paykit spec 8.3).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let january = crate::periods::january();
+    let request = shop
+        .send_request(
+            w.alice_id(),
+            crate::periods::monthly(pubky_dispatch_client::testing::START_MS, None),
+        )
+        .await
+        .unwrap()
+        .request
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let attempt = phone
+        .pay_period_automatically(&request, &january, paykit_sdk::PeriodPrice::RequestedAmount)
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.clock.advance_ms(PAST_ORPHAN_MS);
+    wallet.receive(None).await.unwrap();
+    let by_hand = wallet
+        .pay_period(&request, &january, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&by_hand);
+    let automatic = wallet
+        .pay_period_automatically(&request, &january, paykit_sdk::PeriodPrice::RequestedAmount)
+        .await
+        .outcome
+        .unwrap_err();
+    assert_may_be_paid_with_no_doubt(&automatic);
+    assert_eq!(w.rail.executions(&attempt), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+/// Asserts that the claim view the wallet keeps holds `closed`, no longer open, beside
+/// `live`, open and not orphaned.
+async fn assert_kept_view_shows_closed_beside_live(
+    wallet: &paykit_sdk::Paykit,
+    obligation: &[u8; 32],
+    closed: paykit_sdk::AttemptId,
+    live: paykit_sdk::AttemptId,
+) {
+    use pubky_dispatch_core::claims::Outcome;
+    let view = wallet
+        .app()
+        .claim_evidence(obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view;
+    assert_ne!(
+        view.attempt(&closed.to_bytes()).unwrap().outcome,
+        Outcome::Open
+    );
+    let live = view.attempt(&live.to_bytes()).unwrap();
+    assert_eq!(live.outcome, Outcome::Open);
+    assert!(!live.orphaned);
+}
+
+#[tokio::test]
+async fn test_wallets_failed_attempt_past_its_orphan_age_beside_a_live_one_is_being_handled() {
+    // The phone's first payment fails, and its attempt is closed `failed`. Past that
+    // attempt's orphan age, the phone pays again, and the new attempt hangs well within its
+    // own. Only an open attempt can be orphaned (Dispatch spec 10.2; Dispatch wire 6.8): the
+    // closed one's passed orphan age makes no doubt, so the wallet shows the live attempt
+    // as being handled by the other wallet, as paying refuses (Paykit spec 7.1, 8.5).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Fail);
+    let failed = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(failed, PayOutcome::Failed { .. }), "{failed:?}");
+    let failed = failed.attempt_id();
+    let obligation = phone.payments().await.unwrap()[0].obligation;
+    w.clock.advance_ms(PAST_ORPHAN_MS);
+    w.rail.next(Behaviour::Hang);
+    let live = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    wallet.receive(None).await.unwrap();
+    assert_kept_view_shows_closed_beside_live(&wallet, &obligation, failed, live).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&failed), 0);
+    assert_eq!(w.rail.executions(&live), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_wallets_failed_attempt_of_a_removed_app_beside_a_live_one_is_being_handled() {
+    // The phone's payment fails, and its attempt is closed `failed`; the phone is then
+    // removed from the identity. The tablet, confirming the doubt the phone's failure
+    // leaves (Paykit spec 7.1), pays again, and its attempt hangs well within its orphan
+    // age. Only an open attempt can be orphaned (Dispatch spec 10.2; Dispatch wire 6.8): the
+    // closed attempt's removed owner makes no doubt, so the wallet shows the tablet's
+    // attempt as being handled by the other wallet, as paying refuses (Paykit spec 7.1, 8.5).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut tablet = w.wallet("tablet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    for app in [&mut wallet, &mut phone, &mut tablet] {
+        app.receive(None).await.unwrap();
+    }
+    w.rail.next(Behaviour::Fail);
+    let failed = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(failed, PayOutcome::Failed { .. }), "{failed:?}");
+    let failed = failed.attempt_id();
+    let obligation = phone.payments().await.unwrap()[0].obligation;
+    remove_from_alice(&w, phone.app_id());
+    tablet.receive(None).await.unwrap();
+    let doubt = doubt_of(
+        &tablet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err(),
+    );
+    w.rail.next(Behaviour::Hang);
+    let live = tablet
+        .pay_request(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+        )
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    wallet.receive(None).await.unwrap();
+    assert_kept_view_shows_closed_beside_live(&wallet, &obligation, failed, live).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::BeingHandledByOtherWallet
+    );
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&Refusal::BeingHandledByOtherWallet),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&failed), 0);
+    assert_eq!(w.rail.executions(&live), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
 }

@@ -8,14 +8,19 @@
 //! a withdrawal that debits sats and delivers USDT. [`route_payment`] ranks them and returns the
 //! route the review screen shows.
 //!
-//! A leg's debit in another asset than the requested one is priced only by the host's reference
-//! rates (solver-modes Section 2.1): without a rate for it, the leg is unpriced, and ranks by its
-//! other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
+//! A leg's debit in another asset than the requested one compares with no rate when every
+//! candidate spends that one asset, such as sats for USDT (solver-modes Section 2.1). Otherwise
+//! the host's reference rates price it: without a rate for it, the leg is unpriced, and ranks by
+//! its other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
 //! needs its checks, and on-chain amounts round to whole satoshis.
 //!
 //! Each source pays the requested amount rounded up once to its endpoint's smallest unit (Paykit
 //! spec 7.2 step 1, capabilities-and-routing Gate 7), so a Payee who publishes one asset on rails
-//! of different precision is paid the right amount on each. The adapter validates no payload: the
+//! of different precision is paid the right amount on each. An identifier's asset and smallest
+//! unit come from the normative identifier facts table ([`crate::identifiers`]) where it lists the
+//! identifier; table version 1 lists no token identifier, so until one does they come from the
+//! identifier's asset segment and the host's [`Request::units`]
+//! (`specs/payment-endpoint-identifier.md` Section 7.3). The adapter validates no payload: the
 //! host leaves out an endpoint whose payload its rail can't pay, as it does a balance it can't
 //! spend.
 
@@ -25,10 +30,12 @@ use paykit_lib::{
     amount_for_endpoint, EndpointAmount, PaymentAmount, PaymentEndpointIdentifier, Rate,
 };
 
-use crate::bitcoin::{destination, Endpoint, QUOTE_FRESHNESS_S};
+use crate::bitcoin::{Endpoint, QUOTE_FRESHNESS_S};
+use crate::destination::destination;
+use crate::identifiers::IdentifierTable;
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError,
+    SolverError, TrustPolicy,
 };
 
 /// A balance the wallet pays a token rail from directly.
@@ -65,8 +72,9 @@ pub struct EndpointUnit {
 }
 
 /// A one-leg route through a service the wallet holds a balance on, delivering the requested
-/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only once no
-/// direct candidate passes (solver-modes Section 3 item 2).
+/// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only when the
+/// first candidate without it, as [`crate::rank`] orders them, does not end discovery
+/// ([`crate::ends_discovery`], solver-modes Section 3 item 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -77,7 +85,8 @@ pub struct ServiceLeg {
     /// The Payee endpoint the service delivers to. It must be one the Payee published.
     pub endpoint: Endpoint,
     /// What the Payee receives: the request's amount rounded up once to the endpoint's
-    /// smallest unit in [`Request::units`].
+    /// smallest unit: the identifier facts table's, or [`Request::units`]' for an identifier it
+    /// does not list.
     pub delivered: PaymentAmount,
     /// What funds the delivery from the wallet's balance on the service, one amount per asset,
     /// which may be other assets than the delivered one (sats for USDT, say). Its parts in the
@@ -95,6 +104,15 @@ pub struct ServiceLeg {
     pub valid_until_unix: Option<u64>,
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
+    /// Whether the service is a new party: neither one of the payer's Contacts nor a service the
+    /// wallet already holds a balance with (solver-modes Section 2).
+    pub new_party: bool,
+    /// The leg's named trust assumptions beyond its atomicity class; each must be in
+    /// [`TrustPolicy::allowed_trust`].
+    pub trust_labels: Vec<String>,
+    /// The external networks the service uses inside the leg; each must be in
+    /// [`TrustPolicy::allowed_via`].
+    pub via: Vec<String>,
 }
 
 /// What the wallet knows when it pays a Payee's token endpoints. Its `Debug` leaves out the
@@ -108,8 +126,9 @@ pub struct Request {
     /// can't parse. Keep an endpoint the wallet has no direct rail for: a service leg may pay it.
     pub endpoints: Vec<Endpoint>,
     /// The smallest unit of the requested asset at each Payment Endpoint Identifier the Payee
-    /// publishes (capabilities-and-routing Gate 7). An endpoint whose identifier has no unit
-    /// here is paid by no candidate.
+    /// publishes that the normative identifier facts table does not list (capabilities-and-routing
+    /// Gate 7). An endpoint whose identifier has a unit in neither is paid by no candidate; the
+    /// table's unit is used for an identifier it lists, whatever is here.
     pub units: Vec<EndpointUnit>,
     /// The wallet's balances that pay token rails directly.
     pub balances: Vec<DirectBalance>,
@@ -122,6 +141,9 @@ pub struct Request {
     pub deadline_ms: Option<u64>,
     /// The `route_id`s of routes whose attempts already failed for this payment.
     pub excluded_routes: Vec<String>,
+    /// Gate 3's atomicity floors and the `trust` and `via` labels the wallet accepts
+    /// (solver-modes Section 3.1): a candidate it doesn't admit is left out.
+    pub trust: TrustPolicy,
 }
 
 /// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
@@ -170,6 +192,7 @@ impl fmt::Debug for Request {
             .field("units", &self.units)
             .field("deadline_ms", &self.deadline_ms)
             .field("excluded_routes", &excluded)
+            .field("trust", &self.trust)
             .finish()
     }
 }
@@ -209,28 +232,40 @@ fn segments(endpoint: &Endpoint) -> Option<(&str, &str, &str)> {
     Some((parts.next()?, parts.next()?, parts.next()?))
 }
 
-/// The rail and format of a token endpoint that pays `asset`: the identifier's asset segment is
-/// `asset`, its rail is not Lightning, and it has a payload.
-fn pays<'a>(endpoint: &'a Endpoint, asset: &str) -> Option<(&'a str, &'a str)> {
-    segments(endpoint)
-        .filter(|(a, rail, _)| *a == asset && *rail != "lightning")
-        .map(|(_, rail, format)| (rail, format))
+/// The rail and format of a token endpoint that pays `asset`: the identifier's asset, from
+/// `table` where it lists the identifier and from its asset segment otherwise, is `asset`, its
+/// rail is not Lightning, and it has a payload.
+fn pays<'a>(
+    table: &IdentifierTable,
+    endpoint: &'a Endpoint,
+    asset: &str,
+) -> Option<(&'a str, &'a str)> {
+    let (named, rail, format) = segments(endpoint)?;
+    let paid = table
+        .lookup(&endpoint.identifier)
+        .map_or(named, |facts| facts.asset);
+    (paid == asset && rail != "lightning").then_some((rail, format))
 }
 
-/// The request's amount rounded up once to `endpoint`'s smallest unit in `request.units`
-/// (Paykit spec 7.2 step 1), or `None` with no unit for its identifier, past 18 digits or on
-/// overflow.
-fn rounded(request: &Request, endpoint: &Endpoint) -> Option<PaymentAmount> {
-    let unit = request
-        .units
-        .iter()
-        .find(|unit| unit.identifier == endpoint.identifier)?;
-    match amount_for_endpoint(
-        &request.amount,
-        None,
-        &endpoint.identifier,
-        unit.fraction_digits,
-    ) {
+/// The request's amount rounded up once to `endpoint`'s smallest unit (Paykit spec 7.2 step 1):
+/// the one `table` gives its identifier, or for an identifier it doesn't list the one in
+/// `request.units`. `None` with no unit for the identifier, past 18 digits or on overflow.
+fn rounded(
+    table: &IdentifierTable,
+    request: &Request,
+    endpoint: &Endpoint,
+) -> Option<PaymentAmount> {
+    let fraction_digits = match table.lookup(&endpoint.identifier) {
+        Some(facts) => facts.unit,
+        None => {
+            request
+                .units
+                .iter()
+                .find(|unit| unit.identifier == endpoint.identifier)?
+                .fraction_digits
+        }
+    };
+    match amount_for_endpoint(&request.amount, None, &endpoint.identifier, fraction_digits) {
         Ok(EndpointAmount::RequestedAsset(paid)) => Some(paid),
         _ => None,
     }
@@ -291,11 +326,22 @@ fn fees_covered(balance: &DirectBalance, asset: &str) -> bool {
 /// balance of the requested asset that covers the amount and its fees, a direct candidate to its
 /// cheapest published endpoint of that asset on its rail, then, in `MostPrivate` where it is
 /// dearer, one to its cheapest single-use one, and a routed one per service leg that delivers
-/// exactly the amount, rounded up to the endpoint's smallest unit in `request.units`, to a
+/// exactly the amount, rounded up to the endpoint's smallest unit (see [`Request::units`]), to a
 /// published endpoint of that asset, with a quote that holds at least 5 s past `now_ms`, in
-/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms` or is in
-/// `request.excluded_routes` is left out. A zero or `btc` amount has none.
+/// milliseconds since the Unix epoch. A candidate that misses `request.deadline_ms`, is in
+/// `request.excluded_routes` or is not admitted by `request.trust` is left out. A zero or `btc`
+/// amount has none.
 pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate, Route)> {
+    candidates_in(&IdentifierTable::current(), request, mode, now_ms)
+}
+
+/// [`candidates`], with identifier facts from `table`.
+fn candidates_in(
+    table: &IdentifierTable,
+    request: &Request,
+    mode: Mode,
+    now_ms: u64,
+) -> Vec<(Candidate, Route)> {
     let amount = &request.amount;
     let asset = amount.asset.as_str();
     let mut out = vec![];
@@ -317,7 +363,7 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
             .endpoints
             .iter()
             .filter(|e| {
-                pays(e, asset).is_some_and(|(rail, format)| {
+                pays(table, e, asset).is_some_and(|(rail, format)| {
                     rail == balance.rail && balance.formats.iter().any(|f| f == format)
                 })
             })
@@ -330,8 +376,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 if request.excluded_routes.contains(&id) {
                     return None;
                 }
-                let paid =
-                    rounded(request, e).filter(|paid| balance.spendable.value >= paid.value)?;
+                let paid = rounded(table, request, e)
+                    .filter(|paid| balance.spendable.value >= paid.value)?;
                 let spend = merged(std::iter::once(&paid).chain(&balance.fees))?;
                 Some((e, id, paid, spend))
             })
@@ -363,6 +409,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 new_party: false,
                 onchain_txs: 1,
                 reusable_endpoint: endpoint.reusable,
+                trust_labels: vec![],
+                via: vec![],
             };
             let route = Route::Direct {
                 endpoint: (*endpoint).clone(),
@@ -381,8 +429,8 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
                 .is_some_and(|(until_ms, needed_ms)| until_ms >= needed_ms)
         });
         if !request.endpoints.contains(&leg.endpoint)
-            || pays(&leg.endpoint, asset).is_none()
-            || rounded(request, &leg.endpoint).as_ref() != Some(&leg.delivered)
+            || pays(table, &leg.endpoint, asset).is_none()
+            || rounded(table, request, &leg.endpoint).as_ref() != Some(&leg.delivered)
             || !debit_covers(leg)
             || !live
         {
@@ -405,9 +453,11 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
             eta_s: leg.eta_s,
             atomicity: leg.atomicity,
             custodial: leg.custodial,
-            new_party: false,
+            new_party: leg.new_party,
             onchain_txs: 1,
             reusable_endpoint: leg.endpoint.reusable,
+            trust_labels: leg.trust_labels.clone(),
+            via: leg.via.clone(),
         };
         let route = Route::Service {
             leg: leg.clone(),
@@ -418,6 +468,7 @@ pub fn candidates(request: &Request, mode: Mode, now_ms: u64) -> Vec<(Candidate,
     out.retain(|(c, _)| {
         fits_deadline(now_ms, c.eta_s, request.deadline_ms)
             && !request.excluded_routes.contains(&c.route_id)
+            && request.trust.admits(c, amount)
     });
     out
 }
@@ -518,6 +569,9 @@ mod tests {
             custodial: true,
             valid_until_unix: until,
             eta_s: None,
+            new_party: false,
+            trust_labels: vec![],
+            via: vec![],
         }
     }
 
@@ -536,11 +590,21 @@ mod tests {
             rates: vec![],
             deadline_ms: None,
             excluded_routes: vec![],
+            trust: TrustPolicy::default(),
         }
     }
 
     fn route(request: &Request) -> Route {
         route_payment(request, Mode::Cheapest, &Policy::default(), NOW_MS).unwrap()
+    }
+
+    /// The route with [`Policy::direct_first`] set.
+    fn direct_first(request: &Request) -> Route {
+        let policy = Policy {
+            direct_first: true,
+            ..Policy::default()
+        };
+        route_payment(request, Mode::Cheapest, &policy, NOW_MS).unwrap()
     }
 
     fn service_offer(route: Route) -> String {
@@ -576,19 +640,18 @@ mod tests {
             leg("b-cheap", "5", amount("0.00006", "btc"), None),
         ];
         let mut priced = request(vec![], legs);
-        // Without a btc rate both legs are unpriced: the route ID decides.
-        assert_eq!(service_offer(route(&priced)), "a-dear");
-        // 0.00001 btc per usdt: 6 usdt against 9.
+        // Both legs spend only btc, so they compare in btc without a rate.
+        assert_eq!(service_offer(route(&priced)), "b-cheap");
+        // Beside a leg debiting 7 usdt, the sats legs need a rate: without one they are
+        // unpriced, and the usdt leg wins.
+        priced
+            .service_legs
+            .push(leg("c-usdt", "5", amount("7", "usdt"), None));
+        assert_eq!(service_offer(route(&priced)), "c-usdt");
+        // 0.00001 btc per usdt: 6 usdt and 9 against 7.
         priced.rates =
             vec![Rate::new(Asset::new("btc").unwrap(), Decimal::new("0.00001").unwrap()).unwrap()];
         assert_eq!(service_offer(route(&priced)), "b-cheap");
-        // A leg debiting the requested asset is priced without a rate, so it beats an unpriced
-        // sats leg.
-        priced.rates.clear();
-        priced
-            .service_legs
-            .push(leg("c-usdt", "5", amount("5.2", "usdt"), None));
-        assert_eq!(service_offer(route(&priced)), "c-usdt");
     }
 
     #[test]
@@ -704,14 +767,21 @@ mod tests {
 
     #[test]
     fn test_token_prices_direct_fees_and_refuses_debits_below_the_delivery() {
-        // Gas in eth is priced only with an eth rate; a direct route still ranks first.
+        // Gas in eth is priced only with an eth rate: without one the direct route is unpriced
+        // and the priced leg wins, unless the wallet pays directly first.
         let mut gas = balance("5");
         gas.fees = vec![amount("0.0001", "eth")];
         gas.fee_balances = vec![amount("0.0001", "eth")];
-        let paid = request(
+        let mut paid = request(
             vec![gas],
             vec![leg("leg", "5", amount("5.1", "usdt"), None)],
         );
+        assert_eq!(service_offer(route(&paid)), "leg");
+        assert!(matches!(direct_first(&paid), Route::Direct { .. }));
+        paid.rates =
+            vec![Rate::new(Asset::new("eth").unwrap(), Decimal::new("0.001").unwrap()).unwrap()];
+        // 0.0001 eth at 0.001 eth per usdt is 0.1 usdt: 5.1 against the leg's 5.1, a tie the
+        // direct route wins on atomicity.
         assert!(matches!(route(&paid), Route::Direct { .. }));
         let candidates = candidates(&paid, Mode::Cheapest, NOW_MS);
         assert_eq!(candidates[0].0.spend.len(), 2);
@@ -857,18 +927,66 @@ mod tests {
     }
 
     #[test]
+    fn test_token_takes_unit_and_asset_from_the_table_where_it_lists_the_identifier() {
+        use crate::identifiers::IdentifierFacts;
+        // A later table version lists the endpoint's identifier at two fraction digits; the
+        // host says six.
+        const fn listed(asset: &'static str) -> IdentifierFacts {
+            IdentifierFacts {
+                identifier: "usdt-arbitrum-address",
+                added_in: 2,
+                asset,
+                unit: 2,
+                network: Some("arbitrum"),
+                direct_proofs: &[],
+                route_proofs: &[],
+            }
+        }
+        const LATER: &[IdentifierFacts] = &[listed("usdt")];
+        const OTHER_ASSET: &[IdentifierFacts] = &[listed("usdc")];
+        let later = IdentifierTable::with_entries(2, LATER);
+        let mut paid = request(vec![balance("6")], vec![]);
+        paid.amount = amount("5.001", "usdt");
+        let direct = |table: &IdentifierTable, request: &Request| match candidates_in(
+            table,
+            request,
+            Mode::Cheapest,
+            NOW_MS,
+        )
+        .as_slice()
+        {
+            [(_, Route::Direct { amount, .. })] => Some(amount.clone()),
+            _ => None,
+        };
+        // A reader of that version rounds to the table's unit, whatever the host's is.
+        assert_eq!(direct(&later, &paid), Some(amount("5.01", "usdt")));
+        // A reader that does not see the entry, as with table version 1, rounds to the host's.
+        let older = IdentifierTable::with_entries(1, LATER);
+        for table in [older, IdentifierTable::current()] {
+            assert_eq!(direct(&table, &paid), Some(amount("5.001", "usdt")));
+        }
+        // The table, not the identifier's spelling, says which asset a listed identifier pays.
+        let other_asset = IdentifierTable::with_entries(2, OTHER_ASSET);
+        assert_eq!(direct(&other_asset, &paid), None);
+        // With no unit from the host, only an identifier the table lists is paid.
+        paid.units.clear();
+        assert_eq!(direct(&later, &paid), Some(amount("5.01", "usdt")));
+        assert_eq!(direct(&IdentifierTable::current(), &paid), None);
+    }
+
+    #[test]
     fn test_token_direct_needs_each_fee_asset_covered() {
         let mut gas = balance("5");
         gas.fees = vec![amount("0.0002", "eth")];
         gas.fee_balances = vec![amount("0.0001", "eth")];
         let legs = vec![leg("leg", "5", amount("5.1", "usdt"), None)];
         let mut paid = request(vec![gas], legs);
-        assert_eq!(service_offer(route(&paid)), "leg");
+        assert_eq!(service_offer(direct_first(&paid)), "leg");
         paid.balances[0].fee_balances = vec![amount("0.0002", "eth")];
-        assert!(matches!(route(&paid), Route::Direct { .. }));
+        assert!(matches!(direct_first(&paid), Route::Direct { .. }));
         // Two fees in one asset are owed together.
         paid.balances[0].fees.push(amount("0.0001", "eth"));
-        assert_eq!(service_offer(route(&paid)), "leg");
+        assert_eq!(service_offer(direct_first(&paid)), "leg");
     }
 
     #[test]
@@ -960,10 +1078,10 @@ mod tests {
         };
         paid.excluded_routes = vec![route_id];
         assert!(matches!(route(&paid), Route::None { .. }));
-        // Another format, a rail not known to be EVM, or a hex string that is no EVM address,
-        // keeps its case.
+        // A hex address on any rail folds its case; another format, or a hex string that is no
+        // such address, keeps it.
         let custom = |payload: &str| destination(&endpoint("usdt-custom-address", payload));
-        assert_ne!(
+        assert_eq!(
             custom("0xABCDEF1111111111111111111111111111111111"),
             custom("0xabcdef1111111111111111111111111111111111")
         );
@@ -977,6 +1095,37 @@ mod tests {
         // Base58, such as a Tron address, keeps its case.
         let tron = |payload: &str| destination(&endpoint("usdt-tron-address", payload));
         assert_ne!(tron("TAbc"), tron("Tabc"));
+    }
+
+    #[test]
+    fn test_token_leaves_out_legs_with_unlisted_trust_labels() {
+        let mut assumed = leg("assumed", "5", amount("5.1", "usdt"), None);
+        assumed.trust_labels = vec!["custom-assumption".into()];
+        let mut paid = request(vec![], vec![assumed]);
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.allowed_trust = vec!["custom-assumption".into()];
+        assert_eq!(service_offer(route(&paid)), "assumed");
+        // A via label needs its own allowlist, and the leg's new_party reaches its candidate.
+        paid.service_legs[0].via = vec!["some-bridge".into()];
+        paid.service_legs[0].new_party = true;
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.allowed_via = vec!["some-bridge".into()];
+        let found = candidates(&paid, Mode::Cheapest, NOW_MS);
+        assert!(found[0].0.new_party);
+        // An operator leg is below a floor of hash above 1 usdt, and admitted at or below it.
+        paid.trust.atomicity_floors = vec![crate::AtomicityFloor {
+            above: amount("1", "usdt"),
+            atomicity_min: Atomicity::Hash,
+        }];
+        assert!(matches!(route(&paid), Route::None { .. }));
+        paid.trust.atomicity_floors[0].above = amount("5", "usdt");
+        assert_eq!(service_offer(route(&paid)), "assumed");
+        // A leg that claims direct atomicity is left out.
+        paid.service_legs[0].atomicity = Atomicity::Direct;
+        assert!(matches!(route(&paid), Route::None { .. }));
+        // The default floor leaves out a fiat_attested leg.
+        paid.service_legs[0].atomicity = Atomicity::FiatAttested;
+        assert!(matches!(route(&paid), Route::None { .. }));
     }
 
     #[test]
