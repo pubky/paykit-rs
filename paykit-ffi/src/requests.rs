@@ -97,8 +97,15 @@ impl From<paykit_sdk::RequestStatus> for OneTimeRequestStatus {
 pub struct PaymentOptions {
     /// The Payment Endpoint Identifier to pay; the first usable one when `None`.
     pub endpoint: Option<String>,
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when `None`.
+    /// The payee app to pay, for a destination that isn't the request's own; any current one
+    /// when `None`. It selects the app whose Private Payment List is paid and, with
+    /// `public_endpoints_confirmed`, the app whose public endpoints are paid (Paykit spec 4).
+    /// Several apps of a payee may publish the same identifier with different payloads; the
+    /// payment method is then handed each of them, ordered by App ID, and may pay an app other
+    /// than the one the user chose. `list_app` and `endpoint` select an app and identifier on
+    /// the read made when paying, not a payload: to pay the `PayeePublicEndpoint` the user
+    /// chose, set `list_app` to its `app_id`, `endpoint` to its `identifier` and
+    /// `expected_payload_hash` to its `payload_hash`, which alone pins the payload.
     pub list_app: Option<Vec<u8>>,
     /// The user explicitly chose to pay using public endpoints.
     pub public_endpoints_confirmed: bool,
@@ -107,6 +114,20 @@ pub struct PaymentOptions {
     pub unconfirmed_identity_confirmed: bool,
     /// Exact refusals the user has reviewed and explicitly confirmed for this payment.
     pub confirmed_refusals: Vec<Arc<PaymentRefusal>>,
+    /// With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
+    /// user reviewed, with `list_app` and `endpoint` set to its `app_id` and `identifier`:
+    /// only that endpoint is paid, and only while it offers that payload. When the record
+    /// read at payment time offers another payload there, the payment is refused as
+    /// `NeedsUser` with `public_endpoint_changed` before an attempt, an activity record or a
+    /// journal entry is made; the newer signed record is kept. A replacement found after the
+    /// attempt is recorded comes as `NotSent` with `attempt_failed` for `destination`, the
+    /// attempt written failed, and a withdrawn endpoint as `NotSent` with `no_destination`.
+    /// On each, the host reads the endpoints again, shows the current row and asks again
+    /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
+    /// `list_app` or `endpoint`, and as `NotSent` with `usage` for a request that names its
+    /// own endpoints or requires another app than `list_app`.
+    #[uniffi(default = None)]
+    pub expected_payload_hash: Option<Vec<u8>>,
 }
 impl TryFrom<PaymentOptions> for PayOptions {
     type Error = WalletError;
@@ -119,6 +140,13 @@ impl TryFrom<PaymentOptions> for PayOptions {
             .transpose()
             .map_err(|_| WalletError::invalid("endpoint identifier"))?;
         p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
+        if let Some(hash) = o.expected_payload_hash {
+            // A reviewed payload is one app's under one identifier (Paykit spec 8.4).
+            if !o.public_endpoints_confirmed || p.list_app.is_none() || p.endpoint.is_none() {
+                return Err(WalletError::invalid("expected payload hash"));
+            }
+            p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
+        }
         if o.public_endpoints_confirmed {
             p.mode = PaymentMode::Public(UserConfirmed::new())
         }
@@ -200,7 +228,6 @@ pub enum PublicFailureKind {
 }
 impl From<paykit_sdk::PayResult> for PaymentResult {
     fn from(r: paykit_sdk::PayResult) -> Self {
-        use paykit_sdk::app_records::PublicAppFailureReason as F;
         Self {
             decision: match r.outcome {
                 Ok(outcome) => PaymentDecision::Outcome {
@@ -210,21 +237,23 @@ impl From<paykit_sdk::PayResult> for PaymentResult {
                     error: error.into(),
                 },
             },
-            public_failures: r
-                .public_failures
-                .into_iter()
-                .map(|f| PublicEndpointFailure {
-                    app_id: f.app_id.into(),
-                    reason: f.reason.to_string(),
-                    kind: match f.reason {
-                        F::Homeserver(_) => PublicFailureKind::Homeserver,
-                        F::Refused(_) => PublicFailureKind::Refused,
-                        F::Expired(_) => PublicFailureKind::Expired,
-                        F::OverBound => PublicFailureKind::OverBound,
-                        _ => PublicFailureKind::Other,
-                    },
-                })
-                .collect(),
+            public_failures: r.public_failures.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+impl From<paykit_sdk::app_records::PublicAppFailure> for PublicEndpointFailure {
+    fn from(f: paykit_sdk::app_records::PublicAppFailure) -> Self {
+        use paykit_sdk::app_records::PublicAppFailureReason as F;
+        Self {
+            app_id: f.app_id.into(),
+            reason: f.reason.to_string(),
+            kind: match f.reason {
+                F::Homeserver(_) => PublicFailureKind::Homeserver,
+                F::Refused(_) => PublicFailureKind::Refused,
+                F::Expired(_) => PublicFailureKind::Expired,
+                F::OverBound => PublicFailureKind::OverBound,
+                _ => PublicFailureKind::Other,
+            },
         }
     }
 }

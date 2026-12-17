@@ -91,6 +91,15 @@ pub struct PublicEndpoint {
     pub payload: PaymentEndpointPayload,
 }
 
+impl PublicEndpoint {
+    /// The hash of the payload, which names it without showing it: the value a public
+    /// payment passes as [`crate::PayOptions::expected_payload_hash`] to pay only this
+    /// payload (Paykit spec 8.4).
+    pub fn payload_hash(&self) -> [u8; 32] {
+        pubky_dispatch_core::enc::hash(self.payload.as_str().as_bytes())
+    }
+}
+
 /// The most public endpoints one read of a payee's public endpoints takes, over all its apps
 /// (Paykit spec 4).
 pub const MAX_PUBLIC_ENDPOINTS: usize = 256;
