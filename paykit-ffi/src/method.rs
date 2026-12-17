@@ -509,6 +509,14 @@ impl Rail for HostRail {
         })
     }
 
+    /// The late answer of the host's own `pay` for this attempt, kept until the journal records
+    /// it, is the method's answer to that handoff, not its history: it finishes the attempt
+    /// even after a restore in this process (Paykit spec 7.2).
+    fn holds_handoff_answer(&self, id: AttemptId) -> bool {
+        let attempt = id.to_text();
+        !self.flights.in_flight(&attempt) && self.flights.late(&attempt).is_some()
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

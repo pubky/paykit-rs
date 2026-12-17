@@ -52,7 +52,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::RestoreHold;
 use crate::journal::{Destination, JournalEntry, KeptAmount, KeptPeriod, Stage};
-use crate::pay::{own_deadline, PayOutcome, Written};
+use crate::pay::{history_vouches, own_deadline, PayOutcome, Written};
 use crate::paykit::Paykit;
 use crate::rail::{RailOutcome, RailPaid};
 use crate::records::KeptMessage;
@@ -372,7 +372,7 @@ impl Paykit {
         let restored = restore_hold.is_some()
             || self.app.restore_held_cursor().is_some()
             || self.payer_pass_owed().await?;
-        let history_survives_restore = self.rail.declaration().history_survives_restore;
+        let declaration = self.rail.declaration();
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -388,7 +388,8 @@ impl Paykit {
                 }
                 let id = AttemptId::from_bytes(attempt.attempt_id);
                 if journaled.contains(&attempt.attempt_id) {
-                    if !history_survives_restore && restored_uncertain.contains(&attempt.attempt_id)
+                    if !history_vouches(&declaration, true)
+                        && restored_uncertain.contains(&attempt.attempt_id)
                     {
                         doubtful.push(id);
                     }
@@ -400,13 +401,15 @@ impl Paykit {
                     // outcome goes the normal way, `done` with the activity record and the
                     // proof in one batch, then the proof to the payee (Paykit spec 7.2 steps 3
                     // and 4). A payment whose destination the records can't tell stays
-                    // doubtful: its proof can't be written. After a restore, so does Paid
-                    // history the method declares does not survive one.
-                    let outcome = self.rail.payment_by(id, me).await?;
-                    match outcome {
-                        Some(RailOutcome::Paid(_) | RailOutcome::Pending) | None
-                            if restored && !history_survives_restore =>
-                        {
+                    // doubtful: its proof can't be written. After a restore, so does any
+                    // answer the method's history can't vouch for, a Failed one included: it
+                    // would free the claim for a second payment of what may be paid, or turn
+                    // the user's `unknown` into `failed` (Paykit spec 7.2, 7.3; Dispatch spec
+                    // 12.4). The method's own answer to the handoff still finishes it.
+                    let answer = self.method_answer(id, me).await?;
+                    let settles = answer.settles(&declaration, restored);
+                    match answer.outcome {
+                        _ if !settles => {
                             // The durable restore hold keeps this answer doubtful on later
                             // passes too; unresolved history itself writes no journal entry.
                         }

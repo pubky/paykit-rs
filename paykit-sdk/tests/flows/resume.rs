@@ -210,6 +210,28 @@ async fn test_resume_restored_open_attempt_ignores_failed_history_that_does_not_
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// The method's own answer to the handoff, such as the late answer of its `pay` call a
+/// binding keeps, is no history: it finishes a restored attempt even when the method's history
+/// doesn't survive a restore (Paykit spec 7.2).
+#[tokio::test]
+async fn test_resume_restored_open_attempt_takes_the_methods_own_failed_answer() {
+    let (w, mut restored, _, attempt_id) = restored_attempt_with_history(false, false).await;
+    w.rail.settle(&attempt_id, false);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    assert_eq!(stage(&restored, &attempt_id).await, Stage::Finished);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 #[tokio::test]
 async fn test_resume_restored_open_attempt_uses_failed_history_that_survives_restore() {
     let (w, mut restored, _, attempt_id) = restored_attempt_with_history(true, false).await;
@@ -1231,24 +1253,59 @@ async fn test_resume_reconcile_unrebuildable_none_allows_unrelated_payment() {
     unrebuildable_unresolved_history_allows_unrelated_payment(false).await;
 }
 
+/// A payment made after the backup that the method's device-local history reports failed
+/// stays doubtful through every reconciliation: the stale answer frees no claim, no
+/// replacement is made without the user, and the user's `unknown` survives a later
+/// reconciliation (Paykit spec 7.2, 7.3; Dispatch spec 12.4).
 #[tokio::test]
-async fn test_resume_reconcile_still_uses_failed_history_after_backup() {
+async fn test_resume_reconcile_failed_history_after_backup_stays_doubtful() {
     let (w, mut restored, attempt_id) = restored_attempt_after_backup(Some(false), true).await;
     let report = restored.reconcile().await.unwrap();
-    assert!(report.doubtful.is_empty(), "{report:?}");
-    assert!(
-        matches!(
-            report.resolved.as_slice(),
-            [PayOutcome::Failed { attempt_id: failed, .. }] if *failed == attempt_id
-        ),
-        "{report:?}"
-    );
-    assert_eq!(stage(&restored, &attempt_id).await, Stage::Finished);
-    let entry =
-        crate::local_state::held_json(&restored, &format!("j/{}", attempt_id.to_text())).await;
-    assert_eq!(entry["d"]["restored"], serde_json::json!(true), "{entry}");
-    assert!(entry["d"]["transfer_bound"].is_null(), "{entry}");
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_entry_less_doubtful(&w, &restored, &report, attempt_id).await;
+    let obligation = report.doubtful[0].obligation;
+    reconcile_stale_paid_again(&w, &mut restored, attempt_id).await;
+    let (outcome, orphan_after_s) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+
+    // The request isn't paid again while the attempt may be paid.
+    let request = restored.requests().await.unwrap()[0].request;
+    let refused = restored
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(refused.refusal().is_some(), "{refused:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+
+    // The user resolves the orphaned attempt `unknown`; the stale history doesn't turn it
+    // `failed`.
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    restored
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let report = restored.reconcile().await.unwrap();
+    assert!(report.resolved.is_empty(), "{report:?}");
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Unknown);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The outcome and orphan window, in seconds, of `attempt` on the claim of `obligation`, as
+/// `app` reads it.
+async fn claim_attempt(
+    app: &mut Paykit,
+    obligation: &[u8; 32],
+    attempt: AttemptId,
+) -> (pubky_dispatch_core::claims::Outcome, u64) {
+    let claim = app.app_mut().read_claim(obligation).await.unwrap().unwrap();
+    let held = claim.view.attempt(&attempt.to_bytes()).unwrap();
+    (held.outcome, held.orphan_after)
 }
 
 #[tokio::test]

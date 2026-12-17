@@ -74,7 +74,8 @@ use crate::journal::{
 use crate::notices::NoticeKind;
 use crate::paykit::Paykit;
 use crate::rail::{
-    CandidateId, PaymentEndpointCandidate, RailError, RailOutcome, RailPaid, RailPayment, Transfer,
+    CandidateId, PaymentEndpointCandidate, RailDeclaration, RailError, RailOutcome, RailPaid,
+    RailPayment, Transfer,
 };
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{
@@ -1950,6 +1951,37 @@ pub(crate) enum FinalCheck {
 /// key forgotten. A retention kept for good holds whatever the clock.
 pub(crate) fn retained(retention: Option<u64>, journaled_at_ms: u64, now: u64) -> bool {
     retention.is_none_or(|r| now.checked_sub(journaled_at_ms).is_some_and(|age| age < r))
+}
+
+/// Whether the method's history vouches for a handoff (Paykit spec 7.2, "What a payment
+/// method declares"; Dispatch spec 12.4): always for one no restore left in doubt, and for a
+/// `restored` one only when the method declares its history survives a restore of the paying
+/// device. A device-local history restored with the device may not hold a handoff made after
+/// the backup, so neither its record nor its silence finishes such an attempt: a stale
+/// `Failed` would free the claim for a second payment of what may be paid.
+pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> bool {
+    !restored || declaration.history_survives_restore
+}
+
+/// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
+/// [`crate::Rail::payment_by`] gave, and whether it was the method's own answer to the
+/// handoff ([`crate::Rail::holds_handoff_answer`]).
+pub(crate) struct MethodAnswer {
+    /// What the method answered; `None` when it shows nothing.
+    pub(crate) outcome: Option<RailOutcome>,
+    /// The method held its own answer to the handoff when it was asked.
+    own: bool,
+}
+
+impl MethodAnswer {
+    /// Whether this answer may finish the attempt, `restored` when a restore left it in doubt
+    /// (Paykit spec 7.2; Dispatch spec 12.4): the method's own answer to the handoff always
+    /// may, and one from its history when [`history_vouches`]. This is the one rule every
+    /// reader of a handoff's outcome applies: the resume, the payer's own lookups without
+    /// `paykit_pay`, an offline payment's and the reconcile's.
+    pub(crate) fn settles(&self, declaration: &RailDeclaration, restored: bool) -> bool {
+        self.own || history_vouches(declaration, restored)
+    }
 }
 
 /// Whether the Allowance an attempt was reserved under has expired by the later of the
@@ -4023,12 +4055,15 @@ impl Paykit {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
             let mut answer = if declaration.history {
-                self.rail.payment_by(attempt, maker).await?
+                self.method_answer(attempt, maker).await?
             } else {
-                None
+                MethodAnswer {
+                    outcome: None,
+                    own: false,
+                }
             };
             let mut stale_paid = false;
-            if let Some(RailOutcome::Paid(paid)) = answer {
+            if let Some(RailOutcome::Paid(paid)) = &answer.outcome {
                 let entry = self.journal_entry_on(&attempt, obligation).await?;
                 let restored = !other_app
                     && match entry.as_ref() {
@@ -4038,16 +4073,17 @@ impl Paykit {
                             .await?
                             .is_some(),
                     };
-                if declaration.history_survives_restore || !restored {
+                if answer.settles(&declaration, restored) {
                     let deadline = view.and_then(|view| view.deadline);
+                    let paid = paid.clone();
                     self.keep_paid_answer(obligation, attempt, entry, paid, deadline, failed)
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
-                answer = None;
+                answer.outcome = None;
                 stale_paid = true;
             }
-            match answer {
+            match answer.outcome {
                 // An `unknown` attempt keeps its doubt, whatever else the method says.
                 _ if !failed => {}
                 // Only the maker's history answers for a failed attempt.
@@ -6505,9 +6541,10 @@ impl Paykit {
         })
     }
 
-    /// The method's outcome of `entry`'s handoff, journaled and reported. A failure from
-    /// history that does not survive a restore leaves a restored entry uncertain. `acceptance`
-    /// is the one this handoff signed, released once a payment made is journaled.
+    /// The method's outcome of `entry`'s handoff, journaled and reported. `acceptance` is
+    /// the one this handoff signed, released once a payment made is journaled. A caller that
+    /// read the outcome from the method's history passes only one that may finish the entry
+    /// ([`MethodAnswer::settles`]).
     async fn take_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -6526,11 +6563,6 @@ impl Paykit {
                 if let Err(error) = on_heap(|| self.release_acceptance(entry, acceptance)).await {
                     unless_stop(error)?;
                 }
-            }
-            RailOutcome::Failed
-                if entry.restored && !self.rail.declaration().history_survives_restore =>
-            {
-                return Ok(PayOutcome::Uncertain { attempt_id });
             }
             RailOutcome::Failed => self.learn_failed(entry, true).await?,
             RailOutcome::Pending => {
@@ -7692,33 +7724,41 @@ impl Paykit {
     /// Ask the method's history about `entry`'s handoff and journal what it says, writing
     /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
     /// (`RailFailed`), each for the entry's report to write; a payment still running, none
-    /// in the history, or a restored entry's Paid or Failed answer from history that does not
-    /// survive a restore leaves the entry as it is. `RailPaid` is the state the proof's journal
+    /// in the history, or an answer that can't finish a restored entry
+    /// ([`MethodAnswer::settles`]) leaves the entry as it is. `RailPaid` is the state the proof's journal
     /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
     /// spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
-        let declaration = self.rail.declaration();
-        match self
-            .rail
-            .payment_by(entry.attempt()?, self.app_id())
-            .await?
-        {
-            Some(RailOutcome::Paid(_))
-                if entry.restored && !declaration.history_survives_restore =>
-            {
-                Ok(())
-            }
+        let answer = self.method_answer(entry.attempt()?, self.app_id()).await?;
+        if !answer.settles(&self.rail.declaration(), entry.restored) {
+            return Ok(());
+        }
+        match answer.outcome {
             Some(RailOutcome::Paid(RailPaid {
                 proof, paid_at_ms, ..
             })) => self.learn_paid(entry, proof, paid_at_ms).await,
-            Some(RailOutcome::Failed)
-                if entry.restored && !declaration.history_survives_restore =>
-            {
-                Ok(())
-            }
             Some(RailOutcome::Failed) => self.learn_failed(entry, true).await,
             Some(RailOutcome::Pending) | None => Ok(()),
         }
+    }
+
+    /// The method's answer about the handoff of `attempt_id`, which the own app `maker` made
+    /// ([`crate::Rail::payment_by`]), and whether it is the method's own answer to that
+    /// handoff ([`MethodAnswer::settles`]). Whether the method holds its own answer is asked
+    /// first: one that comes between the two calls is read as history, which leaves a restored
+    /// attempt in doubt until the next lookup, never finishes it on a stale record.
+    ///
+    /// # Errors
+    ///
+    /// The method's error from [`crate::Rail::payment_by`].
+    pub(crate) async fn method_answer(
+        &self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+    ) -> std::result::Result<MethodAnswer, RailError> {
+        let own = self.rail.holds_handoff_answer(attempt_id);
+        let outcome = self.rail.payment_by(attempt_id, maker).await?;
+        Ok(MethodAnswer { outcome, own })
     }
 
     /// Keep the `msg_id` the outcome sent `entry`'s proof under, beside the proof
@@ -7946,7 +7986,7 @@ impl Paykit {
                     entry.journaled_at_ms,
                     self.now(),
                 )
-                && (!entry.restored || declaration.history_survives_restore);
+                && history_vouches(&declaration, entry.restored);
             if !kept {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
@@ -8023,8 +8063,9 @@ impl Paykit {
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
     /// payment method declares"): an authoritative history record resolves it; an empty history
     /// means it never started only within the history's retention. For a restored entry, a Paid
-    /// answer or an empty history is authoritative only when the method declares that its history
-    /// survives a restore; a stale Paid answer alone leaves the entry doubtful. Without an
+    /// or Failed answer or an empty history is authoritative only when the method declares that
+    /// its history survives a restore, or the answer is the method's own answer to the handoff
+    /// ([`MethodAnswer::settles`]); a stale answer alone leaves the entry doubtful. Without an
     /// authoritative answer, an idempotent method is asked again within its retention, while the
     /// claim still shows this app's attempt open, and anything else stays "may be paid". `None`
     /// when the claim shows the attempt resolved already, by the user or by evidence: the entry is
@@ -8037,13 +8078,13 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
-        let history =
-            declaration.history && (!entry.restored || declaration.history_survives_restore);
-        if let Some(outcome) = self.rail.payment_by(attempt_id, self.app_id()).await? {
-            let stale_paid = entry.restored
-                && !declaration.history_survives_restore
-                && matches!(&outcome, RailOutcome::Paid(_));
-            if !stale_paid {
+        let history = declaration.history && history_vouches(&declaration, entry.restored);
+        let answer = self.method_answer(attempt_id, self.app_id()).await?;
+        let settles = answer.settles(&declaration, entry.restored);
+        if let Some(outcome) = answer.outcome {
+            // A Paid or Failed answer the history can't vouch for leaves the restored entry
+            // doubtful; a payment still running is reported as such.
+            if settles || outcome == RailOutcome::Pending {
                 return self.take_outcome(&mut entry, outcome, None).await.map(Some);
             }
         }

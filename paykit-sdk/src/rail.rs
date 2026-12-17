@@ -592,6 +592,23 @@ pub trait Rail: Send + Sync {
         self.payment(idempotency_key)
     }
 
+    /// Whether the outcome [`Rail::payment_by`] gives for `idempotency_key` now is the method's
+    /// own answer to that handoff, such as the late answer of its [`Rail::pay`] call kept since
+    /// it came, rather than one read from its history (Paykit spec 7.2).
+    ///
+    /// The SDK asks this just before it asks [`Rail::payment_by`]. A method's own answer to a
+    /// handoff is definitive even for an attempt a restore left in doubt, while its history
+    /// is not when it doesn't survive a restore of the paying device
+    /// ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4). The default, `false`,
+    /// reads every answer as history, so a method that keeps no answer of its own needs
+    /// nothing here. A method returns `true` only while it keeps such an answer and
+    /// [`Rail::payment_by`] returns it for the key. A `Rail` that wraps another forwards this
+    /// too, or the inner method's own answers read as history.
+    fn holds_handoff_answer(&self, idempotency_key: AttemptId) -> bool {
+        let _ = idempotency_key;
+        false
+    }
+
     /// Read the complete history of this payer's wallet accounts, across installations,
     /// methods and manual or automatic paths (Paykit spec 8.3). Start at the accounts'
     /// creation and include closed accounts, unresolved handoffs and later corrections

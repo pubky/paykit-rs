@@ -70,6 +70,7 @@ struct Inner {
     history_payer: Option<[u8; 32]>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    handoff_answers: BTreeMap<AttemptId, RailOutcome>,
     lost_handoff: bool,
     executions: BTreeMap<AttemptId, u64>,
     next: VecDeque<Behaviour>,
@@ -194,6 +195,13 @@ impl FakeRail {
     /// Resume reporting this payment's actual outcome in the account inventory.
     pub fn refresh_history_outcome(&self, key: &AttemptId) {
         self.lock().held_history_outcomes.remove(key);
+    }
+
+    /// Keep `outcome` as the method's own answer to the handoff of `key`, as a binding keeps
+    /// the late answer of a `pay` call: a lookup returns it, and
+    /// [`Rail::holds_handoff_answer`] says so.
+    pub fn keep_handoff_answer(&self, key: &AttemptId, outcome: RailOutcome) {
+        self.lock().handoff_answers.insert(*key, outcome);
     }
 
     /// Queue what the next new payment does.
@@ -643,6 +651,12 @@ impl Rail for FakeRail {
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         let mut inner = self.lock();
         inner.lookups.push(idempotency_key);
+        // The method's own answer to the handoff, kept as a binding keeps a late `pay` answer,
+        // is given without reading the history.
+        if let Some(own) = inner.handoff_answers.get(&idempotency_key).cloned() {
+            drop(inner);
+            return Box::pin(async move { Ok(Some(own)) });
+        }
         if inner.refused_lookups.contains(&idempotency_key) {
             drop(inner);
             return Box::pin(async {
@@ -676,6 +690,10 @@ impl Rail for FakeRail {
         };
         drop(inner);
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn holds_handoff_answer(&self, idempotency_key: AttemptId) -> bool {
+        self.lock().handoff_answers.contains_key(&idempotency_key)
     }
 
     fn allowance_history(

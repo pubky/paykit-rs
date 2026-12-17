@@ -583,6 +583,97 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     Ok(())
 }
 
+/// The method's own `pay` answers late, after the wallet was restored in this process from a
+/// backup taken while it ran. Its history lives only on the device, so no record in it can
+/// finish the restored entry, but this answer is the method's own answer to the handoff: it
+/// finishes the entry as failed, and the wallet's worker lets the answer go instead of
+/// retrying (Paykit spec 7.2; Dispatch spec 12.4).
+async fn late_answer_after_restore(world: &World) -> TestResult {
+    use crate::{BackupDevice, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentStage};
+    use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir()?;
+    // Its `pay` is held past the wallet's wait, and then fails.
+    let account = Arc::new(
+        Account::open_held(root.path(), world.clock().clone()).with_history_lost_at_restore(),
+    );
+    account.fail_pay.store(true, Ordering::SeqCst);
+    let (host, wallet, id, _signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    receive(&wallet, 0).await?;
+    let mut shop = Box::pin(shop(world, &wallet)).await?;
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("1")?,
+        },
+        PaymentReference::new("late-answer")?,
+        RequestDestination::Endpoints(std::collections::BTreeMap::from([(
+            PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            PaymentEndpointPayload::new("lnbc1late")?,
+        )])),
+    );
+    let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft))
+        .await?
+        .request
+        .ok_or("missing request")?;
+    receive(&wallet, 0).await?;
+    let paying = Box::pin(wallet.pay_request(request.into(), PaymentOptions::default())).await?;
+    let PaymentDecision::Outcome {
+        outcome: PaymentOutcome::Pending { attempt_id },
+    } = paying.decision
+    else {
+        return Err("expected the payment pending past the wallet's wait".into());
+    };
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    let restored = host
+        .restore(id.clone(), backup, BackupDevice::InPossession)
+        .await?;
+    reconcile(&restored).await?;
+
+    // The method answers now: nothing was paid.
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    let app: crate::flights::AppId = crate::fixed(id, "app id")?;
+    let flights = crate::flights::Flights::process();
+    let mut finished = false;
+    for _ in 0..1000 {
+        let entries = restored.payments().await?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.attempt_id == attempt_id)
+            .ok_or("the restored payment is gone")?;
+        if matches!(entry.stage, PaymentStage::Finished) && flights.late_of(&app).is_empty() {
+            assert!(entry.restored);
+            finished = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        finished,
+        "the late answer did not finish the restored payment"
+    );
+    assert!(restored
+        .payment_outcomes()
+        .await?
+        .iter()
+        .any(|outcome| matches!(
+            outcome,
+            PaymentOutcome::Failed { attempt_id: failed, .. } if *failed == attempt_id
+        )));
+    assert_eq!(account.count(), 0);
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_doubtful_attempt_restored_in_process_finished_by_the_late_answer() {
+    run(Backend::Scripted, late_answer_after_restore);
+    run(Backend::Service, late_answer_after_restore);
+}
+
 async fn restored_paid(world: &World) -> TestResult {
     Box::pin(restored_handoff(world, ConfirmedResolution::Paid)).await
 }

@@ -14,6 +14,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   folder again, as 0.1 did, so an app can link it beside another static
   XCFramework whose module map sits at the top, such as bitkit-core's.
   0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+- After a restore, a payment method's history that doesn't survive a restore
+  no longer finishes a restored attempt with a `Failed` record, in the resume,
+  the offline and reduced-scope lookups and the reconcile, so a stale failure
+  frees no claim for a second payment and doesn't turn the user's `unknown`
+  into `failed` (Paykit spec 7.2; Dispatch spec 12.4). The `Rail` trait gains
+  `holds_handoff_answer`, default `false`, for a method to say an answer is its
+  own answer to the handoff; the bindings use it for the late answer of the
+  host's `pay`, which still finishes the attempt after a restore in the same
+  process.
 
 ## [0.2.0-rc1] - 2026-12-14
 

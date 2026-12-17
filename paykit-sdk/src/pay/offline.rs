@@ -179,15 +179,17 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         // Silence on the claim or in a device-local wallet is no evidence of nonpayment.
         let declaration = self.rail.declaration();
-        match self.rail.payment_by(attempt_id, self.app_id()).await? {
-            Some(RailOutcome::Paid(_))
-                if entry.restored && !declaration.history_survives_restore =>
-            {
+        let answer = self.method_answer(attempt_id, self.app_id()).await?;
+        let settles = answer.settles(&declaration, entry.restored);
+        match answer.outcome {
+            // A Paid or Failed answer the history can't vouch for leaves a restored entry
+            // doubtful (Paykit spec 7.2; Dispatch spec 12.4).
+            Some(RailOutcome::Paid(_) | RailOutcome::Failed) if !settles => {
                 Ok(PayOutcome::Uncertain { attempt_id })
             }
             Some(outcome) => self.take_outcome(entry, outcome, None).await,
             None if declaration.history
-                && (!entry.restored || declaration.history_survives_restore)
+                && history_vouches(&declaration, entry.restored)
                 && retained(
                     declaration.history_retention_ms,
                     entry.journaled_at_ms,

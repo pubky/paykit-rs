@@ -39,6 +39,8 @@ pub(super) struct Account {
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
+    /// `pay` charges nothing and answers that the payment failed, definitively.
+    pub fail_pay: AtomicBool,
     /// Notified once `pay` has recorded the payment. A test that races it against the payment
     /// call lists it first in a `biased` select, so a stored notification wins when both are
     /// ready, as when the test task gets no time until the wallet's wait has passed.
@@ -50,6 +52,9 @@ pub(super) struct Account {
     coverage: std::sync::Mutex<Coverage>,
     /// How long a wallet over this account waits for its `pay` ([`Account::rail`]).
     pay_limit: Duration,
+    /// The account's history lives only on the device, so a restore of the device may lose
+    /// what it recorded after the backup ([`Account::rail`]).
+    history_survives_restore: bool,
 }
 #[derive(Clone, Copy)]
 enum Coverage {
@@ -71,11 +76,20 @@ impl Account {
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
             park: AtomicBool::new(false),
+            fail_pay: AtomicBool::new(false),
             entered: Notify::new(),
             finish: Notify::new(),
             proof_members: std::sync::Mutex::new(String::new()),
             coverage: std::sync::Mutex::new(Coverage::Complete),
             pay_limit: PAY_LIMIT,
+            history_survives_restore: true,
+        }
+    }
+    /// The same account, declared with a history that lives only on the device.
+    pub fn with_history_lost_at_restore(self) -> Self {
+        Self {
+            history_survives_restore: false,
+            ..self
         }
     }
     /// An account whose `pay` the test holds past the wallet's wait on purpose: its `pay`
@@ -116,8 +130,11 @@ impl Account {
     /// A rail over this account, as the host would declare it, waiting the account's limit
     /// for its `pay`.
     pub fn rail(self: &Arc<Self>) -> HostRail {
-        HostRail::new(self.clone(), Self::declaration(true), Self::endpoints())
-            .with_pay_limit(self.pay_limit)
+        let declaration = MethodDeclaration {
+            history_survives_restore: self.history_survives_restore,
+            ..Self::declaration(true)
+        };
+        HostRail::new(self.clone(), declaration, Self::endpoints()).with_pay_limit(self.pay_limit)
     }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
@@ -163,6 +180,13 @@ impl PaymentMethod for Account {
     }
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_pay.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            if self.park.load(Ordering::SeqCst) {
+                self.finish.notified().await;
+            }
+            return Ok(MethodOutcome::Failed);
+        }
         super::storage::connect(&self.file)
             .execute(
                 "INSERT INTO payments VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(attempt) DO NOTHING",
