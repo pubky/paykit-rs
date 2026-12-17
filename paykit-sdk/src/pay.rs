@@ -5715,7 +5715,7 @@ impl Paykit {
     /// [`CommitOutcome::Pending`] or a crash during the commit stage (Paykit spec 7.2 step 1,
     /// "Waiting before the handoff"): the host calls it once the third party has agreed.
     ///
-    /// The view of the attempt is renewed first ([`Paykit::end_wait`]): the claim and the
+    /// The view of the attempt is renewed first: the claim and the
     /// request record, or the payment's own record, are read again and every check before a
     /// handoff is made anew. An attempt that can no longer end in a handoff, such as one
     /// whose request was cancelled or rejected, whose payment deadline has passed, whose
