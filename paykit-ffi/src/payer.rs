@@ -69,7 +69,10 @@ impl NativeWallet {
     /// `PayeePublicEndpoint`. `list_app` and `endpoint` select the app and identifier on the
     /// read made when paying; only `expected_payload_hash` pins the payload the user saw: if
     /// the payee replaced it since, the payment is refused as `NeedsUser` with
-    /// `public_endpoint_changed` before anything is written or paid.
+    /// `public_endpoint_changed` before anything is written or paid. On that refusal, and on
+    /// `no_destination`, which follows when the app withdrew the endpoint, perhaps to publish
+    /// another under a new identifier, the host reads `payee_public_endpoints` again and asks
+    /// the user again.
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
@@ -109,8 +112,12 @@ impl NativeWallet {
     /// app may replace its payload after this read. Pass a row's `app_id` as
     /// `PaymentOptions.list_app` and its `identifier` as `PaymentOptions.endpoint` to select
     /// that app and identifier on the read made when paying, and its `payload_hash` as
-    /// `PaymentOptions.expected_payload_hash` to pay only the payload the user saw. `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose
-    /// Dispatch couldn't confirm its apps (`identity_unconfirmed`; Dispatch spec 4.3).
+    /// `PaymentOptions.expected_payload_hash` to pay only the payload the user saw. When
+    /// such a payment is refused with `public_endpoint_changed` or `no_destination`, read
+    /// the endpoints again and ask the user again: the app may have replaced the payload, or
+    /// withdrawn the endpoint and published another under a new identifier.
+    /// `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose Dispatch
+    /// couldn't confirm its apps (`identity_unconfirmed`; Dispatch spec 4.3).
     pub async fn payee_public_endpoints(
         &self,
         payee: Vec<u8>,
