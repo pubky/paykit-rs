@@ -477,7 +477,12 @@ attempt waiting: show the hold, and
 call `fund_staged_attempt` again once the user confirms with
 `confirm_possibly_cancelled`. `resume_payments` writes `failed` for a waiting
 attempt that can no longer go on and reports it as `PayOutcome::Failed`; one
-that can still go on stays `PayOutcome::Pending`. A user's confirmation of an
+that can still go on stays `PayOutcome::Pending`. Once the wait has ended before
+the handoff, by that call or a resume, a later `fund_staged_attempt` or
+`fail_staged_attempt` answers `PayOutcome::Resolved`: nothing was funded, so a
+host that recorded its own funding-started evidence first can record that the
+payment was never funded. An entry restored from a backup, or one that reached
+its handoff, is refused as `Refusal::Usage` and never reads as unpaid. A user's confirmation of an
 unconfirmed payee identity holds only for the `identity.json` version it was
 given for (Paykit spec 7.2, "Handoff window").
 

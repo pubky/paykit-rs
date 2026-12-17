@@ -2628,6 +2628,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            ended_unfunded: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -3144,6 +3145,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            ended_unfunded: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -5744,6 +5746,12 @@ impl Paykit {
     /// A request held after a restore or a `missed` item since the attempt is refused as
     /// [`Refusal::HeldAfterRestore`], the attempt left waiting, until the user confirms it
     /// ([`Paykit::confirm_possibly_cancelled`]).
+    ///
+    /// An attempt whose wait already ended before its handoff, by an earlier call or a
+    /// resume, finished, abandoned or still writing its `failed`, is answered
+    /// [`PayOutcome::Resolved`], whatever its claim shows: nothing was funded. An entry
+    /// restored from a backup, or one that went on to its handoff, is refused as
+    /// [`Refusal::Usage`].
     pub async fn fund_staged_attempt(&mut self, attempt_id: AttemptId) -> Result<PayOutcome> {
         let _delivery = self.delivery_operation();
         self.refuse_held_back()?;
@@ -5756,11 +5764,8 @@ impl Paykit {
         let Some(entry) = self.journal_entry(&attempt_id).await? else {
             return Err(Refusal::NotFound.into());
         };
-        if entry.stage != Stage::Attempted || !entry.commit_pending || entry.restored {
-            return Err(Refusal::Usage(
-                "Paykit spec 7.2: attempt is not awaiting staged commit resolution".into(),
-            )
-            .into());
+        if let Some(answer) = staged_answer(&entry)? {
+            return Ok(answer);
         }
         on_heap(|| self.end_wait(entry)).await
     }
@@ -5890,6 +5895,10 @@ impl Paykit {
     /// Close a staged attempt previously left pending by [`CommitOutcome::Pending`] (or a
     /// crash mid-commit) as `failed` without releasing acceptance, once the provider adapter
     /// proves no swap or order exists (Paykit spec 7.2).
+    ///
+    /// As [`Paykit::fund_staged_attempt`], an attempt whose wait already ended before its
+    /// handoff is answered [`PayOutcome::Resolved`], a second call included, and a restored
+    /// entry or one that went on to its handoff is refused as [`Refusal::Usage`].
     pub async fn fail_staged_attempt(
         &mut self,
         attempt_id: AttemptId,
@@ -5906,12 +5915,10 @@ impl Paykit {
         let Some(mut entry) = self.journal_entry(&attempt_id).await? else {
             return Err(Refusal::NotFound.into());
         };
-        if entry.stage != Stage::Attempted || !entry.commit_pending || entry.restored {
-            return Err(Refusal::Usage(
-                "Paykit spec 7.2: attempt is not awaiting staged commit resolution".into(),
-            )
-            .into());
+        if let Some(answer) = staged_answer(&entry)? {
+            return Ok(answer);
         }
+        entry.end_unfunded();
         match self.attempt_state(&entry).await? {
             Some((step, Outcome::Open | Outcome::Unknown)) => {
                 entry.step = Some(step);
@@ -6864,6 +6871,7 @@ impl Paykit {
             if paid {
                 finished.never_dispatched = false;
             } else {
+                finished.end_unfunded();
                 finished.end_before_the_call();
                 // This app's own `failed` on the claim, for an attempt of this installation
                 // still before the method's call, or a first call the method refused: no
@@ -7736,6 +7744,7 @@ impl Paykit {
     /// the payment method, it records that the method's history is still to be asked
     /// ([`JournalEntry::ask_method`], Paykit spec 7.2, "What a payment method declares").
     async fn finish_resolved(&mut self, entry: &mut JournalEntry, outcome: Outcome) -> Result<()> {
+        entry.end_unfunded();
         let ask = entry.may_have_handed_off()
             && entry.rail_proof.is_none()
             && !entry.failed_by_method
@@ -9614,6 +9623,42 @@ pub(crate) fn prune_bound(
         Some(deadline) => deadline.saturating_add(RECONCILIATION_MS),
         None => journaled_at_ms.saturating_add(MAX_CLAIM_AGE_MS),
     })
+}
+
+/// What [`Paykit::fund_staged_attempt`] and [`Paykit::fail_staged_attempt`] answer for
+/// `entry` before they act: `None` for an entry still waiting before its handoff, which the
+/// call goes on with; [`PayOutcome::Resolved`] for one that ended there, finished,
+/// abandoned or still writing its `failed`, whatever the claim shows, so a host that
+/// committed its own evidence before the call still learns nothing was funded. Any other
+/// entry, one restored from a backup, one that went on to its handoff, or one whose journal
+/// can't show it never did, is refused as a usage error: it is never read as unpaid (Paykit
+/// spec 7.2, "Waiting before the handoff").
+fn staged_answer(entry: &JournalEntry) -> Result<Option<PayOutcome>> {
+    if entry.restored {
+        return Err(not_staged());
+    }
+    if entry.stage == Stage::Attempted && entry.commit_pending {
+        return Ok(None);
+    }
+    let unfunded = entry.ended_unfunded
+        && entry.rail_proof.is_none()
+        && !entry.failed_by_method
+        && matches!(
+            entry.stage,
+            Stage::RailFailed | Stage::Finished | Stage::Abandoned
+        );
+    if !unfunded {
+        return Err(not_staged());
+    }
+    Ok(Some(PayOutcome::Resolved {
+        attempt_id: entry.attempt()?,
+    }))
+}
+
+/// The refusal of a staged call for an attempt that isn't waiting before its handoff.
+fn not_staged() -> PaykitError {
+    Refusal::Usage("Paykit spec 7.2: attempt is not awaiting staged commit resolution".into())
+        .into()
 }
 
 /// The write of a shared record a read showed: its version, which only grows across the

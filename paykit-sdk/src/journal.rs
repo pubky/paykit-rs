@@ -392,6 +392,12 @@ pub(crate) struct JournalEntry {
     /// `commit_pending` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unconfirmed_identity: Option<String>,
+    /// The attempt waited before its handoff (`commit_pending`) and ended there, with no
+    /// call to the payment method: written `failed`, or found ended on its claim. Set with
+    /// the stage that leaves the wait, so an entry holding it was never handed off (Paykit
+    /// spec 7.2, "Waiting before the handoff"). An entry without it shows nothing of this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ended_unfunded: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
     /// Device time when journaled: the earliest a handoff could start.
@@ -963,6 +969,14 @@ impl JournalEntry {
         self.commit_pending = false;
         self.staged_blocked_confirmed = false;
         self.staged_unconfirmed_identity = None;
+    }
+
+    /// Mark an entry that still waits before its handoff as ended there
+    /// ([`JournalEntry::ended_unfunded`]); any other entry is left as it is.
+    pub(crate) fn end_unfunded(&mut self) {
+        if self.stage == Stage::Attempted && self.commit_pending && !self.restored {
+            self.ended_unfunded = true;
+        }
     }
 
     /// The payee `identity.json` version the user's staged confirmation was given for
@@ -1727,6 +1741,7 @@ mod tests {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            ended_unfunded: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,

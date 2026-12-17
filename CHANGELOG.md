@@ -34,6 +34,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   whose room can come back it waits. A destination kept with the attempt that
   has expired writes it `failed` at the resume as at funding. A claim showing
   the waiting attempt `unknown` writes it `failed` on the claim.
+- `fund_staged_attempt` and `fail_staged_attempt` answer `PayOutcome::Resolved`
+  for a staged attempt whose wait already ended before its handoff (finished,
+  abandoned or still writing its `failed`, also after a resume), instead of
+  `Refusal::Usage`. A restored entry and one that went on to its handoff are
+  still refused as `Refusal::Usage`. Entries journaled by earlier builds show no
+  such end and are refused as before.
 - A first handoff by hand stops on a record that shows the request paid,
   rejected or cancelled by anyone but the payee whose cancellation crosses it,
   and a repeat judges the own certificate by the service time (Paykit spec

@@ -1811,3 +1811,43 @@ async fn test_restore_hold_held_waiting_attempt_past_its_window_written_failed_a
     // A stop that ends the wait is judged before the hold.
     resumed_past_the_window(true).await;
 }
+
+#[tokio::test]
+async fn test_restore_hold_staged_calls_refuse_a_restored_attempt_that_ended_unfunded() {
+    // A staged attempt ended before its handoff, then the wallet is restored from a backup:
+    // the entry came from the backup, so it is refused as a usage error, never answered
+    // resolved (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    wallet
+        .fail_staged_attempt(attempt_id, "not_found".into())
+        .await
+        .unwrap();
+    let mut app = restored_from(&w, wallet).await;
+    let usage = |error: &paykit_sdk::PaykitError| {
+        matches!(error.refusal(), Some(paykit_sdk::Refusal::Usage(_)))
+    };
+    let funded = app.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(usage(&funded), "{funded:?}");
+    let failed = app
+        .fail_staged_attempt(attempt_id, "again".into())
+        .await
+        .unwrap_err();
+    assert!(usage(&failed), "{failed:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
