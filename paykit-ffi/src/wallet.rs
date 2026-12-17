@@ -325,17 +325,23 @@ impl WalletHost {
         )
         .await;
         match paykit_only {
-            Err(refused) if is_usage(&refused) => Paykit::load_with_protocols(
-                env,
-                self.config.clone(),
-                id,
-                self.rail.clone(),
-                self.timer.clone(),
-                with_swap,
-            )
-            .await
-            // Neither set loads: the first refusal says why.
-            .map_err(|error| if is_usage(&error) { refused } else { error }),
+            Err(refused) if is_usage(&refused) => {
+                let mut app = Paykit::load_with_protocols(
+                    env,
+                    self.config.clone(),
+                    id,
+                    self.rail.clone(),
+                    self.timer.clone(),
+                    with_swap,
+                )
+                .await
+                // Neither set loads: the first refusal says why.
+                .map_err(|error| if is_usage(&error) { refused } else { error })?;
+                if app.app().reconcile_mode() {
+                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
+                }
+                Ok(app)
+            }
             other => other,
         }
     }

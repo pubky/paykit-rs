@@ -194,11 +194,16 @@ impl NativeWallet {
     /// End `swap` reconciliation, once the host has done that protocol's restore steps and
     /// the user confirmed: it read `swap.swaps` and the swaps' claims, marked uncertain any
     /// own attempt missing from its journal, and released or withdrew the swap messages the
-    /// restore held (`specs/swap/spec.md` Section 9.3). These bindings have no call for those
-    /// steps yet, and none that sends a swap message or starts a swap: until they do, the host
-    /// calls this right after [`Self::end_confirmed_reconciliation`]. A swap message a restore
-    /// held stays undelivered after it (Dispatch spec 12.4). A wallet that doesn't run `swap`
-    /// refuses it as invalid input.
+    /// restore held (`specs/swap/spec.md` Section 9.3). These bindings start no swap and keep
+    /// no swap records yet, so the host calls this right after
+    /// [`Self::end_confirmed_reconciliation`], and it settles the held messages itself as
+    /// Section 9.3 says: each held `swap.status_request` and `swap.list_request` is released
+    /// without its reply grant, which only a record showing a funded swap in progress brings
+    /// back. Every `swap.commit` made before the restore was withdrawn already, by the restore
+    /// or the next load (`withdraw_swap_commits`). Outside reconcile mode it changes nothing,
+    /// and while the restore question is open (`RestoreQuestionOpen`) or a provider loss's
+    /// evidence upload is owed it is refused before it changes anything. A wallet that doesn't run `swap` refuses it as invalid
+    /// input.
     pub async fn end_swap_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
@@ -207,13 +212,68 @@ impl NativeWallet {
                 }
                 // The first read after the restore settles the restore question and the
                 // receive key before anything ends reconcile mode (Dispatch spec 12.4).
+                // Reload what a failed commit may have left stale before reading anything.
+                app.app_mut().pending_duty_events().await?;
                 app.read_first_after_restore().await?;
-                app.app_mut()
-                    .end_reconcile_for(swap_protocol::PROTOCOL, paykit_sdk::UserConfirmed::new())
+                if !app.app().reconcile_mode() {
+                    return Ok(());
+                }
+                if !app.app().restore_question().is_empty() {
+                    return Err(WalletError::RestoreQuestionOpen);
+                }
+                // A provider loss's evidence upload goes before every other write (Dispatch
+                // spec 12.6), so the end would be refused after the releases: refuse first.
+                use pubky_dispatch_client::app::{AppError, RecoveryStep, Refusal};
+                let upload_owed = app
+                    .app()
+                    .recovery_info()
+                    .await?
+                    .is_some_and(|info| info.step <= RecoveryStep::Upload);
+                if upload_owed {
+                    return Err(AppError::Refused(Refusal::NotNow(
+                        "a provider loss's evidence upload is owed".into(),
+                    ))
+                    .into());
+                }
+                let swap = app.app_mut();
+                let held = swap.restore_held_messages(swap_protocol::PROTOCOL).await?;
+                for queued in swap.queued_messages(swap_protocol::PROTOCOL).await? {
+                    let request = matches!(
+                        queued.kind.as_str(),
+                        "swap.status_request" | "swap.list_request"
+                    );
+                    if request && held.contains(&queued.msg_id) {
+                        swap.release_restore_hold(
+                            swap_protocol::PROTOCOL,
+                            &queued.msg_id,
+                            pubky_dispatch_client::app::ReplyGrantOnRelease::Withheld,
+                        )
+                        .await?;
+                    }
+                }
+                swap.end_reconcile_for(swap_protocol::PROTOCOL, paykit_sdk::UserConfirmed::new())
                     .await?;
                 Ok(())
             })
         })
         .await
     }
+}
+
+/// Withdraw every `swap.commit` a restored wallet still owes, held or not: a restored app
+/// never funds a swap committed before its restore (`specs/swap/spec.md` Section 9.3). The
+/// restore runs it, and each load in reconcile mode again, in case the restore stopped before
+/// it. These bindings give a host no way to queue a swap message, so every `swap.commit`
+/// there came from a backup.
+pub(crate) async fn withdraw_swap_commits(
+    app: &mut paykit_sdk::Paykit,
+) -> Result<(), paykit_sdk::PaykitError> {
+    let swap = app.app_mut();
+    for queued in swap.queued_messages(swap_protocol::PROTOCOL).await? {
+        if queued.kind == "swap.commit" {
+            swap.withdraw_message(swap_protocol::PROTOCOL, &queued.msg_id)
+                .await?;
+        }
+    }
+    Ok(())
 }

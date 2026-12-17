@@ -132,7 +132,7 @@ impl WalletHost {
                 .any(|name| name == swap_protocol::PROTOCOL);
             this.open_wallet(id, async |env| {
                 Ok(if swap {
-                    Paykit::restore_with_protocols(
+                    let mut app = Paykit::restore_with_protocols(
                         env,
                         this.config.clone(),
                         &backup,
@@ -140,7 +140,11 @@ impl WalletHost {
                         this.timer.clone(),
                         crate::wallet::with_swap,
                     )
-                    .await?
+                    .await?;
+                    // Before anything can send them, at a restore in place too, where the
+                    // restore holds no message both stores still owe.
+                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
+                    app
                 } else {
                     Paykit::restore(
                         env,

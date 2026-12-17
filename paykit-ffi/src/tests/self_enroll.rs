@@ -261,6 +261,25 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             .await?
     );
     wallet.receive().await?;
+    // A swap commit and a status request still owed at the backup.
+    let provider = world.identity("provider")?.public();
+    let (commit, status, list) = wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                let queue = |kind: &str| {
+                    pubky_dispatch_client::app::OutgoingMessage::new(
+                        provider,
+                        kind,
+                        serde_json::Map::new(),
+                    )
+                };
+                let commit = app.app_mut().queue(queue("swap.commit")).await?;
+                let status = app.app_mut().queue(queue("swap.status_request")).await?;
+                let list = app.app_mut().queue(queue("swap.list_request")).await?;
+                Ok((commit, status, list))
+            })
+        })
+        .await?;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
     assert_eq!(
@@ -306,8 +325,62 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     restored.end_confirmed_reconciliation().await?;
     // Swap has restore steps of its own: the app stays in reconcile mode until they end.
     assert!(restored.restore_state().await?.reconciling);
+    // The restore withdrew the commit before anything could send it; the requests wait
+    // under the restore's hold.
+    let mut requests = vec![status.clone(), list.clone()];
+    requests.sort();
+    let (held, queued) = swap_messages(&restored).await?;
+    assert_eq!(held, requests);
+    assert_eq!(queued, requests);
+    assert!(!queued.contains(&commit));
+    // A load while the app reconciles withdraws a commit the restore left, as one would be
+    // if the restore stopped before its withdrawal.
+    let left = restored
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                Ok(app
+                    .app_mut()
+                    .queue(pubky_dispatch_client::app::OutgoingMessage::new(
+                        provider,
+                        "swap.commit",
+                        serde_json::Map::new(),
+                    ))
+                    .await?)
+            })
+        })
+        .await?;
+    restored.shutdown().await?;
+    let restored = restored_host.load(app_id.clone()).await?;
+    let (held, queued) = swap_messages(&restored).await?;
+    assert!(!queued.contains(&left), "{queued:?}");
+    assert_eq!(held, requests);
     restored.end_swap_reconciliation().await?;
     assert!(!restored.restore_state().await?.reconciling);
+    // Section 9.3: the requests are released.
+    let (held, queued) = swap_messages(&restored).await?;
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(queued, requests);
+    // Outside reconcile mode it changes nothing: a commit queued now stays queued.
+    let later = restored
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                Ok(app
+                    .app_mut()
+                    .queue(pubky_dispatch_client::app::OutgoingMessage::new(
+                        provider,
+                        "swap.commit",
+                        serde_json::Map::new(),
+                    ))
+                    .await?)
+            })
+        })
+        .await?;
+    restored.end_swap_reconciliation().await?;
+    let (_, queued) = swap_messages(&restored).await?;
+    assert!(
+        queued.contains(&later) && queued.contains(&status),
+        "{queued:?}"
+    );
     restored.shutdown().await?;
     let reloaded = restored_host.load(app_id).await?;
     reloaded.receive().await?;
@@ -869,4 +942,19 @@ fn test_self_enrollment_with_swap_joins_and_reloads() {
         Backend::Scripted,
         self_enrollment_with_swap_joins_and_reloads,
     );
+}
+
+/// The swap messages a restore holds, and those the app still owes a delivery.
+async fn swap_messages(
+    wallet: &crate::NativeWallet,
+) -> Result<(Vec<String>, Vec<String>), WalletError> {
+    wallet
+        .with_wallet(|app| {
+            Box::pin(async move {
+                let held = app.app().restore_held_messages("swap").await?;
+                let queued = app.app().queued_messages("swap").await?;
+                Ok((held, queued.into_iter().map(|q| q.msg_id).collect()))
+            })
+        })
+        .await
 }
