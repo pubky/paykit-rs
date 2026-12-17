@@ -292,9 +292,10 @@ pub trait PaymentMethod: Send + Sync {
     async fn payment(&self, attempt_id: String) -> Result<Option<MethodOutcome>, MethodError>;
     /// Complete account-wide handoff inventory, including manual, failed and pending attempts.
     /// Return null for incomplete coverage and an empty list only for proven empty history.
-    /// Only a restored executor needs it: while it is null, a wallet never restored is asked
-    /// `payment` for each attempt of its Allowance ledger instead, when its history has no
-    /// retention, and null there means that attempt never went out. A wallet sharing its App
+    /// Only a restored executor needs it: while it is null, a wallet never restored that has
+    /// held every grant of the Allowance is asked `payment` for each attempt of its Allowance
+    /// ledger that isn't `done` instead, when its history has no retention, and null there
+    /// means that attempt never went out. A wallet sharing its App
     /// ID across installations answers `payment` for all of them, or supplies this history.
     async fn allowance_history(
         &self,

@@ -18,7 +18,7 @@ use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
 use super::outcomes::PayerHistory;
 use super::ExecutorHistory;
-use super::{own_attempts_inventory, reconciled_usage, wallet_inventory, Accounting};
+use super::{own_attempts_inventory, reconciled_usage, wallet_history, Accounting};
 use crate::allowances::allowance_target;
 use crate::state::key;
 use crate::{Paykit, Result};
@@ -511,10 +511,12 @@ impl Paykit {
             .cloned()
     }
 
-    /// Reconcile this app's accepted Allowance ledger following a restore (Paykit spec
-    /// 8.3). Returns the verified usage, counting outstanding reservations in full. When
-    /// the wallet lacks complete account history or the current signed grant, ledger and
-    /// claim cannot be reconciled with its checkpoint, automatic use remains held.
+    /// Reconcile this app's accepted Allowance ledger (Paykit spec 8.3). Returns the verified
+    /// usage, counting outstanding reservations in full. When the wallet gives no complete
+    /// account history, an executor never restored that has held every grant of the
+    /// Allowance counts from its own method's lookups (Own lookups outside a restore); when
+    /// it can't, or the current signed grant, ledger and claim cannot be reconciled with its
+    /// checkpoint, automatic use remains held.
     ///
     /// # Errors
     ///
@@ -942,13 +944,15 @@ impl Paykit {
             .grants
             .iter()
             .all(|entry| entry.grant.app_id == self.app_id());
-        let inventory = match wallet_inventory(&*self.rail, self.identity()).await {
-            Some(inventory) => Some(inventory),
-            None if !checkpoint.restored && own_grants => {
+        let mut own_lookups = false;
+        let inventory = match wallet_history(&*self.rail, self.identity()).await {
+            Some(Some(inventory)) => Some(inventory),
+            Some(None) if !checkpoint.restored && own_grants => {
+                own_lookups = true;
                 own_attempts_inventory(&*self.rail, self.app_id(), &proposed.terms.asset, &ledger)
                     .await
             }
-            None => None,
+            Some(None) | None => None,
         };
         let Some(inventory) = inventory else {
             return Ok(None);
@@ -1261,6 +1265,14 @@ impl Paykit {
             };
             retired
         };
+        // A complete history must list each payment a compaction retired, or the compaction
+        // isn't verified and usage holds. Under own lookups every compaction is this
+        // executor's own write and its payments stay spent in the totals, so they need no
+        // lookup: the lookups cover only the attempts that aren't `done` (Paykit spec 8.3,
+        // Own lookups outside a restore; Compaction).
+        if own_lookups {
+            retired.retain(|_, entry| !matches!(entry, Retired::Paid(_)));
+        }
         // The count and the outcomes copied into the ledger take the same verdicts.
         let Some(Accounting {
             counted,

@@ -561,9 +561,10 @@ Call `Paykit::reconcile_allowance` to read this executor's verified usage.
 The method adapter supplies `Rail::allowance_history` for the payer's entire
 wallet account, including other installations and previous certificate lifetimes.
 Return `None` when that history is incomplete. A wallet that was never restored
-from a backup doesn't need it: while it answers `None`, Paykit asks the method's
-lookup (`Rail::payment_by`) about each attempt the Allowance ledger lists instead,
-provided the method declares a history with no retention, and reads an attempt
+from a backup, and whose app has held every grant of the Allowance, doesn't need
+it: while it answers `None`, Paykit asks the method's lookup (`Rail::payment_by`)
+about each attempt the Allowance ledger lists that isn't `done` instead, provided
+the method declares a history with no retention, and reads an attempt
 the lookup doesn't know as never handed off (Paykit spec 8.3, Own lookups outside
 a restore). A wallet that shares its App ID across installations answers that
 lookup for every installation, or supplies the complete history. A restored

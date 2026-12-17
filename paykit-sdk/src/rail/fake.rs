@@ -77,6 +77,7 @@ struct Inner {
     idempotent: bool,
     forgotten: Vec<AttemptId>,
     lookups_failing: u64,
+    history_unavailable: bool,
     unavailable_lookups: Vec<AttemptId>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
@@ -347,6 +348,13 @@ impl FakeRail {
     /// unreachable for now ([`RailError::Unavailable`]).
     pub fn fail_next_lookups(&self, n: u64) {
         self.lock().lookups_failing = n;
+    }
+
+    /// Make every read of the payer's complete history ([`crate::rail::Rail::allowance_history`])
+    /// fail as the method's history being unreachable for now ([`RailError::Unavailable`]),
+    /// until `unavailable` is false again.
+    pub fn set_history_unavailable(&self, unavailable: bool) {
+        self.lock().history_unavailable = unavailable;
     }
 
     /// Make every lookup of `key`'s payment fail as the method's history being unreachable
@@ -684,6 +692,9 @@ impl Rail for FakeRail {
     ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
         let declaration = self.declaration();
         let inner = self.lock();
+        if inner.history_unavailable {
+            return Box::pin(async { Err(RailError::Unavailable("history unreachable".into())) });
+        }
         let complete = inner.history_payer == Some(payer)
             && declaration.history
             && declaration.history_survives_restore

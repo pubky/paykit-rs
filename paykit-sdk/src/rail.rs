@@ -606,9 +606,10 @@ pub trait Rail: Send + Sync {
     /// asks [`Rail::payment_by`] instead for each attempt its Allowance ledger lists that isn't
     /// `done`, when the method keeps its history for good (no
     /// [`RailDeclaration::history_retention_ms`]): an attempt that lookup doesn't know reads as
-    /// never handed off (Paykit spec 8.3, Own lookups outside a restore). A wallet that shares
-    /// its App ID across installations answers that lookup for all of them, or supplies this
-    /// history (Paykit spec 11, App IDs across installations).
+    /// never handed off (Paykit spec 8.3, Own lookups outside a restore). That executor has
+    /// held every grant of the Allowance. A wallet that shares its App ID across
+    /// installations answers that lookup for all of them, or supplies this history (Paykit
+    /// spec 11, App IDs across installations).
     ///
     /// # Errors
     ///

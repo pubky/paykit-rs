@@ -51,12 +51,15 @@ struct Accounting {
     writes: HashMap<AttemptId, AttemptEvidence>,
 }
 
-async fn wallet_inventory(rail: &dyn Rail, payer: [u8; 32]) -> Option<Vec<AllowanceHandoff>> {
+/// The payer's complete history: `Some(Some(_))` when the method gives it, `Some(None)` when
+/// it gives none, and `None` when reading it failed. A failed read is no answer (Paykit spec
+/// 8.3), never a reason to take own lookups instead.
+async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<AllowanceHandoff>>> {
     let declaration = rail.declaration();
     if !declaration.history || !declaration.history_survives_restore {
-        return None;
+        return Some(None);
     }
-    rail.allowance_history(payer).await.ok()?
+    rail.allowance_history(payer).await.ok()
 }
 
 /// This executor's own method's answer for each attempt its ledger lists that isn't `done`,
@@ -97,20 +100,32 @@ async fn own_attempts_inventory(
         .map(|item| (item.attempt_id, asset, &item.value));
     let mut handoffs = Vec::new();
     for (attempt_id, asset, value) in open.chain(compacted) {
-        // `None`: never handed off, so not listed.
-        let Some(outcome) = rail.payment_by(attempt_id, maker).await.ok()? else {
-            continue;
-        };
-        handoffs.push(AllowanceHandoff {
-            attempt_id,
-            amount: paykit_lib::PaymentAmount {
-                value: value.clone(),
-                asset: asset.clone(),
-            },
-            outcome,
-        });
+        if let Some(handoff) = own_lookup(rail, maker, attempt_id, asset, value).await? {
+            handoffs.push(handoff);
+        }
     }
     Some(handoffs)
+}
+
+/// The own method's answer for one attempt, as [`own_attempts_inventory`] takes it:
+/// `Some(None)` for an attempt it doesn't know, which isn't listed, and `None` for a lookup
+/// that fails, which is no answer.
+async fn own_lookup(
+    rail: &dyn Rail,
+    maker: [u8; 16],
+    attempt_id: AttemptId,
+    asset: &paykit_lib::Asset,
+    value: &paykit_lib::Decimal,
+) -> Option<Option<AllowanceHandoff>> {
+    let outcome = rail.payment_by(attempt_id, maker).await.ok()?;
+    Some(outcome.map(|outcome| AllowanceHandoff {
+        attempt_id,
+        amount: paykit_lib::PaymentAmount {
+            value: value.clone(),
+            asset: asset.clone(),
+        },
+        outcome,
+    }))
 }
 
 /// What the payment method's history shows of an attempt.
@@ -402,7 +417,7 @@ mod tests {
         at: u64,
     ) -> Option<Accounting> {
         reconciled_usage(
-            wallet_inventory(rail, payer).await?,
+            wallet_history(rail, payer).await.flatten()?,
             terms,
             ledger,
             claims,
@@ -998,11 +1013,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, RailOutcome::Pending);
-        let in_flight = wallet_inventory(&rail, payer).await.unwrap();
+        let in_flight = wallet_history(&rail, payer).await.flatten().unwrap();
         assert_eq!(in_flight[0].outcome, RailOutcome::Pending);
         clock.advance_ms(1);
         rail.settle(&id, true);
-        let history = wallet_inventory(&rail, payer).await.unwrap();
+        let history = wallet_history(&rail, payer).await.flatten().unwrap();
         let RailOutcome::Paid(paid) = &history[0].outcome else {
             panic!("settled")
         };
