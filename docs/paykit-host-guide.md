@@ -905,17 +905,16 @@ never holds back one the SDK took. Show the host's duties, such as
 `AppEvent::ListsUnverified` after a restore or a provider loss (kept peers or
 reply grants not verified yet, or lists the backup left out), and acknowledge
 each once the user has seen it. Use the app-wide `App::ack_events` only after the
-other responsible protocols have handled their duties too. Keep the deletion
-notice and any surviving confirmed receipt together when showing a missing
-shared record.
+other responsible protocols have handled their duties too.
 
+No app can delete an activity record or a Private Payment List in v0.2 (Paykit
+spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+payee's wallet also keeps its own copy of each receipt it issued or verified:
+`Paykit::retained_payee_receipts` lists them for the payment history. A payer's
+wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.
 For a one-time request, continue calling `receive(None)` after a restart or
-backup restore. A wallet that verifies the original deletion and the preceding
-record in the current service generation can restore its issued receipt to
-shared data. It preserves compatible fields added by the merchant's other
-wallets. If one has already published the complete record, the recovering
-wallet accepts it without another write. The next scheduled poll can report
-the new cursor to the service. Acknowledging the deletion notice leaves the credit restriction in force.
+backup restore, so the next scheduled poll can report the new cursor to the
+service.
 
 | Case | What to show or do |
 |---|---|
