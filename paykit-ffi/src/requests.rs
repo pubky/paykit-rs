@@ -118,7 +118,8 @@ pub struct PaymentOptions {
     /// user reviewed: only that payload is paid. When the payee replaced it since, the
     /// payment is refused as `NeedsUser` with `public_endpoint_changed` before anything is
     /// written or paid, and the host shows the current row and asks again (Paykit spec 8.4).
-    /// Refused as invalid input without `public_endpoints_confirmed`.
+    /// Refused as invalid input without `public_endpoints_confirmed`, and as `NotSent` with
+    /// `usage` for a request that names its own endpoints.
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
 }

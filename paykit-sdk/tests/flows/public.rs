@@ -2516,3 +2516,39 @@ async fn test_public_payment_bound_to_the_reviewed_payload() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn test_public_expected_payload_refused_for_a_request_with_its_own_endpoints() {
+    // A request that names its own endpoints is paid to them, never to a public endpoint, so
+    // an expected payload hash for it is the caller's mistake (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    for mode in [
+        PaymentMode::Private,
+        PaymentMode::Public(UserConfirmed::new()),
+    ] {
+        let options = PayOptions::default()
+            .with_mode(mode)
+            .with_expected_payload_hash([7; 32]);
+        let error = wallet
+            .pay_request(&request, options)
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(
+            matches!(error.refusal(), Some(Refusal::Usage(_))),
+            "{error:?}"
+        );
+    }
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+}

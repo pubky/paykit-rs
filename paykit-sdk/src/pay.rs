@@ -115,7 +115,8 @@ pub struct PayOptions {
     /// offering that payload is paid. When the payee replaced it since, the payment is
     /// refused with [`crate::HeldForUserReason::PublicEndpointChanged`] before anything is
     /// written or handed to the payment method (Paykit spec 8.4). Refused as
-    /// [`Refusal::Usage`] in [`PaymentMode::Private`].
+    /// [`Refusal::Usage`] for any other destination: a Private Payment List or a request's
+    /// own endpoints.
     pub expected_payload_hash: Option<[u8; 32]>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
@@ -2675,6 +2676,13 @@ impl Paykit {
             _ => None,
         };
         if let Some(endpoints) = endpoints {
+            if options.expected_payload_hash.is_some() {
+                return Err(Refusal::Usage(
+                    "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
+                        .into(),
+                )
+                .into());
+            }
             let allowed =
                 |id: &PaymentEndpointIdentifier| accepted.is_none_or(|ids| ids.contains(id));
             // The request's endpoints the payment may use, by identifier.
