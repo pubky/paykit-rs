@@ -1153,6 +1153,26 @@ fn first_handoff_hold(held: Held) -> FirstHold {
     }
 }
 
+/// The payee app a request's payment that isn't to its own endpoints selects: the one it
+/// requires, else `list_app`. A `list_app` naming another app than the one the request
+/// requires is the caller's mistake, never paid to either (Paykit spec 8.1, 8.4).
+fn selected_app(
+    destination: &RequestDestination,
+    options: &PayOptions,
+) -> Result<Option<[u8; 16]>> {
+    match destination {
+        RequestDestination::RequiredApp(app) => match options.list_app {
+            Some(chosen) if chosen != *app => Err(Refusal::Usage(
+                "Paykit spec 8.1: list_app names another app than the one the request requires"
+                    .into(),
+            )
+            .into()),
+            _ => Ok(Some(*app)),
+        },
+        _ => Ok(options.list_app),
+    }
+}
+
 /// The outcome of a repeat the pay gate held, its first handoff made: never paid now.
 fn repeat_hold(held: Held, attempt_id: AttemptId) -> Result<PayOutcome> {
     match held {
@@ -2739,10 +2759,7 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, identity.as_ref())?
                 .ok_or_else(|| unsupported("the signed endpoints"));
         }
-        let app = match &body.destination {
-            RequestDestination::RequiredApp(app) => Some(*app),
-            _ => options.list_app,
-        };
+        let app = selected_app(&body.destination, options)?;
         on_heap(|| self.list_destination(payee, app, accepted, pricing, options, public_failures))
             .await
     }
@@ -2846,10 +2863,7 @@ impl Paykit {
                 GatheredEligibility::NonePayable => Err(unsupported("the signed endpoints")),
             };
         }
-        let app = match &body.destination {
-            RequestDestination::RequiredApp(app) => Some(*app),
-            _ => options.list_app,
-        };
+        let app = selected_app(&body.destination, options)?;
         if let PaymentMode::Public(_) = options.mode {
             let (peer_identity, gathered) = self
                 .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
@@ -4307,6 +4321,18 @@ impl Paykit {
         options: &PayOptions,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<(PeerIdentity, Vec<Choice>)> {
+        // A reviewed payload is one app's under one identifier: unpinned, another app or
+        // identifier offering the same bytes could be paid in its place (Paykit spec 8.4).
+        if options.expected_payload_hash.is_some()
+            && (options.list_app.is_none() || options.endpoint.is_none())
+        {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.4: an expected payload needs list_app and endpoint set to the \
+                 app and identifier the user reviewed"
+                    .into(),
+            )
+            .into());
+        }
         let wanted = |id: &PaymentEndpointIdentifier| {
             options.endpoint.as_ref().is_none_or(|want| want == id)
                 && allowed.is_none_or(|ids| ids.contains(id))
@@ -4343,7 +4369,9 @@ impl Paykit {
             .collect();
         // The user reviewed one payload: a payee that replaced it since is paid only once the
         // user has seen the new one, so a replacement under the same app and identifier is
-        // never paid on the earlier review (Paykit spec 8.4).
+        // never paid on the earlier review (Paykit spec 8.4). Pinned to that app and
+        // identifier, at most their one endpoint is left here; one withdrawn since leaves
+        // none, and the payment has no destination.
         if let Some(expected) = options.expected_payload_hash {
             let offered = gathered.len();
             gathered.retain(|choice| {

@@ -191,6 +191,24 @@ async fn pay_without_request(world: &World) -> TestResult {
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), short_hash)).await,
         "expected payload hash",
     );
+    // A reviewed payload is one app's under one identifier: bound without either, the
+    // hash is refused (Paykit spec 8.4).
+    for (list_app, endpoint) in [
+        (None, Some("btc-lightning-bolt11".to_owned())),
+        (Some(vec![3; 16]), None),
+    ] {
+        let unpinned = PaymentOptions {
+            public_endpoints_confirmed: true,
+            list_app,
+            endpoint,
+            expected_payload_hash: Some(vec![5; 32]),
+            ..default()
+        };
+        invalid(
+            Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), unpinned)).await,
+            "expected payload hash",
+        );
+    }
     let private_hash = PaymentOptions {
         expected_payload_hash: Some(vec![5; 32]),
         ..default()

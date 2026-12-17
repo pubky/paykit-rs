@@ -135,7 +135,8 @@ impl TryFrom<PaymentOptions> for PayOptions {
             .map_err(|_| WalletError::invalid("endpoint identifier"))?;
         p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
         if let Some(hash) = o.expected_payload_hash {
-            if !o.public_endpoints_confirmed {
+            // A reviewed payload is one app's under one identifier (Paykit spec 8.4).
+            if !o.public_endpoints_confirmed || p.list_app.is_none() || p.endpoint.is_none() {
                 return Err(WalletError::invalid("expected payload hash"));
             }
             p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
