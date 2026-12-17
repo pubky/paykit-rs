@@ -8040,8 +8040,16 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let history =
             declaration.history && (!entry.restored || declaration.history_survives_restore);
-        let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
-        self.note_lookup(attempt_id, answer.clone());
+        // An answer this resume already got for the attempt is taken as it is (Paykit spec
+        // 7.2).
+        let answer = match self.resume_lookups.get(&attempt_id) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                self.note_lookup(attempt_id, answer.clone());
+                answer
+            }
+        };
         if let Some(outcome) = answer? {
             let stale_paid = entry.restored
                 && !declaration.history_survives_restore

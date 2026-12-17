@@ -716,15 +716,23 @@ async fn test_allowance_own_lookups_keep_a_paid_answer_when_a_later_lookup_fails
     let views = restored.payments().await.unwrap();
     assert!(paid(views.clone(), attempts[0]));
     assert!(paid(views, attempts[1]));
-    Box::pin(restored.resume_payments()).await.unwrap();
+    let outcomes = Box::pin(restored.resume_payments()).await.unwrap();
     let views = restored.payments().await.unwrap();
     for attempt in [attempts[0], attempts[1]] {
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                paykit_sdk::PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }
+                    if *attempt_id == attempt
+            )),
+            "{outcomes:?}"
+        );
         let view = views
             .iter()
             .find(|view| view.attempt_id == attempt)
             .unwrap();
         assert_eq!(view.stage, paykit_sdk::Stage::Finished, "{view:?}");
-        assert!(view.paid.is_some(), "{view:?}");
+        assert!(view.paid_by_method, "{view:?}");
     }
 }
 
