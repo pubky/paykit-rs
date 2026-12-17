@@ -213,6 +213,10 @@ impl crate::Paykit {
         // An attempt the journal no longer holds is past its obligation's deadline and 30
         // days: its sighting comes from the reconciliation's own read, with the claim's
         // deadline, and isn't named again here (Paykit spec 7.1).
+        // The attempt whose outcome is being written keeps its entry as the writer holds it.
+        if self.writing_outcome == Some(attempt) {
+            return Ok(());
+        }
         let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
             return Ok(());
         };

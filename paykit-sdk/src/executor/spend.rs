@@ -787,8 +787,12 @@ impl Paykit {
         }
         let id = under.id()?;
         let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
-        let Some(mut checked) = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await?
-        else {
+        // The ledger's own lookups leave this attempt's journal entry to this write: the
+        // caller holds the entry and writes it back after.
+        let writing = self.writing_outcome.replace(entry.attempt()?);
+        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await;
+        self.writing_outcome = writing;
+        let Some(mut checked) = base? else {
             return Ok(batch);
         };
         if !matches!(checked.grant, Condition::RecordCurrent { revision, .. } if revision == under.revision())
