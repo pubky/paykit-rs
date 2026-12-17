@@ -3370,6 +3370,16 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
+    /// Keep a resume's lookup of `attempt` for the rest of the resume, a failed one
+    /// included, so no later step asks the method again (Paykit spec 7.2).
+    pub(crate) fn note_lookup(
+        &mut self,
+        attempt: AttemptId,
+        answer: crate::executor::LookupAnswer,
+    ) {
+        self.resume_lookups.note(attempt, answer);
+    }
+
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
     /// the attempt or not, and name the obligation paid, by `deadline`, in the same local
@@ -3391,18 +3401,6 @@ impl Paykit {
     ///
     /// [`PaidSource::is_strong`]: crate::journal::PaidSource::is_strong
     /// [`PaidSource::standing`]: crate::journal::PaidSource::standing
-    /// Keep a resume's lookup of `attempt` for the rest of the resume, a failed one
-    /// included, so no later step asks the method again (Paykit spec 7.2).
-    pub(crate) fn note_lookup(
-        &mut self,
-        attempt: AttemptId,
-        answer: crate::executor::LookupAnswer,
-    ) {
-        if let Some(asked) = self.resume_lookups.as_mut() {
-            asked.insert(attempt, answer);
-        }
-    }
-
     pub(crate) async fn saw_paid(
         &mut self,
         attempt: &AttemptId,
@@ -7286,11 +7284,9 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
         // are kept for this call only, whatever it returns.
-        self.resume_lookups = Some(HashMap::new());
+        let _lookups = self.resume_lookups.start();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
-        let result = on_heap(|| self.resume_payments_inner()).await;
-        self.resume_lookups = None;
-        result
+        on_heap(|| self.resume_payments_inner()).await
     }
 
     async fn resume_payments_inner(&mut self) -> Result<Vec<PayOutcome>> {
@@ -7709,11 +7705,10 @@ impl Paykit {
     /// (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let declaration = self.rail.declaration();
-        match self
-            .rail
-            .payment_by(entry.attempt()?, self.app_id())
-            .await?
-        {
+        let attempt_id = entry.attempt()?;
+        let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+        self.note_lookup(attempt_id, answer.as_ref().ok().cloned());
+        match answer? {
             Some(RailOutcome::Paid(_))
                 if entry.restored && !declaration.history_survives_restore =>
             {

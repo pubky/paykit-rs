@@ -66,6 +66,52 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
 /// `Some(None)` for an attempt the method doesn't know.
 pub(crate) type LookupAnswer = Option<Option<RailOutcome>>;
 
+/// The method lookups a resume made, by attempt, kept only while that resume runs: each
+/// attempt is asked at most once per resume (Paykit spec 7.2). The resume holds a
+/// [`ResumeLookupsGuard`], whose drop clears them however the resume ends, a cancelled one
+/// included, so no later call takes an answer from it.
+#[derive(Clone, Default)]
+pub(crate) struct ResumeLookups(
+    std::sync::Arc<std::sync::Mutex<Option<HashMap<AttemptId, LookupAnswer>>>>,
+);
+
+/// Clears its [`ResumeLookups`] when dropped.
+pub(crate) struct ResumeLookupsGuard(ResumeLookups);
+
+impl Drop for ResumeLookupsGuard {
+    fn drop(&mut self) {
+        *self.0.held() = None;
+    }
+}
+
+impl ResumeLookups {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<HashMap<AttemptId, LookupAnswer>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keep lookups from now until the returned guard drops.
+    pub(crate) fn start(&self) -> ResumeLookupsGuard {
+        *self.held() = Some(HashMap::new());
+        ResumeLookupsGuard(self.clone())
+    }
+
+    /// The answer this resume got for `attempt`, if it asked.
+    pub(crate) fn get(&self, attempt: &AttemptId) -> Option<LookupAnswer> {
+        self.held()
+            .as_ref()
+            .and_then(|asked| asked.get(attempt).cloned())
+    }
+
+    /// Keep `answer` for `attempt` while a resume runs; nothing outside one.
+    pub(crate) fn note(&self, attempt: AttemptId, answer: LookupAnswer) {
+        if let Some(asked) = self.held().as_mut() {
+            asked.insert(attempt, answer);
+        }
+    }
+}
+
 impl crate::Paykit {
     /// This executor's own method's answer for each attempt its ledger lists that isn't
     /// `done`, in place of the account-wide history, for an executor that was never restored
@@ -118,17 +164,11 @@ impl crate::Paykit {
         let mut handoffs = Vec::new();
         let mut answered = true;
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
-            let known = self
-                .resume_lookups
-                .as_ref()
-                .and_then(|asked| asked.get(&attempt_id).cloned());
-            let answer = match known {
+            let answer = match self.resume_lookups.get(&attempt_id) {
                 Some(answer) => answer,
                 None => {
                     let answer = self.rail.payment_by(attempt_id, self.app_id()).await.ok();
-                    if let Some(asked) = self.resume_lookups.as_mut() {
-                        asked.insert(attempt_id, answer.clone());
-                    }
+                    self.resume_lookups.note(attempt_id, answer.clone());
                     answer
                 }
             };
@@ -447,6 +487,21 @@ mod tests {
     };
     use pubky_dispatch_client::clock::TestClock;
     use std::sync::Arc;
+
+    #[test]
+    fn test_resume_lookups_end_with_their_resume_however_it_ends() {
+        // A resume's lookups last only while it runs, a cancelled resume included, whose
+        // guard drops with its future (Paykit spec 7.2).
+        let lookups = ResumeLookups::default();
+        let id = AttemptId::from_bytes([5; 16]);
+        lookups.note(id, Some(Some(RailOutcome::Failed)));
+        assert!(lookups.get(&id).is_none());
+        let guard = lookups.start();
+        lookups.note(id, Some(Some(RailOutcome::Failed)));
+        assert_eq!(lookups.get(&id), Some(Some(Some(RailOutcome::Failed))));
+        drop(guard);
+        assert!(lookups.get(&id).is_none());
+    }
 
     #[test]
     fn test_grant_uses_the_proposals_authenticated_generation_interval() {
