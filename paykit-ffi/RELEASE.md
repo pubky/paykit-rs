@@ -94,9 +94,13 @@ Keep that exact archive for the release.
 The iOS build writes the release archive at
 `paykit-ffi/dist/ios/Paykit.xcframework.zip` and the prepared Swift sources under
 `paykit-ffi/dist/ios/Sources/Paykit/`. Keep this exact archive for upload.
-The packages workflow fails unless both committed files in
-`paykit-ffi/bindings/ios/` are byte-for-byte identical to these freshly generated
-sources. The AAR is `paykit-ffi/bindings/android/lib/build/outputs/aar/lib-release.aar`.
+The committed Paykit.swift and WalletRedaction.swift in `paykit-ffi/bindings/ios/`
+belong to the archive the root `Package.swift` names. While `Package.swift` names
+the workspace version and its tag doesn't exist yet, the packages workflow fails
+unless both are byte-for-byte identical to the sources it generates. Once the
+version is tagged they stay as released, and the workflow compiles its consumer
+against fresh sources and a fresh archive instead.
+The AAR is `paykit-ffi/bindings/android/lib/build/outputs/aar/lib-release.aar`.
 For local debugging, run `paykit-ffi/build_ios.sh` or `paykit-ffi/build_android.sh`.
 
 The consumer ProGuard rules in `bindings/android/lib/consumer-rules.pro` are not
@@ -139,22 +143,25 @@ minification. An app that minifies should run its own build against the AAR.
 
 1. Run `swift package compute-checksum paykit-ffi/dist/ios/Paykit.xcframework.zip`
    and compare it with the checksum in the tagged Package.swift.
-2. Create a GitHub release for that tag as a draft, with `target_commitish` set
-   to the full lowercase 40-hex SHA of the approved release commit. Attach the
-   exact verified `Paykit.xcframework.zip` whose checksum you checked against
-   `Package.swift`. Mark an alpha or candidate as a prerelease, then publish the
-   release. Both publish workflows read the expected commit only from this field
-   on a release run and refuse a branch name, tag name, abbreviated SHA or any
-   other value that is not a full lowercase 40-hex SHA.
-3. Publishing starts both package workflows. The **Gradle Package** and **npm
-   Package** workflows check out the tag and fail before building unless `HEAD`
-   exactly equals the approved commit. npm resolves that checked-out commit once
-   and uses it for every later checkout.
+2. Create a GitHub release for that tag as a draft, and attach the exact
+   `Paykit.xcframework.zip` whose checksum you checked against `Package.swift`.
+   Mark an alpha or candidate as a prerelease, then publish the release.
+   Publishing starts both package workflows.
+3. Each workflow takes the commit the tag named when the release was published,
+   the release event's commit, checks out the tag, and fails before building
+   unless the checkout is that commit. A tag moved after publication builds
+   nothing. The release's `target_commitish` isn't read: for a release made for
+   an existing tag, GitHub sets it to the default branch. The npm Package
+   workflow then checks out that one commit in every later job.
+   What the workflows check is that they build the commit the tag named. That the
+   commit is the approved one rests on the signed tag and on who may push `v*`
+   tags and publish releases (see [Before the first release](#before-the-first-release)).
 4. The **Gradle Package** workflow builds the AAR and publishes
    `com.synonym:paykit-android:$VERSION` to GitHub Packages. If publication has
-   not occurred, manually dispatch it with both the version or tag and the full
-   lowercase 40-hex SHA of the approved release commit. The same checked-out
-   `HEAD` assertion applies.
+   not occurred, run it by hand with the version or tag and the full 40-hex SHA
+   of the release commit; it builds only if the tag points at that commit. A
+   manual run trusts the person who starts it to name the approved commit:
+   only the tag check stands between that input and a publication.
 5. The **npm Package** workflow checks that the tag, the workspace version and
    `paykit-react-native/package.json` agree, builds the XCFramework and the
    Android libraries and bindings with the production `ubrn.config.yaml`, runs

@@ -14,6 +14,7 @@ on:
       - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "Package.swift"
       - ".github/workflows/packages.yml"
   pull_request:
     branches: [master, v0.2, "feat/**"]
@@ -25,6 +26,7 @@ on:
       - ".cargo/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "Package.swift"
       - ".github/workflows/packages.yml"
 
 concurrency:
@@ -53,12 +55,29 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the XCFramework archive
         run: paykit-ffi/build_ios.sh
-      - name: Check committed Swift sources against generated sources
+      # The committed Swift sources belong to the archive the root Package.swift names. Once that
+      # release is out they stay as released while the Rust moves on, so they are compared with
+      # this build only while Package.swift names the workspace version and its tag doesn't exist
+      # yet: from the release build that wrote them until the release is tagged.
+      - name: Check the committed Swift sources of an unreleased version
         run: |
           set -eu
+          workspace=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          tag="v$workspace"
+          if ! grep -Fxq "let tag = \"$tag\"" Package.swift; then
+            echo "Package.swift names another release than $tag: nothing to compare"
+            exit 0
+          fi
+          status=0
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || status=$?
+          case $status in
+            0) echo "$tag is released: its committed Swift sources stay as released"; exit 0 ;;
+            2) ;;
+            *) echo "Could not read whether $tag exists" >&2; exit 1 ;;
+          esac
           for name in Paykit.swift WalletRedaction.swift; do
             cmp -s "paykit-ffi/bindings/ios/$name" "paykit-ffi/dist/ios/Sources/Paykit/$name" || {
-              echo "$name differs from the freshly generated source" >&2
+              echo "$name differs from the source generated for unreleased $tag" >&2
               exit 1
             }
           done
