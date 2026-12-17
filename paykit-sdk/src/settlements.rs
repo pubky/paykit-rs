@@ -187,6 +187,8 @@ impl Paykit {
 
     /// Apply the receipt and the requested delivery in one batch. After a definite
     /// size refusal the user can omit the bucket and still compare its checked state.
+    /// A quota refusal leaves the batch kept and is never credited by hand, whatever
+    /// the user confirmed (Paykit wire 5.7).
     pub(crate) async fn submit_settlement_credit(
         &mut self,
         batch: OpBatch,
@@ -233,6 +235,8 @@ impl Paykit {
         if let AppError::Kept { error: cause, .. } = &error {
             // The receipt updates its checked live occurrence. Only the new bucket
             // needs another record slot (Paykit wire 5.7, Dispatch wire 6.4 and 9.3).
+            // A quota refusal leaves this batch kept with its receipt and mark, sent
+            // again once room frees (Dispatch spec 6.4).
             if creates_bucket && refused_record_key(cause) {
                 if let Err(storage) = self
                     .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
@@ -246,8 +250,10 @@ impl Paykit {
                 }
             }
         } else if matches!(&error, AppError::Dispatch(answer)
-            if matches!(answer.code(), Some(ErrorCode::QuotaExceeded | ErrorCode::TooLarge)))
+            if answer.code() == Some(ErrorCode::TooLarge))
         {
+            // Only a size refusal is dropped by the client and arrives bare, and only
+            // it opens the receipt-only path (Paykit wire 5.7).
             self.raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
                 .await?;
             if unmarked_confirmed {

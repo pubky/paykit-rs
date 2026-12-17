@@ -5,6 +5,12 @@ extension AcceptOptions: CustomStringConvertible, CustomDebugStringConvertible, 
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension AllowList: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AllowList(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension AllowancePeriodUsage: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowancePeriodUsage(<redacted>)" }
     public var debugDescription: String { description }
@@ -25,6 +31,12 @@ extension AllowanceUsage: CustomStringConvertible, CustomDebugStringConvertible,
 
 extension AllowanceView: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowanceView(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AllowedPeer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AllowedPeer(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -55,12 +67,6 @@ extension ClaimAttempt: CustomStringConvertible, CustomDebugStringConvertible, C
 
 extension ConversionRate: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ConversionRate(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
-extension DeletedRecord: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "DeletedRecord(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -131,8 +137,20 @@ extension ExtensionMessage: CustomStringConvertible, CustomDebugStringConvertibl
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension FlaggedSender: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "FlaggedSender(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension HeldList: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "HeldList(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension InviteCodeStatus: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "InviteCodeStatus(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -287,12 +305,6 @@ extension Receipt: CustomStringConvertible, CustomDebugStringConvertible, Custom
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
-extension ReceiptDeletion: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-    public var description: String { "ReceiptDeletion(<redacted>)" }
-    public var debugDescription: String { description }
-    public var customMirror: Mirror { Mirror(self, children: [:]) }
-}
-
 extension ReceiptDetails: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "ReceiptDetails(<redacted>)" }
     public var debugDescription: String { description }
@@ -319,6 +331,12 @@ extension Recurrence: CustomStringConvertible, CustomDebugStringConvertible, Cus
 
 extension RecurringRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RecurringRequest(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension ReplyGrant: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ReplyGrant(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -355,6 +373,12 @@ extension RetainedReceipt: CustomStringConvertible, CustomDebugStringConvertible
 
 extension SelectedEndpoints: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "SelectedEndpoints(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SelfEnrollmentApproval: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SelfEnrollmentApproval(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -631,6 +655,12 @@ extension RefusalKind: CustomStringConvertible, CustomDebugStringConvertible, Cu
 
 extension RefusedCall: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "RefusedCall(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension ReplyOrigin: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ReplyOrigin(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }

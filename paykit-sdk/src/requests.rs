@@ -112,7 +112,10 @@ pub struct RequestDraft {
     pub metadata: Option<Map<String, Value>>,
     /// An invitation to present when delivering this request to the payer's Dispatch
     /// (Dispatch spec 7). It is transport data, outside the signed payment request body,
-    /// and grants no payment approval. `None` uses ordinary admission.
+    /// and grants no payment approval. `None` uses ordinary admission. Once a delivery that
+    /// presented the code is answered `403 not_admitted`, later tries present no code: the
+    /// request is delivered only by ordinary admission, and arrives with no invitation
+    /// reference (Dispatch spec 11).
     pub invite_code: Option<String>,
 }
 
@@ -237,6 +240,9 @@ impl RequestDraft {
 
     /// Present `code` when the Dispatch delivers this request. Queuing and retrying keep
     /// the same signed request; the code is not payment consent (Dispatch spec 7, 11).
+    /// Once a delivery that presented the code is answered `403 not_admitted`, later tries
+    /// present no code: the request is delivered only by ordinary admission, and arrives
+    /// with no invitation reference (Dispatch spec 11).
     #[must_use]
     pub fn with_invite_code(mut self, code: String) -> Self {
         self.invite_code = Some(code);
@@ -1003,6 +1009,14 @@ impl Paykit {
     /// occurrence doesn't allow: before the request's `created_at` less the method's declared
     /// tolerance, after its payment deadline, or outside the validity of the destination or
     /// rates it was paid by, unless the record holds its receipt already; the rail's errors.
+    /// [`Paykit::confirm_payment`] runs these checks too, and refuses further as its own list
+    /// says. This call also refuses with [`Refusal::SettlementBucketFull`] when the
+    /// settlement's bucket can't take its mark, [`Refusal::CreditHistoryLost`] when the
+    /// record lost its credit history to a delete, and [`Refusal::HeldForUser`] with
+    /// [`crate::HeldForUserReason::RecordUnreadable`] while the record's current write wasn't
+    /// accepted. It reads the settlement's bucket and can raise
+    /// [`crate::NoticeKind::CreditNeedsUser`] and [`crate::NoticeKind::SettlementBucketFull`].
+    /// Only [`Paykit::confirm_payment_with`] carries the user's confirmation.
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1540,7 +1554,14 @@ impl Paykit {
     /// record, or another of the same payer, was seen divergent and its user hasn't
     /// confirmed it as the refusal shows it, that it may hold a credit
     /// ([`crate::DivergentRecord::may_hold_credit`]), or the messages kept over it wait to
-    /// be written.
+    /// be written; [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked
+    /// credit, when the Dispatch refuses the write of the settlement's bucket without
+    /// keeping the batch, as for its size (`too_large`, Paykit wire 5.7);
+    /// [`PaykitError::SettlementNoticeUnavailable`] when
+    /// a new bucket gets no record slot, the batch stays kept, and its warning can't be
+    /// saved; [`PaykitError::Conflict`] when the record keeps changing under the write;
+    /// [`Refusal::NotNow`] with [`crate::NotNowReason::CallAgain`] when the receipt's
+    /// message ID was already used in the record.
     pub async fn confirm_payment(&mut self, record: &[u8; 32]) -> Result<Option<String>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();

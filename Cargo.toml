@@ -23,10 +23,13 @@ thiserror = "2"
 
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea", default-features = false }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "009bd939bc1e9a7e20a1db794373975252b520ea" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+# The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
+# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above.
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "6c8b8123815546ac44ce1e5446a53e9d811a63b4" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }
@@ -43,3 +46,14 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# The Android library is built with this profile (paykit-ffi/build_android.sh) for a smaller
+# download. opt-level "s", not "z": "z" made the paykit-lib tests use about 47% more CPU time,
+# "s" about 7%. panic must stay "unwind": UniFFI turns a Rust panic into a Kotlin error only when
+# it unwinds. Cargo reads profiles only from this workspace root.
+[profile.release-smaller]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"

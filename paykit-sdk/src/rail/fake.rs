@@ -79,6 +79,8 @@ struct Inner {
     lookups_failing: u64,
     unavailable_lookups: Vec<AttemptId>,
     refused_lookups: Vec<AttemptId>,
+    makers: Vec<(AttemptId, [u8; 16])>,
+    lookups: Vec<AttemptId>,
     next_proof: Option<Map<String, Value>>,
     calls: BTreeMap<AttemptId, u64>,
     call_amounts: BTreeMap<AttemptId, Vec<PaymentAmount>>,
@@ -140,6 +142,22 @@ impl FakeRail {
 
     fn now(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_ms())
+    }
+
+    /// The makers the SDK named, in order, each time it asked for the history of `key`
+    /// through [`Rail::payment_by`].
+    pub fn makers_asked(&self, key: &AttemptId) -> Vec<[u8; 16]> {
+        self.lock()
+            .makers
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, maker)| *maker)
+            .collect()
+    }
+
+    /// How many times the SDK asked for the history of `key`, through either method.
+    pub fn lookups_asked(&self, key: &AttemptId) -> usize {
+        self.lock().lookups.iter().filter(|k| *k == key).count()
     }
 
     /// Bind this rail instance to one payer for account-wide enumeration after restore.
@@ -610,11 +628,21 @@ impl Rail for FakeRail {
         Box::pin(async move { answer })
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        self.lock().makers.push((idempotency_key, maker));
+        self.payment(idempotency_key)
+    }
+
     fn payment(
         &self,
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         let mut inner = self.lock();
+        inner.lookups.push(idempotency_key);
         if inner.refused_lookups.contains(&idempotency_key) {
             drop(inner);
             return Box::pin(async {
@@ -780,6 +808,29 @@ mod tests {
         ));
         rail.forget_history(&key);
         assert_eq!(rail.payment(key).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_payment_by_answers_as_payment_and_keeps_the_maker() {
+        let rail = FakeRail::new();
+        rail.pay(payment(6, "a")).await.unwrap();
+        let key = AttemptId::from_bytes([6; 16]);
+        assert_eq!(
+            rail.payment_by(key, [7; 16]).await.unwrap(),
+            rail.payment(key).await.unwrap()
+        );
+        assert_eq!(rail.makers_asked(&key), vec![[7; 16]]);
+        assert_eq!(rail.lookups_asked(&key), 2);
+    }
+
+    #[tokio::test]
+    async fn test_fake_rail_payment_alone_names_no_maker() {
+        let rail = FakeRail::new();
+        rail.pay(payment(8, "a")).await.unwrap();
+        let key = AttemptId::from_bytes([8; 16]);
+        assert!(rail.payment(key).await.unwrap().is_some());
+        assert!(rail.makers_asked(&key).is_empty());
+        assert_eq!(rail.lookups_asked(&key), 1);
     }
 
     #[test]
