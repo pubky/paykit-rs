@@ -7,6 +7,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The route solver is now the Paykit Router: the `paykit-solver` crate is
+  `paykit-router` (`paykit_router`, with `RouterError` for `SolverError`), and
+  its spec moved to `specs/router/router-modes.md`. Routing is unchanged.
 - The Android AAR's native library is built for size (opt-level `s`,
   LTO, one codegen unit), so its arm64 library shrinks from 34.2 MB to 15.7 MB
   and its armeabi-v7a library from 24.1 MB to 12.1 MB.
