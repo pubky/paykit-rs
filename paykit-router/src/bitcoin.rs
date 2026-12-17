@@ -27,7 +27,7 @@ use crate::destination::destination;
 use crate::identifiers::{IdentifierFacts, IdentifierTable};
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError, TrustPolicy,
+    RouterError, TrustPolicy,
 };
 
 pub use ::bitcoin::Network;
@@ -101,7 +101,7 @@ pub struct ServiceLeg {
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
     /// Whether the service is a new party: neither one of the payer's Contacts nor a service the
-    /// wallet already holds a balance with (solver-modes Section 2).
+    /// wallet already holds a balance with (router-modes Section 2).
     pub new_party: bool,
     /// The leg's named trust assumptions beyond its atomicity class; each must be in
     /// [`TrustPolicy::allowed_trust`].
@@ -117,9 +117,9 @@ pub struct ServiceLeg {
 pub struct Request {
     /// What the Payee must receive, in millisatoshis. Lightning pays it to the millisatoshi; on
     /// chain and through a service leg it is rounded up once to a whole satoshi (Paykit spec 7.2,
-    /// solver-modes Section 2), so 50,000.1 sats is paid as 50,001.
+    /// router-modes Section 2), so 50,000.1 sats is paid as 50,001.
     pub amount_msat: u64,
-    /// All of the Payee's current Payment Endpoints. Pass the full list: the solver picks the
+    /// All of the Payee's current Payment Endpoints. Pass the full list: the router picks the
     /// endpoint, checking BOLT11 invoices and BOLT12 offers for network, expiry and amount.
     pub endpoints: Vec<Endpoint>,
     /// The wallet's Lightning balance, its balances that pay Lightning directly included.
@@ -129,7 +129,7 @@ pub struct Request {
     /// Service legs, each already quoted. Quote them only when the first of [`candidates`] for
     /// the request without them, as [`crate::rank`] orders them, does not end discovery in the
     /// mode ([`crate::ends_discovery`]): a quote that carries the Payee's address and amount is a
-    /// request for quote, which solver-modes Section 3 item 2 sends only then, so quoting early
+    /// request for quote, which router-modes Section 3 item 2 sends only then, so quoting early
     /// tells the service about a payment Lightning or on chain would have made directly.
     pub service_legs: Vec<ServiceLeg>,
     /// When the payment must have settled, in milliseconds since the Unix epoch; `None` when
@@ -138,11 +138,11 @@ pub struct Request {
     /// The `route_id`s of routes whose attempts already failed for this payment.
     pub excluded_routes: Vec<String>,
     /// Gate 3's atomicity floors and the `trust` and `via` labels the wallet accepts
-    /// (solver-modes Section 3.1): a candidate it doesn't admit is left out.
+    /// (router-modes Section 3.1): a candidate it doesn't admit is left out.
     pub trust: TrustPolicy,
 }
 
-/// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
+/// The route the router picked. Its `Debug` leaves out the destination's digest in `route_id`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Route {
     /// The wallet pays this endpoint from its own balance.
@@ -672,7 +672,7 @@ pub fn candidates(request: &Request, network: Network, now_ms: u64) -> Vec<(Cand
 ///
 /// # Errors
 ///
-/// [`SolverError::ZeroAmount`] for a zero amount, and [`SolverError::DuplicateRouteId`] when two
+/// [`RouterError::ZeroAmount`] for a zero amount, and [`RouterError::DuplicateRouteId`] when two
 /// service legs share a service, offer and endpoint.
 pub fn route_payment(
     request: &Request,
@@ -680,9 +680,9 @@ pub fn route_payment(
     policy: &Policy,
     network: Network,
     now_ms: u64,
-) -> Result<Route, SolverError> {
+) -> Result<Route, RouterError> {
     if request.amount_msat == 0 {
-        return Err(SolverError::ZeroAmount);
+        return Err(RouterError::ZeroAmount);
     }
     let mut found = candidates(request, network, now_ms);
     if found.is_empty() {
@@ -1294,7 +1294,7 @@ mod tests {
                 Network::Regtest,
                 NOW_MS,
             ),
-            Err(SolverError::ZeroAmount)
+            Err(RouterError::ZeroAmount)
         );
     }
 

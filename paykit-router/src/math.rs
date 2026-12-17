@@ -1,5 +1,5 @@
 //! Exact `a * b / c` on `u128` amounts scaled by 10^18, through a 256-bit product, so a
-//! conversion or a premium never overflows silently (solver-modes Section 2.1).
+//! conversion or a premium never overflows silently (router-modes Section 2.1).
 
 const LOW: u128 = u64::MAX as u128;
 
