@@ -73,9 +73,11 @@ impl NativeWallet {
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
-    /// when the caller stops waiting. The host guards against duplicate submits, and after an
-    /// interrupted call reads `payments`, `payment_outcomes` or `resume_payments` before it
-    /// pays a reusable endpoint again (Paykit spec 7.2).
+    /// when the caller stops waiting. The host guards against duplicate submits. After an
+    /// interrupted call it resolves any open attempt through `payments` and
+    /// `resume_payments` before it pays a reusable endpoint again: the attempt is journaled
+    /// before the payment method is called, so an empty `payment_outcomes` doesn't show that
+    /// nothing was handed off (Paykit spec 7.2).
     pub async fn pay_without_request(
         &self,
         payee: Vec<u8>,
