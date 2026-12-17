@@ -768,9 +768,6 @@ pub struct Paykit {
     /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
     /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
     pub(crate) resume_lookups: crate::executor::ResumeLookups,
-    /// The attempt whose outcome an Allowance ledger write records while its base is read:
-    /// own lookups keep no paid answer in its journal entry, which the write's caller holds.
-    pub(crate) writing_outcome: crate::executor::WritingOutcome,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
@@ -897,7 +894,6 @@ impl Paykit {
             timer,
             lookups: HashMap::new(),
             resume_lookups: Default::default(),
-            writing_outcome: Default::default(),
             last_public_read: None,
             config,
             first_read_done: false,

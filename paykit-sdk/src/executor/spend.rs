@@ -787,13 +787,10 @@ impl Paykit {
         }
         let id = under.id()?;
         let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
-        // The ledger's own lookups leave this attempt's journal entry to this write: the
-        // caller holds the entry and writes it back after. A payment that read shows made is
-        // still kept as seen, and no `failed` goes into the ledger for it.
-        let base = {
-            let _writing = self.writing_outcome.start(entry.attempt()?);
-            Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await
-        };
+        // A payment the ledger's own lookups show made is kept as seen, with its proof, and
+        // no `failed` goes into the ledger for it; the caller then writes nothing of the
+        // failure (Paykit spec 7.2, "Failed means definitively not paid").
+        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await;
         let Some(mut checked) = base? else {
             return Ok(batch);
         };

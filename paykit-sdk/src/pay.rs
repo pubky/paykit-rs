@@ -6797,6 +6797,10 @@ impl Paykit {
             }
             if step.is_some() {
                 batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
+                // The ledger's read may have seen the payment made: no failure goes over it.
+                if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
+                    return Ok(Written::PaidSeen);
+                }
             }
             let mut finished = entry.clone();
             if paid {
@@ -7947,6 +7951,15 @@ impl Paykit {
             let Some(mut entry) = on_heap(|| self.at_its_turn(listed)).await? else {
                 continue;
             };
+            // A finished entry the ledger's own lookups learned paid in this resume has its
+            // proof journaled: its outcome is written and the proof sent here (Paykit spec 7.2).
+            let attempt_id = entry.attempt()?;
+            if self.resume_lookups.learned_paid(&attempt_id) {
+                if entry.stage == Stage::RailPaid && asked.insert(attempt_id) {
+                    out.push(self.report(&mut entry).await?);
+                }
+                continue;
+            }
             if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
                 continue;
             }
@@ -7965,7 +7978,6 @@ impl Paykit {
                     .await?;
                 continue;
             }
-            let attempt_id = entry.attempt()?;
             if !asked.insert(attempt_id) {
                 continue;
             }
