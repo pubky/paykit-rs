@@ -336,8 +336,8 @@ async fn test_offline_public_restored_open_attempt_uses_failed_history_that_surv
 }
 
 #[tokio::test]
-async fn test_offline_public_restored_open_attempt_uses_paid_history_that_does_not_survive_restore()
-{
+async fn test_offline_public_restored_open_attempt_ignores_paid_history_that_does_not_survive_restore(
+) {
     let (world, mut restored, id) = restored_open_attempt_with_history(false).await;
     world.rail.settle(&id, true);
     let outcomes = restored.resume_payments().await.unwrap();

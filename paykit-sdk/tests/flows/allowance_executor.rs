@@ -7612,6 +7612,14 @@ impl paykit_sdk::Rail for OtherAmountRail {
         self.fake.payment_by(idempotency_key, maker)
     }
 
+    fn handoff_answer(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> Option<paykit_sdk::rail::RailOutcome> {
+        self.fake.handoff_answer(idempotency_key, maker)
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

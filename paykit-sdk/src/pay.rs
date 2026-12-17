@@ -2027,6 +2027,22 @@ impl MethodAnswer {
     }
 }
 
+/// What a lookup of a handoff's outcome is for ([`Paykit::method_answer_for`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Ask {
+    /// The attempt's outcome: the method's own answer to the handoff ends the question.
+    Outcome,
+    /// Whether an attempt the claim shows `failed` or `unknown` may be paid after all, before
+    /// anything that would let a second payment go: a payment reported failed may still
+    /// complete (Paykit spec 7.1, No new attempt once paid; 7.2). Only the method's own `Paid`
+    /// ends the question; otherwise the method's history is read when it keeps one
+    /// (`history`), and without one the method's own answer, if any, stands.
+    StillPaid {
+        /// The method keeps a history to read ([`RailDeclaration::history`]).
+        history: bool,
+    },
+}
+
 /// Whether the Allowance an attempt was reserved under has expired by the later of the
 /// device clock `now` and the highest service time verified, `service_time`.
 fn allowance_expired(entry: &JournalEntry, now: u64, service_time: Option<u64>) -> bool {
@@ -4098,14 +4114,10 @@ impl Paykit {
         for (attempt, failed, other_app, maker) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let mut answer = if declaration.history {
-                self.method_answer(attempt, maker).await?
-            } else {
-                MethodAnswer {
-                    outcome: None,
-                    own: false,
-                }
+            let ask = Ask::StillPaid {
+                history: declaration.history,
             };
+            let mut answer = self.method_answer_for(attempt, maker, ask).await?;
             let mut stale_paid = false;
             if let Some(RailOutcome::Paid(paid)) = &answer.outcome {
                 let entry = self.journal_entry_on(&attempt, obligation).await?;
@@ -7837,10 +7849,31 @@ impl Paykit {
         attempt_id: AttemptId,
         maker: [u8; 16],
     ) -> std::result::Result<MethodAnswer, RailError> {
-        if let Some(own) = self.rail.handoff_answer(attempt_id, maker) {
+        self.method_answer_for(attempt_id, maker, Ask::Outcome)
+            .await
+    }
+
+    /// [`Paykit::method_answer`], for what the lookup is for ([`Ask`]).
+    ///
+    /// # Errors
+    ///
+    /// The method's error from [`crate::Rail::payment_by`].
+    pub(crate) async fn method_answer_for(
+        &self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+        ask: Ask,
+    ) -> std::result::Result<MethodAnswer, RailError> {
+        let own = self.rail.handoff_answer(attempt_id, maker);
+        let history = match (ask, &own) {
+            (Ask::Outcome, Some(_)) | (_, Some(RailOutcome::Paid(_))) => false,
+            (Ask::Outcome, None) => true,
+            (Ask::StillPaid { history }, _) => history,
+        };
+        if !history {
             return Ok(MethodAnswer {
-                outcome: Some(own),
-                own: true,
+                own: own.is_some(),
+                outcome: own,
             });
         }
         let outcome = self.rail.payment_by(attempt_id, maker).await?;

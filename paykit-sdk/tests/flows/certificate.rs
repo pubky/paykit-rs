@@ -1067,7 +1067,7 @@ async fn test_certificate_reduced_scope_restored_open_attempt_uses_failed_histor
 }
 
 #[tokio::test]
-async fn test_certificate_reduced_scope_restored_open_attempt_uses_paid_history_that_does_not_survive_restore(
+async fn test_certificate_reduced_scope_restored_open_attempt_ignores_paid_history_that_does_not_survive_restore(
 ) {
     let (w, mut restored, attempt_id) =
         reduced_scope_restored_open_attempt_with_history(false).await;

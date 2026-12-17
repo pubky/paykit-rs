@@ -1363,6 +1363,134 @@ async fn test_resume_reconcile_failed_history_after_a_past_restore_resolves_unkn
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// A request payment whose open attempt the user resolved `resolution`, on a method that
+/// keeps a history or not, and the method's `Paid` answer for it, read before the history
+/// was set.
+async fn resolved_attempt(
+    history: bool,
+    resolution: Resolution,
+) -> (
+    World,
+    Paykit,
+    RequestRef,
+    AttemptId,
+    paykit_sdk::rail::RailOutcome,
+) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    if resolution == Resolution::Unknown {
+        let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+        w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    }
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            resolution,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail.settle(&attempt_id, true);
+    let paid = w.rail.payment(attempt_id).await.unwrap().unwrap();
+    assert!(matches!(paid, paykit_sdk::rail::RailOutcome::Paid(_)));
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(history),
+    );
+    (w, wallet, request, attempt_id, paid)
+}
+
+/// The request isn't paid again: the earlier attempt was paid.
+async fn assert_not_paid_again(w: &World, wallet: &mut Paykit, request: &RequestRef) {
+    let refused = wallet
+        .pay_request(request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// A payment reported failed may still complete: the method's own `Failed`, kept from the
+/// handoff, doesn't hide a history that shows the attempt paid since, before a replacement
+/// (Paykit spec 7.1, No new attempt once paid; 7.2).
+#[tokio::test]
+async fn test_resume_kept_failed_answer_does_not_hide_later_paid_history() {
+    let (w, mut wallet, request, attempt_id, _) = resolved_attempt(true, Resolution::Failed).await;
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    assert_not_paid_again(&w, &mut wallet, &request).await;
+}
+
+/// The reconcile doesn't write `failed` from a kept failure over a history that shows the
+/// attempt paid since: an attempt made after the backup, on a method whose history survives
+/// a restore (Paykit spec 7.2, 7.3).
+#[tokio::test]
+async fn test_resume_reconcile_kept_failed_answer_does_not_hide_later_paid_history() {
+    let (w, mut restored, attempt_id) = restored_attempt_after_backup(Some(true), true).await;
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let report = restored.reconcile().await.unwrap();
+    assert!(
+        !report
+            .resolved
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{report:?}"
+    );
+    let obligation = restored.payments().await.unwrap()[0].obligation;
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Done);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The method's own `Paid` answer to the handoff counts before a replacement even when the
+/// method keeps no history (Paykit spec 7.1, No new attempt once paid).
+#[tokio::test]
+async fn test_resume_kept_paid_answer_without_history_refuses_a_replacement_of_failed() {
+    let (w, mut wallet, request, attempt_id, paid) =
+        resolved_attempt(false, Resolution::Failed).await;
+    w.rail.keep_handoff_answer(&attempt_id, paid);
+    assert_not_paid_again(&w, &mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_resume_kept_paid_answer_without_history_refuses_a_replacement_of_unknown() {
+    let (w, mut wallet, request, attempt_id, paid) =
+        resolved_attempt(false, Resolution::Unknown).await;
+    w.rail.keep_handoff_answer(&attempt_id, paid);
+    assert_not_paid_again(&w, &mut wallet, &request).await;
+}
+
 /// The outcome and orphan window, in seconds, of `attempt` on the claim of `obligation`, as
 /// `app` reads it.
 async fn claim_attempt(
@@ -3679,6 +3807,17 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
                 Box::pin(async { Ok(None) })
             } else {
                 self.inner.payment_by(idempotency_key, maker)
+            }
+        }
+        fn handoff_answer(
+            &self,
+            idempotency_key: paykit_lib::AttemptId,
+            maker: [u8; 16],
+        ) -> Option<paykit_sdk::RailOutcome> {
+            if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
+                None
+            } else {
+                self.inner.handoff_answer(idempotency_key, maker)
             }
         }
         fn verify<'a>(
