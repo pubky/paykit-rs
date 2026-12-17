@@ -59,6 +59,60 @@ async fn wallet_inventory(rail: &dyn Rail, payer: [u8; 32]) -> Option<Vec<Allowa
     rail.allowance_history(payer).await.ok()?
 }
 
+/// This executor's own method's answer for each attempt its ledger lists that isn't `done`,
+/// in place of the account-wide history, for an executor that was never restored and has
+/// held every grant of the Allowance (Paykit spec 8.3, Own lookups outside a restore). Every
+/// attempt in such an executor's ledger is one this app made: the initial ledger is empty,
+/// and only its own executor batches add entries; the host answers the lookup for every
+/// installation of the App ID (Paykit spec 11). So its method's lookup answers for each of them, and `None` from a method that
+/// keeps its history for good means the attempt was never handed off ("Not listed"), the
+/// reading Paykit spec 7.2 already makes of an own attempt within the retention. A method
+/// whose history has a retention gives no answer this way, since an attempt's age can't be
+/// told from the ledger alone: `None`, which holds automatic payment, as an unreadable
+/// history does. A method without history, or a lookup that fails, answers `None` too.
+///
+/// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
+/// history. Outside a restore none exists without a rollback: the executor journals the
+/// attempt and writes its ledger entry and claim opening in one batch before the handoff
+/// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
+/// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
+async fn own_attempts_inventory(
+    rail: &dyn Rail,
+    maker: [u8; 16],
+    asset: &paykit_lib::Asset,
+    ledger: &Ledger,
+) -> Option<Vec<AllowanceHandoff>> {
+    let declaration = rail.declaration();
+    if !declaration.history || declaration.history_retention_ms.is_some() {
+        return None;
+    }
+    let open = ledger
+        .entries
+        .iter()
+        .filter(|entry| entry.outcome != Some(paykit_lib::allowances::EntryOutcome::Done))
+        .map(|entry| (entry.attempt_id, &entry.asset, &entry.value));
+    let compacted = ledger
+        .failed
+        .iter()
+        .map(|item| (item.attempt_id, asset, &item.value));
+    let mut handoffs = Vec::new();
+    for (attempt_id, asset, value) in open.chain(compacted) {
+        // `None`: never handed off, so not listed.
+        let Some(outcome) = rail.payment_by(attempt_id, maker).await.ok()? else {
+            continue;
+        };
+        handoffs.push(AllowanceHandoff {
+            attempt_id,
+            amount: paykit_lib::PaymentAmount {
+                value: value.clone(),
+                asset: asset.clone(),
+            },
+            outcome,
+        });
+    }
+    Some(handoffs)
+}
+
 /// What the payment method's history shows of an attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MethodShows {

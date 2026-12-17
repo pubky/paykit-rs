@@ -18,7 +18,7 @@ use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
 use super::outcomes::PayerHistory;
 use super::ExecutorHistory;
-use super::{reconciled_usage, wallet_inventory, Accounting};
+use super::{own_attempts_inventory, reconciled_usage, wallet_inventory, Accounting};
 use crate::allowances::allowance_target;
 use crate::state::key;
 use crate::{Paykit, Result};
@@ -932,7 +932,25 @@ impl Paykit {
                 Default::default(),
             )));
         }
-        let Some(inventory) = wallet_inventory(&*self.rail, self.identity()).await else {
+        // The account-wide history when the method gives one; else, for an executor never
+        // restored that has held every grant of the Allowance, its own method's answer for
+        // each attempt its ledger lists (Paykit spec 8.3, Own lookups outside a restore). A
+        // restored executor needs the account-wide history (Paykit spec 8.3, Resuming the
+        // same executor). This version writes no repair.
+        let own_grants = accepted
+            .record
+            .grants
+            .iter()
+            .all(|entry| entry.grant.app_id == self.app_id());
+        let inventory = match wallet_inventory(&*self.rail, self.identity()).await {
+            Some(inventory) => Some(inventory),
+            None if !checkpoint.restored && own_grants => {
+                own_attempts_inventory(&*self.rail, self.app_id(), &proposed.terms.asset, &ledger)
+                    .await
+            }
+            None => None,
+        };
+        let Some(inventory) = inventory else {
             return Ok(None);
         };
         let mut compactions: Vec<_> = if ledger.count == 0 {

@@ -602,6 +602,14 @@ pub trait Rail: Send + Sync {
     /// of that history cannot be accounted for. Only a complete scan may return `Some`,
     /// including `Some(vec![])` for an account that has never submitted a payment.
     ///
+    /// Only a restored executor needs it. While it answers `None`, an executor never restored
+    /// asks [`Rail::payment_by`] instead for each attempt its Allowance ledger lists that isn't
+    /// `done`, when the method keeps its history for good (no
+    /// [`RailDeclaration::history_retention_ms`]): an attempt that lookup doesn't know reads as
+    /// never handed off (Paykit spec 8.3, Own lookups outside a restore). A wallet that shares
+    /// its App ID across installations answers that lookup for all of them, or supplies this
+    /// history (Paykit spec 11, App IDs across installations).
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the wallet cannot read its payment history.
