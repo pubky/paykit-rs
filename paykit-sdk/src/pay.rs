@@ -9006,16 +9006,27 @@ impl Paykit {
             }
         }
         let carrier = entry.kept_carrier(&self.identity())?;
-        let destination = self
-            .destination_valid(
-                &entry.payee,
-                &entry.destination,
-                &carrier,
-                entry.request_hash()?.as_ref(),
-                &payee.doc,
-                now,
-            )
-            .is_ok();
+        let destination = match self.destination_valid(
+            &entry.payee,
+            &entry.destination,
+            &carrier,
+            entry.request_hash()?.as_ref(),
+            &payee.doc,
+            now,
+        ) {
+            Ok(()) => true,
+            // A public endpoint whose record expired since the pay gate, judged on the clocks
+            // now, refuses a first handoff, which submitted nothing: its attempt is written
+            // `failed` (Paykit spec 4, 7.2). A repeat, whose first call may have paid, and a
+            // request's own destination hold as before.
+            Err(refusal @ Refusal::Destination(_))
+                if matches!(kind, Handoff::First { .. })
+                    && entry.destination.source()? == DestinationSource::Public =>
+            {
+                return Ok(FinalCheck::Refused(refusal));
+            }
+            Err(_) => false,
+        };
         // An alarm or a restore question raised during any await holds the payment back
         // (Dispatch spec 10.1, 12.4).
         let clear_but_the_copy = may_attempt

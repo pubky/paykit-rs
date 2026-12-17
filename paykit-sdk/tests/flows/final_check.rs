@@ -4632,3 +4632,45 @@ async fn test_final_check_payee_copy_aged_with_the_allowance_expiring_during_the
         entries[0].outcome
     );
 }
+
+#[tokio::test]
+async fn test_final_check_public_record_expiring_after_the_pay_gate_fails_the_attempt() {
+    // Bob's record expires a minute after it is published. Alice pays his request to his
+    // public endpoint, and the record expires once the acceptance is journaled: after the pay
+    // gate, while every copy is still fresh, so only the final payment check sees it. The
+    // first handoff submitted nothing, so its attempt is written `failed`, never left open
+    // (Paykit spec 4, 7.2).
+    let w = World::new();
+    let store = Arc::new(HookedStore::default());
+    let mut payer = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    payer.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut invoice = draft("1", w.clock.now_ms());
+    invoice.destination = paykit_lib::bodies::RequestDestination::Any;
+    let request = request_from(&mut shop, w.alice_id(), invoice).await;
+    payer.receive(None).await.unwrap();
+    let expires = w.clock.now_ms() + 60_000;
+    crate::public::publish(
+        &w,
+        crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop"),
+        Some(expires),
+    );
+    let clock = Arc::clone(&w.clock);
+    store.on_acceptance_journaled(Box::new(move || clock.set_ms(expires + 1_000)));
+    let result = payer
+        .pay_request(&request, crate::public::public_to_bob(&w).options)
+        .await
+        .outcome;
+    let refused = result.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let attempt = payer.payments().await.unwrap().remove(0);
+    assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
+}
+
