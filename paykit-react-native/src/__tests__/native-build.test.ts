@@ -1,5 +1,12 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { load } from 'js-yaml';
 
@@ -364,5 +371,248 @@ describe('Test wallet build', () => {
     );
     expect(result.stderr).toBe('');
     expect(JSON.parse(result.stdout)).toEqual([true, true, true, false]);
+  });
+});
+
+describe('Release workflows', () => {
+  type Step = { name?: string; env?: Record<string, string>; run?: string };
+  type Workflow = { jobs: Record<string, { steps: Step[] }> };
+
+  function step(file: string, job: string, name: string): Step {
+    const workflow = load(
+      read(repoRoot, '.github/workflows', file)
+    ) as Workflow;
+    const found = workflow.jobs[job]!.steps.find((s) => s.name === name);
+    expect(found?.run).toBeDefined();
+    return found!;
+  }
+
+  // Runs a step's script as GitHub runs a bash step, in `cwd`, with only
+  // `env` and a scratch GITHUB_OUTPUT. Git reads no user or system config.
+  function run(script: string, cwd: string, env: Record<string, string>) {
+    const output = path.join(cwd, '.github-output');
+    writeFileSync(output, '');
+    const result = spawnSync(
+      'bash',
+      ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script],
+      {
+        cwd,
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          HOME: cwd,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_CONFIG_NOSYSTEM: '1',
+          GITHUB_OUTPUT: output,
+          ...env,
+        },
+      }
+    );
+    return { ...result, output: readFileSync(output, 'utf8') };
+  }
+
+  function git(cwd: string, ...args: string[]): string {
+    const result = spawnSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        HOME: cwd,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.invalid',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.invalid',
+      },
+    });
+    expect(result.status).toBe(0);
+    return result.stdout.trim();
+  }
+
+  let dirs: string[] = [];
+  function scratch(): string {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'paykit-release-'));
+    dirs.push(dir);
+    return dir;
+  }
+  afterEach(() => {
+    for (const dir of dirs) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    dirs = [];
+  });
+
+  // A repository whose tag v0.2.0-rc1 points at its second commit.
+  function tagged(): { dir: string; first: string; second: string } {
+    const dir = scratch();
+    git(dir, 'init', '-q');
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'first');
+    const first = git(dir, 'rev-parse', 'HEAD');
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'second');
+    const second = git(dir, 'rev-parse', 'HEAD');
+    git(dir, 'tag', 'v0.2.0-rc1');
+    return { dir, first, second };
+  }
+
+  test('test_release_workflows_take_the_release_event_commit', () => {
+    // A release made for an existing tag carries the default branch in
+    // target_commitish, so both workflows take the event's commit instead.
+    for (const file of ['gradle-publish.yml', 'npm-publish.yml']) {
+      expect(read(repoRoot, '.github/workflows', file)).not.toContain(
+        'github.event.release.target_commitish'
+      );
+    }
+    const gradle = step(
+      'gradle-publish.yml',
+      'publish',
+      'Select the release tag and its commit'
+    );
+    expect(gradle.env?.EVENT_COMMIT).toBe('${{ github.sha }}');
+    expect(gradle.env?.MANUAL_COMMIT).toBe('${{ inputs.commit }}');
+    const npm = step(
+      'npm-publish.yml',
+      'version',
+      'Check the tag points at the expected commit'
+    );
+    expect(npm.env?.EXPECTED_COMMIT).toBe('${{ github.sha }}');
+  });
+
+  test('test_gradle_publish_selects_the_commit_of_its_event', () => {
+    const { run: script } = step(
+      'gradle-publish.yml',
+      'publish',
+      'Select the release tag and its commit'
+    );
+    const dir = scratch();
+    const sha = 'a'.repeat(40);
+    const select = (env: Record<string, string>) =>
+      run(script!, dir, {
+        REQUESTED: 'v0.2.0-rc1',
+        MANUAL_COMMIT: '',
+        EVENT_COMMIT: '',
+        ...env,
+      });
+
+    const release = select({ GITHUB_EVENT_NAME: 'release', EVENT_COMMIT: sha });
+    expect(release.status).toBe(0);
+    expect(release.output).toContain(`commit=${sha}\n`);
+    expect(release.output).toContain('tag=v0.2.0-rc1\n');
+    // A manual run takes the SHA its starter gives, never the event's.
+    const manual = select({
+      GITHUB_EVENT_NAME: 'workflow_dispatch',
+      REQUESTED: '0.2.0-rc1',
+      MANUAL_COMMIT: sha,
+      EVENT_COMMIT: 'b'.repeat(40),
+    });
+    expect(manual.status).toBe(0);
+    expect(manual.output).toContain(`commit=${sha}\n`);
+    for (const commit of [
+      'master',
+      'v0.2.0-rc1',
+      'a'.repeat(39),
+      'A'.repeat(40),
+    ]) {
+      const refused = select({
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        MANUAL_COMMIT: commit,
+      });
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain('Expected the full 40-hex commit SHA');
+    }
+    expect(
+      select({ GITHUB_EVENT_NAME: 'push', EVENT_COMMIT: sha }).status
+    ).not.toBe(0);
+  });
+
+  test('test_release_workflows_build_only_the_commit_the_tag_named', () => {
+    const scripts = [
+      step(
+        'gradle-publish.yml',
+        'publish',
+        'Check the tag points at the expected commit'
+      ).run!,
+      step(
+        'npm-publish.yml',
+        'version',
+        'Check the tag points at the expected commit'
+      ).run!,
+    ];
+    const { dir, first, second } = tagged();
+    git(dir, 'checkout', '-q', 'refs/tags/v0.2.0-rc1');
+    for (const script of scripts) {
+      expect(run(script, dir, { EXPECTED_COMMIT: second }).status).toBe(0);
+      // The tag moved after the release named `first`.
+      const moved = run(script, dir, { EXPECTED_COMMIT: first });
+      expect(moved.status).not.toBe(0);
+      expect(moved.stderr).toContain(`The tag points at ${second}`);
+    }
+  });
+
+  test('test_packages_compare_swift_sources_only_of_an_unreleased_version', () => {
+    const { run: script } = step(
+      'packages.yml',
+      'swift-package',
+      'Check the committed Swift sources of an unreleased version'
+    );
+    const origin = tagged().dir;
+    // A checkout of the workspace at `version` whose Package.swift names
+    // `named`, with committed Swift sources equal to the generated ones or not.
+    const checkout = (version: string, named: string, same: boolean) => {
+      const dir = scratch();
+      git(dir, 'init', '-q');
+      git(dir, 'remote', 'add', 'origin', origin);
+      writeFileSync(
+        path.join(dir, 'Cargo.toml'),
+        `[workspace.package]\nversion = "${version}"\n`
+      );
+      writeFileSync(
+        path.join(dir, 'Package.swift'),
+        `let tag = "${named}"\nlet checksum = "${'0'.repeat(64)}"\n`
+      );
+      const committed = path.join(dir, 'paykit-ffi/bindings/ios');
+      const generated = path.join(dir, 'paykit-ffi/dist/ios/Sources/Paykit');
+      mkdirSync(committed, { recursive: true });
+      mkdirSync(generated, { recursive: true });
+      for (const name of ['Paykit.swift', 'WalletRedaction.swift']) {
+        writeFileSync(path.join(committed, name), `// ${name}\n`);
+        writeFileSync(
+          path.join(generated, name),
+          same ? `// ${name}\n` : `// ${name}, newer\n`
+        );
+      }
+      return run(script!, dir, {});
+    };
+
+    // Released: the committed sources stay as released.
+    expect(checkout('0.2.0-rc1', 'v0.2.0-rc1', false).status).toBe(0);
+    // Built but not yet tagged: they must be the generated ones.
+    const stale = checkout('0.2.0-rc2', 'v0.2.0-rc2', false);
+    expect(stale.status).not.toBe(0);
+    expect(stale.stderr).toContain(
+      'Paykit.swift differs from the source generated for unreleased v0.2.0-rc2'
+    );
+    expect(checkout('0.2.0-rc2', 'v0.2.0-rc2', true).status).toBe(0);
+    // Package.swift names an earlier release than the workspace version.
+    expect(checkout('0.2.0-rc2', 'v0.2.0-rc1', false).status).toBe(0);
+  });
+
+  test('test_packages_swift_check_fails_when_it_cannot_read_the_tags', () => {
+    const { run: script } = step(
+      'packages.yml',
+      'swift-package',
+      'Check the committed Swift sources of an unreleased version'
+    );
+    const dir = scratch();
+    git(dir, 'init', '-q');
+    git(dir, 'remote', 'add', 'origin', path.join(dir, 'missing'));
+    writeFileSync(
+      path.join(dir, 'Cargo.toml'),
+      '[workspace.package]\nversion = "0.2.0-rc2"\n'
+    );
+    writeFileSync(path.join(dir, 'Package.swift'), 'let tag = "v0.2.0-rc2"\n');
+    const result = run(script!, dir, {});
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('Could not read whether v0.2.0-rc2 exists');
   });
 });
