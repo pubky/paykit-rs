@@ -455,6 +455,25 @@ After durably recording or showing an outcome returned by `pay_*`, `resume_payme
 again unless a more conclusive outcome supersedes it (such as a payment found paid
 after an earlier open or failed outcome; Paykit spec 7.2).
 
+A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
+goes on only through `fund_staged_attempt`. That call reads the claim and the
+request record again and repeats every check before the method is called: a
+cancellation or rejection that reached the wallet during the wait, a payment
+deadline passed, or an ended Allowance writes the attempt `failed` and returns
+`Refusal::AttemptFailed` with the reason, and nothing is paid. A hold placed
+during the wait, such as a `missed` feed item, returns
+`Refusal::HeldAfterRestore` and leaves the attempt waiting: show the hold, and
+call `fund_staged_attempt` again once the user confirms with
+`confirm_possibly_cancelled`. `resume_payments` writes `failed` for a waiting
+attempt that can no longer go on and reports it as `PayOutcome::Failed`; one
+that can still go on stays `PayOutcome::Pending`. A user's confirmation of an
+unconfirmed payee identity holds only for the `identity.json` version it was
+given for (Paykit spec 7.2, "Handoff window").
+
+A request's payment deadline binds every handoff, the repeat of an attempt
+included: past it, the wallet ends a first handoff `failed` and makes no repeat,
+which leaves the attempt open as possibly paid (`PayOutcome::Uncertain`).
+
 When another wallet marks a subscription manual-only, the wallet that started
 a payment by hand can still resume that attempt after a restart. The SDK
 reuses the same attempt ID if the method still guarantees idempotency. A

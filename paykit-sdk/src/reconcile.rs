@@ -714,7 +714,7 @@ impl Paykit {
             offline: None,
             commit_pending: false,
             staged_blocked_confirmed: false,
-            staged_unconfirmed_identity: false,
+            staged_unconfirmed_identity: None,
             restored: true,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,

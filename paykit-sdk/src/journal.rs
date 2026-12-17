@@ -386,10 +386,12 @@ pub(crate) struct JournalEntry {
     /// (Paykit spec 8.1); retained only while `commit_pending` is true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) staged_blocked_confirmed: bool,
-    /// The user explicitly confirmed paying over an unconfirmed payee identity for this
-    /// staged attempt (Paykit spec 7.2); retained only while `commit_pending` is true.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) staged_unconfirmed_identity: bool,
+    /// The payee `identity.json` version, by its hash in base64, over whose unconfirmed
+    /// lookup the user explicitly confirmed paying this staged attempt: the confirmation
+    /// covers that exact version only (Paykit spec 7.2 step 1). Retained only while
+    /// `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged_unconfirmed_identity: Option<String>,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
     /// Device time when journaled: the earliest a handoff could start.
@@ -960,7 +962,18 @@ impl JournalEntry {
     pub(crate) fn clear_staged_commit(&mut self) {
         self.commit_pending = false;
         self.staged_blocked_confirmed = false;
-        self.staged_unconfirmed_identity = false;
+        self.staged_unconfirmed_identity = None;
+    }
+
+    /// The payee `identity.json` version the user's staged confirmation was given for
+    /// ([`JournalEntry::staged_unconfirmed_identity`]).
+    pub(crate) fn staged_identity_confirmed(&self) -> Result<Option<[u8; 32]>> {
+        self.staged_unconfirmed_identity
+            .as_deref()
+            .map(|h| {
+                pubky_dispatch_core::enc::unb64_array::<32>(h).map_err(|_| PaykitError::corrupt())
+            })
+            .transpose()
     }
 
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
@@ -1272,7 +1285,8 @@ impl JournalEntry {
         {
             return bad();
         }
-        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity)
+        self.staged_identity_confirmed()?;
+        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity.is_some())
             && (!self.commit_pending || !self.user_started)
         {
             return bad();
@@ -1712,7 +1726,7 @@ mod tests {
             offline: None,
             commit_pending: false,
             staged_blocked_confirmed: false,
-            staged_unconfirmed_identity: false,
+            staged_unconfirmed_identity: None,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,

@@ -1720,3 +1720,48 @@ async fn test_restore_clean_keeps_the_hold_its_backup_held() {
         RequestStatus::Open
     );
 }
+
+#[tokio::test]
+async fn test_restore_hold_missed_item_holds_a_waiting_attempt_until_the_user_confirms() {
+    // (i) of the handoff window: a `missed` item passes while the attempt waits before its
+    // handoff, the payee's cancellation possibly among the entries lost. Told to go on, the
+    // wallet submits nothing and keeps the attempt waiting until its user, shown that the
+    // payee may have cancelled, confirms after the item; then the handoff goes once.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    missed(&w);
+    wallet.receive(None).await.unwrap();
+    let held = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    let Some(Refusal::HeldAfterRestore { held }) = held.refusal() else {
+        panic!("{held:?}");
+    };
+    let held = (**held).clone();
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    wallet
+        .confirm_possibly_cancelled(&request, &held, UserConfirmed::new())
+        .await
+        .unwrap();
+    let paid = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}

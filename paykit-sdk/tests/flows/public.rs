@@ -2435,3 +2435,67 @@ async fn test_public_restored_history_over_the_bound_never_brings_back_a_dropped
     serve(&w, &last);
     assert!(listed(&mut wallet, &w).await.is_empty());
 }
+
+/// A payment by hand of a request to bob's public endpoint, journaled waiting on a staged
+/// commit, which its user confirmed over bob's Dispatch serving a stale copy. When `newer`,
+/// bob then publishes a newer `identity.json` to his Homeserver only. The wallet goes on once
+/// its copy of bob's document is due to be read again. Returns the world, the attempt and
+/// what funding gave.
+async fn staged_over_a_stale_dispatch(
+    newer: bool,
+) -> (World, paykit_lib::AttemptId, paykit_sdk::Result<PayOutcome>) {
+    use pubky_dispatch_client::clock::TestClock;
+    use pubky_dispatch_client::testing::START_MS;
+    use std::sync::Arc;
+
+    let w = World::on_clocks(
+        Arc::new(TestClock::new(START_MS)),
+        Arc::new(TestClock::new(START_MS)),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut draft = crate::common::draft("1", w.clock.now_ms());
+    draft.destination = paykit_lib::bodies::RequestDestination::Any;
+    let request = crate::common::request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    w.clock.advance_ms(11 * 60_000 + 1);
+    let options = public_to_bob(&w)
+        .options
+        .with_unconfirmed_identity_confirmed(UserConfirmed::new())
+        .with_orphan_after_s(2 * 86_400);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(&request, options, |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    if newer {
+        w.bob.sign_next(|_| {}).unwrap();
+    }
+    w.clock.advance_ms(11 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await;
+    (w, attempt_id, funded)
+}
+
+#[tokio::test]
+async fn test_public_staged_confirmation_pays_the_version_it_was_given_for() {
+    let (w, attempt_id, funded) = staged_over_a_stale_dispatch(false).await;
+    let funded = funded.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_public_staged_confirmation_not_reused_for_another_identity_version() {
+    // The user confirmed paying over the exact version observed at the Homeserver: a newer
+    // version, which the Dispatch hasn't confirmed either, needs the Dispatch's answer, and
+    // nothing is paid meanwhile.
+    let (w, attempt_id, funded) = staged_over_a_stale_dispatch(true).await;
+    assert!(!matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}

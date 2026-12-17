@@ -15,6 +15,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   XCFramework whose module map sits at the top, such as bitkit-core's.
   0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
 
+- A payment checks its request's payment deadline, by device clock and the
+  highest verified service time, right before every handoff, a repeat
+  included: a first handoff past it is written `failed`, and no repeat is
+  made (Paykit spec 7.2).
+- A staged payment that waited before its handoff renews its view when it
+  goes on: a cancellation, rejection, payment deadline passed or ended
+  Allowance writes it `failed`, a hold placed during the wait holds it until
+  the user confirms, and `resume_payments` writes `failed` for one that can no
+  longer go on, giving back its Allowance reservation. A claim showing the
+  waiting attempt `unknown` writes it `failed` on the claim.
+- A confirmation of an unconfirmed payee identity is kept with a staged
+  payment for the identity version it was given for. A journal written by an
+  earlier development build with the older shape of that field is refused.
+
 ## [0.2.0-rc1] - 2026-12-14
 
 First published build of Paykit v0.2, for integration work. It is not a
