@@ -17,9 +17,11 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::{check_sender_for_request, may_send, Kind, Side};
-use paykit_lib::records::{ActivityRecord, ActivitySide, PaymentListRecord, StoredMessage};
+use paykit_lib::records::{
+    ActivityRecord, ActivitySide, AllowanceRecord, PaymentListRecord, RecordBinding, StoredMessage,
+};
 use paykit_lib::scopes::CertificateMemo;
-use paykit_lib::Label;
+use paykit_lib::{Body, Label};
 use pubky_dispatch_client::app::{
     LocalWrite, OpBatch, OutgoingMessage, ReceivedMessage, RecordTarget, SharedRecord,
     SignedMessage,
@@ -479,7 +481,6 @@ impl Paykit {
             |t| self.app.record_key(t).ok(),
             &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
         )
-        .ok()
     }
 
     /// The handle's memo of verified certificates ([`CertificateMemo`]), emptied first
@@ -802,19 +803,11 @@ pub(crate) fn bind_activity(
     settlement: Settlement<'_>,
 ) -> Option<ActivityRecord> {
     let record = ActivityRecord::read(value, own, side).ok()?;
-    bind_read(record, own, side, label, key, record_key, settlement).ok()
-}
-
-/// Why a parsed value can't be used at a physical key.
-pub(crate) enum BindFailure {
-    /// Its policy, contents or key derivation doesn't qualify it.
-    Invalid,
-    /// Its derived physical key differs from the key where it was written.
-    WrongKey,
+    bind_read(record, own, side, label, key, record_key, settlement)
 }
 
 /// The binding of [`bind_activity`] for `record`, read already from the value held at `key`.
-pub(crate) fn bind_read(
+fn bind_read(
     record: ActivityRecord,
     own: &[u8; 32],
     side: ActivitySide,
@@ -822,22 +815,14 @@ pub(crate) fn bind_read(
     key: &[u8; 32],
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
     settlement: Settlement<'_>,
-) -> std::result::Result<ActivityRecord, BindFailure> {
-    record
-        .check_label(label)
-        .map_err(|_| BindFailure::Invalid)?;
-    let natural = record
-        .natural_key_with(own, settlement)
-        .map_err(|_| BindFailure::Invalid)?;
+) -> Option<ActivityRecord> {
+    record.check_label(label).ok()?;
+    let natural = record.natural_key_with(own, settlement).ok()?;
     let target = RecordTarget::new(
         activity::dispatch_collection(side.collection(), label),
         &natural,
     );
-    let derived = record_key(&target).ok_or(BindFailure::Invalid)?;
-    if derived != *key {
-        return Err(BindFailure::WrongKey);
-    }
-    Ok(record)
+    (record_key(&target)? == *key).then_some(record)
 }
 
 /// The sending side of Paykit spec 3.4: an app holding `scopes` sends `stored`, its own
@@ -879,21 +864,105 @@ pub(crate) fn bind_list(
     record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
 ) -> Option<PaymentListRecord> {
     let record = PaymentListRecord::read(value, own).ok()?;
-    bind_list_record(record, key, record_key).ok()
+    (record_key(&list_target(&record.payee, &record.app_id))? == *key).then_some(record)
 }
 
-/// Bind a parsed `payment_lists` value held at `key`.
-pub(crate) fn bind_list_record(
-    record: PaymentListRecord,
-    key: &[u8; 32],
-    record_key: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
-) -> std::result::Result<PaymentListRecord, BindFailure> {
-    let target = list_target(&record.payee, &record.app_id);
-    let derived = record_key(&target).ok_or(BindFailure::Invalid)?;
-    if derived != *key {
-        return Err(BindFailure::WrongKey);
+/// The record a value of `collection` belongs at, by its own signed contents, under the policy
+/// of `label` (Paykit wire 5.3, 5.4; Dispatch spec 8.2): its collection with that policy, and
+/// the natural key the value names. A write of the value is bound to the key this target
+/// derives, recomputed with the reader's own naming key.
+///
+/// `None` when it can't be told here, and the ordinary rules judge the value: a collection
+/// without this binding, a value that doesn't read, or a payee's payment without a request
+/// whose settlement ID `settlement`, the app's rail, doesn't read (Paykit wire 1.5). `Some(Err)`
+/// for a value that belongs at no key under this policy: an activity record whose messages
+/// name another label, or a payment without a request lacking what its key is made of.
+pub(crate) fn value_target(
+    collection: Collection,
+    label: Option<&Label>,
+    own: &[u8; 32],
+    value: &[u8],
+    settlement: Settlement<'_>,
+) -> Option<std::result::Result<RecordTarget, &'static str>> {
+    let (natural, collection) = match collection {
+        Collection::PayerActivity => (
+            activity_natural_key(ActivitySide::Payer, label, own, value, settlement)?,
+            activity::dispatch_collection(collection, label),
+        ),
+        Collection::PayeeActivity => (
+            activity_natural_key(ActivitySide::Payee, label, own, value, settlement)?,
+            activity::dispatch_collection(collection, label),
+        ),
+        Collection::PaymentLists => {
+            let record = PaymentListRecord::read(value, own).ok()?;
+            (
+                Ok(natural_key::payment_list(&record.payee, &record.app_id)),
+                activity::family(collection),
+            )
+        }
+        Collection::Allowances => {
+            let record = AllowanceRecord::read(value, own).ok()?;
+            (
+                Ok(natural_key::allowance(
+                    &record.counterparty,
+                    &record.allowance_id,
+                )),
+                activity::family(collection),
+            )
+        }
+        _ => return None,
+    };
+    Some(natural.map(|natural| RecordTarget::new(collection, &natural)))
+}
+
+/// The natural key an activity record value names, for [`value_target`].
+fn activity_natural_key(
+    side: ActivitySide,
+    label: Option<&Label>,
+    own: &[u8; 32],
+    value: &[u8],
+    settlement: Settlement<'_>,
+) -> Option<std::result::Result<Vec<u8>, &'static str>> {
+    let record = ActivityRecord::read(value, own, side).ok()?;
+    if record.check_label(label).is_err() {
+        return Some(Err(
+            "Paykit wire 5.3: a message names another label than the record's policy",
+        ));
     }
-    Ok(record)
+    if record.binding().ok()? == RecordBinding::Unrequested {
+        let holds_proof = matches!(
+            record.proof.as_ref().map(StoredMessage::body),
+            Some(Body::PaymentProof(_))
+        );
+        match side {
+            ActivitySide::Payer if record.attempt_id.is_none() => {
+                return Some(Err(
+                    "Paykit wire 5.3: a payment without a request names attempt_id",
+                ));
+            }
+            ActivitySide::Payee if !holds_proof => {
+                return Some(Err(
+                    "Paykit wire 5.3: a payee's payment without a request holds its proof",
+                ));
+            }
+            _ => {}
+        }
+    }
+    // What is left to fail is a settlement ID the app's rail doesn't read.
+    record.natural_key_with(own, settlement).ok().map(Ok)
+}
+
+/// Whether `record` is a payee's payment without a request whose settlement ID `settlement`,
+/// the app's rail, doesn't read: its key can't be checked here (Paykit wire 1.5), so it is
+/// shown but no seen mark is taken from it.
+pub(crate) fn unkeyed_payee_payment(record: &ActivityRecord, settlement: Settlement<'_>) -> bool {
+    record.side == ActivitySide::Payee
+        && record.binding().ok() == Some(RecordBinding::Unrequested)
+        && matches!(
+            record.proof.as_ref().map(StoredMessage::body),
+            Some(Body::PaymentProof(proof))
+                if settlement(&proof.payment_endpoint_identifier, &proof.proof).is_none()
+        )
 }
 
 /// The client's target of the `payment_lists` record of a payee app.

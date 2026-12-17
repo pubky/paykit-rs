@@ -5539,11 +5539,15 @@ async fn credit_after_wrong_period(period: PeriodRef) {
     let mut bare = record.clone();
     bare.proof = None;
     bare.receipt = None;
-    seller_wallet
-        .app_mut()
-        .put_record(&target, &bare.to_json().unwrap(), Vec::new())
-        .await
-        .unwrap();
+    // Nothing in it names the period any more, so only a raw write puts it there.
+    inject_raw_value(
+        &w.bob,
+        "seller-wallet",
+        &mut seller_wallet,
+        &target,
+        &bare.to_json().unwrap(),
+    )
+    .await;
     let before = w.record_writes(&w.bob, &key);
     drop(shop);
     let mut shop = Paykit::restore(

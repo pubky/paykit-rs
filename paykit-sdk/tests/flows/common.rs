@@ -18,9 +18,7 @@ use paykit_lib::{
 };
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
-use paykit_sdk::{
-    AppScopes, Paykit, PaykitBackup, PaykitConfig, RequestDraft, RequestRef, RequestedScopes,
-};
+use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
 use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
@@ -75,21 +73,6 @@ pub async fn inject_raw_value(
         .dispatch()
         .app_op(&signer.identity().app_keys(writer_name), op)
         .unwrap();
-}
-
-/// Replace the mark a backup carries for one physical record key.
-pub fn backup_with_seen_mark(backup: &PaykitBackup, key: &[u8; 32], mark: &[u8]) -> PaykitBackup {
-    let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
-    let carried = value["seen_marks"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|carried| {
-            carried["key"].as_str() == Some(pubky_dispatch_core::enc::b64(key).as_str())
-        })
-        .unwrap();
-    carried["mark"]["mark"] = Value::String(pubky_dispatch_core::enc::b64(mark));
-    PaykitBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap()
 }
 
 /// Deliver two payment requests to `source` and return their references after it receives them.
