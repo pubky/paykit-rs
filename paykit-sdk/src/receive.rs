@@ -222,8 +222,16 @@ pub(crate) fn effect(
                 crate::divergent::step_keep(cx, record, stored, seq, settlement, false)?;
                 return note_peer(cx, &sender, stored);
             }
+            // Only the creation of a request record is limited (Paykit spec 8.1, "Requests
+            // not yet accepted"): never a write over a record the app holds.
+            let opens = !holds_activity(held.as_ref());
             let held = held.and_then(activity_value);
             if held.is_some() || admits_new_state(cx, &sender, &scopes, stored)? {
+                let record_key = cx.record_key(&target.record_target())?;
+                if opens && !crate::open_requests::step_admits(cx, stored, &record_key)? {
+                    return Ok(());
+                }
+                let ops = cx.len();
                 // A one-time request that came back after a block opens its record held for
                 // the user's confirmation (`manual_only`).
                 let one_time =
@@ -254,9 +262,11 @@ pub(crate) fn effect(
                     // entry isn't committed yet, so this step doesn't see it
                     // (`crate::floor`).
                     if held.is_none() && one_time {
-                        let record_key = cx.record_key(&target.record_target())?;
                         keep_local(cx, local(&key::floor_opened(&record_key), &true)?);
                     }
+                }
+                if opens && cx.len() > ops {
+                    crate::open_requests::step_recorded(cx, stored, &record_key)?;
                 }
                 note_peer(cx, &sender, stored)?;
             }

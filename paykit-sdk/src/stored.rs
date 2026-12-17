@@ -1461,7 +1461,7 @@ impl Paykit {
         creates: bool,
         stored: StoredMessage,
         order: crate::records::KeptOrder,
-        locals: Tx,
+        mut locals: Tx,
     ) -> Result<Placed> {
         // A batch of this write the client still keeps may land: nothing more is written, and
         // nothing is given up, until it applies or the client drops it.
@@ -1529,6 +1529,23 @@ impl Paykit {
                 // `receive::place`).
                 if content.is_some() && self.app.record_seen(&key).await?.is_some() {
                     return Ok(Placed::Done);
+                }
+                // A request that would open its payer's record is judged by the limit on
+                // requests not yet accepted, at its own times, once any kept batch of it is
+                // settled (above); one left out is no longer stored (Paykit spec 8.1).
+                if role == Role::Request
+                    && target.side.side() == paykit_lib::records::ActivitySide::Payer
+                {
+                    match self.admits_stored_request(&stored, &key).await? {
+                        Ok(writes) => {
+                            locals.extend(writes);
+                        }
+                        Err(writes) => {
+                            locals.extend(writes);
+                            self.local_commit(locals).await?;
+                            return Ok(Placed::Done);
+                        }
+                    }
                 }
             }
             // A value sealed under a key the app doesn't hold yet: the message waits for it,

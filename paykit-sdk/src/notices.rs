@@ -161,6 +161,17 @@ pub enum NoticeKind {
     /// acknowledged, and through a restore; it can be told again for the same change, with
     /// the same ID.
     PublicEndpointChangeNotPublished,
+    /// A request of [`Notice::counterparty`] wasn't recorded: the app holds as many requests
+    /// not yet accepted as the limit allows, of that sender or of all senders together, as
+    /// [`Notice::request_count`] says (Paykit spec 8.1, "Requests not yet accepted"). The
+    /// request was processed with no effect: no record, no reply, nothing kept. The notice
+    /// holds no content of it. Raised once per sender, and again only after this app has
+    /// recorded a request of that sender since. For the count of all senders,
+    /// [`Notice::most_counted`] names the senders holding the most counted requests: the
+    /// user can block one that floods, which frees its share as soon as the block is
+    /// written. A request stops counting once it is paid or the user accepts it, or 30 days
+    /// after its inbox accepted it.
+    RequestsNotRecorded,
 }
 
 impl NoticeKind {
@@ -193,6 +204,7 @@ impl NoticeKind {
             Self::FloorRaiseWaiting => "raise_waiting",
             Self::AutomaticPaymentsHeld => "loss_hold",
             Self::PublicEndpointChangeNotPublished => "endpoint_change_not_published",
+            Self::RequestsNotRecorded => "not-recorded",
         }
     }
 
@@ -458,6 +470,12 @@ pub struct Notice {
     /// For [`NoticeKind::StopNotRecorded`]: the request or Allowance to stop again, always
     /// given for that kind and never for another.
     pub stop: Option<StopSubject>,
+    /// For [`NoticeKind::RequestsNotRecorded`]: the count the request reached, always given
+    /// for that kind and never for another.
+    pub request_count: Option<crate::RequestCount>,
+    /// For [`NoticeKind::RequestsNotRecorded`] at [`crate::RequestCount::AllSenders`]: the
+    /// senders holding the most counted requests, most first, at most 8; empty otherwise.
+    pub most_counted: Vec<[u8; 32]>,
 }
 
 /// A notice as kept (`p/nt/<attempt_id>/<kind>`, `p/nt/<sender>/<msg_id>` for a message
@@ -501,6 +519,18 @@ pub(crate) struct KeptNotice {
     /// For a stop not recorded: what to stop again ([`StopSubject::path`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stop: Option<String>,
+    /// For requests not recorded: the count reached and, for the count of all senders, the
+    /// senders holding the most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unrecorded: Option<Unrecorded>,
+}
+
+/// What a notice of requests not recorded says ([`NoticeKind::RequestsNotRecorded`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Unrecorded {
+    reached: crate::RequestCount,
+    most: Vec<String>,
 }
 
 /// Where a message given up with no entry stored came from: no entry, so no handle.
@@ -604,7 +634,25 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
+    }
+
+    /// The notice that a request of `sender` was left out at the count `reached`, raised at
+    /// `at`, naming the senders `most`.
+    pub(crate) fn requests_not_recorded(
+        sender: [u8; 32],
+        reached: crate::RequestCount,
+        most: &[[u8; 32]],
+        at: u64,
+    ) -> Self {
+        let mut notice = Self::identity(NoticeKind::RequestsNotRecorded, at);
+        notice.counterparty = Some(b64(&sender));
+        notice.unrecorded = Some(Unrecorded {
+            reached,
+            most: most.iter().map(|sender| b64(sender)).collect(),
+        });
+        notice
     }
 
     pub(crate) fn settlement(subject: SettlementSubject, payer: Option<[u8; 32]>, at: u64) -> Self {
@@ -624,6 +672,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -645,6 +694,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -672,6 +722,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -704,6 +755,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -746,6 +798,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         })
     }
 
@@ -793,6 +846,7 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -849,11 +903,38 @@ impl KeptNotice {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
     /// The notice of lost messages read whole, at the counterparty and start its key names:
     /// one that doesn't is a corrupt store. It is deleted at its acknowledgement.
+    /// The notice of requests of `sender` not recorded, read whole: it names that sender, the
+    /// count reached and, for the count of all senders only, at most 8 distinct senders.
+    fn check_unrecorded(&self, sender: &[u8; 32]) -> Result<()> {
+        let Some(unrecorded) = &self.unrecorded else {
+            return Err(PaykitError::corrupt());
+        };
+        let mut most = std::collections::BTreeSet::new();
+        for named in &unrecorded.most {
+            let bytes = unb64_array::<32>(named).map_err(|_| PaykitError::corrupt())?;
+            if b64(&bytes) != *named || !most.insert(bytes) {
+                return Err(PaykitError::corrupt());
+            }
+        }
+        let names_fit = match unrecorded.reached {
+            crate::RequestCount::Sender => most.is_empty(),
+            crate::RequestCount::AllSenders => most.len() <= 8,
+        };
+        let mut plain = Self::identity(NoticeKind::RequestsNotRecorded, self.raised_at_ms);
+        plain.counterparty = Some(b64(sender));
+        plain.unrecorded = self.unrecorded.clone();
+        if !names_fit || *self != plain {
+            return Err(PaykitError::corrupt());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_lost(&self, counterparty: &[u8; 32], from: u64) -> Result<()> {
         self.check_lost_kind(counterparty, from, NoticeKind::BlockedMessagesLost)
     }
@@ -976,6 +1057,13 @@ impl KeptNotice {
                 .as_deref()
                 .map(|path| StopSubject::parse(path).ok_or_else(PaykitError::corrupt))
                 .transpose()?,
+            request_count: self.unrecorded.as_ref().map(|u| u.reached),
+            most_counted: self
+                .unrecorded
+                .iter()
+                .flat_map(|u| &u.most)
+                .map(|sender| unb64_array(sender).map_err(|_| PaykitError::corrupt()))
+                .collect::<Result<_>>()?,
         })
     }
 }
@@ -1066,6 +1154,8 @@ pub(crate) fn bind_notice(key: &str, notice: &KeptNotice) -> Result<()> {
             notice.check_message(&to, &msg_id)
         }
         _ if notice.stop.is_some() => Err(PaykitError::corrupt()),
+        Some(StateKey::RequestsNotRecorded(sender)) => notice.check_unrecorded(&sender),
+        _ if notice.unrecorded.is_some() => Err(PaykitError::corrupt()),
         Some(StateKey::IdentityNotice(kind)) => {
             if *notice == KeptNotice::identity(kind, notice.raised_at_ms) {
                 Ok(())
@@ -1252,6 +1342,7 @@ impl Paykit {
                     | StateKey::DroppedLost { .. }
                     | StateKey::IdentityNotice(_)
                     | StateKey::EndpointChangeNotice(_)
+                    | StateKey::RequestsNotRecorded(_)
             )
         ) {
             return Err(Refusal::NotFound.into());
@@ -1483,6 +1574,7 @@ mod tests {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         }
     }
 
@@ -1512,6 +1604,50 @@ mod tests {
                 bind_notice(&key::notice(&attempt, NoticeKind::HeldWithoutPay), &notice).is_err()
             );
         }
+    }
+
+    #[test]
+    fn test_requests_not_recorded_notice_binds_only_at_its_sender() {
+        let sender = [1; 32];
+        let key = key::requests_not_recorded(&sender);
+        let most = [[2; 32], [3; 32]];
+        let all =
+            KeptNotice::requests_not_recorded(sender, crate::RequestCount::AllSenders, &most, 5);
+        assert!(bind_notice(&key, &all).is_ok());
+        let own = KeptNotice::requests_not_recorded(sender, crate::RequestCount::Sender, &[], 5);
+        assert!(bind_notice(&key, &own).is_ok());
+        let view = own.view(String::new()).unwrap();
+        assert_eq!(view.kind, NoticeKind::RequestsNotRecorded);
+        assert_eq!(view.counterparty, Some(sender));
+        assert_eq!(view.request_count, Some(crate::RequestCount::Sender));
+        assert_eq!(all.view(String::new()).unwrap().most_counted, most.to_vec());
+        // At another sender's key, naming senders for the sender's own count, more than
+        // eight, one twice, kept acknowledged, or with no count: refused.
+        assert!(bind_notice(&key::requests_not_recorded(&[9; 32]), &own).is_err());
+        let named =
+            KeptNotice::requests_not_recorded(sender, crate::RequestCount::Sender, &most, 5);
+        assert!(bind_notice(&key, &named).is_err());
+        let nine: Vec<[u8; 32]> = (10..19).map(|b| [b; 32]).collect();
+        let many =
+            KeptNotice::requests_not_recorded(sender, crate::RequestCount::AllSenders, &nine, 5);
+        assert!(bind_notice(&key, &many).is_err());
+        let twice = KeptNotice::requests_not_recorded(
+            sender,
+            crate::RequestCount::AllSenders,
+            &[[2; 32], [2; 32]],
+            5,
+        );
+        assert!(bind_notice(&key, &twice).is_err());
+        let mut acknowledged = own.clone();
+        acknowledged.acknowledged = true;
+        assert!(bind_notice(&key, &acknowledged).is_err());
+        let mut bare = own.clone();
+        bare.unrecorded = None;
+        assert!(bind_notice(&key, &bare).is_err());
+        // Nor is its count carried by another notice.
+        let mut other = KeptNotice::identity(NoticeKind::BlockFloorHeld, 5);
+        other.unrecorded = own.unrecorded.clone();
+        assert!(bind_notice(&key::identity_notice(NoticeKind::BlockFloorHeld), &other).is_err());
     }
 
     fn classes(withdrawn: &[&str], offered: &[&str], changed: &[&str]) -> EndpointClasses {
@@ -1687,6 +1823,7 @@ mod tests {
                 endpoints: None,
                 telling: None,
                 stop: None,
+                unrecorded: None,
             };
             for acknowledged in [false, true] {
                 notice.acknowledged = acknowledged;
@@ -1799,6 +1936,7 @@ mod tests {
             endpoints: None,
             telling: None,
             stop: None,
+            unrecorded: None,
         };
         let key = key::restored_delivery(&to, id, &hash);
         assert!(bind_notice(&key, &notice).is_ok());

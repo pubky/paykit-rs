@@ -728,6 +728,11 @@ fn would_accept(record: &AllowanceRecord, stored: &StoredMessage) -> bool {
 /// `conflict` when it keeps a conflicting message as the stop. A conflict shows over all
 /// else, for good; the record's own end or rejection shows over a kept end, which may yet
 /// prove not to be this Allowance's.
+/// Whether the record holds the Allowance's acceptance, and no end, rejection or conflict.
+pub(crate) fn accepted_unstopped(record: &AllowanceRecord) -> bool {
+    status(record, false, false) == AllowanceStatus::Accepted
+}
+
 fn status(record: &AllowanceRecord, stopped: bool, conflict: bool) -> AllowanceStatus {
     if conflict || record.conflicted.is_some() {
         AllowanceStatus::Conflicted

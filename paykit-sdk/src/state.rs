@@ -78,6 +78,9 @@
 //! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and whether it has seen the record divergent, the durable divergence hold; both only grow, and an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
 //! | `rr` | the block floor raises this app owes, tried and left unwritten for a cause other than the divergence hold: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
 //! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); never restored | |
+//! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
+//! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
+//! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
 //! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
 //! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
 //! | `pd/<sender>` | a mark of a sender's replies dropped for the bounds on kept replies: the earliest and the latest acceptance among them, and when it was last asked to send them again (`marks.rs`); at most `MAX_DROPPED_MARKS` in each family of marks (`pd/`, `ud/`, `kw/`, `bd/`), and a restore refuses a backup holding more | |
@@ -209,6 +212,12 @@ impl Tx {
         self.writes.push(LocalWrite::Delete {
             key: key.as_bytes().to_vec(),
         });
+        self
+    }
+
+    /// Add `writes`, built already.
+    pub(crate) fn extend(&mut self, writes: Vec<LocalWrite>) -> &mut Self {
+        self.writes.extend(writes);
         self
     }
 
@@ -903,6 +912,33 @@ impl Stored for OwnBlockMark {
     }
 }
 
+impl sealed::Sealed for crate::open_requests::Counted {}
+
+/// A counted request record, in the window its acceptance time falls in.
+impl Stored for crate::open_requests::Counted {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::OpenRequest { window, .. }
+                if *window == crate::open_requests::window_of(self.accepted_at_ms) =>
+            {
+                Ok(())
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for crate::open_requests::AllowerOf {}
+
+impl Stored for crate::open_requests::AllowerOf {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::AllowerOf(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::restore_held::HeldPass {}
 
 impl Stored for crate::restore_held::HeldPass {
@@ -932,6 +968,7 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
+            | StateKey::RequestsTold(_)
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -1631,6 +1668,11 @@ impl StoredEntry {
     /// The claim the entry pays.
     pub(crate) fn obligation(&self) -> [u8; 32] {
         self.0.obligation
+    }
+
+    /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
+    pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
+        self.0.payee == *payee && self.0.request_hash().ok().flatten() == Some(*hash)
     }
 
     /// Whether the entry came back from a backup.
@@ -2811,6 +2853,33 @@ pub(crate) mod key {
         format!("{FLOOR_OPENED}{}", b64(record_key))
     }
 
+    /// The counted request records whose request's acceptance falls in `window`.
+    pub(crate) fn open_requests_in(window: u64) -> String {
+        format!("oc/{}/", num(window))
+    }
+
+    /// The counted request record at `record_key`, in `window`.
+    pub(crate) fn open_request(window: u64, record_key: &[u8; 32]) -> String {
+        format!("{}{}", open_requests_in(window), b64(record_key))
+    }
+
+    pub(crate) const ALLOWERS: &str = "oa/";
+
+    /// The Allowance at `record_key` under which the user is the Allower.
+    pub(crate) fn allower_of(record_key: &[u8; 32]) -> String {
+        format!("{ALLOWERS}{}", b64(record_key))
+    }
+
+    /// The mark that the host was told of `sender`'s requests left out.
+    pub(crate) fn requests_told(sender: &[u8; 32]) -> String {
+        format!("on/{}", b64(sender))
+    }
+
+    /// The notice that a request of `sender` was left out.
+    pub(crate) fn requests_not_recorded(sender: &[u8; 32]) -> String {
+        format!("{NOTICES}{}/not-recorded", b64(sender))
+    }
+
     pub(crate) fn hold_confirmed(record_key: &[u8; 32], epoch: &crate::hold::HoldEpoch) -> String {
         format!(
             "{HOLD_CONFIRMED}{}/{}",
@@ -3161,6 +3230,17 @@ pub(crate) enum StateKey {
     /// `fo/<record key>`: a request record a read opened without `manual_only`, to check
     /// against the block floor once the read is done.
     FloorOpened([u8; 32]),
+    /// `oc/<window>/<record key>`: a request record that counts, in its window.
+    OpenRequest {
+        window: u64,
+        record: [u8; 32],
+    },
+    /// `oa/<record key>`: an Allowance under which the user is the Allower.
+    AllowerOf([u8; 32]),
+    /// `on/<sender>`: the host was told of `sender`'s requests left out.
+    RequestsTold([u8; 32]),
+    /// `nt/<sender>/not-recorded`: the notice that a request of `sender` was left out.
+    RequestsNotRecorded([u8; 32]),
     /// `nt/<counterparty>/lost-<from_ms>`: the notice that messages dropped for a block
     /// can no longer come back.
     BlockedLost {
@@ -3446,6 +3526,15 @@ impl StateKey {
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
+                    "oc" => {
+                        let (window, record) = rest.split_once('/')?;
+                        Self::OpenRequest {
+                            window: number(window)?,
+                            record: b64_32(record)?,
+                        }
+                    }
+                    "oa" => Self::AllowerOf(b64_32(rest)?),
+                    "on" => Self::RequestsTold(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
                     "side" => Self::Side(msg_id(rest)?),
                     "ex" => Self::SendExemption(msg_id(rest)?),
@@ -3630,6 +3719,9 @@ impl StateKey {
                                 msg_id: msg_id(id)?,
                                 hash: b64_32(hash)?,
                             });
+                        }
+                        if let (Some(sender), "not-recorded") = (b64_32(attempt), tag) {
+                            return Some(Self::RequestsNotRecorded(sender));
                         }
                         if let (Some(counterparty), Some(from)) =
                             (b64_32(attempt), tag.strip_prefix("lost-"))
@@ -4729,6 +4821,19 @@ mod tests {
             (key::BLOCK_FLOOR.into(), StateKey::BlockFloor),
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
             (key::floor_opened(&pubky), StateKey::FloorOpened(pubky)),
+            (
+                key::open_request(3, &pubky),
+                StateKey::OpenRequest {
+                    window: 3,
+                    record: pubky,
+                },
+            ),
+            (key::allower_of(&pubky), StateKey::AllowerOf(pubky)),
+            (key::requests_told(&pubky), StateKey::RequestsTold(pubky)),
+            (
+                key::requests_not_recorded(&pubky),
+                StateKey::RequestsNotRecorded(pubky),
+            ),
             (
                 key::blocked_lost(&pubky, 9),
                 StateKey::BlockedLost {

@@ -1199,6 +1199,15 @@ pub(crate) fn restore_paykit_layer(
             // A read's records to check against the block floor belong to the read: the
             // restore holds every open request (`hold.rs`).
             StateKey::FloorOpened(_) => continue,
+            // The index of the limit on requests not yet accepted is the records': the
+            // restore's listing, which comes before any request is judged, observes every
+            // record again (`open_requests.rs`).
+            StateKey::OpenRequest { .. } | StateKey::AllowerOf(_) => continue,
+            StateKey::RequestsTold(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             // This app's blocks not yet shown by the list are: the client's kept batches
             // belong to the device that kept them, so the restored app keeps counting each
             // and writes it again (`Paykit::send_own_blocks_again`). Its unblocks aren't: an unblock counts
@@ -1756,7 +1765,8 @@ pub(crate) fn restore_paykit_layer(
             StateKey::UnrecordedStop { .. }
             | StateKey::MessageNotice { .. }
             | StateKey::Notice { .. }
-            | StateKey::BlockedLost { .. } => {
+            | StateKey::BlockedLost { .. }
+            | StateKey::RequestsNotRecorded(_) => {
                 let notice =
                     state::restored::<KeptNotice>(&key, &value, &binder).map_err(|_| unread())?;
                 // The installation's notice of a stop it told wins (`stop_notices`), and so
@@ -2985,6 +2995,11 @@ impl Protocol for PaykitProtocol {
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
         if observation.record.collection == Collection::AllowanceProposals.name() {
             return crate::allowances::observe_reopened(observation, context);
+        }
+        if observation.record.collection == Collection::PayerActivity.name()
+            || observation.record.collection == Collection::Allowances.name()
+        {
+            return crate::open_requests::observe(observation, context);
         }
         if observation.record.collection == Collection::PayeeActivity.name() {
             return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {

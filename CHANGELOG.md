@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A payer app records at most 128 requests not yet accepted from one sender,
+  and 512 from all senders together, in 30 days (Paykit spec 8.1, "Requests
+  not yet accepted"). A request past either count is not recorded, and the
+  host is told once per sender with the new `NoticeKind::RequestsNotRecorded`
+  (`WalletNoticeKind::RequestsNotRecorded` in the bindings), whose new
+  `request_count` and `most_counted` fields say which count was reached and,
+  for all senders, who holds the most. New public items: `RequestCount`
+  (`WalletRequestCount`), `MAX_OPEN_REQUESTS_PER_SENDER` and
+  `MAX_OPEN_REQUESTS`.
 - The Android AAR's native library is built for size (opt-level `s`,
   LTO, one codegen unit), so its arm64 library shrinks from 34.2 MB to 15.7 MB
   and its armeabi-v7a library from 24.1 MB to 12.1 MB.
