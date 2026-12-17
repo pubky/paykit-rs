@@ -788,13 +788,18 @@ impl Paykit {
         let id = under.id()?;
         let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
         // The ledger's own lookups leave this attempt's journal entry to this write: the
-        // caller holds the entry and writes it back after.
-        let writing = self.writing_outcome.replace(entry.attempt()?);
-        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await;
-        self.writing_outcome = writing;
+        // caller holds the entry and writes it back after. A payment that read shows made is
+        // still kept as seen, and no `failed` goes into the ledger for it.
+        let base = {
+            let _writing = self.writing_outcome.start(entry.attempt()?);
+            Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await
+        };
         let Some(mut checked) = base? else {
             return Ok(batch);
         };
+        if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
+            return Ok(batch);
+        }
         if !matches!(checked.grant, Condition::RecordCurrent { revision, .. } if revision == under.revision())
         {
             return Ok(batch);

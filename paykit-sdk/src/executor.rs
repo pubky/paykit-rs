@@ -75,6 +75,40 @@ pub(crate) struct ResumeLookups(
     std::sync::Arc<std::sync::Mutex<Option<HashMap<AttemptId, LookupAnswer>>>>,
 );
 
+/// The attempt whose Allowance outcome is being written, while its ledger base is read. The
+/// write holds a [`WritingOutcomeGuard`], whose drop puts back what was there before, a
+/// cancelled write included.
+#[derive(Clone, Default)]
+pub(crate) struct WritingOutcome(std::sync::Arc<std::sync::Mutex<Option<AttemptId>>>);
+
+/// Puts back the attempt [`WritingOutcome`] held before, when dropped.
+pub(crate) struct WritingOutcomeGuard(WritingOutcome, Option<AttemptId>);
+
+impl Drop for WritingOutcomeGuard {
+    fn drop(&mut self) {
+        *self.0.held() = self.1;
+    }
+}
+
+impl WritingOutcome {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<AttemptId>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Mark `attempt` as being written until the returned guard drops.
+    pub(crate) fn start(&self, attempt: AttemptId) -> WritingOutcomeGuard {
+        let before = self.held().replace(attempt);
+        WritingOutcomeGuard(self.clone(), before)
+    }
+
+    /// Whether `attempt` is being written.
+    pub(crate) fn is(&self, attempt: &AttemptId) -> bool {
+        self.held().as_ref() == Some(attempt)
+    }
+}
+
 /// Clears its [`ResumeLookups`] when dropped.
 pub(crate) struct ResumeLookupsGuard(ResumeLookups);
 
@@ -213,10 +247,6 @@ impl crate::Paykit {
         // An attempt the journal no longer holds is past its obligation's deadline and 30
         // days: its sighting comes from the reconciliation's own read, with the claim's
         // deadline, and isn't named again here (Paykit spec 7.1).
-        // The attempt whose outcome is being written keeps its entry as the writer holds it.
-        if self.writing_outcome == Some(attempt) {
-            return Ok(());
-        }
         let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
             return Ok(());
         };
@@ -228,6 +258,11 @@ impl crate::Paykit {
         {
             self.saw_paid(&attempt, obligation, source, entry.deadline)
                 .await?;
+        }
+        // The attempt whose outcome is being written keeps its entry as the writer holds it;
+        // the sighting above stops that write's `failed` in the ledger.
+        if self.writing_outcome.is(&attempt) {
+            return Ok(());
         }
         // A payment still in progress, handed off and not restored, learns the proof now, as
         // the resume's own lookup of it would ([`Paykit::journal_method_answer`]): a backup
@@ -557,6 +592,18 @@ mod tests {
     };
     use pubky_dispatch_client::clock::TestClock;
     use std::sync::Arc;
+
+    #[test]
+    fn test_writing_outcome_ends_with_its_write_however_it_ends() {
+        // The attempt being written is marked only while its write runs, a cancelled write
+        // included, whose guard drops with its future.
+        let writing = WritingOutcome::default();
+        let id = AttemptId::from_bytes([5; 16]);
+        let guard = writing.start(id);
+        assert!(writing.is(&id));
+        drop(guard);
+        assert!(!writing.is(&id));
+    }
 
     #[test]
     fn test_resume_lookups_end_with_their_resume_however_it_ends() {

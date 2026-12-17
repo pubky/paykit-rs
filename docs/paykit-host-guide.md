@@ -568,7 +568,7 @@ restore), but only when all of these hold:
 
 - the executor's state for the Allowance was never restored from a backup;
 - its app has held every grant of the Allowance and has written no repair;
-- the method declares a history with no retention;
+- the method keeps its history for good (it declares no history retention);
 - the lookup answers for every installation that uses the App ID: a wallet that
   shares its App ID across installations answers it for all of them, or supplies
   the complete history.

@@ -295,8 +295,8 @@ pub trait PaymentMethod: Send + Sync {
     /// While it is null, an executor can still pay automatically by asking `payment` about each
     /// attempt of its Allowance ledger that isn't `done`, where null means that attempt never
     /// went out, but only when its state for the Allowance was never restored, its app has held
-    /// every grant of the Allowance and written no repair, the method's history has no
-    /// retention, and `payment` answers for every installation that uses its App ID (a wallet
+    /// every grant of the Allowance and written no repair, the method keeps its
+    /// history for good (no history retention), and `payment` answers for every installation that uses its App ID (a wallet
     /// sharing its App ID across installations answers for all of them, or supplies this
     /// history). Otherwise null holds automatic payment. An error is no answer: it holds
     /// automatic payment and never falls back to `payment`; return null only when the wallet

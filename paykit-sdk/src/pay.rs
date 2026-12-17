@@ -7456,7 +7456,8 @@ impl Paykit {
     /// acceptance of a payment made released with it, unless the payer's side waits for its
     /// keys (`payer_waits`), when the report releases it later; a restored entry, which reads
     /// its claim first, and an offline one wait for their own step. A lookup the method
-    /// can't answer leaves that entry as it is, for its own step to ask again; a wallet-wide
+    /// can't answer leaves that entry as it is, and its own step takes that same answer, kept
+    /// for the rest of the resume, without asking again (Paykit spec 7.2); a wallet-wide
     /// stop, such as a store failure, is returned. What it learns is kept beside the entry
     /// ([`Paykit::learn`]), where no batch kept from before can take it back.
     async fn journal_method_answers(
