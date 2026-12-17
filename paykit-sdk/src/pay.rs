@@ -5771,6 +5771,9 @@ impl Paykit {
             return match commit(staged).await {
                 CommitOutcome::Pending => Ok(PayOutcome::Pending { attempt_id }),
                 CommitOutcome::Refused(why) => {
+                    // Ended before its handoff: the staged calls answer it resolved
+                    // (Paykit spec 7.2, "Waiting before the handoff").
+                    entry.end_unfunded();
                     entry.clear_staged_commit();
                     entry.failed_before_call = true;
                     self.set_stage(&mut entry, Stage::RailFailed).await?;

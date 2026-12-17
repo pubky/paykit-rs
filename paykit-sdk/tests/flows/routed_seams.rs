@@ -2523,6 +2523,42 @@ async fn test_staged_calls_answer_resolved_while_the_failed_is_still_being_writt
 }
 
 #[tokio::test]
+async fn test_staged_calls_answer_resolved_after_the_commit_stage_refused() {
+    // The commit stage refused the swap, so the attempt ended before its handoff: both
+    // staged calls answer it resolved, once its `failed` is written and while it is still
+    // being written (Paykit spec 7.2).
+    for refuse_the_failed in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("0.33", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let outcome = wallet
+            .pay_request_staged(&request, PayOptions::default(), |_staged| {
+                if refuse_the_failed {
+                    refuse_batches(&w, 1);
+                }
+                async { CommitOutcome::Refused("liquidity_unavailable".into()) }
+            })
+            .await
+            .outcome;
+        let attempt_id = wallet.payments().await.unwrap().remove(0).attempt_id;
+        if refuse_the_failed {
+            assert!(outcome.is_err(), "{outcome:?}");
+            let entry = wallet.payments().await.unwrap().remove(0);
+            assert_eq!(entry.stage, Stage::RailFailed);
+        } else {
+            assert!(
+                matches!(outcome, Ok(PayOutcome::Failed { .. })),
+                "{outcome:?}"
+            );
+        }
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
 async fn test_staged_calls_refuse_an_attempt_that_went_to_its_handoff() {
     // Handed to the method, which refused it, so nothing started; and one in flight. The
     // journal shows the handoff, so neither is answered resolved (Paykit spec 7.2).
