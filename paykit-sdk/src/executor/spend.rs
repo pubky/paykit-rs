@@ -946,6 +946,22 @@ impl Paykit {
                 return Ok(true);
             }
         } else if checked.revision != under.revision() || !self.consents(&key).await? {
+            // A first handoff that ends a wait goes on no Allowance the fresh read shows
+            // ended, such as by another own app, and the wait ends with it (Paykit spec 7.2
+            // step 1, 8.3).
+            let renewed = matches!(
+                kind,
+                Handoff::First {
+                    renewed: Some(_),
+                    ..
+                }
+            );
+            if renewed
+                && bind_at(&checked.value, &self.identity(), &entry.payee, &id)
+                    .is_some_and(|record| record.end.is_some())
+            {
+                return Err(Refusal::AllowanceEnded.into());
+            }
             return Ok(true);
         }
         Ok(self.pause_at(&key).await?.blocks_automatic()

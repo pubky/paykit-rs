@@ -1765,3 +1765,49 @@ async fn test_restore_hold_missed_item_holds_a_waiting_attempt_until_the_user_co
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
+
+/// A payment by hand waiting on a staged commit with the shortest `orphan_after`, held by a
+/// `missed` item when `hold`, resumed once the method's longest time no longer fits before
+/// its orphan age.
+async fn resumed_past_the_window(hold: bool) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let floor = paykit_sdk::orphan_floor_s(&w.rail.declaration());
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(floor),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    if hold {
+        missed(&w);
+        wallet.receive(None).await.unwrap();
+    }
+    w.clock.advance_ms(floor * 1000 - 1000);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_restore_hold_waiting_attempt_past_its_window_written_failed_at_the_resume() {
+    resumed_past_the_window(false).await;
+}
+
+#[tokio::test]
+async fn test_restore_hold_held_waiting_attempt_past_its_window_written_failed_at_the_resume() {
+    // A stop that ends the wait is judged before the hold.
+    resumed_past_the_window(true).await;
+}

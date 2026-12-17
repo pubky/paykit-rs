@@ -4659,12 +4659,13 @@ async fn test_final_check_payee_copy_aged_with_the_allowance_expiring_during_the
 // The payment deadline at every handoff (Paykit spec 7.2 step 1, "Handoff window")
 
 /// A first handoff with no wait whose journal write of `Paying` takes the clock `advance_ms`
-/// on, for a request whose payment deadline is a minute after the attempt.
+/// on, for a request whose payment deadline is 20 seconds after the attempt: less than the
+/// own identity's freshness, so only the deadline can stop it.
 async fn first_handoff_across(advance_ms: u64) -> (World, paykit_sdk::Result<PayOutcome>) {
     let w = World::new();
     let now = w.clock.now_ms();
     let (store, app_id, request) =
-        with_a_request_of(&w, draft("1", now).with_payment_deadline_ms(now + 60_000)).await;
+        with_a_request_of(&w, draft("1", now).with_payment_deadline_ms(now + 20_000)).await;
     let clock = Arc::clone(&w.clock);
     store.on_paying(Box::new(move || clock.advance_ms(advance_ms)));
     let mut wallet = w
@@ -4686,7 +4687,7 @@ async fn first_handoff_across(advance_ms: u64) -> (World, paykit_sdk::Result<Pay
 async fn test_handoff_window_deadline_passing_before_the_first_handoff_not_paid() {
     // (k): no wait; the payment deadline passes before the handoff, and before the allowance
     // has: nothing is submitted and the attempt is written `failed`.
-    let (w, outcome) = first_handoff_across(2 * 60_000).await;
+    let (w, outcome) = first_handoff_across(20_001).await;
     let refused = outcome.unwrap_err();
     assert!(
         matches!(
@@ -4700,8 +4701,9 @@ async fn test_handoff_window_deadline_passing_before_the_first_handoff_not_paid(
 }
 
 #[tokio::test]
-async fn test_handoff_window_deadline_not_reached_at_the_first_handoff_paid() {
-    let (w, outcome) = first_handoff_across(30_000).await;
+async fn test_handoff_window_deadline_last_millisecond_first_handoff_paid() {
+    // The payment deadline is inclusive: a handoff at its last millisecond goes.
+    let (w, outcome) = first_handoff_across(20_000).await;
     let paid = outcome.unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.all_executions().len(), 1);
@@ -4753,4 +4755,70 @@ async fn test_handoff_window_repeat_before_the_payment_deadline_made_once() {
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_cancellation_between_the_rounds_written_failed() {
+    // A waiting attempt goes on. Its final check reads the request open; right after that
+    // read, the payee cancels and another own app records it. The fence after `Paying`
+    // reads the record again: the wait ends `failed`, and nothing is paid (Paykit spec 7.2
+    // step 1, 8.1).
+    let w = World::new();
+    let store = Arc::new(HookedStore::default());
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = w
+        .join_through(
+            &w.alice,
+            "wallet",
+            paykit_sdk::AppScopes::new().pay().build().unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let mut phone = w.wallet("phone").await;
+    let armed = Arc::clone(&reads);
+    store.on_acceptance_journaled(Box::new(move || {
+        armed.after_read("/records/", move || {
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let record = shop.payee_activity().await.unwrap()[0].record;
+                        shop.cancel_sent_request(&record, None).await.unwrap();
+                        phone.receive(None).await.unwrap();
+                    })
+            })
+            .join()
+            .unwrap();
+        });
+    }));
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(reads.fired());
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(inner))
+                if **inner == paykit_sdk::Refusal::Cancelled
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
 }

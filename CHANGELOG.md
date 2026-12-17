@@ -20,11 +20,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   included: a first handoff past it is written `failed`, and no repeat is
   made (Paykit spec 7.2).
 - A staged payment that waited before its handoff renews its view when it
-  goes on: a cancellation, rejection, payment deadline passed or ended
-  Allowance writes it `failed`, a hold placed during the wait holds it until
-  the user confirms, and `resume_payments` writes `failed` for one that can no
-  longer go on, giving back its Allowance reservation. A claim showing the
-  waiting attempt `unknown` writes it `failed` on the claim.
+  goes on: the obligation found paid, a cancellation (also one only kept),
+  rejection, payment deadline passed, ended Allowance, manual-only mark,
+  passed automatic window or a closed orphan window writes it `failed`; a hold
+  placed during the wait or a record that doesn't read holds it; and
+  `resume_payments` writes `failed` for one that can no longer go on, giving
+  back its Allowance reservation. A claim showing the waiting attempt
+  `unknown` writes it `failed` on the claim.
+- A first handoff by hand stops on a record that shows the request paid,
+  rejected or cancelled by anyone but the payee whose cancellation crosses it,
+  and a repeat judges the own certificate by the service time (Paykit spec
+  7.2, 8.1).
 - A confirmation of an unconfirmed payee identity is kept with a staged
   payment for the identity version it was given for. A journal written by an
   earlier development build with the older shape of that field is refused.

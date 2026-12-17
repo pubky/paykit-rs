@@ -457,12 +457,16 @@ after an earlier open or failed outcome; Paykit spec 7.2).
 
 A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
 goes on only through `fund_staged_attempt`. That call reads the claim and the
-request record again and repeats every check before the method is called: a
-cancellation or rejection that reached the wallet during the wait, a payment
-deadline passed, or an ended Allowance writes the attempt `failed` and returns
-`Refusal::AttemptFailed` with the reason, and nothing is paid. A hold placed
-during the wait, such as a `missed` feed item, returns
-`Refusal::HeldAfterRestore` and leaves the attempt waiting: show the hold, and
+request record again and repeats every check before the method is called.
+Anything that means the wait can no longer end in a payment writes the attempt
+`failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
+paid: the obligation found paid by another attempt, a cancellation or
+rejection, a payment deadline passed, an ended Allowance, an automatic payment
+marked manual only or past its Billing Period's automatic window, or too little
+time left before the attempt's orphan age. A hold placed during the wait, such
+as a `missed` feed item, returns `Refusal::HeldAfterRestore`, and a record that
+doesn't read returns `Refusal::NotNow`; both leave the attempt waiting: show
+the hold, and
 call `fund_staged_attempt` again once the user confirms with
 `confirm_possibly_cancelled`. `resume_payments` writes `failed` for a waiting
 attempt that can no longer go on and reports it as `PayOutcome::Failed`; one
