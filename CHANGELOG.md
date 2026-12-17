@@ -101,6 +101,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- The Android binding no longer fails to load on 32-bit ARM (`armeabi-v7a`)
+  devices once ART compiles the app. The generated Kotlin read the `u16`
+  checksum and the direct `u8`/`u16` returns through signed `Short`/`Byte` JNA
+  carriers, and compiled ARM32 code reads the zero-extended native value as
+  unsigned, so the first checksum above 32767 threw `UniFFI API checksum
+  mismatch` in `UniffiLib` static initialization and every later call failed
+  with `NoClassDefFoundError` (mozilla/uniffi-rs#2740). `build_android.sh` pins
+  the Gobley revision that widens those carriers to `Int`, and compares only
+  the low 16 bits of each checksum, because x86 and x86_64 set only `%ax` and
+  the upper bits of the `Int` can be stale; the Kotlin API is unchanged.
+  Swift and React Native bindings are not affected.
 - FFI-created Pubky clients use their configured HTTP PKARR relays without
   direct DHT waits, reducing mobile profile signup latency. Initial identity
   refresh runs in the existing app-publication storage operation. Signup,

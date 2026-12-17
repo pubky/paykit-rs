@@ -14,7 +14,7 @@ JNILIBS_DIR="$ANDROID_LIB_DIR/lib/src/main/jniLibs"
 NATIVE_DEBUG_SYMBOLS_ZIP="$ANDROID_LIB_DIR/native-debug-symbols.zip"
 
 echo "Installing gobley-uniffi-bindgen fork..."
-GOBLEY_REV="82a0f93ad552d0c45e185f728f14c3c60b1ed707"
+GOBLEY_REV="9bf3be0cfc39c1cc7a3853cc9f0a0dee79eb0f75"
 cargo install --git https://github.com/ovitrif/gobley.git --rev "$GOBLEY_REV" gobley-uniffi-bindgen --locked --force
 
 # Install the cargo-ndk version used by the mobile release scripts.
@@ -266,6 +266,15 @@ gobley-uniffi-bindgen \
 echo "Moving Kotlin files to final location..."
 find "$TMP_DIR" -name "*.kt" -exec mv {} "$BASE_DIR/" \;
 ./postprocess_bindings.sh "$BASE_DIR"/*.kt
+# The Int checksum carrier can hold stale upper bits on x86 and x86_64, where
+# the native code sets only %ax; compare the low 16 bits only.
+perl -pi -e 's/if \((uniffi_paykit_checksum_\w+\(\)) != (\d+)\) \{/if (($1 and 0xFFFF) != $2) {/' "$BASE_DIR"/*.kt
+CHECKSUM_FNS=$(cat "$BASE_DIR"/*.kt | grep -cE 'external fun uniffi_paykit_checksum_' || true)
+MASKED_CHECKS=$(cat "$BASE_DIR"/*.kt | grep -cE 'if \(\(uniffi_paykit_checksum_[a-z0-9_]+\(\) and 0xFFFF\) != [0-9]+\) \{' || true)
+if [ "$CHECKSUM_FNS" -eq 0 ] || [ "$MASKED_CHECKS" -ne "$CHECKSUM_FNS" ]; then
+    echo "Error: $MASKED_CHECKS of $CHECKSUM_FNS UniFFI checksum comparisons are masked in the Kotlin bindings" >&2
+    exit 1
+fi
 while IFS= read -r type; do
     [ -n "$type" ] || continue
     grep -Fq "override fun toString(): kotlin.String = \"$type(<redacted>)\"" "$BASE_DIR/paykit.common.kt"
