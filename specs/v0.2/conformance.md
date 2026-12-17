@@ -98,7 +98,7 @@ A payer's read of a payee's public endpoints reports one app's failure as that a
 
 ### The payload reviewed
 
-A public payment that names the payload the user reviewed pays it while the payee's record still offers it. When the record read at payment time offers another payload under that app and identifier, the payer refuses before it writes, journals or hands off anything, shows the current endpoint, and pays it only once the user chooses it again (Section 8.4).
+A public payment that names the payload the user reviewed pays it while the payee's record still offers it. When the record read at payment time offers another payload under that app and identifier, the payer refuses before it creates an attempt, an activity record or a journal entry, and keeps the newer record, so an older copy served after a restart isn't taken as current. When the read made again before the handoff finds the replacement after the attempt is recorded, the payer hands nothing off and writes the attempt `failed`. In both cases it shows the current endpoint and pays it only once the user chooses it again (Sections 4, 7.2 and 8.4).
 
 ### Quote authorization
 
