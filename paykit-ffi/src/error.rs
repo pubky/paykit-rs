@@ -435,6 +435,7 @@ fn held_for_user_code(reason: &crate::HeldForUserKind) -> &'static str {
         R::AllowanceLedgerFull => "allowance_ledger_full",
         R::AnswerOutcomeUnknown => "answer_outcome_unknown",
         R::PayerToPick => "payer_to_pick",
+        R::PublicEndpointChanged => "public_endpoint_changed",
         R::Unknown => "held_for_user",
     }
 }

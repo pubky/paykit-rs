@@ -9,7 +9,7 @@
 //! route the review screen shows.
 //!
 //! A leg's debit in another asset than the requested one compares with no rate when every
-//! candidate spends that one asset, such as sats for USDT (solver-modes Section 2.1). Otherwise
+//! candidate spends that one asset, such as sats for USDT (router-modes Section 2.1). Otherwise
 //! the host's reference rates price it: without a rate for it, the leg is unpriced, and ranks by
 //! its other facts. Bitcoin amounts and Lightning endpoints are [`crate::bitcoin`]'s: an invoice
 //! needs its checks, and on-chain amounts round to whole satoshis.
@@ -35,7 +35,7 @@ use crate::destination::destination;
 use crate::identifiers::IdentifierTable;
 use crate::rank::{
     fits_deadline, rank, route_id, Atomicity, Candidate, Group, LoggedRouteId, Mode, Policy,
-    SolverError, TrustPolicy,
+    RouterError, TrustPolicy,
 };
 
 /// A balance the wallet pays a token rail from directly.
@@ -74,7 +74,7 @@ pub struct EndpointUnit {
 /// A one-leg route through a service the wallet holds a balance on, delivering the requested
 /// asset to the Payee's endpoint. As with [`crate::bitcoin::ServiceLeg`], quote it only when the
 /// first candidate without it, as [`crate::rank`] orders them, does not end discovery
-/// ([`crate::ends_discovery`], solver-modes Section 3 item 2).
+/// ([`crate::ends_discovery`], router-modes Section 3 item 2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceLeg {
     /// The service, such as `spark`.
@@ -105,7 +105,7 @@ pub struct ServiceLeg {
     /// Expected seconds from the confirmed payment to the Payee's settlement evidence.
     pub eta_s: Option<u64>,
     /// Whether the service is a new party: neither one of the payer's Contacts nor a service the
-    /// wallet already holds a balance with (solver-modes Section 2).
+    /// wallet already holds a balance with (router-modes Section 2).
     pub new_party: bool,
     /// The leg's named trust assumptions beyond its atomicity class; each must be in
     /// [`TrustPolicy::allowed_trust`].
@@ -134,7 +134,7 @@ pub struct Request {
     pub balances: Vec<DirectBalance>,
     /// Service legs, each already quoted.
     pub service_legs: Vec<ServiceLeg>,
-    /// The host's reference rates (solver-modes Section 2.1), which price spends in other assets.
+    /// The host's reference rates (router-modes Section 2.1), which price spends in other assets.
     pub rates: Vec<Rate>,
     /// When the payment must have settled, in milliseconds since the Unix epoch; `None` when it
     /// has no deadline.
@@ -142,11 +142,11 @@ pub struct Request {
     /// The `route_id`s of routes whose attempts already failed for this payment.
     pub excluded_routes: Vec<String>,
     /// Gate 3's atomicity floors and the `trust` and `via` labels the wallet accepts
-    /// (solver-modes Section 3.1): a candidate it doesn't admit is left out.
+    /// (router-modes Section 3.1): a candidate it doesn't admit is left out.
     pub trust: TrustPolicy,
 }
 
-/// The route the solver picked. Its `Debug` leaves out the destination's digest in `route_id`.
+/// The route the router picked. Its `Debug` leaves out the destination's digest in `route_id`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Route {
     /// The wallet pays this endpoint from its balance on `rail`.
@@ -479,20 +479,20 @@ fn candidates_in(
 ///
 /// # Errors
 ///
-/// [`SolverError::ZeroAmount`] for a zero amount, [`SolverError::BitcoinAmount`] for a `btc`
-/// amount, which [`crate::bitcoin::route_payment`] routes, and [`SolverError::DuplicateRouteId`]
+/// [`RouterError::ZeroAmount`] for a zero amount, [`RouterError::BitcoinAmount`] for a `btc`
+/// amount, which [`crate::bitcoin::route_payment`] routes, and [`RouterError::DuplicateRouteId`]
 /// when two service legs share a service, offer and endpoint.
 pub fn route_payment(
     request: &Request,
     mode: Mode,
     policy: &Policy,
     now_ms: u64,
-) -> Result<Route, SolverError> {
+) -> Result<Route, RouterError> {
     if request.amount.value.is_zero() {
-        return Err(SolverError::ZeroAmount);
+        return Err(RouterError::ZeroAmount);
     }
     if request.amount.asset.as_str() == "btc" {
-        return Err(SolverError::BitcoinAmount);
+        return Err(RouterError::BitcoinAmount);
     }
     let mut found = candidates(request, mode, now_ms);
     if found.is_empty() {
@@ -690,9 +690,9 @@ mod tests {
         let mut btc = request(vec![], vec![]);
         btc.amount = amount("0.0001", "btc");
         let refused = |r: &Request| route_payment(r, Mode::Cheapest, &Policy::default(), NOW_MS);
-        assert_eq!(refused(&btc), Err(SolverError::BitcoinAmount));
+        assert_eq!(refused(&btc), Err(RouterError::BitcoinAmount));
         btc.amount = amount("0", "usdt");
-        assert_eq!(refused(&btc), Err(SolverError::ZeroAmount));
+        assert_eq!(refused(&btc), Err(RouterError::ZeroAmount));
     }
 
     #[test]
@@ -801,7 +801,7 @@ mod tests {
         priced.service_legs.push(priced.service_legs[0].clone());
         assert!(matches!(
             route_payment(&priced, Mode::Cheapest, &Policy::default(), NOW_MS),
-            Err(SolverError::DuplicateRouteId(_))
+            Err(RouterError::DuplicateRouteId(_))
         ));
         // A zero or bitcoin amount has no candidates.
         priced.service_legs.pop();

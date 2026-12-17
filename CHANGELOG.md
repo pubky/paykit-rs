@@ -15,7 +15,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `PayerPickEnded` tells of a pick the method overrules. New: `ProofWait`,
   `WaitingProof`, `HeldForUserReason::PayerToPick`, `Rail::paid_by` and
   `RailDeclaration::states_payer`.
-
+- The route solver is now the Paykit Router: the `paykit-solver` crate is
+  `paykit-router` (`paykit_router`, with `RouterError` for `SolverError`), and
+  its spec moved to `specs/router/router-modes.md`. Routing is unchanged.
 - The Android AAR's native library is built for size (opt-level `s`,
   LTO, one codegen unit), so its arm64 library shrinks from 34.2 MB to 15.7 MB
   and its armeabi-v7a library from 24.1 MB to 12.1 MB.
@@ -23,6 +25,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   folder again, as 0.1 did, so an app can link it beside another static
   XCFramework whose module map sits at the top, such as bitkit-core's.
   0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+- `NativeWallet.payWithoutRequest` pays a contact without a request, to the
+  Private Payment List it shared or, when the user chose them, its public
+  endpoints, and `NativeWallet.payeePublicEndpoints` reads a payee's public
+  endpoints to offer that choice (Paykit spec 4, 8.4).
+- A public payment can name the payload the user reviewed
+  (`PaymentOptions.expected_payload_hash`, from `PayeePublicEndpoint.payload_hash`, with
+  `list_app` and `endpoint` set), and is refused with `public_endpoint_changed` when the
+  payee replaced it since, before any attempt is made, or as `attempt_failed` for
+  `destination` when a later check finds the replacement (Paykit spec 7.2, 8.4).
+- A request that requires one payee app refuses a `list_app` naming another, as `usage`.
 
 ## [0.2.0-rc1] - 2026-12-14
 

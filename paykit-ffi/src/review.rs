@@ -614,6 +614,10 @@ pub enum HeldForUserKind {
     /// The payment method confirms a payment without a request but doesn't state who paid:
     /// the user picks among `waiting_proofs` with `pick_payer` (Paykit spec 8.4).
     PayerToPick,
+    /// The public endpoint the user reviewed (`PaymentOptions.expected_payload_hash`) changed
+    /// since: nothing was written or paid. Read `payee_public_endpoints` again, show the
+    /// current row and pay it only once the user chooses it.
+    PublicEndpointChanged,
     /// A reason these bindings don't know.
     Unknown,
 }
@@ -681,6 +685,7 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::AllowanceLedgerFull => Self::AllowanceLedgerFull,
             R::AnswerOutcomeUnknown => Self::AnswerOutcomeUnknown,
             R::PayerToPick => Self::PayerToPick,
+            R::PublicEndpointChanged => Self::PublicEndpointChanged,
             _ => Self::Unknown,
         }
     }

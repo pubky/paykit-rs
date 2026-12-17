@@ -1585,6 +1585,15 @@ impl Paykit {
                 }
             }
         }
+        // A Billing Period paid to its signed details is paid to their endpoints, never to a
+        // reviewed public endpoint, even when none is current yet (Paykit spec 8.4).
+        if per_period_destination && options.expected_payload_hash.is_some() {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
+                    .into(),
+            )
+            .into());
+        }
         let Chosen {
             destination,
             carrier,

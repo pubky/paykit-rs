@@ -1,15 +1,15 @@
-# Route Solver Preference Modes
+# Paykit Router Preference Modes
 
 **Status.** Draft for [pubky/paykit-rs#449](https://github.com/pubky/paykit-rs/issues/449), under
 [pubky/paykit-rs#430](https://github.com/pubky/paykit-rs/issues/430). It specifies how
-`paykit-solver` ranks routes in its three preference modes, `cheapest`, `fastest` and
+`paykit-router` ranks routes in its three preference modes, `cheapest`, `fastest` and
 `most_private`: what each mode compares, the order of its tie-breakers, and its amount and fee
-thresholds. It builds on the solver model in
+thresholds. It builds on the router model in
 [`capabilities-and-routing.md`](../v0.2/capabilities-and-routing.md) Section 3 and replaces the
 sketch in its Section 3.3. Not frozen.
 
-**Outside Paykit conformance.** This document specifies the `paykit-solver` library, not Paykit.
-How a wallet ranks routes is its own choice: a wallet that ranks differently, or uses no solver,
+**Outside Paykit conformance.** This document specifies the `paykit-router` library, not Paykit.
+How a wallet ranks routes is its own choice: a wallet that ranks differently, or uses no router,
 is still a conforming Paykit v0.2 implementation (`specs/v0.2/conformance.md`).
 
 Everything else about a route stays where `capabilities-and-routing.md` puts it: the hard eligibility gates
@@ -23,7 +23,7 @@ route's mechanics (Section 4). The identifier facts come from the normative iden
 
 1. **A mode ranks; it never admits.** Modes order the candidates that passed the Stage A and
    Stage B gates. No mode relaxes a gate, the atomicity floor, a fee cap or the leg cap.
-2. **Route-agnostic.** The solver knows no provider by name. Each adapter describes its candidate
+2. **Route-agnostic.** The router knows no provider by name. Each adapter describes its candidate
    with the facts in Section 2, and the modes compare those facts only. A new provider kind needs an
    adapter, not a new rule here.
 3. **Own balance on a tie.** A payment the wallet can make from its own balance, with no third
@@ -37,7 +37,7 @@ route's mechanics (Section 4). The identifier facts come from the normative iden
 
 ## 2. Candidate Facts
 
-Each candidate that reaches ranking carries these facts. Adapters supply them; the solver checks
+Each candidate that reaches ranking carries these facts. Adapters supply them; the router checks
 the ones it can (`route_id` uniqueness, amounts against the quote, atomicity against the table in
 Gate 3).
 
@@ -48,7 +48,7 @@ Gate 3).
 | `spend` | What the wallet must have available for this route, gross: the delivered amount plus every fee and reserve the wallet commits (service, network, and any claim fee budget), with nothing subtracted for what may come back. It is one Payment Amount per asset spent, since a route can pay a fee in another asset (gas on an EVM chain); per asset it is the sum of Gate 8's `debit + max_fee` over the balances in that asset, which Gate 8 still checks one balance at a time. Before quoting it is the indicative value, or absent when the provider publishes none. |
 | `eta_s` | Expected seconds from the start of `execute`, once the user confirms, to the Payee's settlement evidence (the completion evidence of `capabilities-and-routing.md` Section 4.2 step 4), counting every step `execute` waits on (Section 2.2). `null` when unknown. |
 | `atomicity` | The route's class, `min(leg.atomicity)` in the ordering of Gate 3. |
-| `custodial` | `true` when someone other than the payer and Payee can hold the funds mid-route and the payer cannot get them back on its own. The adapter supplies it per leg, apart from atomicity: a leg with a unilateral exit the payer can take alone is not custodial (an Arkade offboard is `operator` but not custodial). A `provider_trusted` or `fiat_attested` leg is always custodial and a `hash` or stronger leg never: the solver sets those itself, whatever the adapter says. |
+| `custodial` | `true` when someone other than the payer and Payee can hold the funds mid-route and the payer cannot get them back on its own. The adapter supplies it per leg, apart from atomicity: a leg with a unilateral exit the payer can take alone is not custodial (an Arkade offboard is `operator` but not custodial). A `provider_trusted` or `fiat_attested` leg is always custodial and a `hash` or stronger leg never: the router sets those itself, whatever the adapter says. |
 | `new_party` | `true` when the route involves a third party that is neither one of the payer's Contacts nor a service the wallet already holds a balance with. Always `false` for `direct`. |
 | `trust` | The named trust assumptions of the route's legs beyond their atomicity class, as the provider's offer or the adapter names them; empty when none. |
 | `via` | The external networks a provider uses inside a leg, such as a bridge or an intent network, as its offer names them; empty when none. |
@@ -112,7 +112,7 @@ whose candidates all spend one asset. Rates matter only when candidates spend di
 `eta_s` sums the expected time of each step `execute` waits on, in order: the provider commit
 round trip, funding, the confirmations the route needs, and the provider's delivery or the claim.
 Planning and RFQs before the user confirms don't count. The adapter supplies it from its own rail's
-timings (a Bitcoin adapter, for example, from the expected block interval); the solver knows no
+timings (a Bitcoin adapter, for example, from the expected block interval); the router knows no
 rail's times.
 Modes compare `eta_s` through these buckets, so small estimate differences do not outweigh cost:
 
@@ -216,7 +216,7 @@ facts and again at Stage B on the binding quote:
   each an amount and a class, which the host sets per asset its Requests come in. When the requested amount
   is above a threshold in its own asset, the candidate's atomicity must be that threshold's class or
   stronger; thresholds in other assets don't apply. When the policy holds thresholds but none in
-  the requested amount's asset, the solver can't tell which side of them the payment is, so the
+  the requested amount's asset, the router can't tell which side of them the payment is, so the
   strongest of their classes applies. With a floor of `hash` above 100,000 sats, a
   `provider_trusted` route may pay 50,000 sats and may not pay 200,000.
 
@@ -371,7 +371,7 @@ RFQs were in flight neither comes first nor sets `cheapest_spend` in `fastest`.
 
 ## 7. Worked Examples
 
-Amounts are in satoshis and route IDs are shortened, for readability; the solver computes in `btc`
+Amounts are in satoshis and route IDs are shortened, for readability; the router computes in `btc`
 scaled by 10^18. The
 requested amount is 50,000 sats in the Bitcoin examples (7.1, 7.2, 7.4), so `premium` at the default
 100 bps is 500 sats.

@@ -1,4 +1,4 @@
-//! Ranking in the preference modes (`specs/solver/solver-modes.md`).
+//! Ranking in the preference modes (`specs/router/router-modes.md`).
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::math::mul_div;
 
-/// The user's preference mode (solver-modes Section 4). The default is [`Mode::Cheapest`].
+/// The user's preference mode (router-modes Section 4). The default is [`Mode::Cheapest`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mode {
     /// Lowest cost first (Section 4.1).
@@ -79,7 +79,7 @@ impl Atomicity {
     }
 }
 
-/// Whether a candidate pays from the wallet's own balance (solver-modes Section 3). Both groups
+/// Whether a candidate pays from the wallet's own balance (router-modes Section 3). Both groups
 /// rank together by the mode's keys, unless [`Policy::direct_first`] is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Group {
@@ -89,7 +89,7 @@ pub enum Group {
     Routed,
 }
 
-/// An expected time, in the buckets modes compare (solver-modes Section 2.2).
+/// An expected time, in the buckets modes compare (router-modes Section 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EtaBucket {
     /// At most 30 s.
@@ -114,7 +114,7 @@ impl EtaBucket {
     }
 }
 
-/// A route the wallet can pay by, with the facts the modes compare (solver-modes Section 2).
+/// A route the wallet can pay by, with the facts the modes compare (router-modes Section 2).
 /// The adapter that found the route supplies them. Its `Debug` leaves out the destination's
 /// digest in `route_id`, which identifies an address anyone can hash.
 #[derive(Clone, PartialEq, Eq)]
@@ -136,7 +136,7 @@ pub struct Candidate {
     pub atomicity: Atomicity,
     /// What the adapter says: whether someone other than the payer and Payee can hold the funds
     /// mid-route with no exit the payer can take alone. [`Candidate::is_custodial`] applies the
-    /// solver's bounds to it.
+    /// router's bounds to it.
     pub custodial: bool,
     /// Whether a third party on the route is neither one of the payer's Contacts nor a service
     /// the wallet holds a balance with.
@@ -148,11 +148,11 @@ pub struct Candidate {
     /// with `single_use: true`, a one-time Payment Request's endpoint, or a recurring Request's
     /// per-period endpoint (`per_period_endpoints: true`). `true` otherwise, including a reusable
     /// Private Payment List entry and a recurring Request's `payment_endpoints` without
-    /// `per_period_endpoints`, which serve every period (solver-modes Section 2).
+    /// `per_period_endpoints`, which serve every period (router-modes Section 2).
     pub reusable_endpoint: bool,
     /// The named trust assumptions of the route's legs beyond their atomicity class, as the
     /// provider's offer or the adapter names them; empty when none. Each must be in
-    /// [`TrustPolicy::allowed_trust`] (solver-modes Section 3.1).
+    /// [`TrustPolicy::allowed_trust`] (router-modes Section 3.1).
     pub trust_labels: Vec<String>,
     /// The external networks a provider uses inside a leg, such as a bridge or an intent
     /// network; empty when none. Each must be in [`TrustPolicy::allowed_via`].
@@ -197,7 +197,7 @@ impl fmt::Debug for Candidate {
 }
 
 impl Candidate {
-    /// Whether the route is custodial (solver-modes Section 2): a `hash` or stronger route never
+    /// Whether the route is custodial (router-modes Section 2): a `hash` or stronger route never
     /// is, a `provider_trusted` or `fiat_attested` one always is, whatever the adapter says;
     /// anything between is as the adapter says (an Arkade offboard is `operator` but has a
     /// unilateral exit).
@@ -210,7 +210,7 @@ impl Candidate {
     }
 }
 
-/// A `route_id` from its parts (solver-modes Section 2):
+/// A `route_id` from its parts (router-modes Section 2):
 /// `<adapter>:<source>:<provider>:<offer>:<payee app>:<destination>`, each part with `%` and `:`
 /// percent-encoded in uppercase hex. Leave `provider` and `offer` empty where they don't apply.
 pub fn route_id(
@@ -226,7 +226,7 @@ pub fn route_id(
         .join(":")
 }
 
-/// Whether a route fits the plan's deadline (solver-modes Section 3 item 3): always without a
+/// Whether a route fits the plan's deadline (router-modes Section 3 item 3): always without a
 /// deadline; with one, only when `eta_s` is known and `now_ms + eta_s * 1000` does not pass it.
 /// `now_ms` is the later of the device clock and the highest service time the wallet verified.
 pub fn fits_deadline(now_ms: u64, eta_s: Option<u64>, deadline_ms: Option<u64>) -> bool {
@@ -239,25 +239,25 @@ pub fn fits_deadline(now_ms: u64, eta_s: Option<u64>, deadline_ms: Option<u64>) 
         .is_some_and(|settled| settled <= deadline_ms)
 }
 
-/// The thresholds of solver-modes Section 5.
+/// The thresholds of router-modes Section 5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// How much more than the cheapest route `fastest` may cost, in basis points of the
     /// requested amount, or of the cheapest spend when every candidate spends one other asset
-    /// (solver-modes Section 4.2).
+    /// (router-modes Section 4.2).
     pub mode_premium_bps: u16,
     /// The most RFQs one plan sends to providers that are not new parties, and separately to
     /// new parties, in every mode.
     pub fanout_budget: usize,
     /// Rank every direct candidate before every routed one, and end discovery on any direct
-    /// candidate that passes Stage B, in every mode (solver-modes Section 3 item 5). Off by
+    /// candidate that passes Stage B, in every mode (router-modes Section 3 item 5). Off by
     /// default: direct and routed candidates compare by the mode's keys.
     pub direct_first: bool,
     /// How long `plan` waits for one RFQ's answer, in seconds; a provider silent that long has
-    /// refused (solver-modes Section 4.4). The host's quote adapter enforces it.
+    /// refused (router-modes Section 4.4). The host's quote adapter enforces it.
     pub rfq_timeout_s: u64,
     /// How long the `most_private` walk keeps sending RFQs after its first, in seconds
-    /// (solver-modes Section 4.3 item 6).
+    /// (router-modes Section 4.3 item 6).
     pub private_wait_s: u64,
 }
 
@@ -274,7 +274,7 @@ impl Default for Policy {
 }
 
 impl Policy {
-    /// How many providers `mode` asks for a quote at once (solver-modes Section 4.4): up to
+    /// How many providers `mode` asks for a quote at once (router-modes Section 4.4): up to
     /// `fanout_budget` of each kind, those that are new parties and those that are not, in
     /// parallel, or one at a time in `most_private`.
     pub fn concurrency(&self, mode: Mode) -> usize {
@@ -285,7 +285,7 @@ impl Policy {
     }
 }
 
-/// A stronger atomicity floor above an amount (solver-modes Section 3.1).
+/// A stronger atomicity floor above an amount (router-modes Section 3.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AtomicityFloor {
     /// The threshold: the floor applies to a requested amount in its asset above it.
@@ -295,7 +295,7 @@ pub struct AtomicityFloor {
 }
 
 /// The atomicity and label checks of Gate 3 (capabilities-and-routing Section 3.2,
-/// solver-modes Section 3.1), run on indicative facts before quoting and again on the binding
+/// router-modes Section 3.1), run on indicative facts before quoting and again on the binding
 /// quote. Labels fail closed: one not listed here makes the candidate ineligible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustPolicy {
@@ -324,7 +324,7 @@ impl Default for TrustPolicy {
 
 impl TrustPolicy {
     /// Whether `candidate` may pay `requested`: its atomicity is `direct` exactly when it is
-    /// direct, so a routed leg can't claim the strongest class (solver-modes Section 3.1), meets
+    /// direct, so a routed leg can't claim the strongest class (router-modes Section 3.1), meets
     /// `atomicity_min` and every floor that applies, and each of its `trust` and `via` labels is
     /// listed.
     pub fn admits(&self, candidate: &Candidate, requested: &PaymentAmount) -> bool {
@@ -356,7 +356,7 @@ impl TrustPolicy {
     }
 }
 
-/// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (solver-modes Section 3 item
+/// Whether `first` ends discovery in `mode`, so `plan` sends no RFQ (router-modes Section 3 item
 /// 2). Ask it of the first candidate as [`rank`] orders the direct and locally quoted ones that
 /// passed Stage B, before any RFQ, with the `requested` amount and reference `rates` passed to
 /// [`rank`]. Only a direct candidate ends it: always with [`Policy::direct_first`]; in `fastest`
@@ -396,7 +396,7 @@ pub fn ends_discovery(
 /// Why candidates can't be ranked.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum SolverError {
+pub enum RouterError {
     /// Two candidates share a `route_id`, so the final tie-break would not decide. It holds the
     /// `route_id` without the digest in its destination.
     #[error("two candidates share the route_id {0}")]
@@ -412,7 +412,7 @@ pub enum SolverError {
 /// A candidate with what its ranking needs, computed once.
 struct Keyed {
     candidate: Candidate,
-    /// The spend in the comparison asset (solver-modes Section 2.1), scaled by 10^18; `None` when
+    /// The spend in the comparison asset (router-modes Section 2.1), scaled by 10^18; `None` when
     /// unpriced.
     spend: Option<u128>,
     bucket: EtaBucket,
@@ -449,7 +449,7 @@ impl Keyed {
     }
 }
 
-/// The candidate's spend in the requested asset, scaled by 10^18 (solver-modes Section 2.1):
+/// The candidate's spend in the requested asset, scaled by 10^18 (router-modes Section 2.1):
 /// each part as is in the requested asset, else divided by the reference rate for its asset,
 /// rounded up, then summed; `None` when it has no parts, no rate converts a part, or the sum
 /// overflows. Only asset-wide rates convert: a rail-qualified one (`btc-lightning`) is ignored,
@@ -475,7 +475,7 @@ pub(crate) fn comparable_spend(
     })
 }
 
-/// The one asset every priced candidate spends, when there is one (solver-modes Section 2.1): each
+/// The one asset every priced candidate spends, when there is one (router-modes Section 2.1): each
 /// candidate with a spend has exactly one part, all in the same asset. Spends then compare in it
 /// with no rate, whatever the requested asset.
 fn one_spend_asset<'a>(
@@ -528,13 +528,13 @@ fn most_private_order(a: &Keyed, b: &Keyed) -> Ordering {
         .then(a.route_id().cmp(b.route_id()))
 }
 
-/// Order `candidates` for paying `requested` in `mode` (solver-modes Sections 3 and 4): direct and
+/// Order `candidates` for paying `requested` in `mode` (router-modes Sections 3 and 4): direct and
 /// routed candidates together in the mode's order, a direct one winning where the keys before
 /// atomicity tie; with [`Policy::direct_first`], every direct candidate before every routed one,
 /// each group in the mode's order.
 ///
 /// When every candidate with a spend spends one and the same asset, spends compare in it with no
-/// rate (solver-modes Section 2.1). Otherwise `rates` convert them: the plan's reference rates,
+/// rate (router-modes Section 2.1). Otherwise `rates` convert them: the plan's reference rates,
 /// the host's current rates for the assets it can spend, each in units of that asset per unit of
 /// the requested asset (Paykit wire 4.4). They only compare spends in other assets, never the
 /// Request's own rates; the first asset-wide rate for an asset is used, and a rail-qualified rate
@@ -546,18 +546,18 @@ fn most_private_order(a: &Keyed, b: &Keyed) -> Ordering {
 ///
 /// # Errors
 ///
-/// [`SolverError::DuplicateRouteId`] when two candidates share a `route_id`.
+/// [`RouterError::DuplicateRouteId`] when two candidates share a `route_id`.
 pub fn rank(
     mode: Mode,
     requested: &PaymentAmount,
     rates: &[Rate],
     policy: &Policy,
     candidates: Vec<Candidate>,
-) -> Result<Vec<Candidate>, SolverError> {
+) -> Result<Vec<Candidate>, RouterError> {
     let mut seen = HashSet::new();
     for candidate in &candidates {
         if !seen.insert(candidate.route_id.as_str()) {
-            return Err(SolverError::DuplicateRouteId(logged_route_id(
+            return Err(RouterError::DuplicateRouteId(logged_route_id(
                 &candidate.route_id,
             )));
         }
@@ -565,7 +565,7 @@ pub fn rank(
     // Whether the candidates a mode compares with those of `group` (all of them, or that group
     // alone with `direct_first`) spend one asset other than the requested one. Their spends then
     // compare in it, and the premium is a share of the cheapest, as no rate relates it to the
-    // requested amount (solver-modes Sections 2.1 and 4.2).
+    // requested amount (router-modes Sections 2.1 and 4.2).
     let other_asset_in = |group: Group| {
         let compared = candidates
             .iter()
@@ -699,7 +699,7 @@ mod tests {
             .collect()
     }
 
-    /// solver-modes Section 7.2.
+    /// router-modes Section 7.2.
     fn example_7_2() -> Vec<Candidate> {
         vec![
             routed("r1", 900, 1_200, Atomicity::Operator, false),
@@ -757,7 +757,7 @@ mod tests {
 
     #[test]
     fn test_rank_direct_competes_with_a_cheaper_swap() {
-        // solver-modes Section 7.1.
+        // router-modes Section 7.1.
         let onchain = direct("onchain", 1_400, 600, 1, true);
         let swap = routed("swap", 1_100, 1_800, Atomicity::Hash, true);
         let both = vec![swap.clone(), onchain.clone()];
@@ -788,7 +788,7 @@ mod tests {
 
     #[test]
     fn test_rank_cheapest_compares_direct_and_routed_on_cost() {
-        // solver-modes Section 7.4: a fee spike on chain against a hash swap.
+        // router-modes Section 7.4: a fee spike on chain against a hash swap.
         let spike = direct("a-onchain", 15_000, 600, 1, true);
         let swap = routed("b-swap", 700, 1_800, Atomicity::Hash, false);
         let policy = Policy::default();
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn test_rank_fastest_takes_an_instant_route_over_a_slow_direct_one() {
-        // solver-modes Section 7.4: the premium bound is 51,000 sats.
+        // router-modes Section 7.4: the premium bound is 51,000 sats.
         let slow = direct("a-onchain", 500, 1_800, 1, true);
         let quick = routed("b-routed", 700, 5, Atomicity::Hash, false);
         let policy = Policy::default();
@@ -892,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_rank_most_private_takes_a_single_use_route_over_a_public_direct_one() {
-        // solver-modes Section 7.4.
+        // router-modes Section 7.4.
         let public = direct("a-onchain", 500, 600, 1, true);
         let mut contact = routed("b-contact", 900, 60, Atomicity::Hash, false);
         contact.onchain_txs = 0;
@@ -941,7 +941,7 @@ mod tests {
 
     #[test]
     fn test_rank_compares_one_spend_asset_without_a_rate() {
-        // solver-modes Section 7.5: a usdt Request paid from btc, with no rates.
+        // router-modes Section 7.5: a usdt Request paid from btc, with no rates.
         let requested = amount("5", "usdt");
         let leg = |id: &str, spend: &str, eta_s: u64| Candidate {
             route_id: id.into(),
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[test]
     fn test_rank_hash_floor_leaves_two() {
-        // solver-modes Section 7.2, with r1 and r4 removed at Stage A.
+        // router-modes Section 7.2, with r1 and r4 removed at Stage A.
         let hash_only: Vec<_> = example_7_2()
             .into_iter()
             .filter(|c| c.atomicity <= Atomicity::Hash)
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn test_rank_converts_spends_in_other_assets() {
-        // solver-modes Section 7.3.
+        // router-modes Section 7.3.
         let requested = amount("20", "usdt");
         let candidate = |id: &str, spend: PaymentAmount| Candidate {
             route_id: id.into(),
@@ -1220,7 +1220,7 @@ mod tests {
                 &Policy::default(),
                 twice
             ),
-            Err(SolverError::DuplicateRouteId(
+            Err(RouterError::DuplicateRouteId(
                 "direct:onchain:::paykit:btc-bitcoin-p2tr/...".into()
             ))
         );

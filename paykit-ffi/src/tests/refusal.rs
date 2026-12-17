@@ -601,6 +601,9 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::HeldForUser {
             reason: HeldForUserKind::PayerToPick,
         },
+        RefusalKind::HeldForUser {
+            reason: HeldForUserKind::PublicEndpointChanged,
+        },
         RefusalKind::FloorHeld,
         RefusalKind::Usage,
         RefusalKind::RecordHeld,
@@ -1096,6 +1099,7 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::AllowanceLedgerFull
             | HeldForUserKind::AnswerOutcomeUnknown
             | HeldForUserKind::PayerToPick
+            | HeldForUserKind::PublicEndpointChanged
             | HeldForUserKind::Unknown => {}
         }
     }
