@@ -1141,6 +1141,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `call_again` | `NotNowReason::CallAgain` | `RetryLater` | Make the same call again. |
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
+| `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`): nothing was written or paid. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

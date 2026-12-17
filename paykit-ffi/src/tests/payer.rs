@@ -44,6 +44,7 @@ fn test_payee_public_endpoint_debug_shows_only_payload_length() {
         app_id: vec![1, 2],
         identifier: IDENTIFIER.into(),
         payload: "destin\u{e9}".into(),
+        payload_hash: vec![9; 32],
     };
     assert_eq!(
         format!("{endpoint:?}"),
@@ -181,6 +182,23 @@ async fn pay_without_request(world: &World) -> TestResult {
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), malformed_app)).await,
         "list app",
     );
+    let short_hash = PaymentOptions {
+        public_endpoints_confirmed: true,
+        expected_payload_hash: Some(vec![5; 31]),
+        ..default()
+    };
+    invalid(
+        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), short_hash)).await,
+        "expected payload hash",
+    );
+    let private_hash = PaymentOptions {
+        expected_payload_hash: Some(vec![5; 32]),
+        ..default()
+    };
+    invalid(
+        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), private_hash)).await,
+        "expected payload hash",
+    );
     invalid(
         Box::pin(payer.payee_public_endpoints(vec![7; 33], false)).await,
         "payee identity",
@@ -212,19 +230,55 @@ async fn pay_without_request(world: &World) -> TestResult {
     assert_eq!(calls(), 0);
     assert!(payer.payments().await?.is_empty());
 
-    // The payee publishes a public endpoint; the payer reads it from the payee's record, and
-    // pays it once the user chose it.
+    // The payee publishes a public endpoint, and the payer reads it from the payee's record.
     let identifier = PaymentEndpointIdentifier::new(IDENTIFIER)?;
-    let offer = PaymentEndpointPayload::new("lnbc1public")?;
-    let published = Box::pin(seller.set_public_endpoint(identifier.clone(), offer)).await?;
-    assert!(matches!(published, Publication::Published));
+    let publish = async |seller: &mut Paykit, payload: &str| -> TestResult {
+        let offer = PaymentEndpointPayload::new(payload)?;
+        let published = Box::pin(seller.set_public_endpoint(identifier.clone(), offer)).await?;
+        assert!(matches!(published, Publication::Published));
+        Ok(())
+    };
+    Box::pin(publish(&mut seller, "lnbc1reviewed")).await?;
     let listed = Box::pin(payer.payee_public_endpoints(shop_id.clone(), false)).await?;
     assert!(listed.failures.is_empty());
     assert_eq!(listed.endpoints.len(), 1);
-    assert_eq!(listed.endpoints[0].app_id, seller.app_id());
-    assert_eq!(listed.endpoints[0].identifier, IDENTIFIER);
-    assert_eq!(listed.endpoints[0].payload, "lnbc1public");
-    let public_attempt = paid(Box::pin(public_payment()).await?)?;
+    let reviewed = listed.endpoints[0].clone();
+    assert_eq!(reviewed.app_id, seller.app_id());
+    assert_eq!(reviewed.identifier, IDENTIFIER);
+    assert_eq!(reviewed.payload, "lnbc1reviewed");
+    assert_eq!(reviewed.payload_hash.len(), 32);
+
+    // The payee replaces the payload the user reviewed: the payment bound to that review is
+    // refused before anything is paid or journaled (Paykit spec 8.4).
+    Box::pin(publish(&mut seller, "lnbc1public")).await?;
+    let chosen = |row: &PayeePublicEndpoint| PaymentOptions {
+        endpoint: Some(row.identifier.clone()),
+        list_app: Some(row.app_id.clone()),
+        public_endpoints_confirmed: true,
+        expected_payload_hash: Some(row.payload_hash.clone()),
+        ..PaymentOptions::default()
+    };
+    refused(
+        refusal(
+            Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.002"), chosen(&reviewed)))
+                .await,
+        ),
+        "needs_user",
+        "public_endpoint_changed",
+    )?;
+    assert_eq!(calls(), 0);
+    assert!(payer.payments().await?.is_empty());
+
+    // The host shows the current row; the payment the user then chooses pays it.
+    let listed = Box::pin(payer.payee_public_endpoints(shop_id.clone(), false)).await?;
+    assert_eq!(listed.endpoints.len(), 1);
+    let current = listed.endpoints[0].clone();
+    assert_eq!(current.payload, "lnbc1public");
+    assert_ne!(current.payload_hash, reviewed.payload_hash);
+    let public_attempt = paid(
+        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.002"), chosen(&current)))
+            .await?,
+    )?;
     assert_eq!(calls(), 1);
     assert_eq!(
         account.handed(&public_attempt),

@@ -18,6 +18,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   Private Payment List it shared or, when the user chose them, its public
   endpoints, and `NativeWallet.payeePublicEndpoints` reads a payee's public
   endpoints to offer that choice (Paykit spec 4, 8.4).
+- A public payment can name the payload the user reviewed
+  (`PaymentOptions.expected_payload_hash`, from `PayeePublicEndpoint.payload_hash`), and is
+  refused with `public_endpoint_changed` when the payee replaced it since (Paykit spec 8.4).
 
 ## [0.2.0-rc1] - 2026-12-14
 

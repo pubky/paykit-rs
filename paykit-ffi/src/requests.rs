@@ -102,8 +102,10 @@ pub struct PaymentOptions {
     /// `public_endpoints_confirmed`, the app whose public endpoints are paid (Paykit spec 4).
     /// Several apps of a payee may publish the same identifier with different payloads; the
     /// payment method is then handed each of them, ordered by App ID, and may pay an app other
-    /// than the one the user chose. To pay the `PayeePublicEndpoint` the user chose, set
-    /// `list_app` to its `app_id` and `endpoint` to its `identifier`.
+    /// than the one the user chose. `list_app` and `endpoint` select an app and identifier on
+    /// the read made when paying, not a payload: to pay the `PayeePublicEndpoint` the user
+    /// chose, set `list_app` to its `app_id`, `endpoint` to its `identifier` and
+    /// `expected_payload_hash` to its `payload_hash`, which alone pins the payload.
     pub list_app: Option<Vec<u8>>,
     /// The user explicitly chose to pay using public endpoints.
     pub public_endpoints_confirmed: bool,
@@ -112,6 +114,13 @@ pub struct PaymentOptions {
     pub unconfirmed_identity_confirmed: bool,
     /// Exact refusals the user has reviewed and explicitly confirmed for this payment.
     pub confirmed_refusals: Vec<Arc<PaymentRefusal>>,
+    /// With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
+    /// user reviewed: only that payload is paid. When the payee replaced it since, the
+    /// payment is refused as `NeedsUser` with `public_endpoint_changed` before anything is
+    /// written or paid, and the host shows the current row and asks again (Paykit spec 8.4).
+    /// Refused as invalid input without `public_endpoints_confirmed`.
+    #[uniffi(default = None)]
+    pub expected_payload_hash: Option<Vec<u8>>,
 }
 impl TryFrom<PaymentOptions> for PayOptions {
     type Error = WalletError;
@@ -124,6 +133,12 @@ impl TryFrom<PaymentOptions> for PayOptions {
             .transpose()
             .map_err(|_| WalletError::invalid("endpoint identifier"))?;
         p.list_app = o.list_app.map(|id| fixed(id, "list app")).transpose()?;
+        if let Some(hash) = o.expected_payload_hash {
+            if !o.public_endpoints_confirmed {
+                return Err(WalletError::invalid("expected payload hash"));
+            }
+            p.expected_payload_hash = Some(fixed(hash, "expected payload hash")?);
+        }
         if o.public_endpoints_confirmed {
             p.mode = PaymentMode::Public(UserConfirmed::new())
         }

@@ -11,8 +11,12 @@ use std::fmt;
 /// payer reads it (Paykit spec 4).
 ///
 /// To pay this endpoint, pass `PaymentOptions` with `public_endpoints_confirmed`, `endpoint`
-/// set to `identifier` and `list_app` set to `app_id`. Without `list_app`, another app of the
-/// payee that publishes the same identifier may be paid instead.
+/// set to `identifier`, `list_app` set to `app_id` and `expected_payload_hash` set to
+/// `payload_hash`. `list_app` and `endpoint` select the app and identifier in the payee's
+/// record as read when paying, not this payload: without `list_app`, another app of the
+/// payee that publishes the same identifier may be paid, and without
+/// `expected_payload_hash`, whatever payload the app publishes under that identifier then is
+/// paid. Only `expected_payload_hash` pins the payload the user saw.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PayeePublicEndpoint {
     /// The payee app that published it, for `PaymentOptions.list_app`.
@@ -22,6 +26,9 @@ pub struct PayeePublicEndpoint {
     /// The opaque Payment Endpoint Payload (Paykit wire 1.4), which only the payment method
     /// interprets.
     pub payload: String,
+    /// The 32-byte hash of `payload`, which names it without showing it, for
+    /// `PaymentOptions.expected_payload_hash`.
+    pub payload_hash: Vec<u8>,
 }
 
 impl fmt::Debug for PayeePublicEndpoint {
@@ -58,7 +65,11 @@ impl NativeWallet {
     /// app asks the payee for its list; one with nothing payable left with `no_destination`.
     /// A missing or unusable list can also be refused with `waiting_for_list_clock_behind`
     /// (`NeedsUser`) or `unsupported_endpoint` (`NotSent`). To pay one public endpoint the user
-    /// chose, set `list_app` and `endpoint` from its `PayeePublicEndpoint`.
+    /// chose, set `list_app`, `endpoint` and `expected_payload_hash` from its
+    /// `PayeePublicEndpoint`. `list_app` and `endpoint` select the app and identifier on the
+    /// read made when paying; only `expected_payload_hash` pins the payload the user saw: if
+    /// the payee replaced it since, the payment is refused as `NeedsUser` with
+    /// `public_endpoint_changed` before anything is written or paid.
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
@@ -92,9 +103,11 @@ impl NativeWallet {
     /// apps that may be paid now, read from their records on the payee's Homeserver, and each
     /// app whose endpoints couldn't be used. Use it to offer the user a payment to public
     /// endpoints, which only the user chooses (Paykit spec 8.4), and to name the endpoint
-    /// paid. Several apps may publish the same identifier with different payloads: to pay
-    /// the row the user chose, pass its `app_id` as `PaymentOptions.list_app` with its
-    /// `identifier` as `PaymentOptions.endpoint`. `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose
+    /// paid. Several apps may publish the same identifier with different payloads, and an
+    /// app may replace its payload after this read. Pass a row's `app_id` as
+    /// `PaymentOptions.list_app` and its `identifier` as `PaymentOptions.endpoint` to select
+    /// that app and identifier on the read made when paying, and its `payload_hash` as
+    /// `PaymentOptions.expected_payload_hash` to pay only the payload the user saw. `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose
     /// Dispatch couldn't confirm its apps (`identity_unconfirmed`; Dispatch spec 4.3).
     pub async fn payee_public_endpoints(
         &self,
@@ -113,6 +126,7 @@ impl NativeWallet {
                         .map(|e| PayeePublicEndpoint {
                             app_id: e.app_id.into(),
                             identifier: e.endpoint_id.to_string(),
+                            payload_hash: e.payload_hash().into(),
                             payload: e.payload.into_inner(),
                         })
                         .collect(),

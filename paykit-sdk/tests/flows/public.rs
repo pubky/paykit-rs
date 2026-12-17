@@ -2435,3 +2435,84 @@ async fn test_public_restored_history_over_the_bound_never_brings_back_a_dropped
     serve(&w, &last);
     assert!(listed(&mut wallet, &w).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_public_payment_bound_to_the_reviewed_payload() {
+    // Alice reviews bob's public endpoint; bob replaces its payload under the same
+    // identifier. A payment bound to the reviewed payload is refused before anything is
+    // written or handed to the method, and one bound to the current payload pays it (Paykit
+    // spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    publish(&w, tip_jar(), expires);
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = json!({
+        "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+        "public_endpoints": { "btc-lightning-bolt12": "lno1replaced" }
+    });
+    publish_at(&w, replaced, w.clock.now_ms() + 1, expires);
+    let bound = |hash: [u8; 32]| {
+        UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+            PayOptions::default()
+                .with_mode(PaymentMode::Public(UserConfirmed::new()))
+                .with_list_app(reviewed.app_id)
+                .with_endpoint(reviewed.endpoint_id.clone())
+                .with_expected_payload_hash(hash),
+        )
+    };
+
+    let error = wallet
+        .pay_without_request(bound(reviewed.payload_hash()))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::PublicEndpointChanged
+            ))
+        ),
+        "{error:?}"
+    );
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    assert_eq!(current.payload.as_str(), "lno1replaced");
+    let outcome = wallet
+        .pay_without_request(bound(current.payload_hash()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    let (handed, _) = w.rail.selections().pop().unwrap();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].payload.as_str(), "lno1replaced");
+
+    // An expected payload binds only a public payment.
+    let private = UnrequestedPayment::new(w.bob_id(), btc("0.001"))
+        .with_options(PayOptions::default().with_expected_payload_hash(current.payload_hash()));
+    let error = wallet
+        .pay_without_request(private)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(error.refusal(), Some(Refusal::Usage(_))),
+        "{error:?}"
+    );
+}

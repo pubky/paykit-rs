@@ -104,11 +104,19 @@ pub enum PaymentMode {
 pub struct PayOptions {
     /// The Payment Endpoint Identifier to pay; the first usable one when `None`.
     pub endpoint: Option<PaymentEndpointIdentifier>,
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when `None`.
+    /// The payee app to pay, for a destination that isn't the request's own; any current one
+    /// when `None`. It selects the app whose Private Payment List is paid and, in
+    /// [`PaymentMode::Public`], the app whose public endpoints are paid (Paykit spec 4).
     pub list_app: Option<[u8; 16]>,
     /// Private or public, for a destination that isn't the request's own.
     pub mode: PaymentMode,
+    /// In [`PaymentMode::Public`], the hash of the payload the user reviewed
+    /// ([`crate::app_records::PublicEndpoint::payload_hash`]): only a public endpoint
+    /// offering that payload is paid. When the payee replaced it since, the payment is
+    /// refused with [`crate::HeldForUserReason::PublicEndpointChanged`] before anything is
+    /// written or handed to the payment method (Paykit spec 8.4). Refused as
+    /// [`Refusal::Usage`] in [`PaymentMode::Private`].
+    pub expected_payload_hash: Option<[u8; 32]>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
     /// claim again, and a doubt that changed since, such as another own app's attempt turned
@@ -166,11 +174,19 @@ impl PayOptions {
         self
     }
 
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when not set.
+    /// The payee app to pay, for a destination that isn't the request's own: the app whose
+    /// Private Payment List, or in [`PaymentMode::Public`] whose public endpoints, are paid.
     #[must_use]
     pub fn with_list_app(mut self, list_app: [u8; 16]) -> Self {
         self.list_app = Some(list_app);
+        self
+    }
+
+    /// In [`PaymentMode::Public`], pay only the payload the user reviewed, named by its
+    /// hash ([`crate::app_records::PublicEndpoint::payload_hash`]; Paykit spec 8.4).
+    #[must_use]
+    pub fn with_expected_payload_hash(mut self, hash: [u8; 32]) -> Self {
+        self.expected_payload_hash = Some(hash);
         self
     }
 
@@ -4239,6 +4255,13 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, Some(&identity))?
                 .ok_or_else(|| unsupported("the payee's public endpoints"));
         }
+        if options.expected_payload_hash.is_some() {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
+                    .into(),
+            )
+            .into());
+        }
         let lists =
             on_heap(|| self.gather_private_list_choices(payee, app, allowed, pricing.by, options))
                 .await?;
@@ -4296,7 +4319,7 @@ impl Paykit {
         // (Paykit spec 4), handed to the method by App ID, then by identifier, so every
         // payer device hands the same for the same records.
         records.sort_by_key(|usable| usable.record.body().app_id);
-        let gathered: Vec<Choice> = records
+        let mut gathered: Vec<Choice> = records
             .iter()
             .flat_map(|usable| {
                 usable
@@ -4310,6 +4333,20 @@ impl Paykit {
                     })
             })
             .collect();
+        // The user reviewed one payload: a payee that replaced it since is paid only once the
+        // user has seen the new one, so a replacement under the same app and identifier is
+        // never paid on the earlier review (Paykit spec 8.4).
+        if let Some(expected) = options.expected_payload_hash {
+            let offered = gathered.len();
+            gathered.retain(|choice| {
+                pubky_dispatch_core::enc::hash(choice.payload.as_str().as_bytes()) == expected
+            });
+            if offered > 0 && gathered.is_empty() {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::PublicEndpointChanged).into(),
+                );
+            }
+        }
         // An app whose record served now failed gave no endpoints (`public_records`), so
         // a request requiring it has no public destination (Paykit spec 4, 8.1), unless
         // its records conflict and it keeps an earlier one (Dispatch spec 4.2). Each failure

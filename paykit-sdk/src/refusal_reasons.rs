@@ -227,6 +227,13 @@ pub enum HeldForUserReason {
     /// 8.3).
     #[error("the original Allowance answer has no verified outcome")]
     AnswerOutcomeUnknown,
+    /// A public payment named the payload the user reviewed
+    /// ([`crate::PayOptions::expected_payload_hash`]), and no public endpoint the payment
+    /// may use offers it now: the payee replaced it since. Nothing was written or handed to
+    /// the payment method. The host reads the payee's public endpoints again, shows the
+    /// current one and pays it only once the user chooses it (Paykit spec 4, 8.4).
+    #[error("Paykit spec 8.4: the public endpoint changed since the user reviewed it")]
+    PublicEndpointChanged,
 }
 
 /// The recovery step of the wallet as a whole that clears a refusal: no wait does (Paykit
