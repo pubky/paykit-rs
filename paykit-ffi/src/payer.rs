@@ -66,13 +66,18 @@ impl NativeWallet {
     /// A missing or unusable list can also be refused with `waiting_for_list_clock_behind`
     /// (`NeedsUser`) or `unsupported_endpoint` (`NotSent`). To pay one public endpoint the user
     /// chose, set `list_app`, `endpoint` and `expected_payload_hash` from its
-    /// `PayeePublicEndpoint`. `list_app` and `endpoint` select the app and identifier on the
-    /// read made when paying; only `expected_payload_hash` pins the payload the user saw: if
-    /// the payee replaced it since, the payment is refused as `NeedsUser` with
-    /// `public_endpoint_changed` before anything is written or paid. On that refusal, and on
-    /// `no_destination`, which follows when the app withdrew the endpoint, perhaps to publish
-    /// another under a new identifier, the host reads `payee_public_endpoints` again and asks
-    /// the user again.
+    /// `PayeePublicEndpoint`; the hash is refused as invalid input without the other two.
+    /// `list_app` and `endpoint` select the app and identifier on the read made when paying;
+    /// only `expected_payload_hash` pins the payload the user saw. If the record read at
+    /// payment time offers another payload there, the payment is refused as `NeedsUser` with
+    /// `public_endpoint_changed` before an attempt, an activity record or a journal entry is
+    /// made, nothing paid; the newer signed record is kept, so an older copy isn't taken as
+    /// current after a restart. If the app withdrew the endpoint, perhaps to publish another
+    /// under a new identifier, it is refused as `NotSent` with `no_destination`. A
+    /// replacement found by a check after the attempt is recorded comes as `NotSent` with
+    /// `attempt_failed`, its `attempted_failure()` `destination`: the attempt is written
+    /// failed and nothing is handed off. On each of these, the host reads
+    /// `payee_public_endpoints` again and asks the user again.
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
     /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
@@ -113,9 +118,10 @@ impl NativeWallet {
     /// `PaymentOptions.list_app` and its `identifier` as `PaymentOptions.endpoint` to select
     /// that app and identifier on the read made when paying, and its `payload_hash` as
     /// `PaymentOptions.expected_payload_hash` to pay only the payload the user saw. When
-    /// such a payment is refused with `public_endpoint_changed` or `no_destination`, read
-    /// the endpoints again and ask the user again: the app may have replaced the payload, or
-    /// withdrawn the endpoint and published another under a new identifier.
+    /// such a payment is refused with `public_endpoint_changed`, `no_destination`, or
+    /// `attempt_failed` for `destination`, read the endpoints again and ask the user again:
+    /// the app may have replaced the payload, or withdrawn the endpoint and published another
+    /// under a new identifier.
     /// `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose Dispatch
     /// couldn't confirm its apps (`identity_unconfirmed`; Dispatch spec 4.3).
     pub async fn payee_public_endpoints(

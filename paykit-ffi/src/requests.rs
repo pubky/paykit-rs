@@ -115,11 +115,17 @@ pub struct PaymentOptions {
     /// Exact refusals the user has reviewed and explicitly confirmed for this payment.
     pub confirmed_refusals: Vec<Arc<PaymentRefusal>>,
     /// With `public_endpoints_confirmed`, the `payload_hash` of the `PayeePublicEndpoint` the
-    /// user reviewed: only that payload is paid. When the payee replaced it since, the
-    /// payment is refused as `NeedsUser` with `public_endpoint_changed` before anything is
-    /// written or paid, and the host shows the current row and asks again (Paykit spec 8.4).
-    /// Refused as invalid input without `public_endpoints_confirmed`, and as `NotSent` with
-    /// `usage` for a request that names its own endpoints.
+    /// user reviewed, with `list_app` and `endpoint` set to its `app_id` and `identifier`:
+    /// only that endpoint is paid, and only while it offers that payload. When the record
+    /// read at payment time offers another payload there, the payment is refused as
+    /// `NeedsUser` with `public_endpoint_changed` before an attempt, an activity record or a
+    /// journal entry is made; the newer signed record is kept. A replacement found after the
+    /// attempt is recorded comes as `NotSent` with `attempt_failed` for `destination`, the
+    /// attempt written failed, and a withdrawn endpoint as `NotSent` with `no_destination`.
+    /// On each, the host reads the endpoints again, shows the current row and asks again
+    /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
+    /// `list_app` or `endpoint`, and as `NotSent` with `usage` for a request that names its
+    /// own endpoints or requires another app than `list_app`.
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
 }

@@ -111,11 +111,17 @@ pub struct PayOptions {
     /// Private or public, for a destination that isn't the request's own.
     pub mode: PaymentMode,
     /// In [`PaymentMode::Public`], the hash of the payload the user reviewed
-    /// ([`crate::app_records::PublicEndpoint::payload_hash`]): only a public endpoint
-    /// offering that payload is paid. When the payee replaced it since, the payment is
-    /// refused with [`crate::HeldForUserReason::PublicEndpointChanged`] before anything is
-    /// written or handed to the payment method (Paykit spec 8.4). Refused as
-    /// [`Refusal::Usage`] for any other destination: a Private Payment List or a request's
+    /// ([`crate::app_records::PublicEndpoint::payload_hash`]), with `list_app` and `endpoint`
+    /// set to the app and identifier it was reviewed under: only that endpoint is paid, and
+    /// only while it offers that payload (Paykit spec 8.4). When the record read at payment
+    /// time offers another payload there, the payment is refused with
+    /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
+    /// record or a journal entry is made; the newer signed record is still kept (Paykit
+    /// spec 4). One withdrawn since is refused with [`Refusal::NoDestination`]. A
+    /// replacement found by a check after the attempt is recorded refuses it before the
+    /// handoff with [`Refusal::AttemptFailed`] for [`Refusal::Destination`], the attempt
+    /// written `failed` (Paykit spec 7.2). Refused as [`Refusal::Usage`] without `list_app`
+    /// and `endpoint`, and for any other destination: a Private Payment List or a request's
     /// own endpoints.
     pub expected_payload_hash: Option<[u8; 32]>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
