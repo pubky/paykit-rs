@@ -190,7 +190,7 @@ pub(super) async fn enrolled_wallet(
     let wallet = Box::pin(current.complete_enrollment(reference)).await?;
     Ok((current, wallet, original.app_id, buyer))
 }
-async fn receive(wallet: &mut Paykit) -> TestResult {
+pub(super) async fn receive(wallet: &mut Paykit) -> TestResult {
     for _ in 0..8 {
         if !Box::pin(wallet.receive(None)).await?.report.more {
             return Ok(());
@@ -301,6 +301,15 @@ async fn received_message(wallet: &NativeWallet, expected: &str) -> TestResult<E
 /// The shop's seller app, approved for requests by the shop's signer and joined on `host`'s
 /// rail.
 async fn shop_seller(world: &World, host: &WalletHost) -> TestResult<(TestIdentity, Paykit)> {
+    Box::pin(configured_shop_seller(world, host, Default::default())).await
+}
+
+/// The shop's seller app, as [`shop_seller`], joined with `config`.
+pub(super) async fn configured_shop_seller(
+    world: &World,
+    host: &WalletHost,
+    config: paykit_sdk::PaykitConfig,
+) -> TestResult<(TestIdentity, Paykit)> {
     let shop = world.identity("shop")?;
     let mut signer = Box::pin(signer::serving(world, "shop")).await?;
     let scopes = AppScopes::new().request().build()?;
@@ -310,7 +319,7 @@ async fn shop_seller(world: &World, host: &WalletHost) -> TestResult<(TestIdenti
     let approved = Box::pin(signer.approve(review)).await?;
     let seller = Box::pin(Paykit::join(
         world.app_env(Arc::new(MemoryStore::new())),
-        Default::default(),
+        config,
         asking.join_request(shop.public(), &approved)?,
         host.rail.clone(),
         Arc::new(RuntimeTimer),
@@ -829,7 +838,7 @@ async fn lost_answer_checkout(
     Err("the retry did not record the payment".into())
 }
 /// Whether the method's "paid" answer is written for this entry.
-fn recorded_paid(entry: &PaymentEntry) -> bool {
+pub(super) fn recorded_paid(entry: &PaymentEntry) -> bool {
     matches!(
         entry.stage,
         PaymentStage::RailPaid | PaymentStage::AcceptanceOwed | PaymentStage::Finished

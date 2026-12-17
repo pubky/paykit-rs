@@ -104,11 +104,26 @@ pub enum PaymentMode {
 pub struct PayOptions {
     /// The Payment Endpoint Identifier to pay; the first usable one when `None`.
     pub endpoint: Option<PaymentEndpointIdentifier>,
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when `None`.
+    /// The payee app to pay, for a destination that isn't the request's own; any current one
+    /// when `None`. It selects the app whose Private Payment List is paid and, in
+    /// [`PaymentMode::Public`], the app whose public endpoints are paid (Paykit spec 4).
     pub list_app: Option<[u8; 16]>,
     /// Private or public, for a destination that isn't the request's own.
     pub mode: PaymentMode,
+    /// In [`PaymentMode::Public`], the hash of the payload the user reviewed
+    /// ([`crate::app_records::PublicEndpoint::payload_hash`]), with `list_app` and `endpoint`
+    /// set to the app and identifier it was reviewed under: only that endpoint is paid, and
+    /// only while it offers that payload (Paykit spec 8.4). When the record read at payment
+    /// time offers another payload there, the payment is refused with
+    /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
+    /// record or a journal entry is made; the newer signed record is still kept (Paykit
+    /// spec 4). One withdrawn since is refused with [`Refusal::NoDestination`]. A
+    /// replacement found by a check after the attempt is recorded refuses it before the
+    /// handoff with [`Refusal::AttemptFailed`] for [`Refusal::Destination`], the attempt
+    /// written `failed` (Paykit spec 7.2). Refused as [`Refusal::Usage`] without `list_app`
+    /// and `endpoint`, and for any other destination: a Private Payment List or a request's
+    /// own endpoints.
+    pub expected_payload_hash: Option<[u8; 32]>,
     /// The doubt the user was shown and chose to pay over, as a [`Refusal::MayBePaid`]
     /// gave it (Paykit spec 7.1, 7.2). Only that same doubt is passed: the SDK reads the
     /// claim again, and a doubt that changed since, such as another own app's attempt turned
@@ -166,11 +181,19 @@ impl PayOptions {
         self
     }
 
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when not set.
+    /// The payee app to pay, for a destination that isn't the request's own: the app whose
+    /// Private Payment List, or in [`PaymentMode::Public`] whose public endpoints, are paid.
     #[must_use]
     pub fn with_list_app(mut self, list_app: [u8; 16]) -> Self {
         self.list_app = Some(list_app);
+        self
+    }
+
+    /// In [`PaymentMode::Public`], pay only the payload the user reviewed, named by its
+    /// hash ([`crate::app_records::PublicEndpoint::payload_hash`]; Paykit spec 8.4).
+    #[must_use]
+    pub fn with_expected_payload_hash(mut self, hash: [u8; 32]) -> Self {
+        self.expected_payload_hash = Some(hash);
         self
     }
 
@@ -1133,6 +1156,26 @@ fn first_handoff_hold(held: Held) -> FirstHold {
         Held::Client(refusal) => FirstHold::Return(held_back(refusal)),
         Held::Check(refusal @ Refusal::NotCurrent(_)) => FirstHold::Return(refusal.into()),
         Held::OwnIdentity(refusal) | Held::Check(refusal) => FirstHold::Fail(refusal),
+    }
+}
+
+/// The payee app a request's payment that isn't to its own endpoints selects: the one it
+/// requires, else `list_app`. A `list_app` naming another app than the one the request
+/// requires is the caller's mistake, never paid to either (Paykit spec 8.1, 8.4).
+fn selected_app(
+    destination: &RequestDestination,
+    options: &PayOptions,
+) -> Result<Option<[u8; 16]>> {
+    match destination {
+        RequestDestination::RequiredApp(app) => match options.list_app {
+            Some(chosen) if chosen != *app => Err(Refusal::Usage(
+                "Paykit spec 8.1: list_app names another app than the one the request requires"
+                    .into(),
+            )
+            .into()),
+            _ => Ok(Some(*app)),
+        },
+        _ => Ok(options.list_app),
     }
 }
 
@@ -2700,6 +2743,13 @@ impl Paykit {
             _ => None,
         };
         if let Some(endpoints) = endpoints {
+            if options.expected_payload_hash.is_some() {
+                return Err(Refusal::Usage(
+                    "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
+                        .into(),
+                )
+                .into());
+            }
             let allowed =
                 |id: &PaymentEndpointIdentifier| accepted.is_none_or(|ids| ids.contains(id));
             // The request's endpoints the payment may use, by identifier.
@@ -2756,10 +2806,7 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, identity.as_ref())?
                 .ok_or_else(|| unsupported("the signed endpoints"));
         }
-        let app = match &body.destination {
-            RequestDestination::RequiredApp(app) => Some(*app),
-            _ => options.list_app,
-        };
+        let app = selected_app(&body.destination, options)?;
         on_heap(|| self.list_destination(payee, app, accepted, pricing, options, public_failures))
             .await
     }
@@ -2863,10 +2910,7 @@ impl Paykit {
                 GatheredEligibility::NonePayable => Err(unsupported("the signed endpoints")),
             };
         }
-        let app = match &body.destination {
-            RequestDestination::RequiredApp(app) => Some(*app),
-            _ => options.list_app,
-        };
+        let app = selected_app(&body.destination, options)?;
         if let PaymentMode::Public(_) = options.mode {
             let (peer_identity, gathered) = self
                 .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
@@ -4281,6 +4325,13 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, Some(&identity))?
                 .ok_or_else(|| unsupported("the payee's public endpoints"));
         }
+        if options.expected_payload_hash.is_some() {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.4: an expected payload binds only a payment to public endpoints"
+                    .into(),
+            )
+            .into());
+        }
         let lists =
             on_heap(|| self.gather_private_list_choices(payee, app, allowed, pricing.by, options))
                 .await?;
@@ -4318,6 +4369,18 @@ impl Paykit {
         options: &PayOptions,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<(PeerIdentity, Vec<Choice>)> {
+        // A reviewed payload is one app's under one identifier: unpinned, another app or
+        // identifier offering the same bytes could be paid in its place (Paykit spec 8.4).
+        if options.expected_payload_hash.is_some()
+            && (options.list_app.is_none() || options.endpoint.is_none())
+        {
+            return Err(Refusal::Usage(
+                "Paykit spec 8.4: an expected payload needs list_app and endpoint set to the \
+                 app and identifier the user reviewed"
+                    .into(),
+            )
+            .into());
+        }
         let wanted = |id: &PaymentEndpointIdentifier| {
             options.endpoint.as_ref().is_none_or(|want| want == id)
                 && allowed.is_none_or(|ids| ids.contains(id))
@@ -4338,7 +4401,7 @@ impl Paykit {
         // (Paykit spec 4), handed to the method by App ID, then by identifier, so every
         // payer device hands the same for the same records.
         records.sort_by_key(|usable| usable.record.body().app_id);
-        let gathered: Vec<Choice> = records
+        let mut gathered: Vec<Choice> = records
             .iter()
             .flat_map(|usable| {
                 usable
@@ -4352,6 +4415,22 @@ impl Paykit {
                     })
             })
             .collect();
+        // The user reviewed one payload: a payee that replaced it since is paid only once the
+        // user has seen the new one, so a replacement under the same app and identifier is
+        // never paid on the earlier review (Paykit spec 8.4). Pinned to that app and
+        // identifier, at most their one endpoint is left here; one withdrawn since leaves
+        // none, and the payment has no destination.
+        if let Some(expected) = options.expected_payload_hash {
+            let offered = gathered.len();
+            gathered.retain(|choice| {
+                pubky_dispatch_core::enc::hash(choice.payload.as_str().as_bytes()) == expected
+            });
+            if offered > 0 && gathered.is_empty() {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::PublicEndpointChanged).into(),
+                );
+            }
+        }
         // An app whose record served now failed gave no endpoints (`public_records`), so
         // a request requiring it has no public destination (Paykit spec 4, 8.1), unless
         // its records conflict and it keeps an earlier one (Dispatch spec 4.2). Each failure
@@ -8457,6 +8536,12 @@ impl Paykit {
             .await?
             {
                 Ok(checked) => payee = checked,
+                // A selected endpoint the record no longer carries, or one expired, refuses a
+                // first handoff, which submitted nothing: its attempt is written `failed`
+                // (Paykit spec 7.2, 8.4). A wait on the payee's identity, and a repeat, hold.
+                Err(refusal @ Refusal::Destination(_)) if matches!(kind, Handoff::First { .. }) => {
+                    return Ok((FinalCheck::Refused(refusal), payee))
+                }
                 Err(_) => return Ok((FinalCheck::Hold, payee)),
             }
         }

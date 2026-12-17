@@ -643,6 +643,37 @@ async fn test_period_payments_later_period_with_per_period_endpoints_has_no_dest
 }
 
 #[tokio::test]
+async fn test_period_payments_per_period_destination_refuses_an_expected_payload() {
+    // A period paid to its signed details is never paid to a reviewed public endpoint, so an
+    // expected payload hash is the caller's mistake, even before any details are current
+    // (Paykit spec 8.4).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed_to(
+        &w,
+        &mut shop,
+        &mut wallet,
+        monthly().with_per_period_endpoints(),
+    )
+    .await;
+    w.clock.set_ms(february().starts_at);
+    wallet.receive(None).await.unwrap();
+    let options = PayOptions::default().with_expected_payload_hash([7; 32]);
+    let refused = by_user(&mut wallet, &request, february(), options)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refusal(&refused), Refusal::Usage(_)),
+        "{refused:?}"
+    );
+    assert!(period_record(&w, &wallet, &request, february())
+        .await
+        .is_none());
+    assert!(w.rail.selections().is_empty());
+}
+
+#[tokio::test]
 async fn test_period_payments_details_expired_by_the_service_time_at_planning_say_so() {
     // The wallet's device clock runs ten seconds behind the service, whose time it verified
     // has reached February's period details' expiry before the payment is planned. Their
