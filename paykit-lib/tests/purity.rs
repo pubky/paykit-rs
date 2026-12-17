@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 
 #[path = "support/packages.rs"]
 mod support;
@@ -36,6 +36,7 @@ const IMPURE_NAMES: &[&str] = &[
     "UNIX_EPOCH",
     "Cell",
     "RefCell",
+    "Once",
     "OnceCell",
     "OnceLock",
     "LazyCell",
@@ -83,6 +84,37 @@ fn is_test_predicate(predicate: &[TokenTree]) -> bool {
     }
 }
 
+/// Where the syntax node that starts at `start`, after a test-only attribute, ends: after its
+/// body or its `;`, or before the `,` that ends a match arm, field, variant or element. A `,`
+/// inside `<...>` belongs to the node.
+fn end_of_attributed(tokens: &[TokenTree], start: usize) -> usize {
+    let mut angles = 0usize;
+    let mut i = start;
+    while let Some(token) = tokens.get(i) {
+        // The punctuation `token` is joined to, as `-` in `->` and `=` in `=>`.
+        let joined = match i.checked_sub(1).and_then(|j| tokens.get(j)) {
+            Some(TokenTree::Punct(p)) if p.spacing() == Spacing::Joint => Some(p.as_char()),
+            _ => None,
+        };
+        i += 1;
+        match token {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => return i,
+            TokenTree::Punct(p) => match (p.as_char(), joined) {
+                (';', _) => return i,
+                (',', _) if angles == 0 => return i - 1,
+                ('<', _) => angles += 1,
+                // An arm's body starts after `=>`.
+                ('>', Some('=')) => angles = 0,
+                ('>', Some('-')) => {}
+                ('>', _) => angles = angles.saturating_sub(1),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    i
+}
+
 /// The name and the rest of an attribute's content.
 fn attribute(content: TokenStream) -> (String, Vec<TokenTree>) {
     let mut content = content.into_iter();
@@ -118,15 +150,7 @@ fn read_tokens(stream: TokenStream, file: &Path, modules: &Path, code: &mut Code
                             &predicate.stream().into_iter().collect::<Vec<_>>(),
                         ) =>
                     {
-                        // The item ends with its body or its `;`.
-                        while let Some(token) = tokens.get(i) {
-                            i += 1;
-                            match token {
-                                TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => break,
-                                TokenTree::Punct(p) if p.as_char() == ';' => break,
-                                _ => {}
-                            }
-                        }
+                        i = end_of_attributed(&tokens, i);
                         path = None;
                     }
                     _ => read_tokens(group.stream(), file, modules, code),
@@ -152,6 +176,24 @@ fn read_tokens(stream: TokenStream, file: &Path, modules: &Path, code: &mut Code
                 i += 2;
             }
             TokenTree::Group(group) => {
+                if group.delimiter() == Delimiter::Parenthesis
+                    && i >= 3
+                    && matches!(&tokens[i - 3], TokenTree::Ident(n) if n == "concat")
+                    && matches!(&tokens[i - 2], TokenTree::Punct(p) if p.as_char() == '!')
+                {
+                    // `concat!` makes one literal of its arguments.
+                    let joined: String = group
+                        .stream()
+                        .into_iter()
+                        .filter_map(|t| match t {
+                            TokenTree::Literal(l) => {
+                                Some(l.to_string().trim_matches('"').to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    code.literals.push(format!("\"{joined}\""));
+                }
                 let (open, close) = match group.delimiter() {
                     Delimiter::Parenthesis => ("(", ")"),
                     Delimiter::Brace => ("{", "}"),
@@ -238,6 +280,38 @@ fn std_modules(tokens: &[String]) -> Vec<&str> {
     modules
 }
 
+/// The roots `std`, `core` and `alloc` that the code imports everything of, as `use std::*;` or
+/// `use std::{*};`, which would hide the module names checked here.
+fn root_wildcards(tokens: &[String]) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (i, root) in tokens.iter().enumerate() {
+        if !["std", "core", "alloc"].contains(&root.as_str()) {
+            continue;
+        }
+        let rest = match tokens.get(i + 1..) {
+            Some([a, b, rest @ ..]) if a == ":" && b == ":" => rest,
+            _ => continue,
+        };
+        // `*` right after `root::`, or first in a segment of the group after it.
+        let mut depth = 0;
+        for (j, token) in rest.iter().enumerate() {
+            match token.as_str() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "*" if depth <= 1 && (j == 0 || matches!(rest[j - 1].as_str(), "{" | ",")) => {
+                    found.push(root.as_str());
+                    break;
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// What in the code breaks the library's purity.
 fn impurities(code: &Code) -> Vec<String> {
     let names = code
@@ -249,12 +323,19 @@ fn impurities(code: &Code) -> Vec<String> {
         .into_iter()
         .filter(|m| *m == "std" || IMPURE_STD_MODULES.contains(m))
         .map(|m| format!("std::{m}"));
+    let wildcards = root_wildcards(&code.tokens)
+        .into_iter()
+        .map(|r| format!("{r}::*"));
     let statics = code
         .tokens
         .windows(2)
         .filter(|w| w[0] == "static" && w[1] == "mut")
         .map(|_| "static mut".to_string());
-    names.chain(modules).chain(statics).collect()
+    names
+        .chain(modules)
+        .chain(wildcards)
+        .chain(statics)
+        .collect()
 }
 
 fn lib() -> Package {
@@ -262,6 +343,14 @@ fn lib() -> Package {
         .into_iter()
         .find(|p| p.name == "paykit-lib")
         .expect("paykit-lib is a member")
+}
+
+/// The literals of the code that name a Dispatch label.
+fn dispatch_labels(code: &Code) -> Vec<&String> {
+    code.literals
+        .iter()
+        .filter(|l| l.contains("pubky-dispatch/v1/"))
+        .collect()
 }
 
 #[test]
@@ -291,14 +380,14 @@ fn test_purity_lib_has_no_io_clock_async_or_global_state() {
 #[test]
 fn test_purity_no_paykit_crate_uses_a_dispatch_label() {
     for package in packages() {
-        for literal in production_code(&package).literals {
-            assert!(
-                !literal.contains("pubky-dispatch/v1/"),
-                "{} names {literal}: Paykit signs and derives under paykit/v1/ (Paykit wire 1.5) \
-                 and takes Dispatch paths from the Dispatch crates",
-                package.name
-            );
-        }
+        let code = production_code(&package);
+        let labels = dispatch_labels(&code);
+        assert!(
+            labels.is_empty(),
+            "{} names {labels:?}: Paykit signs and derives under paykit/v1/ (Paykit wire 1.5) \
+             and takes Dispatch paths from the Dispatch crates",
+            package.name
+        );
     }
 }
 
@@ -323,6 +412,18 @@ fn test_purity_finds_every_impure_construct() {
             "async",
         ),
         ("#[cfg(not(test))] async fn f() {}", "async"),
+        (
+            "fn f(x: u8) -> bool { match x { #[cfg(test)] 0 => false, _ => std::fs::read(\"p\").is_ok() } }",
+            "std::fs",
+        ),
+        ("struct S { #[cfg(test)] a: Map<K, V>, b: RefCell<u8> }", "RefCell"),
+        ("enum E { #[cfg(test)] A, B(Cell<u8>) }", "Cell"),
+        ("fn f() { #[cfg(test)] let a = 1; std::env::var(\"x\"); }", "std::env"),
+        ("fn f() { [#[cfg(test)] 1, std::process::id()]; }", "std::process"),
+        ("use std::*; fn f() { fs::read(\"p\"); }", "std::*"),
+        ("use std::{*};", "std::*"),
+        ("use core::{fmt, *};", "core::*"),
+        ("static RUN: std::sync::Once = std::sync::Once::new();", "Once"),
     ] {
         let found = impurities(&code_of(source));
         assert!(
@@ -340,9 +441,34 @@ fn test_purity_leaves_out_comments_literals_and_test_items() {
         #[cfg(test)] mod tests { async fn b() {} }\n\
         #[cfg(test)] mod elsewhere;\n\
         #[cfg(any(test, feature = \"test-vectors\"))] #[allow(unused)] fn c() { dbg!(1); }\n\
+        fn m(x: u8) -> bool { match x { #[cfg(test)] 0 => std::fs::read(\"p\").is_ok(), _ => after_arm() } }\n\
+        struct S { #[cfg(test)] a: Map<K, RefCell<V>>, b: u8 }\n\
+        #[cfg(test)] fn t() -> Result<A, B> { std::fs::read(\"p\") }\n\
+        use std::{collections::*, iter::once};\nfn o() { std::iter::once(1); }\n\
+        const L: &str = concat!(\"paykit/v1/\", \"x\");\n\
         fn last() {}\n";
     let code = code_of(source);
     assert!(impurities(&code).is_empty(), "{:?}", impurities(&code));
     assert!(code.tokens.iter().any(|t| t == "last"));
-    assert_eq!(code.literals, ["\"std::env\"", "\"Mutex\""]);
+    assert!(code.tokens.iter().any(|t| t == "after_arm"));
+    assert!(code.tokens.iter().any(|t| t == "b"));
+    assert_eq!(
+        code.literals,
+        [
+            "\"std::env\"",
+            "\"Mutex\"",
+            "1",
+            "\"paykit/v1/x\"",
+            "\"paykit/v1/\"",
+            "\"x\""
+        ]
+    );
+}
+
+#[test]
+fn test_purity_finds_a_dispatch_label_split_by_concat() {
+    let code = code_of("const L: &str = concat!(\"pubky-dispatch\", \"/v1/example\");");
+    assert_eq!(dispatch_labels(&code), ["\"pubky-dispatch/v1/example\""]);
+    let code = code_of("const L: &str = concat!(\"pubky-dispatch\", \"-core\");");
+    assert!(dispatch_labels(&code).is_empty());
 }
