@@ -583,9 +583,14 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        Dispatch wire 6.3), so the Dispatch refuses it once the quote has expired, by the
        Dispatch's own clock. A contract whose write is refused is never funded. Once a verified
        answer shows the write committed, and the funding-started evidence below has committed,
-       the adapter calls `Paykit::fund_staged_attempt`, which checks the attempt still has room before its `orphan_after`. Until that write commits
-       the swap isn't funded, so another own app or a restored wallet always finds the contract
-       of a swap that may be funded, and can derive its lockup.
+       the adapter calls `Paykit::fund_staged_attempt`, which checks the attempt still has room
+       before its `orphan_after` and renews its view after the contract came (Paykit spec 7.2,
+       Waiting before the handoff): it reads the claim and the request record again, or the
+       payment's own record for a payment without a request, and runs every check before the
+       handoff anew, so a rejection, a cancellation, a passed payment deadline, an ended
+       Allowance or a hold placed since the `attempt` stops it. Until that write commits the
+       swap isn't funded, so another own app or a restored wallet always finds the contract of a
+       swap that may be funded, and can derive its lockup.
      - Funding is bounded by the contract's funding deadline, not by `valid_until`: the owner
        funds within `fund_within_secs` of the contract's acceptance, in both directions (swap
        spec Section 5, Funding deadline), which `h` budgets. Before it calls
@@ -622,15 +627,25 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      When `fund_staged_attempt` stops before the handoff for good (a failed
      `final_payment_check`, `payment_fence` or budget check, or `Rail::pay` returning
      `RailError::Refused`) and has written `failed` for the attempt, the adapter writes that
-     pre-funding stop into the `swap.swaps` record before anything else (its `unfunded`
-     member). A hold or a transient stop, which leaves the attempt open, writes nothing; the
-     adapter funds later, within the deadlines of item 2, or once the funding deadline has
-     passed sets `unfunded` (item 2). So a restored wallet answers `Failed` rather than
-     `Pending` for a swap nothing funded. A crash between the SDK's `failed` and that write
-     leaves the swap `Pending` until the user resolves it. Since the funding-started evidence
-     is committed before `fund_staged_attempt` (item 2), a hold, or a crash before `Rail::pay`,
-     likewise answers `Pending` until the funder sets `unfunded` or the user resolves it: the
-     payee's acceptance is released early, but nothing can be paid twice.
+     pre-funding stop into the `swap.swaps` record before anything else (its `unfunded` member).
+     So does one that finds the attempt ended before its handoff and answers
+     `PayOutcome::Resolved`: the SDK fails a waiting attempt itself once the wait can no longer
+     end in a handoff, such as after a cancellation, a passed payment deadline or an ended
+     Allowance, at a resume too (Paykit spec 7.2, Waiting before the handoff), and the adapter
+     never funds it. For a staged attempt whose journal entry is finished or abandoned with no
+     handoff, whatever the claim shows, `fund_staged_attempt` and `fail_staged_attempt` answer
+     `PayOutcome::Resolved`, also once a resume has finished that entry, never a usage error, so
+     an adapter that committed funding-started evidence before the call still records
+     `unfunded`; an entry restored from a backup is still refused (item 7), and an attempt the
+     journal shows handed off is never answered so. A hold or a transient stop, which leaves the
+     attempt open, writes nothing; the adapter funds later, within the deadlines of item 2, or
+     once the funding deadline has passed sets `unfunded` (item 2). So a restored wallet answers
+     `Failed` rather than `Pending` for a swap nothing funded. A crash between the SDK's
+     `failed` and that write leaves the swap `Pending` until the user resolves it. Since the
+     funding-started evidence is committed before `fund_staged_attempt` (item 2), a hold, or a
+     crash before `Rail::pay`, likewise answers `Pending` until the funder sets `unfunded` or
+     the user resolves it: the payee's acceptance is released early, but nothing can be paid
+     twice.
   4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
      and `Rail::payment_by` answer `Pending`, so the attempt stays `ATTEMPTING` and no other own app
      pays the request.
@@ -761,14 +776,17 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - Nothing was funded:
        - the adapter failed the attempt on proof that no swap exists, or the quote expired with no
          contract in the record (item 2), outside uploads and `user_resolved` records (item 5);
-       - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff
-         (item 3), or the contract's funding deadline passed unfunded (item 2);
+       - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff, or
+         found the attempt ended before its handoff (item 3), or the contract's funding deadline
+         passed unfunded (item 2);
        - a read's service time is past the contract's funding deadline and the record shows no
          funding started (`funding_started`, or a submarine `observed.funding_txid`), on a
          record never filled from an upload or rebuilt after a provider loss (item 5): it can never
          be funded;
        - the user confirmed the swap never ran (`user_resolved`), on the wallet evidence item 5
-         requires.
+         requires;
+       - the SDK failed the attempt while it waited for its handoff (Paykit spec 7.2, Waiting
+         before the handoff), which the adapter then records as `unfunded` (item 3).
      - The leg was funded, but nothing can pay the payee. These never set `unfunded`:
        - a reverse swap's hold invoice payment failed back: the funder recorded `failed_back`
          (swap spec Section 6), and a fresh read of the swap's claim, after that write committed,
