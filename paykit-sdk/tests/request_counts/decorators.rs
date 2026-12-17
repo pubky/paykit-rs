@@ -613,6 +613,10 @@ impl Rail for RecordingRail {
         Box::pin(self.timed("payment", self.inner.payment_by(idempotency_key, maker)))
     }
 
+    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        self.inner.handoff_answer(idempotency_key, maker)
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

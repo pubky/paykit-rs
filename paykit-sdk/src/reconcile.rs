@@ -32,7 +32,7 @@
 //! Only the payee's yes counts: a receipt settles an attempt; nothing from the payee shows an
 //! attempt wasn't paid (Paykit spec 7.3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
@@ -360,6 +360,12 @@ impl Paykit {
             .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
+        // Whether a restore left each journaled attempt in doubt, finished ones included: the
+        // entry's own mark, never the restore hold, which stays after the restore it was made for.
+        let entry_restored: HashMap<[u8; 16], bool> = journal
+            .iter()
+            .filter_map(|e| e.attempt().ok().map(|id| (id.to_bytes(), e.restored)))
+            .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
         // `claims.read`): the payer records' obligations wait for an app holding it, and
         // the client's own doubtful claims below are still reported.
@@ -369,7 +375,8 @@ impl Paykit {
             Vec::new()
         };
         let me = self.app_id();
-        let restored = restore_hold.is_some()
+        // An attempt the journal doesn't hold may be one a restore lost.
+        let unjournaled_restored = restore_hold.is_some()
             || self.app.restore_held_cursor().is_some()
             || self.payer_pass_owed().await?;
         let declaration = self.rail.declaration();
@@ -406,6 +413,10 @@ impl Paykit {
                     // would free the claim for a second payment of what may be paid, or turn
                     // the user's `unknown` into `failed` (Paykit spec 7.2, 7.3; Dispatch spec
                     // 12.4). The method's own answer to the handoff still finishes it.
+                    let restored = entry_restored
+                        .get(&attempt.attempt_id)
+                        .copied()
+                        .unwrap_or(unjournaled_restored);
                     let answer = self.method_answer(id, me).await?;
                     let settles = answer.settles(&declaration, restored);
                     match answer.outcome {

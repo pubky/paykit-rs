@@ -2007,12 +2007,12 @@ pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> 
 }
 
 /// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
-/// [`crate::Rail::payment_by`] gave, and whether it was the method's own answer to the
-/// handoff ([`crate::Rail::holds_handoff_answer`]).
+/// the method gave, and whether it was its own answer to the handoff
+/// ([`crate::Rail::handoff_answer`]) or one read from its history ([`crate::Rail::payment_by`]).
 pub(crate) struct MethodAnswer {
     /// What the method answered; `None` when it shows nothing.
     pub(crate) outcome: Option<RailOutcome>,
-    /// The method held its own answer to the handoff when it was asked.
+    /// The outcome is the method's own answer to the handoff, not its history.
     own: bool,
 }
 
@@ -7821,11 +7821,13 @@ impl Paykit {
         }
     }
 
-    /// The method's answer about the handoff of `attempt_id`, which the own app `maker` made
-    /// ([`crate::Rail::payment_by`]), and whether it is the method's own answer to that
-    /// handoff ([`MethodAnswer::settles`]). Whether the method holds its own answer is asked
-    /// first: one that comes between the two calls is read as history, which leaves a restored
-    /// attempt in doubt until the next lookup, never finishes it on a stale record.
+    /// The method's answer about the handoff of `attempt_id`, which the own app `maker` made,
+    /// and whether it is the method's own answer to that handoff ([`MethodAnswer::settles`]).
+    /// Every lookup of a handoff's outcome goes through here. The method's own answer
+    /// ([`crate::Rail::handoff_answer`]) is taken as it is, with no lookup; without one, the
+    /// answer of [`crate::Rail::payment_by`] is history, even when the method's own answer
+    /// came in between, so a restored attempt is left in doubt until the next lookup, never
+    /// finished on a stale record.
     ///
     /// # Errors
     ///
@@ -7835,9 +7837,17 @@ impl Paykit {
         attempt_id: AttemptId,
         maker: [u8; 16],
     ) -> std::result::Result<MethodAnswer, RailError> {
-        let own = self.rail.holds_handoff_answer(attempt_id);
+        if let Some(own) = self.rail.handoff_answer(attempt_id, maker) {
+            return Ok(MethodAnswer {
+                outcome: Some(own),
+                own: true,
+            });
+        }
         let outcome = self.rail.payment_by(attempt_id, maker).await?;
-        Ok(MethodAnswer { outcome, own })
+        Ok(MethodAnswer {
+            outcome,
+            own: false,
+        })
     }
 
     /// Keep the `msg_id` the outcome sent `entry`'s proof under, beside the proof

@@ -199,7 +199,7 @@ impl FakeRail {
 
     /// Keep `outcome` as the method's own answer to the handoff of `key`, as a binding keeps
     /// the late answer of a `pay` call: a lookup returns it, and
-    /// [`Rail::holds_handoff_answer`] says so.
+    /// [`Rail::handoff_answer`] gives it.
     pub fn keep_handoff_answer(&self, key: &AttemptId, outcome: RailOutcome) {
         self.lock().handoff_answers.insert(*key, outcome);
     }
@@ -692,8 +692,12 @@ impl Rail for FakeRail {
         Box::pin(async move { Ok(answer) })
     }
 
-    fn holds_handoff_answer(&self, idempotency_key: AttemptId) -> bool {
-        self.lock().handoff_answers.contains_key(&idempotency_key)
+    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        let mut inner = self.lock();
+        let own = inner.handoff_answers.get(&idempotency_key).cloned()?;
+        inner.lookups.push(idempotency_key);
+        inner.makers.push((idempotency_key, maker));
+        Some(own)
     }
 
     fn allowance_history(
