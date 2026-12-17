@@ -55,6 +55,8 @@ pub enum Role {
     Allowance,
     /// An app holding `paykit_allowance_execute`.
     AllowanceExecute,
+    /// An app holding `paykit_contacts`, which is one of Paykit's scopes.
+    Contacts,
     /// Any Paykit App: one holding at least one of Paykit's scopes.
     Any,
 }
@@ -157,7 +159,9 @@ impl Kind {
             | Self::AllowanceRejection
             | Self::AllowanceEnd
             | Self::ExecutorNotice => &[Role::Allowance],
-            Self::ResendRequest => &[Role::Any],
+            // Every Paykit App of the counterparty holding `paykit_contacts` sends it, whatever
+            // other kinds it handles (Paykit spec 3.1 "Outbound authorization", 3.3).
+            Self::ResendRequest => &[Role::Contacts],
         }
     }
 
@@ -355,6 +359,7 @@ pub fn holds_role(scopes: &[String], roles: &[Role]) -> bool {
         Role::ListPublisher => has(scopes::REQUEST),
         Role::Allowance => has("paykit_allowance"),
         Role::AllowanceExecute => has("paykit_allowance_execute"),
+        Role::Contacts => has(scopes::CONTACTS),
     })
 }
 
@@ -384,8 +389,7 @@ fn body_label(message: &Message) -> Result<Option<&str>> {
 ///   the payee's other messages about a request are narrowed by its label where the request is
 ///   read ([`check_sender_for_request`]);
 /// - an extension kind `<prefix>.<name>` needs `paykit_ext:<prefix>` in the sender's certificate;
-/// - a `resend_request` names no kinds: any Paykit App may send it, one holding at least one
-///   of Paykit's scopes.
+/// - a `resend_request` names no kinds: any Paykit App holding `paykit_contacts` may send it.
 ///
 /// Security: a stored message is checked here when it is read (Paykit wire 5.2), as at the
 /// inbox, so no own app can put in a shared record a message its sender wasn't allowed to
@@ -1074,6 +1078,70 @@ mod tests {
         wallet.check_scopes(&resend, &shop).unwrap();
         // An own app of another protocol only takes no Paykit kind either.
         assert!(check_kind_scopes(&resend, &owned(&["paykit_pay"]), &owned(&["chat"])).is_err());
+    }
+
+    /// A `resend_request` is sent by an app holding `paykit_contacts`, whatever other kinds it
+    /// handles, and taken by any Paykit App (Paykit spec 3.1 "Outbound authorization", 3.3).
+    /// The three sender checks agree.
+    #[test]
+    fn test_kinds_resend_request_needs_sender_contacts() {
+        let identity = IdentityKey::from_secret([6; 32]);
+        let resend = message(
+            Kind::ResendRequest.as_str(),
+            json!({ "msg_ids": ["4f7b2c1e-8d3a-4b5c-9e6f-0a1b2c3d4e5f"] }),
+        );
+        let json = serde_json::to_vec(&resend.body).unwrap();
+        crate::bodies::check_body(&resend, &json).unwrap();
+        let check = |cert: &AppCert, own: &[&str]| {
+            crate::scopes::check_certificate(cert).unwrap();
+            let scopes = cert.scopes();
+            let sends = may_send(Kind::ResendRequest, Side::Payer, scopes, None);
+            assert_eq!(
+                sends,
+                check_sender_for_request(&resend, Side::Payer, scopes, None).is_ok(),
+                "{scopes:?}"
+            );
+            assert_eq!(
+                sends,
+                check_sender_scopes(&resend, scopes).is_ok(),
+                "{scopes:?}"
+            );
+            let taken = PaykitKindRules::new(owned(own)).check_scopes(&resend, cert);
+            assert_eq!(sends, taken.is_ok(), "{scopes:?} to {own:?}");
+            sends
+        };
+
+        // An Allowance-only app takes a resend_request but sends none.
+        let allowance_only = issued(
+            &identity,
+            &["paykit_allowance"],
+            &[Permission::ClaimsRead, Permission::ReplyAdd],
+        );
+        assert!(!check(&allowance_only, &["paykit_pay", "paykit_contacts"]));
+        let error = check_sender_scopes(&resend, allowance_only.scopes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Paykit spec 3.3"), "{error}");
+        assert!(holds_role(
+            allowance_only.scopes(),
+            Kind::ResendRequest.recipients()
+        ));
+
+        // A contacts-only app sends one to an Allowance-only app.
+        let contacts_only = issued(
+            &identity,
+            &["paykit_contacts"],
+            &crate::scopes::permissions_for(&owned(&["paykit_contacts"])),
+        );
+        assert!(check(&contacts_only, &["paykit_allowance"]));
+
+        // So does any app holding paykit_contacts beside its other scopes.
+        let allowance = issued(
+            &identity,
+            &["paykit_allowance", "paykit_contacts"],
+            &crate::scopes::permissions_for(&owned(&["paykit_allowance", "paykit_contacts"])),
+        );
+        assert!(check(&allowance, &["paykit_pay", "paykit_contacts"]));
     }
 
     #[test]
