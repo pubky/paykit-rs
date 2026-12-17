@@ -3,6 +3,8 @@
 use crate::WalletError;
 use paykit_lib::{kinds::ExtensionKind, scopes::ExtensionPrefix, Label};
 use paykit_sdk::{AppScopes, PaykitConfig, RequestedScopes};
+use pubky_dispatch_core::scopes::Permission;
+use swap_protocol::SwapScope;
 
 /// The Paykit scopes to ask the signer for, including their required scopes (Paykit spec 3.1).
 #[derive(Clone, Default, uniffi::Record)]
@@ -34,6 +36,10 @@ pub struct WalletScopes {
     /// Extension prefixes whose message kinds the app may use (Paykit spec 3.1, 3.3).
     #[uniffi(default = [])]
     pub extensions: Vec<String>,
+    /// Swap as an owner, in the `swap` protocol beside Paykit (`specs/swap/spec.md` Section
+    /// 2). The provider's scope, `swap_provide`, is never asked for from a wallet.
+    #[uniffi(default = false)]
+    pub swap: bool,
 }
 
 impl TryFrom<WalletScopes> for RequestedScopes {
@@ -71,9 +77,19 @@ impl TryFrom<WalletScopes> for RequestedScopes {
                 ExtensionPrefix::new(&prefix).map_err(|_| WalletError::invalid("extensions"))?;
             scopes = scopes.extension(&prefix);
         }
-        let requested = scopes.build().map_err(|_| WalletError::invalid("scopes"))?;
+        let mut requested = scopes.build().map_err(|_| WalletError::invalid("scopes"))?;
         if requested.scopes.is_empty() {
             return Err(WalletError::invalid("scopes"));
+        }
+        if value.swap {
+            // Another protocol's scope, after Paykit's: `permissions` is the union of what
+            // each scope needs, in the Dispatch's permission order (Dispatch wire 3.1).
+            let swap = SwapScope::Swap;
+            requested.scopes.push(swap.name().to_owned());
+            let wanted = |p: &Permission| {
+                requested.permissions.contains(p) || swap.permissions().contains(p)
+            };
+            requested.permissions = Permission::ALL.into_iter().filter(wanted).collect();
         }
         Ok(requested)
     }
@@ -126,5 +142,64 @@ impl TryFrom<WalletConfig> for PaykitConfig {
             })
             .collect::<Result<_, _>>()?;
         Ok(config.with_extension_kinds(kinds))
+    }
+}
+
+#[cfg(test)]
+mod swap_scope_tests {
+    use super::*;
+
+    #[test]
+    fn test_wallet_scopes_swap_adds_its_scope_and_permissions_once() {
+        let paykit = RequestedScopes::try_from(WalletScopes {
+            pay: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let swap = RequestedScopes::try_from(WalletScopes {
+            pay: true,
+            swap: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(swap.scopes[..paykit.scopes.len()], paykit.scopes[..]);
+        assert_eq!(swap.scopes.last().map(String::as_str), Some("swap"));
+        assert!(!swap.scopes.iter().any(|scope| scope == "swap_provide"));
+        for permission in SwapScope::Swap.permissions() {
+            assert_eq!(
+                swap.permissions.iter().filter(|p| *p == permission).count(),
+                1
+            );
+        }
+        for permission in &paykit.permissions {
+            assert!(swap.permissions.contains(permission));
+        }
+    }
+
+    #[test]
+    fn test_wallet_scopes_swap_keeps_the_permission_order() {
+        let swap = RequestedScopes::try_from(WalletScopes {
+            contacts: true,
+            swap: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut sorted = swap.permissions.clone();
+        sorted.sort_by_key(|p| Permission::ALL.iter().position(|q| q == p));
+        assert_eq!(swap.permissions, sorted);
+        for permission in SwapScope::Swap.permissions() {
+            assert!(swap.permissions.contains(permission));
+        }
+    }
+
+    #[test]
+    fn test_wallet_scopes_refuse_swap_without_a_paykit_scope() {
+        assert!(matches!(
+            RequestedScopes::try_from(WalletScopes {
+                swap: true,
+                ..Default::default()
+            }),
+            Err(WalletError::InvalidInput { field }) if field == "scopes"
+        ));
     }
 }

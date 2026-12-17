@@ -7601,6 +7601,17 @@ impl paykit_sdk::Rail for OtherAmountRail {
         self.fake.payment(idempotency_key)
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.payment_by(idempotency_key, maker)
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format roughly follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0-rc1] - 2026-12-07
+## [Unreleased v0.2]
+
+- The Android AAR's native library is built for size (opt-level `s`,
+  LTO, one codegen unit), so its arm64 library shrinks from 34.2 MB to 15.7 MB
+  and its armeabi-v7a library from 24.1 MB to 12.1 MB.
+- The iOS XCFramework keeps its header and module map in a `PaykitFFI`
+  folder again, as 0.1 did, so an app can link it beside another static
+  XCFramework whose module map sits at the top, such as bitkit-core's.
+  0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+
+## [0.2.0-rc1] - 2026-12-14
 
 First published build of Paykit v0.2, for integration work. It is not a
 launch candidate.
@@ -15,6 +25,13 @@ launch candidate.
   Payment Lists, receipts, backup and restore, through the new Swift and
   Kotlin surface (`WalletEnrollment`, `WalletHost`, `NativeWallet`, and the
   host's `WalletStore`, `WalletHomeserver` and `PaymentMethod`).
+- An app that holds the user's identity key can approve its own enrollment
+  with `WalletHost.approveOwnEnrollment`, and take over signing on this
+  device with `WalletHost.restoreOwnSigner` once the user confirms.
+- `NativeWallet` manages contacts: `allowList`, `admits`, `keepPeer`,
+  `removeKeptPeer`, `removeReply`, `block` and `unblock`.
+- `billingPeriodAt` names the Billing Period of a recurrence at a given time,
+  for the period payment calls.
 - No migration from v0.1: v0.1 state, Allowances and recurring requests do
   not carry over (Paykit spec 16), and v0.1 and v0.2 apps cannot pay each
   other.

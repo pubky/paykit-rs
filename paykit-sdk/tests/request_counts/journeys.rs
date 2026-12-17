@@ -4,9 +4,10 @@
 //! proposed, accepted and paid under; the payer's follow-ups until the receipt is visible;
 //! a restore; and an app's enrolment. Each runs the setup of its journey in
 //! `tests/journeys/` and counts its steps on both backends, unless its `what:` line says
-//! otherwise. Two more count the Homeserver calls those leave out: the join of an app that
-//! publishes its app record, and a payee with three apps whose public endpoints are read,
-//! then paid right after.
+//! otherwise. Three more count the Homeserver calls those leave out: the join of an app that
+//! publishes its app record, a payee with three apps whose public endpoints are read, then
+//! paid right after, and the first receive after a load of a wallet that publishes its app
+//! record.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +29,7 @@ use crate::calls::{Call, CallKind, Callee};
 use crate::decorators::path_identity;
 use crate::lab::{admit_each_other, on_both_backends, Lab, Parties};
 use crate::report::Action;
-use crate::scenarios::{invoice, paid, read_all, request_received};
+use crate::scenarios::{invoice, paid, read_all, receive_after_load, request_received};
 use crate::targets::{cost_at, Upto};
 use crate::TestResult;
 
@@ -134,6 +135,12 @@ const PAY_PUBLIC_ENDPOINT_SEVERAL_APPS: Action = Action {
     window: false,
     store_bytes_vary: false,
 };
+const RECEIVE_AFTER_LOAD_PUBLISHING: Action = Action {
+    name: "receive_after_load_publishing",
+    what: "as receive_after_load, but the wallet publishes its app record on its Homeserver",
+    window: false,
+    store_bytes_vary: false,
+};
 
 /// Older than the 10 minutes a copy of an `identity.json` or of the lists counts as fresh
 /// (Paykit spec 7.2, 8.1).
@@ -182,6 +189,19 @@ async fn test_request_counts_publishing_join_matches_observed() -> TestResult {
 #[tokio::test]
 async fn test_request_counts_public_endpoint_several_apps_matches_observed() -> TestResult {
     on_both_backends(public_endpoint_several_apps).await
+}
+
+#[tokio::test]
+async fn test_request_counts_receive_after_load_publishing_matches_observed() -> TestResult {
+    on_both_backends(async |lab: &Lab| {
+        Box::pin(receive_after_load(
+            lab,
+            &RECEIVE_AFTER_LOAD_PUBLISHING,
+            publishes_record(),
+        ))
+        .await
+    })
+    .await
 }
 
 fn endpoints(

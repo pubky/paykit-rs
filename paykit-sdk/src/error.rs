@@ -392,7 +392,7 @@ pub enum PaykitError {
     /// The original marked receipt is still pending and the store could not save its
     /// bucket warning. Show the warning once for this bucket and follow the original
     /// batch ID. The warning grants no consent to issue another receipt (Paykit wire 5.7).
-    #[error("settlement bucket {bucket} cannot store the mark and unmarked credit may credit this payment twice. Saving the warning failed ({storage}). {submission}")]
+    #[error("the warning that settlement bucket {bucket} got no record key could not be saved ({storage}); the credit waits with its kept batch: {submission}")]
     SettlementNoticeUnavailable {
         /// The settlement bucket to which the verified record-slot refusal applies.
         bucket: u16,

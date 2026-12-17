@@ -9,7 +9,7 @@ Use a host-owned, protected store with process-wide and cross-process writer exc
 No production `WalletStore` ships for Kotlin or Swift: the host writes one that meets the duties above. `EnrollmentStore` in `tests/hosts/WalletConsumer.kt` and `tests/hosts/WalletConsumer.swift` is an in-memory test double. It shows the calls, but it gives no durability, no protection and no cross-process exclusion. `DeviceStore` in `src/tests/storage.rs` is Rust test code: a SQLite file with a file lock per namespace for writer ownership, and no encryption.
 
 1. Save a random 16-byte enrollment reference, then call `beginEnrollment` for its App ID and public record path.
-2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
+2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. Set `swap` as well for a wallet that swaps: it adds the owner's `swap` scope (`specs/swap/spec.md` Section 2), and an approval without it is refused. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
 3. Call `acceptApproval` with the user's selected identity and the original signed companion claim. It verifies the identity, the request, certificate and scope keys before committing the original result. An interrupted host reopens the same reference.
 
 ## Enroll with the user's identity key
@@ -133,15 +133,15 @@ Ask whether the source device is still in the user's possession or known to have
 3. Call `reconcile` and show any doubtful payments. If `payerSkipped` is set, the payer pass still needs the proper certificate and record coverage. Show the user that an uncertain attempt may already have paid, using its `attemptId()` for display. After the user chooses paid, failed or unknown, pass the same handle to `resolveConfirmedAttempt` with that resolution. An absent receipt alone cannot establish failure.
 
    A provider loss can leave a payment in doubt with an empty attempt list. With `paykit_recovery`, call `recoveryMembers()` to see the original apps, verified reports and removals for that loss. Deciding the payment still requires evidence for the obligation (Paykit spec 7.3).
-4. After the user reviews the results, call `endConfirmedReconciliation`. Reopen and check `restoreState` when interrupted. Each registered protocol must finish its own reconciliation. A request may still be held because the seller could have cancelled it since the backup. Show that request and its `heldAfterRestore` refusal before passing the user's confirmation to `payRequest`.
+4. After the user reviews the results, call `endConfirmedReconciliation`. A wallet that runs `swap` then calls `endSwapReconciliation`: reconcile mode, which refuses new payment attempts, ends only once both have. These bindings start no swap yet, so call it right after: it releases each held swap status or list request without its reply grant, and the restore has already withdrawn each swap commit made before it (`specs/swap/spec.md` Section 9.3). Reopen and check `restoreState` when interrupted. A request may still be held because the seller could have cancelled it since the backup. Show that request and its `heldAfterRestore` refusal before passing the user's confirmation to `payRequest`.
 
 ## Receive and acknowledge
 
-Call `receive` on startup and after a feed wake. It returns one bounded report. Use `more` to decide when to read another page. If `stopped` is set, inspect the reported event. Persist or show each duty before acknowledging its ID with `acknowledgeEvents`. This acknowledges the processed prefix for Paykit. Each other protocol in a shared app remains responsible for its own duties.
+Call `receive` on startup and after a feed wake. It returns one bounded report. Use `more` to decide when to read another page. If `stopped` is set, inspect the reported event. Persist or show each duty before acknowledging its ID with `acknowledgeEvents`. This acknowledges the processed prefix for Paykit, and for `swap` in a wallet that runs it, in one commit.
 
 `messageDelivery` can return no entry after retention expires or after a restore. A `Failed` delivery can follow a refused retry when the recipient accepted an earlier try and its answer was lost. Check the request or record before sending a replacement (Dispatch spec 11, 12.4).
 
-After an interruption, `unacknowledgedEvents` lists surviving Paykit duties in order. After a failed receive, keep those events and wait for a successful receive before acknowledging through the last duty in that report. `recoveryRequired` returns the current signed service notice across reopen even after acknowledging delivery. A clearance event names the generation that was held. The receive cursor can already be in the next generation.
+After an interruption, `unacknowledgedEvents` lists surviving duties in order, Paykit's and, in a wallet that runs `swap`, swap's. After a failed receive, keep those events and wait for a successful receive before acknowledging through the last duty in that report. `recoveryRequired` returns the current signed service notice across reopen even after acknowledging delivery. A clearance event names the generation that was held. The receive cursor can already be in the next generation.
 
 ## Pay a one-time request
 
@@ -181,10 +181,10 @@ Generate into a fresh `OUT` folder whenever the generated names change: the Swif
 
 ### Android
 
-The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
+The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command. It builds for size, as `build_android.sh` does: the `release-smaller` profile, and only the cdylib, since Cargo runs no LTO for a library that is also a lib.
 
 ```sh
-cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" build --locked --release -p paykit-ffi --lib
+cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" rustc --locked --profile release-smaller -p paykit-ffi --lib --crate-type cdylib
 ```
 
 Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.

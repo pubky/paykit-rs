@@ -3287,8 +3287,8 @@ impl SettlementBucket {
     /// no record version: the caller writes a [`CreditDecision::Credit`] bucket at the
     /// version it read, `{0, 0}` for an absent one, and conditions a receipt-only batch
     /// ([`CreditDecision::Full`], [`CreditDecision::NeedsUser`] by hand, or a bucket write
-    /// refused for quota) on the bucket at the version of the read it passed in (Paykit wire
-    /// 5.7, Writing).
+    /// refused for its size) on the bucket at the version of the read it passed in (Paykit
+    /// wire 5.7, Writing).
     ///
     /// # Errors
     ///

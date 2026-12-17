@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/009bd939bc1e9a7e20a1db794373975252b520ea/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/836f6aa2582ac56bc5db7908b97e4b6f958321cb/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -328,6 +328,17 @@ A receive whose read stopped, or that returned early, skips the upkeep and
 says nothing of these. Any other upkeep failure fails the receive. The record
 is tried again at the next receive that tries the upkeep, and
 `update_own_record` tries it at once and returns its outcome.
+
+The first receive after `Paykit::load` also reads the app's own entry in its
+Dispatch's directory for this upkeep, once after each load (Dispatch spec 4.2),
+and so returns one round trip later. For an app that publishes its record, the
+Dispatch client's read also checks the record's copy on the Homeserver, one
+more round trip: at the first receive after a load, then at most every 10
+minutes, or whenever a publication is owed. When no work on the record was
+left from before the load, these reads come after the received messages are
+durable, so nothing is lost: if the own Dispatch doesn't answer the directory
+read, the receive still returns what it received and sets `app_record_owed`,
+and the next receive reads the entry again.
 
 While the store couldn't tell whether the last write of the record was applied,
 every receive sets `app_record_owed`: neither a receive's upkeep nor
@@ -737,6 +748,8 @@ A request the recipient's Dispatch refused because the sender isn't admitted yet
 
 `Paykit::send_request` (`sendRequest` in the bindings) signs a request under the app's selling label, writes its `payee_activity` record in the batch that queues it, and sends it (Paykit spec 8.1 step 1). An app that holds only labelled selling scopes, and more than one label, sets the label it sends under in its configuration (`sellingLabel` in the bindings' `WalletConfig`); otherwise the call is refused with `Refusal::Label`.
 
+Give each request payment endpoints of its own, used for no other request and published nowhere else. A payment method's proof can show that money arrived at an endpoint without showing who sent it, so where several payers share an endpoint, one of them can claim another's payment of the same amount for its own request (Paykit spec 13).
+
 Write the order to the host's own store before calling `send_request`. When the call returns, store the request hash from `SentRequest::request` on the order (`request?.requestHash` in the bindings, where `request` is optional though `sendRequest` always sets it). `Paykit::payee_activity` (`payeeActivity`) lists each record as a `PayeeActivity` (`PayeeRequest` in the bindings) with its `record` key, payer, `request_hash`, amount, label and `PayeeStatus`. It doesn't name the request's Payment Reference, its proposal expiry or payment deadline, or who cancelled it: keep those with the order. A recurring request lists its Billing Periods in `periods`, each with its own `record` key.
 
 Once a `receive` shows a record at `PayeeStatus::ProofReceived`, call `Paykit::confirm_payment` with its `record` key to credit it, or `Paykit::verify_payment` to check it without a receipt. A recurring request is credited by Billing Period instead (Paykit spec 8.2): each period's proof goes into that period's own record, so the request's own record stays at `PayeeStatus::Accepted` after its periods are paid. Credit each `periods` entry whose `paid` is true and `credited` is false by calling `confirm_payment` or `verify_payment` with that period's own `record` key; the same refusals apply. Call them when a `receive` shows a new proof, and again when the payment method reports news of that payment, rather than on a short fixed timer. `confirm_payment` runs every check `verify_payment` runs, so each refusal listed below can come from either call. `verify_payment` writes no receipt, but it is not a pure read: it reads the settlement's bucket at the Dispatch and can raise the `NoticeKind::CreditNeedsUser` and `NoticeKind::SettlementBucketFull` notices. Either call can refuse with:
@@ -765,7 +778,7 @@ Only `Paykit::confirm_payment_with` carries the user's confirmation, with `Recei
 
 Which payment-method output a proof names is the integrator's to check: Paykit names no payment method and checks no method's outputs. The wallet's `Rail::verify` checks the evidence and returns the time it dates the payment. `Rail::settlement_id` returns the identifier of the settlement the proof pays. For example, a Bitcoin method could check the transaction and output a proof names, and return them as the settlement ID.
 
-`Paykit::confirm_payment` credits a payment by storing its signed receipt and the settlement's mark in one batch. The mark is shared by the payee's own apps: once a settlement's mark is visible, no other credit of it is made, whether for another request, a Billing Period or a payment without a request. A repeat for the same occurrence returns its existing receipt. A provider loss can hide an earlier mark from the app deciding. When the SDK can't tell whether the settlement was already credited, it refuses with `Refusal::MaybeCredited`; when the settlement's bucket is full, or the Dispatch refuses the bucket for its size, with `Refusal::SettlementBucketFull`. A quota refusal of the bucket leaves the receipt's batch kept instead, as "Selling with a request" says. Show the risk, and retry with `Paykit::confirm_payment_with` only on the user's explicit confirmation: `with_maybe_credited_confirmed` for the first, `with_unmarked_credit_confirmed` for the second. When calling again for the same record, keep every confirmation the user has already given for it: one credit can need both, as when the bucket is full and an earlier credit can't be ruled out. The first is still refused when no fresh bucket version was read, or when a bucket seen before is gone with no provider loss to explain it. A credit without a mark can duplicate a credit made elsewhere.
+`Paykit::confirm_payment` credits a payment by storing its signed receipt and the settlement's mark in one batch. The mark is shared by the payee's own apps: once a settlement's mark is visible, no other credit of it is made, whether for another request, a Billing Period or a payment without a request. A repeat for the same occurrence returns its existing receipt. A provider loss can hide an earlier mark from the app deciding. When the SDK can't tell whether the settlement was already credited, it refuses with `Refusal::MaybeCredited`; when the settlement's bucket is full, or the Dispatch refuses the bucket for its size, with `Refusal::SettlementBucketFull`. A quota refusal of the bucket leaves the receipt's batch kept instead, as "Selling with a request" says. No confirmation credits it by hand: while the quota is still full, a call with `with_unmarked_credit_confirmed` fails with the Dispatch's quota error and sends nothing new, and once room has freed, the kept batch applies first and the call returns its original receipt. For the two refusals, show the risk, and retry with `Paykit::confirm_payment_with` only on the user's explicit confirmation: `with_maybe_credited_confirmed` for the first, `with_unmarked_credit_confirmed` for the second. When calling again for the same record, keep every confirmation the user has already given for it: one credit can need both, as when the bucket is full and an earlier credit can't be ruled out. The first is still refused when no fresh bucket version was read, or when a bucket seen before is gone with no provider loss to explain it. A credit without a mark can duplicate a credit made elsewhere.
 
 `None` from `verify_payment` or `confirm_payment` means the call credits nothing. Only a `None` that comes with `NoticeKind::SettlementCreditedElsewhere` means the settlement the proof names is credited to another occurrence already: the wallet raises that notice once per record and proof, and the record stays `PayeeStatus::ProofReceived` with no receipt. Any other `None` doesn't say why. The payment method may not confirm the payment, or the proof may fall outside the request's terms, such as a Payment Endpoint Identifier the request excludes or an app other than the one it requires. A receipt the wallet retained may also credit this occurrence already, for example after a restore or a provider loss left the record without its receipt. Don't tell the user the payment failed on a `None` alone. When two occurrences present one settlement, for example when a payer's app sends one payment's proof for two requests, either occurrence may be credited, whichever credit applies first. Whether one transfer can pay two occurrences is the payment method's rule, which `Rail::verify` and `Rail::settlement_id` apply. Don't keep retrying the record that lost: show the notice instead.
 
@@ -894,17 +907,16 @@ never holds back one the SDK took. Show the host's duties, such as
 `AppEvent::ListsUnverified` after a restore or a provider loss (kept peers or
 reply grants not verified yet, or lists the backup left out), and acknowledge
 each once the user has seen it. Use the app-wide `App::ack_events` only after the
-other responsible protocols have handled their duties too. Keep the deletion
-notice and any surviving confirmed receipt together when showing a missing
-shared record.
+other responsible protocols have handled their duties too.
 
+No app can delete an activity record or a Private Payment List in v0.2 (Paykit
+spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+payee's wallet also keeps its own copy of each receipt it issued or verified:
+`Paykit::retained_payee_receipts` lists them for the payment history. A payer's
+wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.
 For a one-time request, continue calling `receive(None)` after a restart or
-backup restore. A wallet that verifies the original deletion and the preceding
-record in the current service generation can restore its issued receipt to
-shared data. It preserves compatible fields added by the merchant's other
-wallets. If one has already published the complete record, the recovering
-wallet accepts it without another write. The next scheduled poll can report
-the new cursor to the service. Acknowledging the deletion notice leaves the credit restriction in force.
+backup restore, so the next scheduled poll can report the new cursor to the
+service.
 
 | Case | What to show or do |
 |---|---|
@@ -918,7 +930,7 @@ the new cursor to the service. Acknowledging the deletion notice leaves the cred
 | `NoticeKind::PossiblyDelivered` | Reconcile the original message with its recipient using its ID and signed hash. Acknowledging the notice records that the host has seen it. It authorizes no send or replacement. |
 | `NoticeKind::ListDeliveryUnknown` | The counterparty may not have this list. For a withdrawal it may keep paying the earlier list; otherwise it may lack the list. Acknowledging the notice authorizes nothing. `publish_list_to` for a chosen counterparty and `withdraw_list_from` for a withdrawn one report `Refusal::ListDeliveryUnknown`; a call that changes the list sends the new version instead. |
 | `NoticeKind::BlockedMessagesLost` | Show the affected counterparty and acceptance-time range. Consult the payment method for payments that may have been among the lost messages. |
-| `NoticeKind::SettlementBucketFull` | Show that the payee cannot add a mark to this bucket. A warning from a bucket read has no payer. Explain that issuing a receipt without a mark can let the merchant's other wallets credit the same settlement again. |
+| `NoticeKind::SettlementBucketFull` | Show that the payee cannot add a mark to this bucket. A warning from a bucket read has no payer. Explain that issuing a receipt without a mark can let the merchant's other wallets credit the same settlement again. The exception is a notice raised by a quota refusal of a new bucket, when `confirm_payment` fails with the Dispatch's `quota_exceeded` naming `record_keys`: the credit then waits for room with its receipt and mark, and can't be made by hand, so offer no receipt without a mark. `with_unmarked_credit_confirmed` has no effect until the kept batch applies or is dropped. |
 | `NoticeKind::SettlementMarksChanged` | Show the bucket and the own app that signed its current value. The wallet checks the current write again and restores the retained marks that fit. |
 | `NoticeKind::SettlementCreditedTwice` | Show the conflicting occurrence marks. Acknowledging the notice records that the user saw it. Every retained mark continues to prevent another credit. |
 | `NoticeKind::SettlementCreditedElsewhere` | Show that the settlement a record's proof names is already credited to another occurrence, so that record keeps its proof and gets no receipt. `Notice::settlement` is `SettlementSubject::CreditedElsewhere`, naming the record key and the proof's hash, and `counterparty` is the payer. The wallet may know this before its payment method checks the proof, so the notice doesn't say the proof is valid. Don't retry the credit; acknowledge the notice after showing it. |
@@ -953,7 +965,7 @@ A restore holds the Paykit messages it can't tell are still wanted: those the ba
 
 A stop or a proof is released with its original bytes while the record, read afresh and not paused as divergent, still holds it: a stop with no stop of the counterparty's, a proof with no receipt for its attempt. It still passes the normal delivery checks, and it adds no reply grant. While the record can't be read, waits for a key, is paused until the user confirms it, or has a counterparty's stop or receipt kept and not placed in it yet, the message stays held. An original that can't be read, or whose body doesn't parse, is withdrawn and told.
 
-After a restore, Paykit decides the held messages of its own kinds that the restore itself holds (Paykit spec 7.2). A message the host held with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held both ways, such as one the host held after the restore, Paykit's release lifts only the restore's hold, and its withdrawal ends the delivery and every hold with it. One exception: the first time it decides held messages after the restore, Paykit also withdraws a carried Private Payment List that the restore doesn't hold, whether the host holds it or nothing does, unless the host's choice since the restore made that exact issue the current one, and records the fresh withdrawal owed to its recipient first. A list the restore holds is withdrawn like every other held list. A host's hold of a message (`hold_message`) or of its counterparty (`hold_queued`) never stops Paykit giving up a queued message that Paykit spec 8.1 ("Messages already queued") has it give up past its 30 days, before a restore or after one: that rule checks neither hold. For the restore's own decisions, then, a host holds a counterparty (`hold_queued`), not one of Paykit's messages (`hold_message`), and releases or withdraws Paykit's messages only through Paykit. The bindings offer no hold of one message.
+After a restore, Paykit decides the held messages of its own kinds that the restore itself holds (Paykit spec 7.2). A message the host held with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held both ways, such as one the host held after the restore, Paykit's release lifts only the restore's hold, and its withdrawal ends the delivery and every hold with it. One exception: the first time it decides held messages after the restore, Paykit also withdraws a carried Private Payment List that the restore doesn't hold, whether the host holds it or nothing does, unless the host's choice since the restore made that exact issue the current one, and records the fresh withdrawal owed to its recipient first. A list the restore holds is withdrawn like every other held list. A host's hold of a message (`hold_message`) or of its counterparty (`hold_queued`) never stops Paykit giving up a queued message that Paykit spec 8.1 ("Messages already queued") has it give up past its 30 days, before a restore or after one: that rule checks neither hold. For the restore's own decisions, then, a host holds a counterparty (`hold_queued`), not one of Paykit's messages (`hold_message`), and releases or withdraws Paykit's messages only through Paykit. The bindings offer no hold of one message. In a wallet that runs `swap`, the bindings' `end_swap_reconciliation` decides swap's held messages as swap spec Section 9.3 says, with no call of the host's: it releases each held `swap.status_request` and `swap.list_request` without its reply grant. The restore, or the next load while the app reconciles, has already withdrawn each `swap.commit` made before the restore, held or not.
 
 | Held message | What happens and what the host shows |
 | --- | --- |

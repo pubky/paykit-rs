@@ -24,8 +24,10 @@ require_file "$work/kotlin/$kotlin"
 [[ $(head -n 1 "$work/kotlin/$kotlin") == "// Prepared by paykit-ffi/prepare-bindings.py" ]] ||
     fail "The generated Kotlin was not prepared by prepare-bindings.py"
 abis=(arm64-v8a armeabi-v7a x86_64)
+# Only the cdylib is built: Cargo runs no LTO for a library that is also a lib (rlib), and the
+# size profile relies on LTO.
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 28 -o "$work/jniLibs" \
-    build --locked --release -p paykit-ffi --lib
+    rustc --locked --profile release-smaller -p paykit-ffi --lib --crate-type cdylib
 for abi in "${abis[@]}"; do
     require_file "$work/jniLibs/$abi/libpaykit.so"
 done
