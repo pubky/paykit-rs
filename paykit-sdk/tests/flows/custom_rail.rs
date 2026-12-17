@@ -4,6 +4,7 @@
 
 mod restore;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use paykit_lib::bodies::PaymentProof;
@@ -29,7 +30,8 @@ use crate::common::{btc, endpoint, list_version, store, World};
 struct LedgerRail {
     fake: Arc<FakeRail>,
     last: Mutex<Option<Map<String, Value>>>,
-    supplies_id: bool,
+    /// Whether it names settlements at all; off, as while a host's method fails.
+    supplies_id: AtomicBool,
     /// Whether its proofs read `{ "type": "bitcoin-txid", "txid": "L-<entry>" }`: the
     /// spelling of another method, and not a valid one there.
     lookalike: bool,
@@ -180,7 +182,9 @@ impl Rail for LedgerRail {
         endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
-        if !self.supplies_id || !LEDGER_ENDPOINTS.contains(&endpoint_id.as_str()) {
+        if !self.supplies_id.load(Ordering::SeqCst)
+            || !LEDGER_ENDPOINTS.contains(&endpoint_id.as_str())
+        {
             return None;
         }
         let entry = self.entry(proof)?;
@@ -263,7 +267,7 @@ async fn test_custom_rail_proof_credited_once_per_settlement() {
     let rail = Arc::new(LedgerRail {
         fake: Arc::clone(&w.rail),
         last: Mutex::new(None),
-        supplies_id: true,
+        supplies_id: AtomicBool::new(true),
         lookalike: false,
         outputs: Mutex::new(None),
     });
@@ -366,7 +370,7 @@ async fn test_custom_rail_two_payments_the_method_names_apart_are_both_credited(
     let rail = Arc::new(LedgerRail {
         fake: Arc::clone(&w.rail),
         last: Mutex::new(None),
-        supplies_id: true,
+        supplies_id: AtomicBool::new(true),
         lookalike: false,
         outputs: Mutex::new(Some(std::collections::BTreeMap::new())),
     });
@@ -465,7 +469,7 @@ async fn test_custom_rail_unrequested_proof_without_a_rail_is_dropped_with_its_r
     let rail = Arc::new(LedgerRail {
         fake: Arc::clone(&w.rail),
         last: Mutex::new(None),
-        supplies_id: true,
+        supplies_id: AtomicBool::new(true),
         lookalike: false,
         outputs: Mutex::new(None),
     });
@@ -523,7 +527,7 @@ async fn test_custom_rail_requested_proof_spelled_like_another_method_credited_b
     let rail = Arc::new(LedgerRail {
         fake: w.rail.clone(),
         last: Mutex::new(None),
-        supplies_id: true,
+        supplies_id: AtomicBool::new(true),
         lookalike: true,
         outputs: Mutex::new(None),
     });
@@ -626,7 +630,7 @@ async fn test_custom_rail_requested_proof_without_a_settlement_id_keeps_its_own_
     let rail = Arc::new(LedgerRail {
         fake: w.rail.clone(),
         last: Mutex::new(None),
-        supplies_id: false,
+        supplies_id: AtomicBool::new(false),
         lookalike: false,
         outputs: Mutex::new(None),
     });
