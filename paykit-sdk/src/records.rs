@@ -874,7 +874,8 @@ pub(crate) fn bind_list(
 ///
 /// `None` when it can't be told here, and the ordinary rules judge the value: a collection
 /// without this binding, a value that doesn't read, or a payee's payment without a request
-/// whose settlement ID `settlement`, the app's rail, doesn't read (Paykit wire 1.5). `Some(Err)`
+/// whose settlement ID `settlement`, the app's rail, doesn't give (Paykit wire 1.5). The limit:
+/// such a payment's value at another key can still become the seen mark there. `Some(Err)`
 /// for a value that belongs at no key under this policy: an activity record whose messages
 /// name another label, or a payment without a request lacking what its key is made of.
 pub(crate) fn value_target(
@@ -950,19 +951,6 @@ fn activity_natural_key(
     }
     // What is left to fail is a settlement ID the app's rail doesn't read.
     record.natural_key_with(own, settlement).ok().map(Ok)
-}
-
-/// Whether `record` is a payee's payment without a request whose settlement ID `settlement`,
-/// the app's rail, doesn't read: its key can't be checked here (Paykit wire 1.5), so it is
-/// shown but no seen mark is taken from it.
-pub(crate) fn unkeyed_payee_payment(record: &ActivityRecord, settlement: Settlement<'_>) -> bool {
-    record.side == ActivitySide::Payee
-        && record.binding().ok() == Some(RecordBinding::Unrequested)
-        && matches!(
-            record.proof.as_ref().map(StoredMessage::body),
-            Some(Body::PaymentProof(proof))
-                if settlement(&proof.payment_endpoint_identifier, &proof.proof).is_none()
-        )
 }
 
 /// The client's target of the `payment_lists` record of a payee app.

@@ -3070,15 +3070,8 @@ impl Protocol for PaykitProtocol {
             (Collection::PayerActivity, Some(v)) => {
                 activity::read(Some(v), &own.identity, ActivitySide::Payer).is_some()
             }
-            // A payee's payment without a request of a method the rail doesn't know is shown,
-            // but marks nothing: its key can't be checked, so it never stands as the mark the
-            // record's own value is judged by (Paykit wire 1.5, 5.3).
             (Collection::PayeeActivity, Some(v)) => {
-                activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some_and(|record| {
-                    !crate::records::unkeyed_payee_payment(&record, &|endpoint, proof| {
-                        self.settlement_id(endpoint, proof)
-                    })
-                })
+                activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
             }
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
