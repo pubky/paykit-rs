@@ -947,8 +947,8 @@ impl Paykit {
             }
         } else if checked.revision != under.revision() || !self.consents(&key).await? {
             // A first handoff that ends a wait goes on no Allowance the fresh read shows
-            // ended, such as by another own app, and the wait ends with it (Paykit spec 7.2
-            // step 1, 8.3).
+            // conflicted or ended, such as by another own app, and the wait ends with it
+            // (Paykit spec 7.2 step 1, 8.3).
             let renewed = matches!(
                 kind,
                 Handoff::First {
@@ -956,19 +956,56 @@ impl Paykit {
                     ..
                 }
             );
-            if renewed
-                && bind_at(&checked.value, &self.identity(), &entry.payee, &id)
-                    .is_some_and(|record| record.end.is_some())
+            if let Some(record) =
+                bind_at(&checked.value, &self.identity(), &entry.payee, &id).filter(|_| renewed)
             {
-                return Err(Refusal::AllowanceEnded.into());
+                if record.conflicted.is_some() {
+                    return Err(Refusal::AllowanceConflicted.into());
+                }
+                if record.end.is_some() {
+                    return Err(Refusal::AllowanceEnded.into());
+                }
             }
             return Ok(true);
         }
-        Ok(self.pause_at(&key).await?.blocks_automatic()
+        if self.pause_at(&key).await?.blocks_automatic()
             || self.pause_at(&ledger_key).await?.blocks_automatic()
             || self
                 .executor_replies_pending(&key, &entry.payee, &id, repeat)
-                .await?)
+                .await?
+        {
+            return Ok(true);
+        }
+        if !matches!(
+            kind,
+            Handoff::First {
+                renewed: Some(_),
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        // A first handoff that ends a wait reads the account inventory as the attempt's
+        // opening did, through the same reservation: an earlier attempt of the obligation it
+        // shows paid ends the wait, and an inventory that can't be read holds it (Paykit spec
+        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
+        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                return Ok(true);
+            }
+        };
+        let reservation = AllowanceReservation { key, id, checked };
+        match reservation.refuse_seen_paid(self, &entry.obligation).await {
+            Ok(()) => Ok(false),
+            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                Ok(true)
+            }
+        }
     }
 
     async fn executor_replies_pending(

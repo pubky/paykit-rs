@@ -461,12 +461,16 @@ request record again and repeats every check before the method is called.
 Anything that means the wait can no longer end in a payment writes the attempt
 `failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
 paid: the obligation found paid by another attempt, a cancellation or
-rejection, a payment deadline passed, an ended Allowance, an automatic payment
-marked manual only or past its Billing Period's automatic window, or too little
-time left before the attempt's orphan age. A hold placed during the wait, such
-as a `missed` feed item, returns `Refusal::HeldAfterRestore`, and a record that
-doesn't read returns `Refusal::NotNow`; both leave the attempt waiting: show
-the hold, and
+rejection, a payment deadline passed, an ended or conflicted Allowance, an
+automatic payment marked manual only, held by a block floor raised past its
+request or past its Billing Period's automatic window, or too little time left
+before the attempt's orphan age. The payment method is asked about earlier
+attempts only after these checks, and an executor reads the account inventory
+again before the handoff; a lookup that fails, or an earlier payment still in
+doubt for an automatic one, leaves the attempt waiting. A hold placed during
+the wait, such as a `missed` feed item, returns `Refusal::HeldAfterRestore`,
+and a record that doesn't read returns `Refusal::NotNow`; both leave the
+attempt waiting: show the hold, and
 call `fund_staged_attempt` again once the user confirms with
 `confirm_possibly_cancelled`. `resume_payments` writes `failed` for a waiting
 attempt that can no longer go on and reports it as `PayOutcome::Failed`; one

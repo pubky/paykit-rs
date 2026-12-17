@@ -8006,3 +8006,46 @@ async fn test_allowance_release_keeps_a_proof_seen_once_counted_after_its_record
     assert_eq!((after.lifetime().as_str(), after.released()), ("7", 0));
     assert_eq!(world.rail.executions(&attempt_id), 1);
 }
+
+#[tokio::test]
+async fn test_allowance_executor_waiting_retry_ends_once_the_inventory_shows_the_failed_one_paid() {
+    // As above, but the earlier payment completes while the retry waits before its
+    // handoff: when the wait ends, the executor reads the inventory as when it opened the
+    // attempt, and the retry is written `failed` as paid (Paykit spec 7.1, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let (request, attempt) =
+        Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+    assert!(world.rail.hold_lookup_outcome(&attempt));
+    let paykit_sdk::PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = Box::pin(payer.pay_under_allowance_staged(
+        &request,
+        &key,
+        |_ctx| async {
+            paykit_sdk::ExecutorDecision::Allow(
+                paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+            )
+        },
+        |_staged| async { paykit_sdk::CommitOutcome::Pending },
+    ))
+    .await
+    .outcome
+    .unwrap()
+    else {
+        panic!("pending");
+    };
+    world.rail.complete_after_failure(&attempt);
+    let refused = Box::pin(payer.fund_staged_attempt(retry))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(inner))
+                if **inner == paykit_sdk::Refusal::AlreadyPaid
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(world.rail.pay_calls(&retry), 0);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
