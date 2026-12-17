@@ -1,4 +1,4 @@
-//! The `<destination>` part of a `route_id` (solver-modes Section 2), for every rail.
+//! The `<destination>` part of a `route_id` (router-modes Section 2), for every rail.
 
 use ::bitcoin::hashes::{sha256, Hash as _};
 
