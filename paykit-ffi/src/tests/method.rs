@@ -102,6 +102,16 @@ impl Account {
             ..Self::open(root, clock)
         }
     }
+    /// The asset, amount and payload `pay` was handed for `attempt`, if it was called for it.
+    pub fn handed(&self, attempt: &str) -> Option<(String, String, String)> {
+        super::storage::connect(&self.file)
+            .query_row(
+                "SELECT asset, amount, payload FROM payments WHERE attempt = ?1",
+                [attempt],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+    }
     pub fn count(&self) -> usize {
         super::storage::connect(&self.file)
             .query_row("SELECT count(*) FROM payments", [], |r| r.get(0))

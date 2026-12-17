@@ -53,6 +53,25 @@ jobs:
           ref: refs/tags/${{ steps.release.outputs.tag }}
           persist-credentials: false
 
+      # A release builds only the commit its tag named when the release was published
+      # (github.sha), as the Gradle Package workflow does; a tag moved since builds nothing.
+      # A release made for an existing tag carries the default branch in target_commitish, so
+      # that field names no commit. A manual run is a dry run and publishes nothing.
+      - name: Check the tag points at the expected commit
+        if: github.event_name == 'release'
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -eu
+          [[ $EXPECTED_COMMIT =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Expected the full 40-hex commit SHA" >&2; exit 1;
+          }
+          actual=$(git rev-parse HEAD)
+          [[ $actual == "$EXPECTED_COMMIT" ]] || {
+            echo "The tag points at $actual, not at the expected commit $EXPECTED_COMMIT" >&2
+            exit 1
+          }
+
       # Checked before the builds. Every later job checks out this commit, so
       # a tag moved during the run can't publish what wasn't checked.
       - name: Check the package versions in the tag
