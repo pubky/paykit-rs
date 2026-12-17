@@ -8411,6 +8411,12 @@ impl Paykit {
             .await?
             {
                 Ok(checked) => payee = checked,
+                // A selected endpoint the record no longer carries, or one expired, refuses a
+                // first handoff, which submitted nothing: its attempt is written `failed`
+                // (Paykit spec 7.2, 8.4). A wait on the payee's identity, and a repeat, hold.
+                Err(refusal @ Refusal::Destination(_)) if matches!(kind, Handoff::First { .. }) => {
+                    return Ok((FinalCheck::Refused(refusal), payee))
+                }
                 Err(_) => return Ok((FinalCheck::Hold, payee)),
             }
         }
