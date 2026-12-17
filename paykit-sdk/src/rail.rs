@@ -560,8 +560,9 @@ pub trait Rail: Send + Sync {
     /// completion comes from the swap's history (`specs/v0.2/capabilities-and-routing.md`
     /// Section 4.2 items 4 and 5). The swap method's [`RailError::Unavailable`] for an attempt
     /// it can't place wins too, over every other method's answer, an outcome included, since
-    /// the attempt may be a funded swap's; only a maker it can show never held `swap` leaves
-    /// the attempt to the other methods (item 5). Of the other answers, an error wins over
+    /// the attempt may be a funded swap's. That holds only while it can't place the attempt:
+    /// one it can place as no swap's goes to the other methods, and while it can't, only a
+    /// maker it can show never held `swap` leaves the attempt to them (item 5). Of the other answers, an error wins over
     /// `Ok(None)`, since the method that failed to answer may hold the attempt; it
     /// answers `Ok(None)` only when it asked at least one method and each answered
     /// `Ok(None)`, and [`RailError::Unavailable`] when the maker used none it can ask.
