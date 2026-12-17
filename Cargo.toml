@@ -43,3 +43,14 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# The Android library is built with this profile (paykit-ffi/build_android.sh) for a smaller
+# download. opt-level "s", not "z": "z" made the paykit-lib tests use about 47% more CPU time,
+# "s" about 7%. panic must stay "unwind": UniFFI turns a Rust panic into a Kotlin error only when
+# it unwinds. Cargo reads profiles only from this workspace root.
+[profile.release-smaller]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "unwind"
