@@ -611,6 +611,9 @@ pub enum HeldForUserKind {
     AllowanceLedgerFull,
     /// The original Allowance answer's delivery isn't known, and may never be.
     AnswerOutcomeUnknown,
+    /// The payment method confirms a payment without a request but doesn't state who paid:
+    /// the user picks among `waiting_proofs` with `pick_payer` (Paykit spec 8.4).
+    PayerToPick,
     /// A reason these bindings don't know.
     Unknown,
 }
@@ -677,6 +680,7 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::PendingProposalsFull => Self::PendingProposalsFull,
             R::AllowanceLedgerFull => Self::AllowanceLedgerFull,
             R::AnswerOutcomeUnknown => Self::AnswerOutcomeUnknown,
+            R::PayerToPick => Self::PayerToPick,
             _ => Self::Unknown,
         }
     }

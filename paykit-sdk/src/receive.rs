@@ -1872,7 +1872,10 @@ fn payer_reply(
             // A proof updating a held record is placed without asking admission, but it shows
             // which list version the payer held only from a sender admitted now: one blocked
             // or flagged, or whose standing isn't known yet, gives no evidence (Paykit spec
-            // 8.1, 9).
+            // 8.1, 9). A proof for a record the app holds nothing at opens no record by
+            // arriving: it is new state, kept as a reply before its record, and opens the
+            // record only once it may (Paykit spec 8.4, "Opened once verified";
+            // `Paykit::open_waiting_proofs`).
             let evidence = match held {
                 Some(_) => {
                     place(
@@ -1888,16 +1891,7 @@ fn payer_reply(
                     sender_admitted(cx, &sender, scopes)? == Some(true)
                 }
                 None if admits_new_state(cx, &sender, scopes, stored)? => {
-                    place(
-                        cx,
-                        &target,
-                        sender,
-                        role,
-                        stored,
-                        seq,
-                        recovery_from,
-                        settlement,
-                    )?;
+                    keep_reply(cx, &target, stored, position)?;
                     true
                 }
                 None => false,
@@ -3084,6 +3078,12 @@ pub(crate) fn make_room_for_reply(
     for (key, kept) in existing {
         let (reply, _) = kept_with_time(cx, &kept)?;
         let from = reply.sender();
+        // A proof of a payment without a request whose batch opening its record the client
+        // keeps counts no more in the bounds and is never dropped for them (Paykit spec 8.4,
+        // "Opened once verified").
+        if opening_kept_in_step(cx, &key, &reply)? {
+            continue;
+        }
         *counts.entry(from).or_default() += 1;
         if crate::allowances::is_allowance_response(reply.body()) {
             let Some(crate::state::StateKey::KeptReply { record, .. }) =
@@ -3173,6 +3173,35 @@ pub(crate) fn make_room_for_reply(
         },
     );
     mark_dropped(cx, [(from, (at, at))])
+}
+
+/// Whether `reply`, kept at `kept_key`, is a proof of a payment without a request whose
+/// record a batch the client keeps opens: its own later write (`hw/`), or a receipt's that
+/// carries it (`ri/<record key>/`). The step can't ask the client about the batch, so a
+/// marker that names one waiting counts as kept.
+fn opening_kept_in_step(
+    cx: &mut ReceiveContext<'_>,
+    kept_key: &str,
+    reply: &StoredMessage,
+) -> Result<bool, Fail> {
+    if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+        return Ok(false);
+    }
+    let marker = key::held_write(&reply.sender(), &reply.message().msg_id);
+    if state::cx_get::<[u8; 16]>(cx, &marker)?.is_some() {
+        return Ok(true);
+    }
+    let Some(crate::state::StateKey::KeptReply { record, .. }) =
+        crate::state::StateKey::parse(kept_key.as_bytes())
+    else {
+        return Err(Fail::corrupt());
+    };
+    Ok(state::cx_scan::<crate::receipt_delivery::ReceiptBatch>(
+        cx,
+        &key::receipt_batches_of(&record),
+    )?
+    .into_iter()
+    .any(|(_, batch)| matches!(batch, crate::receipt_delivery::ReceiptBatch::Awaiting(_))))
 }
 
 /// Count the drops from one receive effect together. Each victim is selected against the
@@ -3642,6 +3671,9 @@ impl Paykit {
     /// order, never in the order of their `msg_id`s.
     pub(crate) async fn place_kept_replies(&mut self) -> crate::error::Result<()> {
         use crate::stored::{PeriodPlace, Placed};
+        // Proofs of payments without a request open their records first, once they may, so
+        // the later proofs kept for a record opened here are placed below (Paykit spec 8.4).
+        Box::pin(self.open_waiting_proofs()).await?;
         let own = self.identity();
         // Every kept reply in the order its inbox accepted it (`records::KeptOrder`), never
         // in the order of the keys, which end in a `msg_id` its sender chooses: the replies
@@ -3720,16 +3752,21 @@ impl Paykit {
             let present = holds_activity(held.as_ref());
             // No record yet: the message waits for it within its window, and past it is
             // dropped with no notice, its sender keeping it no longer either, but never while
-            // the copy of its side may lack records.
+            // the copy of its side may lack records. A proof of a payment without a request
+            // whose record never opened is given up, the host told (Paykit spec 8.4).
             if !present {
                 if crate::stored::past_window(accepted_at, self.service_time())
                     && !self
                         .side_unlisted(crate::stored::record_side(&target))
                         .await?
                 {
+                    let end = if unrequested {
+                        crate::stored::KeptEnd::GivenUp(crate::notices::GivenUpOrigin::KeptReply)
+                    } else {
+                        crate::stored::KeptEnd::Retired
+                    };
                     // Never while a batch of its write may still land (`end_kept_copy`).
-                    self.end_kept_copy(&kept_key, &reply, crate::stored::KeptEnd::Retired)
-                        .await?;
+                    self.end_kept_copy(&kept_key, &reply, end).await?;
                 }
                 continue;
             }

@@ -65,6 +65,9 @@ struct VerifiedCredit {
     parent: Option<ActivityTarget>,
     conditions: Vec<Condition>,
     settlement: Option<SettlementWrite>,
+    /// The kept proof of a payment without a request whose record this credit opens, at
+    /// version 0 (Paykit spec 8.4, "Opened once verified").
+    opening: Option<crate::waiting::Waiting>,
 }
 
 /// A request, by its payee and its request hash (Paykit wire 1.5).
@@ -1029,6 +1032,13 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
+        // A record not open yet opens with its earliest waiting proof that may open it,
+        // the proof alone, before the check (Paykit spec 8.4, "Opened once verified").
+        if self.credit_input(record).await?.is_none()
+            && !on_heap(|| self.open_waiting_at(record)).await?
+        {
+            return Ok(None);
+        }
         // The check goes on the heap, as `receive`'s steps do: it nests deep.
         Ok(on_heap(|| self.verified(record, false, false))
             .await?
@@ -1065,8 +1075,30 @@ impl Paykit {
             return Err(Refusal::CreditHistoryLost.into());
         }
         let mut conditions = vec![self.app.record_condition(record).await?];
-        let held = self.credit_input(record).await?.ok_or(Refusal::NotFound)?;
-        let (target, bound) = self.bound_payee_record(&held)?;
+        // A record not open yet is opened by this credit, at version 0, from its earliest
+        // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
+        // spec 8.4, "Opened once verified" and "Who paid"; Paykit spec 6, First creation).
+        let (target, bound, opening) = match self.credit_input(record).await? {
+            Some(held) => {
+                let (target, bound) = self.bound_payee_record(&held)?;
+                (target, bound, None)
+            }
+            None => {
+                let one = match on_heap(|| self.opening_for(record)).await? {
+                    Ok(one) if one.kept_key.is_some() => one,
+                    Ok(_) => return Ok(None),
+                    Err(crate::waiting::ProofWait::PayerToPick { .. }) => {
+                        return Err(
+                            Refusal::HeldForUser(crate::HeldForUserReason::PayerToPick).into()
+                        )
+                    }
+                    Err(_) => return Ok(None),
+                };
+                let mut bound = activity::empty(ActivitySide::Payee, one.stored.sender());
+                activity::place(&mut bound, Role::Proof, one.stored.clone());
+                (one.target.clone(), bound, Some(one))
+            }
+        };
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
@@ -1426,6 +1458,7 @@ impl Paykit {
             parent,
             conditions,
             settlement,
+            opening,
         })))
     }
 
@@ -1620,6 +1653,7 @@ impl Paykit {
                 parent,
                 conditions,
                 settlement,
+                opening,
                 ..
             } = *credit;
             let bound = &activity;
@@ -1670,6 +1704,20 @@ impl Paykit {
                 .record_op(&target, Some(&activity.to_json()?), conditions)
                 .await?;
             let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(entry);
+            // The write that opens the record takes its kept proof, and the record's pick,
+            // with it (Paykit spec 8.4).
+            if let Some(one) = &opening {
+                let Some(kept_key) = &one.kept_key else {
+                    return Ok(None);
+                };
+                batch = batch
+                    .local(pubky_dispatch_client::app::LocalWrite::Delete {
+                        key: kept_key.as_bytes().to_vec(),
+                    })
+                    .local(pubky_dispatch_client::app::LocalWrite::Delete {
+                        key: key::payer_pick(record).into_bytes(),
+                    });
+            }
             let delivery_marker = (!details.store_only)
                 .then(|| key::receipt_batch(record, &signed.plaintext().hash(), &msg_id, false));
             if let Some(marker) = &delivery_marker {

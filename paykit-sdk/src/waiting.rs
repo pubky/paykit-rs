@@ -1,0 +1,621 @@
+//! Proofs of payments without a request kept before their record opens (Paykit spec 8.4,
+//! "Opened once verified" and "Who paid").
+//!
+//! A proof that names no request opens no `payee_activity` record by arriving. The receive
+//! step keeps it as a reply before its record (`pr/`, `receive.rs`), under the spam rule and
+//! within the bounds on kept replies. After each receive, [`Paykit::open_waiting_proofs`]
+//! judges every proof kept for a record key the app holds nothing at. It goes in the order
+//! the inbox accepted them, and the earliest proof that may open its record does.
+//!
+//! A proof may open its record while all of these hold:
+//! - the payment method confirms its payment;
+//! - the app's copy of the lists shows its sender neither blocked nor flagged;
+//! - its sender is settled: either the method states that this sender paid
+//!   ([`crate::rail::Rail::paid_by`]), or the user picked this proof
+//!   ([`Paykit::pick_payer`]) and the method states no other sender of that settlement paid.
+//!
+//! Each try judges again, so a proof that may not open doesn't hold up another payer's.
+//!
+//! **The write that opens a record.** It is a write at version 0 (Paykit spec 6, First
+//! creation). It holds the proof alone, or the proof with its receipt and the settlement's
+//! mark when [`Paykit::confirm_payment`] credits it then. It deletes the kept proof in the
+//! same commit, and the client saves the ID of any batch it keeps of it
+//! (`stored::held_write`). Until that batch applies or goes, the proof isn't judged again,
+//! isn't given up and counts no more in the bounds.
+//!
+//! **Exactly once.** Of two own apps opening one record, one write applies. The other
+//! conflicts on version 0, reads the record, and takes its kept proof as a later proof,
+//! which a record already reflecting the proof's `msg_id` doesn't take again. A crash
+//! between the steps leaves either the kept proof, judged again at the next receive, or the
+//! open record. A proof that comes again is reflected by the record, or kept once under its
+//! `msg_id`. The credit itself is the settlement's (Paykit spec 8.1 step 4): at most one
+//! record is credited with its mark.
+
+use paykit_lib::derive::natural_key;
+use paykit_lib::records::StoredMessage;
+use paykit_lib::{Body, PaymentAmount, PaymentEndpointIdentifier};
+use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_core::enc::serde_b64;
+use serde::{Deserialize, Serialize};
+
+use crate::activity::{ActivityTarget, Role};
+use crate::error::{PaykitError, Result};
+use crate::paykit::Paykit;
+use crate::rail::ProofCheck;
+use crate::records::{KeptMessage, KeptOrder};
+use crate::state::{key, StateKey, Tx};
+use crate::Refusal;
+
+/// A proof of a payment without a request that this app keeps because the record of its
+/// settlement isn't open yet (Paykit spec 8.4, "Opened once verified").
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WaitingProof {
+    /// The key of the `payee_activity` record the proof opens, derived from its endpoint and
+    /// settlement. [`Paykit::verify_payment`], [`Paykit::confirm_payment`] and
+    /// [`Paykit::pick_payer`] take it.
+    pub record: [u8; 32],
+    /// The proof's message ID. [`Paykit::pick_payer`] takes it.
+    pub msg_id: String,
+    /// The identity that sent the proof: the one claiming to have paid.
+    pub sender: [u8; 32],
+    /// The Payment Endpoint Identifier the proof names.
+    pub endpoint: PaymentEndpointIdentifier,
+    /// The amount the proof states, if any. The payment method checks it when it confirms
+    /// the payment.
+    pub amount: Option<PaymentAmount>,
+    /// When the inbox accepted the proof, in Unix milliseconds of service time. The proof is
+    /// given up 30 days after it, the host told, unless its record opens first.
+    pub accepted_at_ms: u64,
+    /// Why it waits now.
+    pub wait: ProofWait,
+}
+
+/// Why a [`WaitingProof`] hasn't opened its record (Paykit spec 8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProofWait {
+    /// The payment method doesn't confirm the payment. It is asked again after each
+    /// receive.
+    NotConfirmed,
+    /// The payment method can't answer now. It is asked again after each receive.
+    MethodUnavailable,
+    /// The app's copy of the lists shows the sender blocked or flagged, or isn't known yet.
+    /// The proof is judged again once that copy no longer shows it so.
+    SenderHeld,
+    /// The method confirms the payment but doesn't state who paid it. The user picks one of
+    /// `senders`, every sender whose kept proof claims this settlement
+    /// ([`Paykit::pick_payer`]). Nothing is credited automatically, even with one sender.
+    PayerToPick {
+        /// The senders whose kept proofs claim this settlement, in ascending order.
+        senders: Vec<[u8; 32]>,
+    },
+    /// The method states that the sender of another kept proof of this settlement paid. This
+    /// proof opens no record while it does.
+    PaidByOther,
+    /// The proof may open its record: the method confirms the payment, and states that this
+    /// sender paid, or the user picked it (`picked`). It opens at the next receive, or now
+    /// through [`Paykit::verify_payment`] or [`Paykit::confirm_payment`].
+    Opens {
+        /// The user picked this proof.
+        picked: bool,
+    },
+    /// The client keeps a batch that opens the record. Its outcome decides: if it doesn't
+    /// apply, the proofs are judged again.
+    OpeningPending,
+}
+
+/// The user's pick of who paid a payment without a request (`wp/<record key>`, Paykit spec
+/// 8.4, "Who paid").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PayerPick {
+    #[serde(with = "serde_b64")]
+    pub(crate) sender: [u8; 32],
+    pub(crate) msg_id: String,
+}
+
+/// One proof waiting for its record: kept before it (`pr/`), or a stored entry's
+/// (`se/`) that isn't placed.
+#[derive(Clone, Debug)]
+pub(crate) struct Waiting {
+    /// The kept copy's key; `None` for a stored entry's, which `stored.rs` places.
+    pub(crate) kept_key: Option<String>,
+    pub(crate) stored: StoredMessage,
+    pub(crate) order: KeptOrder,
+    pub(crate) record: [u8; 32],
+    pub(crate) target: ActivityTarget,
+    pub(crate) settlement: Vec<u8>,
+}
+
+impl Waiting {
+    fn proof(&self) -> Option<&paykit_lib::bodies::PaymentProof> {
+        match self.stored.body() {
+            Body::PaymentProof(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    /// The method's check of this proof: what it states, with no payload, since no request
+    /// names one (Paykit spec 8.4). A proof stating no amount has nothing to confirm.
+    fn check(&self) -> Option<ProofCheck> {
+        let proof = self.proof()?;
+        Some(ProofCheck {
+            endpoint_id: proof.payment_endpoint_identifier.clone(),
+            payload: None,
+            amount: proof.amount.clone()?,
+            attempt_id: proof.attempt_id,
+            proof: proof.proof.clone(),
+        })
+    }
+}
+
+/// The settlement a proof without a request names, and its record's target, as this app's
+/// payment method reads them now; `None` for another message, or a proof the method names
+/// no settlement for.
+pub(crate) fn unrequested_target(
+    stored: &StoredMessage,
+    settlement: impl Fn(
+        &PaymentEndpointIdentifier,
+        &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<u8>>,
+) -> Option<(ActivityTarget, Vec<u8>)> {
+    let Body::PaymentProof(proof) = stored.body() else {
+        return None;
+    };
+    if !stored.message().refs.is_empty() {
+        return None;
+    }
+    let settled = settlement(&proof.payment_endpoint_identifier, &proof.proof)?;
+    let target = ActivityTarget::payee(
+        natural_key::payee_payment_record(&proof.payment_endpoint_identifier, &settled),
+        None,
+    );
+    Some((target, settled))
+}
+
+impl Paykit {
+    /// Every proof of a payment without a request this app keeps for a record it holds
+    /// nothing at, in the order its inbox accepted them (Paykit spec 8.4), with why each
+    /// waits. A proof kept for a record that is open, or held but unreadable, is a later
+    /// proof and isn't listed.
+    ///
+    /// Show the [`ProofWait::PayerToPick`] ones to the user. The user picks who paid with
+    /// [`Paykit::pick_payer`], then the host credits the payment with
+    /// [`Paykit::confirm_payment`] on the proof's `record`.
+    ///
+    /// The call asks the payment method about each proof, as a receive does. It writes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// A store failure. The method's errors aren't errors here: the proof shows
+    /// [`ProofWait::MethodUnavailable`].
+    pub async fn waiting_proofs(&mut self) -> Result<Vec<WaitingProof>> {
+        let all = self.waiting().await?;
+        let mut out = Vec::with_capacity(all.len());
+        for one in &all {
+            let wait = self.judge(one, &all).await?;
+            let Some(proof) = one.proof() else {
+                continue;
+            };
+            out.push(WaitingProof {
+                record: one.record,
+                msg_id: one.stored.message().msg_id.clone(),
+                sender: one.stored.sender(),
+                endpoint: proof.payment_endpoint_identifier.clone(),
+                amount: proof.amount.clone(),
+                accepted_at_ms: one.order.0,
+                wait,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The user picks `msg_id`'s sender as who paid the payment without a request whose
+    /// record `record` isn't open yet (Paykit spec 8.4, "Who paid"). The record then opens
+    /// only for that sender: at the next receive with the proof alone, or now with its
+    /// receipt through [`Paykit::confirm_payment`]. The other senders' proofs go once it
+    /// opens. A later pick replaces this one.
+    ///
+    /// What the method states comes first: while it states that another kept proof's sender
+    /// paid, the pick is refused. If the method states that later, the pick ends and the
+    /// host is told ([`crate::NoticeKind::PayerPickEnded`]). A picked sender shown blocked
+    /// gets no opening batch until unblocked. The pick isn't restored.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotFound`] when this app keeps no such proof for a record it holds nothing
+    /// at; [`Refusal::Rejected`] while the method states that another sender paid; a store
+    /// failure.
+    pub async fn pick_payer(
+        &mut self,
+        record: &[u8; 32],
+        msg_id: &str,
+        _confirmed: UserConfirmed,
+    ) -> Result<()> {
+        let all = self.waiting().await?;
+        let Some(one) = all
+            .iter()
+            .find(|w| w.record == *record && w.stored.message().msg_id == msg_id)
+        else {
+            return Err(Refusal::NotFound.into());
+        };
+        if self.stated_other(one, &all).await? == Some(true) {
+            return Err(Refusal::Rejected.into());
+        }
+        let pick = PayerPick {
+            sender: one.stored.sender(),
+            msg_id: msg_id.to_owned(),
+        };
+        self.local_put(&key::payer_pick(record), &pick).await
+    }
+
+    /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`), and stored
+    /// entries' not placed (`se/`), whose record key, as the method reads the proof now,
+    /// is the one it was kept for and the app holds nothing at. Sorted by the order the
+    /// inbox accepted them.
+    pub(crate) async fn waiting(&self) -> Result<Vec<Waiting>> {
+        let own = self.identity();
+        let mut out = Vec::new();
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+            let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+            let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(kept_key.as_bytes())
+            else {
+                return Err(PaykitError::corrupt());
+            };
+            let stored = kept.stored(&own)?;
+            if let Some(one) = self
+                .waiting_one(Some(kept_key), stored, kept.order()?, Some(record))
+                .await?
+            {
+                out.push(one);
+            }
+        }
+        for (_, crate::stored::BoundNote { note, message }) in
+            self.local_scan(key::STORED_NOTES).await?
+        {
+            if note.placed {
+                continue;
+            }
+            if let Some(one) = self
+                .waiting_one(None, message, note.message.order()?, None)
+                .await?
+            {
+                out.push(one);
+            }
+        }
+        out.sort_by(|a, b| {
+            (a.order, &a.stored.message().msg_id).cmp(&(b.order, &b.stored.message().msg_id))
+        });
+        Ok(out)
+    }
+
+    async fn waiting_one(
+        &self,
+        kept_key: Option<String>,
+        stored: StoredMessage,
+        order: KeptOrder,
+        kept_for: Option<[u8; 32]>,
+    ) -> Result<Option<Waiting>> {
+        let Some((target, settlement)) =
+            unrequested_target(&stored, |e, p| self.rail.settlement_id(e, p))
+        else {
+            return Ok(None);
+        };
+        let record = self.activity_key(&target)?;
+        if kept_for.is_some_and(|kept| kept != record) {
+            return Ok(None);
+        }
+        let held = self.app.shared_record(&record).await?;
+        if crate::receive::holds_activity(held.as_ref()) {
+            return Ok(None);
+        }
+        Ok(Some(Waiting {
+            kept_key,
+            stored,
+            order,
+            record,
+            target,
+            settlement,
+        }))
+    }
+
+    /// Whether the method states, of another kept proof of `one`'s settlement, that its
+    /// sender paid: `None` when it can't answer now.
+    async fn stated_other(&self, one: &Waiting, all: &[Waiting]) -> Result<Option<bool>> {
+        if !self.rail.declaration().states_payer {
+            return Ok(Some(false));
+        }
+        for other in all
+            .iter()
+            .filter(|o| o.settlement == one.settlement && o.stored.sender() != one.stored.sender())
+        {
+            let Some(check) = other.check() else {
+                continue;
+            };
+            match self.rail.paid_by(check, other.stored.sender()).await {
+                Ok(true) => return Ok(Some(true)),
+                Ok(false) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// Whether the app's copy of the lists shows `sender` blocked or flagged, or isn't known
+    /// (Paykit spec 8.4, "Opened once verified"; Paykit wire 4.1). An app that doesn't read
+    /// the lists holds no one.
+    async fn opening_held_for(&self, sender: &[u8; 32]) -> Result<bool> {
+        if self.sends_held(sender).await? {
+            return Ok(true);
+        }
+        if !crate::receive::reads_lists(&self.scopes()) {
+            return Ok(false);
+        }
+        Ok(match self.local_get::<Vec<[u8; 32]>>(key::FLAGGED).await? {
+            Some(flagged) => flagged.contains(sender),
+            None => true,
+        })
+    }
+
+    /// Why `one` waits, or that it may open its record now, judged anew (Paykit spec 8.4).
+    /// It writes nothing but the marker of a batch the client applied or dropped.
+    pub(crate) async fn judge(&mut self, one: &Waiting, all: &[Waiting]) -> Result<ProofWait> {
+        // A batch that opens the record, kept by the client, decides first: the proof's own
+        // or a receipt's that carries it.
+        if self.held_write_kept(&one.stored).await? || self.opening_kept(&one.record).await? {
+            return Ok(ProofWait::OpeningPending);
+        }
+        let sender = one.stored.sender();
+        if self.opening_held_for(&sender).await? {
+            return Ok(ProofWait::SenderHeld);
+        }
+        let Some(check) = one.check() else {
+            return Ok(ProofWait::NotConfirmed);
+        };
+        match self.rail.verify(check.clone()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(ProofWait::NotConfirmed),
+            Err(_) => return Ok(ProofWait::MethodUnavailable),
+        }
+        // Who paid: the method's statement comes before a pick (Paykit spec 8.4).
+        if self.rail.declaration().states_payer {
+            match self.rail.paid_by(check, sender).await {
+                Ok(true) => return Ok(ProofWait::Opens { picked: false }),
+                Ok(false) => {}
+                Err(_) => return Ok(ProofWait::MethodUnavailable),
+            }
+        }
+        match self.stated_other(one, all).await? {
+            Some(true) => return Ok(ProofWait::PaidByOther),
+            Some(false) => {}
+            None => return Ok(ProofWait::MethodUnavailable),
+        }
+        let pick = self
+            .local_get::<PayerPick>(&key::payer_pick(&one.record))
+            .await?;
+        if pick.is_some_and(|p| p.sender == sender && p.msg_id == one.stored.message().msg_id) {
+            return Ok(ProofWait::Opens { picked: true });
+        }
+        let mut senders: Vec<[u8; 32]> = all
+            .iter()
+            .filter(|o| o.settlement == one.settlement)
+            .map(|o| o.stored.sender())
+            .collect();
+        senders.sort_unstable();
+        senders.dedup();
+        Ok(ProofWait::PayerToPick { senders })
+    }
+
+    /// Whether the client keeps a receipt's batch for `record` (`ri/<record key>/`), which
+    /// opens it when the record isn't held (`Paykit::confirm_payment`).
+    async fn opening_kept(&self, record: &[u8; 32]) -> Result<bool> {
+        let prefix = key::receipt_batches_of(record);
+        for (_, marker) in self
+            .local_scan::<crate::receipt_delivery::ReceiptBatch>(&prefix)
+            .await?
+        {
+            if let crate::receipt_delivery::ReceiptBatch::Awaiting(id) = marker {
+                if matches!(
+                    self.app.kept_batch(id).await?,
+                    Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Open each record whose earliest waiting proof may open it, with that proof alone, and
+    /// tell the user of the payments that wait for a pick (Paykit spec 8.4). Run after each
+    /// receive, before the kept replies are placed, so a record opened here takes the later
+    /// proofs kept for it in the same pass. A stored entry's proof is opened by its own
+    /// placement (`stored.rs`), through [`Paykit::may_open`].
+    pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
+        // A pick goes with the write that opens its record; one left over a record opened
+        // otherwise, such as by a stored entry's proof or another own app, goes here.
+        for (rest, _) in self.local_scan::<PayerPick>(key::PAYER_PICKS).await? {
+            let at = format!("{}{rest}", key::PAYER_PICKS);
+            let Some(StateKey::PayerPick(record)) = StateKey::parse(at.as_bytes()) else {
+                return Err(PaykitError::corrupt());
+            };
+            let held = self.app.shared_record(&record).await?;
+            if crate::receive::holds_activity(held.as_ref()) {
+                self.local_delete(&at).await?;
+            }
+        }
+        // So does the notice that a record waits for a pick, once it no longer waits.
+        let notices = format!("{}pick/", key::SETTLEMENT_NOTICES);
+        for (rest, _) in self
+            .local_scan::<crate::notices::KeptNotice>(&notices)
+            .await?
+        {
+            let at = format!("{notices}{rest}");
+            let Some(StateKey::SettlementNotice(crate::SettlementSubject::PickNeeded { record })) =
+                StateKey::parse(at.as_bytes())
+            else {
+                return Err(PaykitError::corrupt());
+            };
+            let held = self.app.shared_record(&record).await?;
+            if crate::receive::holds_activity(held.as_ref()) {
+                self.local_delete(&at).await?;
+            }
+        }
+        let all = self.waiting().await?;
+        let mut decided = std::collections::BTreeSet::new();
+        for one in &all {
+            if decided.contains(&one.record) {
+                continue;
+            }
+            match self.judge(one, &all).await? {
+                ProofWait::Opens { picked } => {
+                    decided.insert(one.record);
+                    // The method states this sender paid: a pick of another sender ends.
+                    if !picked {
+                        for other in all.iter().filter(|o| o.record == one.record) {
+                            if other.stored.sender() != one.stored.sender() {
+                                self.end_pick_of(other).await?;
+                            }
+                        }
+                    }
+                    let Some(kept_key) = &one.kept_key else {
+                        continue;
+                    };
+                    self.open_alone(one, kept_key).await?;
+                }
+                ProofWait::OpeningPending => {
+                    decided.insert(one.record);
+                }
+                ProofWait::PaidByOther => self.end_pick_of(one).await?,
+                ProofWait::PayerToPick { .. } => {
+                    self.raise_settlement_notice(
+                        crate::SettlementSubject::PickNeeded { record: one.record },
+                        one.stored.sender(),
+                    )
+                    .await?;
+                }
+                ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Open the record `record`, which isn't open, with its earliest waiting proof that may
+    /// open it, the proof alone ([`Paykit::verify_payment`]): whether its write applied.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotFound`] when no proof waits for it; [`Refusal::HeldForUser`] with
+    /// [`crate::HeldForUserReason::PayerToPick`] while the user picks who paid; a store or
+    /// client failure.
+    pub(crate) async fn open_waiting_at(&mut self, record: &[u8; 32]) -> Result<bool> {
+        match self.opening_for(record).await? {
+            Ok(one) => match &one.kept_key {
+                Some(kept_key) => {
+                    Ok(self.open_alone(&one, kept_key).await? == crate::stored::Placed::Done)
+                }
+                // A stored entry's proof is opened by its own placement, at the next receive.
+                None => Ok(false),
+            },
+            Err(ProofWait::PayerToPick { .. }) => {
+                Err(Refusal::HeldForUser(crate::HeldForUserReason::PayerToPick).into())
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Open `one`'s record with its proof alone, by a write at version 0 that deletes the
+    /// kept copy and the record's pick in the same commit (Paykit spec 6, First creation).
+    pub(crate) async fn open_alone(
+        &mut self,
+        one: &Waiting,
+        kept_key: &str,
+    ) -> Result<crate::stored::Placed> {
+        let mut tx = Tx::default();
+        tx.delete(kept_key);
+        tx.delete(&key::payer_pick(&one.record));
+        Box::pin(self.place_note(
+            &one.target,
+            Role::Proof,
+            true,
+            one.stored.clone(),
+            one.order,
+            tx,
+        ))
+        .await
+    }
+
+    /// End the pick of `one`'s record when it names `one`, telling the host (Paykit spec
+    /// 8.4, "Who paid").
+    async fn end_pick_of(&mut self, one: &Waiting) -> Result<()> {
+        let at = key::payer_pick(&one.record);
+        let Some(pick) = self.local_get::<PayerPick>(&at).await? else {
+            return Ok(());
+        };
+        if pick.sender != one.stored.sender() || pick.msg_id != one.stored.message().msg_id {
+            return Ok(());
+        }
+        self.local_delete(&at).await?;
+        self.raise_settlement_notice(
+            crate::SettlementSubject::PickEnded {
+                record: one.record,
+                proof: one.stored.hash(),
+            },
+            one.stored.sender(),
+        )
+        .await
+    }
+
+    /// Whether `stored`, a stored entry's proof of a payment without a request, may open its
+    /// record now: no proof the inbox accepted earlier for that record may, and it may
+    /// (Paykit spec 8.1, "Stored entries"; 8.4).
+    pub(crate) async fn may_open(&mut self, stored: &StoredMessage) -> Result<bool> {
+        let all = self.waiting().await?;
+        let msg_id = &stored.message().msg_id;
+        let Some(index) = all.iter().position(|w| {
+            w.kept_key.is_none()
+                && &w.stored.message().msg_id == msg_id
+                && w.stored.sender() == stored.sender()
+        }) else {
+            return Ok(false);
+        };
+        let record = all[index].record;
+        for (at, one) in all.iter().enumerate().take(index + 1) {
+            if one.record != record {
+                continue;
+            }
+            match self.judge(one, &all).await? {
+                ProofWait::Opens { .. } => return Ok(at == index),
+                ProofWait::OpeningPending => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The earliest proof waiting for `record` that may open it now, with every proof
+    /// waiting ([`Paykit::confirm_payment`] on a record not open yet); otherwise why the
+    /// earliest of them waits: [`Refusal::NotFound`] when none waits.
+    pub(crate) async fn opening_for(
+        &mut self,
+        record: &[u8; 32],
+    ) -> Result<std::result::Result<Waiting, ProofWait>> {
+        let all = self.waiting().await?;
+        let mut first_wait = None;
+        for one in all.iter().filter(|w| w.record == *record) {
+            match self.judge(one, &all).await? {
+                ProofWait::Opens { .. } => return Ok(Ok(one.clone())),
+                ProofWait::OpeningPending => return Ok(Err(ProofWait::OpeningPending)),
+                wait => {
+                    first_wait.get_or_insert(wait);
+                }
+            }
+        }
+        match first_wait {
+            Some(wait) => Ok(Err(wait)),
+            None => Err(Refusal::NotFound.into()),
+        }
+    }
+}

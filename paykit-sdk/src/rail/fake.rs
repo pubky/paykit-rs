@@ -92,6 +92,8 @@ struct Inner {
     proof_checks: Vec<ProofCheck>,
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
+    stated_payers: BTreeMap<AttemptId, [u8; 32]>,
+    states_no_payer: bool,
 }
 
 /// An in-memory payment rail shared by payers and payees. Tests only.
@@ -117,6 +119,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl FakeRail {
+    /// State that `payer` paid the payment of `key` ([`Rail::paid_by`]), which the rail
+    /// answers only once its declaration says it states who paid.
+    pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
+        self.lock().stated_payers.insert(*key, payer);
+    }
+
+    /// Whether the rail states no sender as who paid, for a payment no
+    /// [`FakeRail::state_payer`] names. By default it states the sender of any proof of a
+    /// payment it confirms.
+    pub fn state_no_payer(&self, none: bool) {
+        self.lock().states_no_payer = none;
+    }
+
     /// A rail where every payment succeeds unless told otherwise.
     pub fn new() -> Self {
         Self {
@@ -374,6 +389,31 @@ impl FakeRail {
         self.lock().next_proof = Some(proof);
     }
 
+    /// Show a payment made outside this rail as one the method confirms: of `amount` to
+    /// `endpoint_id`, under `key`, with `proof`, as a payer's proof without a request states
+    /// it (Paykit spec 8.4, "Opened once verified").
+    pub fn confirm_payment(
+        &self,
+        key: &AttemptId,
+        endpoint_id: &PaymentEndpointIdentifier,
+        amount: PaymentAmount,
+        proof: Map<String, Value>,
+    ) {
+        let paid_at = self.now();
+        let paid = RailPaid::new(proof);
+        self.lock().payments.insert(
+            *key,
+            Paid {
+                endpoint: endpoint_id.as_str().to_owned(),
+                amount,
+                outcome: RailOutcome::Paid(match paid_at {
+                    Some(ms) => paid.with_paid_at_ms(ms),
+                    None => paid,
+                }),
+            },
+        );
+    }
+
     /// Finish a payment left in flight: paid or failed.
     pub fn settle(&self, key: &AttemptId, paid: bool) {
         let now = self.now();
@@ -531,6 +571,7 @@ impl Rail for FakeRail {
             .with_idempotent(inner.idempotent)
             .with_history(true)
             .with_history_survives_restore(true)
+            .with_states_payer(true)
     }
 
     fn transfer(
@@ -735,6 +776,22 @@ impl Rail for FakeRail {
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
         fake_settlement_id(proof)
+    }
+
+    fn paid_by(
+        &self,
+        check: ProofCheck,
+        sender: [u8; 32],
+    ) -> BoxFuture<'_, Result<bool, RailError>> {
+        // A payment with no stated payer was made by whoever sends its proof, unless the
+        // rail was told it states no one ([`FakeRail::state_no_payer`]).
+        let inner = self.lock();
+        let stated = match inner.stated_payers.get(&check.attempt_id) {
+            Some(payer) => *payer == sender,
+            None => !inner.states_no_payer,
+        };
+        drop(inner);
+        Box::pin(async move { Ok(stated) })
     }
 }
 

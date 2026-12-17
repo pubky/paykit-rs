@@ -821,7 +821,7 @@ impl Paykit {
     /// Where `stored` goes for this app: a request into the payer's request record; a
     /// payer's reply into the payee's record of the request it names, under its label; a
     /// proof of a payment without a request into the payee's record of its settlement,
-    /// which it may open (Paykit spec 8.4); a receipt into the payer's record; a list held
+    /// which it opens only once it may (`Paykit::may_open`, Paykit spec 8.4); a receipt into the payer's record; a list held
     /// over its record, unless a list as new is held. `None` for a kind no record of this
     /// app's holds, or one its scopes don't write.
     async fn place_of(&self, stored: &StoredMessage, seq: u64) -> Result<Option<Place>> {
@@ -1119,6 +1119,18 @@ impl Paykit {
                         // An error isn't a refusal: the write wasn't evaluated, so the note stays,
                         // neither counted nor given up, and the receive returns the error.
                     }) => {
+                        // A proof of a payment without a request opens its record only once
+                        // it may (Paykit spec 8.1, "Stored entries"; 8.4).
+                        let creates = if creates
+                            && crate::waiting::unrequested_target(&stored, |e, p| {
+                                self.rail.settlement_id(e, p)
+                            })
+                            .is_some()
+                        {
+                            Box::pin(self.may_open(&stored)).await?
+                        } else {
+                            creates
+                        };
                         self.place_note(
                             &target,
                             role,
@@ -1860,6 +1872,10 @@ pub(crate) mod tests {
             (("receive.rs", "place_kept_replies"), 3),
             (("allowances.rs", "place_kept_allowance_response"), 2),
             (("divergent.rs", "place_divergent_writes"), 1),
+            // A proof without a request: its record opened by a write at version 0, the
+            // proof alone or with its receipt (Paykit spec 8.4, "Opened once verified").
+            (("waiting.rs", "open_alone"), 1),
+            (("requests.rs", "confirm_payment_with_inner"), 1),
             (("allowances/pending.rs", "place_incoming_proposal"), 1),
             (("allowances/pending.rs", "remove_withdrawn_proposal"), 1),
             // Settled: the exact discard of the proposal it answers, committed with the

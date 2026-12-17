@@ -919,6 +919,17 @@ impl World {
         message.msg_id
     }
 
+    /// Show the payment `proof` states as one the fake rail confirms, as a payment made
+    /// outside it (Paykit spec 8.4, "Opened once verified").
+    pub fn confirm_proof(&self, proof: &paykit_lib::bodies::PaymentProof) {
+        self.rail.confirm_payment(
+            &proof.attempt_id,
+            &proof.payment_endpoint_identifier,
+            proof.amount.clone().unwrap(),
+            proof.proof.clone(),
+        );
+    }
+
     /// A message of `kind` with `body` and `refs`, signed by `signer`'s app `app` for `to`,
     /// and not delivered: [`World::deliver`] enters it later, as a re-send would.
     pub fn sign_as(
