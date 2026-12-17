@@ -905,17 +905,16 @@ never holds back one the SDK took. Show the host's duties, such as
 `AppEvent::ListsUnverified` after a restore or a provider loss (kept peers or
 reply grants not verified yet, or lists the backup left out), and acknowledge
 each once the user has seen it. Use the app-wide `App::ack_events` only after the
-other responsible protocols have handled their duties too. Keep the deletion
-notice and any surviving confirmed receipt together when showing a missing
-shared record.
+other responsible protocols have handled their duties too.
 
+No app can delete an activity record or a Private Payment List in v0.2 (Paykit
+spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+payee's wallet also keeps its own copy of each receipt it issued or verified:
+`Paykit::retained_payee_receipts` lists them for the payment history. A payer's
+wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.
 For a one-time request, continue calling `receive(None)` after a restart or
-backup restore. A wallet that verifies the original deletion and the preceding
-record in the current service generation can restore its issued receipt to
-shared data. It preserves compatible fields added by the merchant's other
-wallets. If one has already published the complete record, the recovering
-wallet accepts it without another write. The next scheduled poll can report
-the new cursor to the service. Acknowledging the deletion notice leaves the credit restriction in force.
+backup restore, so the next scheduled poll can report the new cursor to the
+service.
 
 | Case | What to show or do |
 |---|---|
@@ -964,7 +963,7 @@ A restore holds the Paykit messages it can't tell are still wanted: those the ba
 
 A stop or a proof is released with its original bytes while the record, read afresh and not paused as divergent, still holds it: a stop with no stop of the counterparty's, a proof with no receipt for its attempt. It still passes the normal delivery checks, and it adds no reply grant. While the record can't be read, waits for a key, is paused until the user confirms it, or has a counterparty's stop or receipt kept and not placed in it yet, the message stays held. An original that can't be read, or whose body doesn't parse, is withdrawn and told.
 
-After a restore, Paykit decides the held messages of its own kinds that the restore itself holds (Paykit spec 7.2). A message the host held with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held both ways, such as one the host held after the restore, Paykit's release lifts only the restore's hold, and its withdrawal ends the delivery and every hold with it. One exception: the first time it decides held messages after the restore, Paykit also withdraws a carried Private Payment List that the restore doesn't hold, whether the host holds it or nothing does, unless the host's choice since the restore made that exact issue the current one, and records the fresh withdrawal owed to its recipient first. A list the restore holds is withdrawn like every other held list. A host's hold of a message (`hold_message`) or of its counterparty (`hold_queued`) never stops Paykit giving up a queued message that Paykit spec 8.1 ("Messages already queued") has it give up past its 30 days, before a restore or after one: that rule checks neither hold. For the restore's own decisions, then, a host holds a counterparty (`hold_queued`), not one of Paykit's messages (`hold_message`), and releases or withdraws Paykit's messages only through Paykit. The bindings offer no hold of one message.
+After a restore, Paykit decides the held messages of its own kinds that the restore itself holds (Paykit spec 7.2). A message the host held with `hold_message` in the backup, or at a restore in place in the store it replaces, gets no restore hold: Paykit skips it, and it stays queued under the host's hold. On a message held both ways, such as one the host held after the restore, Paykit's release lifts only the restore's hold, and its withdrawal ends the delivery and every hold with it. One exception: the first time it decides held messages after the restore, Paykit also withdraws a carried Private Payment List that the restore doesn't hold, whether the host holds it or nothing does, unless the host's choice since the restore made that exact issue the current one, and records the fresh withdrawal owed to its recipient first. A list the restore holds is withdrawn like every other held list. A host's hold of a message (`hold_message`) or of its counterparty (`hold_queued`) never stops Paykit giving up a queued message that Paykit spec 8.1 ("Messages already queued") has it give up past its 30 days, before a restore or after one: that rule checks neither hold. For the restore's own decisions, then, a host holds a counterparty (`hold_queued`), not one of Paykit's messages (`hold_message`), and releases or withdraws Paykit's messages only through Paykit. The bindings offer no hold of one message. In a wallet that runs `swap`, the bindings' `end_swap_reconciliation` decides swap's held messages as swap spec Section 9.3 says, with no call of the host's: it releases each held `swap.status_request` and `swap.list_request` without its reply grant. The restore, or the next load while the app reconciles, has already withdrawn each `swap.commit` made before the restore, held or not.
 
 | Held message | What happens and what the host shows |
 | --- | --- |
