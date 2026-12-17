@@ -2783,7 +2783,7 @@ pub(crate) fn obligation(
 /// are never paid to. The SDK never deletes a record. A record absent on a continuous
 /// history is a payee's first list's, which is written afresh.
 /// Whether the Dispatch client's write condition for a held record shows the service reported
-/// the key absent (`gone`, base version `{0, 0}` — Dispatch spec 10.3.1).
+/// the key absent (`gone`, base version `{0, 0}`; Dispatch spec 10.3.1).
 fn record_gone(condition: &pubky_dispatch_core::ops::Condition) -> bool {
     matches!(
         condition,

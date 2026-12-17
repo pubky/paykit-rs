@@ -352,7 +352,7 @@ a provider. `execute` always writes Paykit's `attempt` first (Section 4.2 step 1
 before sending `swap.commit` or any provider commit, and execution and Reconciliation never silently
 re-route to another leg or provider (Paykit spec 7.2, "No second execution"). If a provider
 explicitly refuses the commit with an error proving no swap exists (`liquidity_unavailable`,
-`rate_limited`, `access_denied`, `busy`), nothing has been funded: `execute` closes that `attempt`
+`rate_limited`, `access_denied`, `busy`, `invalid_destination`), nothing has been funded: `execute` closes that `attempt`
 as `failed` and returns to review with a new `plan`, which may reuse the plan's other still-valid
 quotes. `execute` never commits a different quote under the same `attempt`, since the user confirmed
 one provider and one price. By contrast, `pending`, `internal_error`, and a lost answer do not prove
@@ -583,9 +583,14 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
        Dispatch wire 6.3), so the Dispatch refuses it once the quote has expired, by the
        Dispatch's own clock. A contract whose write is refused is never funded. Once a verified
        answer shows the write committed, and the funding-started evidence below has committed,
-       the adapter calls `Paykit::fund_staged_attempt`, which checks the attempt still has room before its `orphan_after`. Until that write commits
-       the swap isn't funded, so another own app or a restored wallet always finds the contract
-       of a swap that may be funded, and can derive its lockup.
+       the adapter calls `Paykit::fund_staged_attempt`, which checks the attempt still has room
+       before its `orphan_after` and renews its view after the contract came (Paykit spec 7.2,
+       Waiting before the handoff): it reads the claim and the request record again, or the
+       payment's own record for a payment without a request, and runs every check before the
+       handoff anew, so a rejection, a cancellation, a passed payment deadline, an ended
+       Allowance or a hold placed since the `attempt` stops it. Until that write commits the
+       swap isn't funded, so another own app or a restored wallet always finds the contract of a
+       swap that may be funded, and can derive its lockup.
      - Funding is bounded by the contract's funding deadline, not by `valid_until`: the owner
        funds within `fund_within_secs` of the contract's acceptance, in both directions (swap
        spec Section 5, Funding deadline), which `h` budgets. Before it calls
@@ -622,13 +627,23 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      When `fund_staged_attempt` stops before the handoff for good (a failed
      `final_payment_check`, `payment_fence` or budget check, or `Rail::pay` returning
      `RailError::Refused`) and has written `failed` for the attempt, the adapter writes that
-     pre-funding stop into the `swap.swaps` record before anything else (its `unfunded`
-     member). A hold or a transient stop, which leaves the attempt open, writes nothing; the
+     pre-funding stop into the `swap.swaps` record before anything else (its `unfunded` member).
+     So does one that finds the attempt ended before its handoff and answers
+     `PayOutcome::Resolved`: the SDK fails a waiting attempt itself once the wait can no longer
+     end in a handoff, such as after a cancellation, a passed payment deadline or an ended
+     Allowance, at a resume too (Paykit spec 7.2, Waiting before the handoff), and the adapter
+     never funds it. For a staged attempt whose journal entry shows no handoff and no longer
+     waits, finished, abandoned or still writing its pre-handoff `failed`, whatever the claim
+     shows, `fund_staged_attempt` and `fail_staged_attempt` answer `PayOutcome::Resolved`, also
+     once a resume has finished that entry, never a usage error, so an adapter that committed
+     funding-started evidence before the call still records `unfunded`; an entry restored from a
+     backup is still refused (item 7), and an attempt the journal shows handed off is never
+     answered so. A hold or a transient stop, which leaves the attempt open, writes nothing; the
      adapter funds later, within the deadlines of item 2, or once the funding deadline has
      passed sets `unfunded` (item 2). So a restored wallet answers `Failed` rather than
      `Pending` for a swap nothing funded. A crash between the SDK's `failed` and that write
-     leaves the swap `Pending` until the user resolves it. Since the funding-started evidence
-     is committed before `fund_staged_attempt` (item 2), a hold, or a crash before `Rail::pay`,
+     leaves the swap `Pending` until the user resolves it. Since the funding-started evidence is
+     committed before `fund_staged_attempt` (item 2), a hold, or a crash before `Rail::pay`,
      likewise answers `Pending` until the funder sets `unfunded` or the user resolves it: the
      payee's acceptance is released early, but nothing can be paid twice.
   4. **Funding is not completion.** A paid hold invoice or a confirmed lockup makes `Rail::pay`
@@ -761,8 +776,9 @@ Builds on the route groundwork in `synonymdev/bitkit-core#182` and transitions f
      - Nothing was funded:
        - the adapter failed the attempt on proof that no swap exists, or the quote expired with no
          contract in the record (item 2), outside uploads and `user_resolved` records (item 5);
-       - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff
-         (item 3), or the contract's funding deadline passed unfunded (item 2);
+       - the funder recorded `unfunded`: `fund_staged_attempt` stopped before the handoff, or
+         found the attempt ended before its handoff (item 3), or the contract's funding deadline
+         passed unfunded (item 2);
        - a read's service time is past the contract's funding deadline and the record shows no
          funding started (`funding_started`, or a submarine `observed.funding_txid`), on a
          record never filled from an upload or rebuilt after a provider loss (item 5): it can never
@@ -959,6 +975,10 @@ Work proceeds in separated spec and code slices:
         provider adapter run its commit stage without releasing the Payee's acceptance on `Pending`
         or a lost answer, and runs fresh `final_payment_check` / `payment_fence` checks immediately
         before funding (Section 3.1).
+        The renewed view after the provider's agreement, a resume failing a waiting attempt whose
+        wait can no longer end in a handoff, and the `PayOutcome::Resolved` answer for an entry
+        that ended before its handoff (Section 4.2, items 2 and 3; Paykit spec 7.2, Waiting before
+        the handoff) aren't in `#884`: that SDK change follows.
      3. **Executor pre-execution context & authorization hook:** passes verified request hash,
         `metadata`, counterparty, Allowance context, and execution mode to the host /
         `paykit-router` before an Executor attempt (enabling Gates 4 & 6 and host payment-method
