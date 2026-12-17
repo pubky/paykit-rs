@@ -805,6 +805,7 @@ async fn test_allowance_own_lookups_need_a_method_that_keeps_history() {
         .await
         .unwrap()
         .is_none());
+    Box::pin(assert_pay_refused(&world, &mut payer, &mut shop, &key)).await;
 }
 
 #[tokio::test]
@@ -866,6 +867,19 @@ async fn test_allowance_own_lookup_that_fails_holds() {
         .await
         .unwrap()
         .is_none());
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let before = world.rail.all_executions();
+    assert!(Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(world.rail.all_executions(), before);
     world.rail.set_lookup_unavailable(&attempt_id, false);
     assert!(Box::pin(payer.reconcile_allowance(&key))
         .await
@@ -950,6 +964,7 @@ async fn test_allowance_failed_complete_history_read_takes_no_own_lookups() {
         .await
         .unwrap()
         .is_none());
+    Box::pin(assert_pay_refused(&world, &mut payer, &mut shop, &key)).await;
     world.rail.set_history_unavailable(false);
     assert!(Box::pin(payer.reconcile_allowance(&key))
         .await
@@ -973,11 +988,34 @@ async fn test_allowance_restored_executor_still_needs_complete_history() {
         .await
         .unwrap()
         .is_none());
+    Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
     world.rail.set_history_payer(restored.identity());
     assert!(Box::pin(restored.reconcile_allowance(&key))
         .await
         .unwrap()
         .is_some());
+}
+
+/// A payment under the Allowance at `key` is refused, and nothing reaches the method.
+async fn assert_pay_refused(
+    world: &World,
+    payer: &mut paykit_sdk::Paykit,
+    shop: &mut paykit_sdk::Paykit,
+    key: &[u8; 32],
+) {
+    let request = Box::pin(request_from(
+        shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let before = world.rail.all_executions();
+    assert!(Box::pin(payer.pay_under_allowance(&request, key))
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(world.rail.all_executions(), before);
 }
 
 /// Give the method's history a retention, so neither the payer's complete history nor the
@@ -2393,6 +2431,17 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
         .await;
         Box::pin(payer.receive(None)).await.unwrap();
         let before = world.rail.all_executions();
+        if amount == "70" || amount == "30" {
+            // With no answer from the method's history, nothing pays (Paykit spec 8.3, No
+            // answer).
+            let declared = history_without_answer(&world);
+            let held = Box::pin(payer.pay_under_allowance(&request, &key))
+                .await
+                .outcome;
+            assert!(held.unwrap_err().to_string().contains("wallet history"));
+            assert_eq!(world.rail.all_executions(), before);
+            world.rail.set_declaration(declared);
+        }
         let outcome = Box::pin(payer.pay_under_allowance(&request, &key))
             .await
             .outcome;
