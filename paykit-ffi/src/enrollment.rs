@@ -2,6 +2,7 @@ use crate::{NativeWallet, WalletError, WalletHost, WalletScopes, WalletStore, Wa
 use paykit_sdk::RequestedScopes;
 use pubky_dispatch_client::app::Protocol;
 use pubky_dispatch_client::store::StoreError;
+use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::{
     enc,
     keys::AppKeys,
@@ -13,6 +14,7 @@ use pubky_dispatch_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use swap_protocol::SwapScope;
 
 /// Installation information needed to open the user's authentication request.
 #[derive(uniffi::Record)]
@@ -290,7 +292,7 @@ impl PendingRequest {
         keys: &AppKeys,
         identity: &[u8; 32],
         claim: &[u8],
-    ) -> Result<(AppRequest, Vec<u8>, [u8; 32]), WalletError> {
+    ) -> Result<(AppRequest, Vec<u8>, [u8; 32], bool), WalletError> {
         let request = AppRequest::verify(&self.signed).map_err(|_| StoreError::Corrupt)?;
         if request.body().app_id != keys.app_id_bytes() {
             return Err(StoreError::Corrupt.into());
@@ -312,13 +314,67 @@ impl PendingRequest {
             &request,
             identity,
             &keys.bundle_secret(),
-            &|scope| protocol.has_keys(scope),
+            &|scope| {
+                protocol.has_keys(scope) || SwapScope::parse(scope).is_some_and(SwapScope::has_keys)
+            },
         )
         .map_err(|_| WalletError::ApprovalRefused)?;
         paykit_lib::scopes::check_certificate(&approved.cert)
             .map_err(|_| WalletError::ApprovalRefused)?;
-        Ok((request, approval.to_vec(), approved.cert.hash()))
+        swap_protocol::client::check_certificate(&approved.cert)
+            .map_err(|_| WalletError::ApprovalRefused)?;
+        let swap = wallet_certificate(
+            &request.body().scopes,
+            approved.cert.scopes(),
+            approved.cert.permissions(),
+        )
+        .ok_or(WalletError::ApprovalRefused)?;
+        Ok((request, approval.to_vec(), approved.cert.hash(), swap))
     }
+}
+
+/// Whether a wallet takes a certificate granting `granted` with `permissions` for a request
+/// that asked for `requested`, and whether it then runs `swap`; `None` refuses it. Each
+/// protocol's own check leaves the other's scopes alone, so the wallet checks the set:
+///
+/// - at least one Paykit scope, since a wallet is a Paykit App (Paykit spec 3.3);
+/// - no scope of a protocol the wallet doesn't run;
+/// - of swap's scopes, only `swap`, and only when the request asked for it: a wallet never
+///   provides swaps (`specs/swap/spec.md` Section 2);
+/// - with `swap`, `permissions` exactly what Paykit's scopes and `swap` need, in the
+///   Dispatch's order (Dispatch wire 3.1, Several protocols).
+pub(crate) fn wallet_certificate(
+    requested: &[String],
+    granted: &[String],
+    permissions: &[Permission],
+) -> Option<bool> {
+    use swap_protocol::scopes::is_own_root;
+    let root = |scope: &String| scope.split(':').next().unwrap_or_default().to_owned();
+    if !paykit_lib::scopes::holds_paykit_scope(granted) {
+        return None;
+    }
+    let mut swap = false;
+    for scope in granted {
+        if is_own_root(scope) {
+            if SwapScope::parse(scope) != Some(SwapScope::Swap) || !requested.contains(scope) {
+                return None;
+            }
+            swap = true;
+        } else if !paykit_lib::scopes::is_paykit_root(&root(scope)) {
+            return None;
+        }
+    }
+    if swap {
+        let paykit = paykit_lib::scopes::permissions_for(granted);
+        let needed: Vec<Permission> = Permission::ALL
+            .into_iter()
+            .filter(|p| paykit.contains(p) || SwapScope::Swap.permissions().contains(p))
+            .collect();
+        if permissions != needed.as_slice() {
+            return None;
+        }
+    }
+    Some(swap)
 }
 
 #[uniffi::export]
@@ -361,7 +417,7 @@ impl WalletHost {
                             identity,
                             claim,
                         } => {
-                            let (request, approval, certificate) =
+                            let (request, approval, certificate, swap) =
                                 request.verify_approval(&keys, &identity, &claim)?;
                             let host: &WalletHost = &this;
                             host.open_wallet(id, async move |env| {
@@ -376,19 +432,34 @@ impl WalletHost {
                                     Err(PaykitError::Client(AppError::Refused(
                                         Refusal::NotJoined,
                                     ))) => {
-                                        Paykit::join(
-                                            env,
-                                            host.config.clone(),
-                                            JoinRequest {
-                                                identity,
-                                                keys,
-                                                request,
-                                                approval,
-                                            },
-                                            host.rail.clone(),
-                                            host.timer.clone(),
-                                        )
-                                        .await?
+                                        // An app approved for `swap` runs that protocol beside
+                                        // Paykit from its join (`specs/swap/spec.md` Section 2).
+                                        let join = JoinRequest {
+                                            identity,
+                                            keys,
+                                            request,
+                                            approval,
+                                        };
+                                        if swap {
+                                            Paykit::join_with_protocols(
+                                                env,
+                                                host.config.clone(),
+                                                join,
+                                                host.rail.clone(),
+                                                host.timer.clone(),
+                                                crate::wallet::with_swap,
+                                            )
+                                            .await?
+                                        } else {
+                                            Paykit::join(
+                                                env,
+                                                host.config.clone(),
+                                                join,
+                                                host.rail.clone(),
+                                                host.timer.clone(),
+                                            )
+                                            .await?
+                                        }
                                     }
                                     Err(error) => return Err(error.into()),
                                 };
@@ -408,5 +479,95 @@ impl WalletHost {
                 .await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod wallet_certificate_tests {
+    use super::*;
+
+    fn scopes(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn requested(wallet: WalletScopes) -> RequestedScopes {
+        RequestedScopes::try_from(wallet).unwrap()
+    }
+
+    #[test]
+    fn test_wallet_certificate_takes_what_it_asked_for() {
+        let paykit = requested(WalletScopes {
+            contacts: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            wallet_certificate(&paykit.scopes, &paykit.scopes, &paykit.permissions),
+            Some(false)
+        );
+        let swap = requested(WalletScopes {
+            contacts: true,
+            swap: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            wallet_certificate(&swap.scopes, &swap.scopes, &swap.permissions),
+            Some(true)
+        );
+        // The user may decline `swap`: the wallet then runs Paykit alone.
+        assert_eq!(
+            wallet_certificate(&swap.scopes, &paykit.scopes, &paykit.permissions),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn test_wallet_certificate_refuses_what_it_did_not_ask_for() {
+        let paykit = requested(WalletScopes {
+            contacts: true,
+            ..Default::default()
+        });
+        let swap = requested(WalletScopes {
+            contacts: true,
+            swap: true,
+            ..Default::default()
+        });
+        // `swap` the request didn't ask for.
+        assert_eq!(
+            wallet_certificate(&paykit.scopes, &swap.scopes, &swap.permissions),
+            None
+        );
+        // The provider's scope.
+        let mut provide = swap.scopes.clone();
+        provide.push("swap_provide".into());
+        assert_eq!(
+            wallet_certificate(&provide, &provide, &swap.permissions),
+            None
+        );
+        // A name under swap's root the protocol doesn't define.
+        for undefined in ["swap_x", "swap:label"] {
+            let mut odd = swap.scopes.clone();
+            odd.push(undefined.into());
+            assert_eq!(wallet_certificate(&odd, &odd, &swap.permissions), None);
+        }
+        // No Paykit scope.
+        let only_swap = scopes(&["swap"]);
+        assert_eq!(
+            wallet_certificate(&swap.scopes, &only_swap, SwapScope::Swap.permissions()),
+            None
+        );
+        // Another protocol's scope.
+        let mut chat = swap.scopes.clone();
+        chat.push("chat".into());
+        assert_eq!(wallet_certificate(&chat, &chat, &swap.permissions), None);
+        // A permission neither protocol needs, or one missing.
+        let mut more = swap.permissions.clone();
+        more.push(Permission::ListsManage);
+        more.sort_by_key(|p| Permission::ALL.iter().position(|q| q == p));
+        more.dedup();
+        if more != swap.permissions {
+            assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &more), None);
+        }
+        let fewer: Vec<Permission> = swap.permissions[1..].to_vec();
+        assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &fewer), None);
     }
 }

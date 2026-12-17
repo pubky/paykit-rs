@@ -8,8 +8,8 @@ use super::{
     TestResult,
 };
 use crate::{
-    EndpointSupport, HomeserverError, WalletEnrollment, WalletError, WalletHomeserver, WalletHost,
-    WalletScopes,
+    BackupDevice, EndpointSupport, HomeserverError, WalletEnrollment, WalletError,
+    WalletHomeserver, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
@@ -182,10 +182,163 @@ async fn self_enrollment_roundtrip(world: &World) -> TestResult {
     assert_eq!(wallet.identity().await?, id.public().to_vec());
     assert_eq!(wallet.app_id().await?, info.app_id);
     wallet.receive().await?;
+    // A wallet without `swap` has no swap reconciliation to end.
+    assert!(matches!(
+        wallet.end_swap_reconciliation().await,
+        Err(WalletError::InvalidInput { field }) if field == "swap"
+    ));
     let peer = world.identity("friend")?.public();
     wallet.keep_peer(peer.into()).await?;
     assert!(wallet.admits(peer.into()).await?);
     wallet.shutdown().await?;
+    Ok(())
+}
+
+/// A wallet asking for `swap` joins with the swap protocol beside Paykit, holds the `swap`
+/// scope, and loads again with that same set after a restart (`specs/swap/spec.md` Section
+/// 2; Dispatch spec 12.4). Its backup restores with that set too.
+async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let id = world.identity("swapper")?;
+    let secret = id.key().secret_bytes();
+    let origin = "https://swapper.payments.test";
+    world.add_dispatch(origin, &[&id]).await?;
+
+    let wallet_host = host(world, root.path(), account);
+    let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root.path())));
+    let reference = vec![43; 16];
+    let info = enrollment.begin_enrollment(reference.clone()).await?;
+    let auth = AuthRequest {
+        client_id: "bitkit.example".into(),
+        client_key: [7; 32],
+        caps: format!("{}:rw", info.app_record_path),
+        secret: [13; 32],
+    };
+    let request = enrollment
+        .prepare_enrollment(
+            reference.clone(),
+            auth.client_id.clone(),
+            auth.client_key.into(),
+            auth.caps.clone(),
+            auth.secret.into(),
+            WalletScopes {
+                pay: true,
+                swap: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+    let approved = wallet_host
+        .approve_own_enrollment(
+            secret.into(),
+            origin.into(),
+            request.signed_request,
+            auth.client_id.clone(),
+            auth.client_key.into(),
+            auth.caps.clone(),
+            auth.secret.into(),
+        )
+        .await?;
+    enrollment
+        .accept_approval(reference.clone(), approved.identity, approved.claim)
+        .await?;
+    let wallet = wallet_host.complete_enrollment(reference).await?;
+    let scopes = wallet
+        .with_wallet(|app| Box::pin(async move { Ok(app.app().cert().scopes().to_vec()) }))
+        .await?;
+    assert!(scopes.iter().any(|scope| scope == "swap"));
+    assert!(!scopes.iter().any(|scope| scope == "swap_provide"));
+    wallet.receive().await?;
+    let app_id = wallet.app_id().await?;
+    wallet.shutdown().await?;
+
+    // Reopened, it loads with Paykit and `swap`, the set it joined with.
+    let wallet = wallet_host.load(app_id.clone()).await?;
+    assert!(
+        wallet
+            .with_wallet(|app| Box::pin(async move { Ok(app.app().protocols().contains("swap")) }))
+            .await?
+    );
+    wallet.receive().await?;
+    let backup = wallet.backup().await?;
+    wallet.shutdown().await?;
+    assert_eq!(
+        paykit_sdk::PaykitBackup::from_bytes(&backup)?.protocol_names()?,
+        ["paykit", "swap"]
+    );
+
+    // Its backup restores into a fresh store with the same set, and loads again there.
+    let restored_dir = tempfile::tempdir()?;
+    let restored_account = Arc::new(Account::open(restored_dir.path(), world.clock().clone()));
+    let restored_host = host(world, restored_dir.path(), restored_account);
+    let restored = restored_host
+        .restore(app_id.clone(), backup, BackupDevice::InPossession)
+        .await?;
+    let (scopes, swap_registered) = restored
+        .with_wallet(|app| {
+            Box::pin(async move {
+                Ok((
+                    app.app().cert().scopes().to_vec(),
+                    app.app().protocols().contains("swap"),
+                ))
+            })
+        })
+        .await?;
+    assert!(scopes.iter().any(|scope| scope == "swap"));
+    assert!(swap_registered);
+    restored.receive().await?;
+    // Reconcile mode ends once Paykit and `swap` have both ended it (Dispatch spec 12.4).
+    let mut remaining = 8;
+    loop {
+        match restored.reconcile().await {
+            Ok(_) => break,
+            // The restored records are still being listed: a wait.
+            Err(WalletError::RetryLater { failure })
+                if failure.code() == "records_unlisted" && remaining > 1 =>
+            {
+                remaining -= 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(restored.restore_state().await?.reconciling);
+    restored.end_confirmed_reconciliation().await?;
+    // Swap has restore steps of its own: the app stays in reconcile mode until they end.
+    assert!(restored.restore_state().await?.reconciling);
+    restored.end_swap_reconciliation().await?;
+    assert!(!restored.restore_state().await?.reconciling);
+    restored.shutdown().await?;
+    let reloaded = restored_host.load(app_id).await?;
+    reloaded.receive().await?;
+
+    // A duty for the whole app is owed to `swap` too, and acknowledging it acknowledges it
+    // for both protocols.
+    Box::pin(world.set_account_missing(origin, &id, true)).await?;
+    let report = Box::pin(reloaded.receive()).await?;
+    let duty = report
+        .events
+        .iter()
+        .find(|event| event.owners.iter().any(|owner| owner == "swap"))
+        .ok_or("no duty owed to swap")?;
+    assert!(duty.owners.iter().any(|owner| owner == "paykit"));
+    assert!(reloaded
+        .unacknowledged_events()
+        .await?
+        .iter()
+        .any(|event| event.id == duty.id));
+    reloaded
+        .acknowledge_events(duty.id.clone().ok_or("no duty id")?)
+        .await?;
+    let left = reloaded
+        .with_wallet(|app| {
+            Box::pin(
+                async move { Ok(app.app_mut().unacknowledged_events_for("swap").await?.len()) },
+            )
+        })
+        .await?;
+    assert_eq!(left, 0);
+    reloaded.shutdown().await?;
     Ok(())
 }
 
@@ -707,5 +860,13 @@ fn test_self_enrollment_restores_existing_account_from_fresh_store() {
     run(
         Backend::Scripted,
         self_enrollment_restores_existing_account_from_fresh_store,
+    );
+}
+
+#[test]
+fn test_self_enrollment_with_swap_joins_and_reloads() {
+    run(
+        Backend::Scripted,
+        self_enrollment_with_swap_joins_and_reloads,
     );
 }

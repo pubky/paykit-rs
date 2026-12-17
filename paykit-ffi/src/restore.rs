@@ -123,15 +123,34 @@ impl WalletHost {
             // wallet opens.
             let backup =
                 PaykitBackup::from_bytes(&bytes).map_err(|_| WalletError::invalid("backup"))?;
+            // A backup restores with the protocols its app ran, one layer each (Dispatch spec
+            // 12.4): Paykit alone, or Paykit and `swap`.
+            let swap = backup
+                .protocol_names()
+                .map_err(|_| WalletError::invalid("backup"))?
+                .iter()
+                .any(|name| name == swap_protocol::PROTOCOL);
             this.open_wallet(id, async |env| {
-                Ok(Paykit::restore(
-                    env,
-                    this.config.clone(),
-                    &backup,
-                    this.rail.clone(),
-                    this.timer.clone(),
-                )
-                .await?)
+                Ok(if swap {
+                    Paykit::restore_with_protocols(
+                        env,
+                        this.config.clone(),
+                        &backup,
+                        this.rail.clone(),
+                        this.timer.clone(),
+                        crate::wallet::with_swap,
+                    )
+                    .await?
+                } else {
+                    Paykit::restore(
+                        env,
+                        this.config.clone(),
+                        &backup,
+                        this.rail.clone(),
+                        this.timer.clone(),
+                    )
+                    .await?
+                })
             })
             .await
         })

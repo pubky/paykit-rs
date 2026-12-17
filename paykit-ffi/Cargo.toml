@@ -35,6 +35,7 @@ pubky-dispatch-client = { workspace = true, features = ["http", "tokio"] }
 pubky-dispatch-core.workspace = true
 pubky-dispatch-harness = { workspace = true, optional = true }
 pubky-dispatch-signer.workspace = true
+swap-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

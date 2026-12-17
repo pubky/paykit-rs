@@ -182,10 +182,34 @@ impl NativeWallet {
     }
 
     /// End Paykit reconciliation after the user reviewed the restored wallet and confirmed.
-    /// Other protocols complete their own reconciliation independently.
+    /// Reconcile mode ends once every protocol the app runs has ended it (Dispatch spec
+    /// 12.4): a wallet that runs `swap` stays in it until [`Self::end_swap_reconciliation`].
     pub async fn end_confirmed_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.end_reconcile(paykit_sdk::UserConfirmed::new()).await?) })
+        })
+        .await
+    }
+
+    /// End `swap` reconciliation, once the host has done that protocol's restore steps and
+    /// the user confirmed: it read `swap.swaps` and the swaps' claims, marked uncertain any
+    /// own attempt missing from its journal, and released or withdrew the swap messages the
+    /// restore held (`specs/swap/spec.md` Section 9.3). A wallet that doesn't run `swap`
+    /// refuses it as invalid input.
+    pub async fn end_swap_reconciliation(&self) -> Result<(), WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                if !app.app().protocols().contains(swap_protocol::PROTOCOL) {
+                    return Err(WalletError::invalid("swap"));
+                }
+                // The first read after the restore settles the restore question and the
+                // receive key before anything ends reconcile mode (Dispatch spec 12.4).
+                app.read_first_after_restore().await?;
+                app.app_mut()
+                    .end_reconcile_for(swap_protocol::PROTOCOL, paykit_sdk::UserConfirmed::new())
+                    .await?;
+                Ok(())
+            })
         })
         .await
     }

@@ -52,8 +52,9 @@ pub use fake::{
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RailError {
-    /// The method can't be reached now, or its call timed out: a payment may have been
-    /// submitted, and the SDK reads it as nothing yet.
+    /// The method can't be reached now, or its call timed out, or, from
+    /// [`Rail::payment_by`], it can't place the attempt or can't yet answer for it safely: a
+    /// payment may have been submitted, and the SDK reads it as nothing yet.
     #[error("the payment method is unavailable: {0}")]
     Unavailable(String),
     /// Authoritative: nothing was and nothing will be submitted for this call. A rail returns
@@ -554,12 +555,18 @@ pub trait Rail: Send + Sync {
     /// An override uses the maker only to narrow what it can't place. A `Rail` routing among
     /// the wallet's methods checks the maker before it asks each one: it skips a method the
     /// maker never used and answers from the rest, so a method a maker never used isn't asked
-    /// about its attempts.
+    /// about its attempts. An error from any method it asked wins over every other answer,
+    /// an outcome included, since a swap's funding method knows the same attempt ID, and a
+    /// swap's outcome wins over its funding method's, since funding isn't completion
+    /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2); it
+    /// answers `Ok(None)` only when it asked at least one method and each answered
+    /// `Ok(None)`, and [`RailError::Unavailable`] when the maker used none it can ask.
     ///
     /// A method never answers `Ok(None)` for an attempt on the ground that its maker never
     /// used it. For this app's own attempt, the SDK reads `None` within the history's
     /// retention as never started and writes it `failed`, freeing the claim for a second
-    /// payment. A maker it can't account for, a removed app included, counts as one that may
+    /// payment; only a restored handoff on a method whose history doesn't survive a restore
+    /// stays uncertain instead. A maker it can't account for, a removed app included, counts as one that may
     /// have used it. The method answers from its history when it can read it, and
     /// [`RailError::Unavailable`] while it can't place the attempt or can't yet answer for it
     /// safely, such as a swap whose contract it reads but whose funding isn't recorded yet
@@ -567,7 +574,8 @@ pub trait Rail: Send + Sync {
     ///
     /// # Errors
     ///
-    /// As [`Rail::payment`].
+    /// As [`Rail::payment`], and [`RailError::Unavailable`] while the method can't place the
+    /// attempt or can't yet answer for it safely.
     fn payment_by(
         &self,
         idempotency_key: AttemptId,

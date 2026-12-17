@@ -130,10 +130,17 @@ fn map_signer_error(error: SignerError) -> WalletError {
     }
 }
 
+/// The protocols this signer knows: Paykit's, and the `swap` protocol beside it, so it can
+/// approve and renew a certificate holding `swap` (`specs/swap/spec.md` Section 2, "One
+/// certificate"). Knowing a protocol grants nothing: each scope still needs the request and
+/// the user's approval.
 fn paykit_protocols() -> Result<Protocols, WalletError> {
-    Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])
-        .map_err(SignerError::from)
-        .map_err(map_signer_error)
+    Protocols::new(vec![
+        Arc::new(paykit_lib::signer::PaykitProtocol),
+        Arc::new(swap_protocol::SwapSignerProtocol),
+    ])
+    .map_err(SignerError::from)
+    .map_err(map_signer_error)
 }
 
 fn stored_origin(signer: &Signer) -> Result<Option<String>, SignerError> {

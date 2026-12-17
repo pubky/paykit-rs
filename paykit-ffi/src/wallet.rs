@@ -1,7 +1,8 @@
 use crate::flights::{AppId, Flights, Wake};
 use crate::{fixed, runtime, WalletError, WalletHost};
 use paykit_sdk::Stage;
-use paykit_sdk::{AppEnv, Paykit, PaykitError};
+use paykit_sdk::{AppEnv, Paykit, PaykitError, PaykitProtocol};
+use pubky_dispatch_client::app::{AppError, Protocol, ProtocolSet, Refusal};
 use pubky_dispatch_client::store::StoreHandle;
 use pubky_dispatch_client::transport::{BoxFuture, Transport};
 use std::sync::{
@@ -309,16 +310,53 @@ impl WalletHost {
         };
         Ok((env, owner))
     }
+    /// Load the app with the protocols it runs: Paykit alone, or Paykit and `swap`. An app
+    /// takes up a protocol only when it joins or restores, and loads only with exactly the
+    /// protocols it took up (Dispatch spec 12.4). The client refuses any other set before it
+    /// writes anything, so a refused try leaves the store as it was, and only the set the app
+    /// runs loads.
     pub(crate) async fn load_app(&self, env: AppEnv, id: [u8; 16]) -> Result<Paykit, PaykitError> {
-        Paykit::load(
-            env,
+        let paykit_only = Paykit::load(
+            env.clone(),
             self.config.clone(),
             id,
             self.rail.clone(),
             self.timer.clone(),
         )
-        .await
+        .await;
+        match paykit_only {
+            Err(refused) if is_usage(&refused) => Paykit::load_with_protocols(
+                env,
+                self.config.clone(),
+                id,
+                self.rail.clone(),
+                self.timer.clone(),
+                with_swap,
+            )
+            .await
+            // Neither set loads: the first refusal says why.
+            .map_err(|error| if is_usage(&error) { refused } else { error }),
+            other => other,
+        }
     }
+}
+
+/// Paykit and the `swap` protocol beside it, the set of an app enrolled with `swap`
+/// (`specs/swap/spec.md` Section 2).
+pub(crate) fn with_swap(paykit: Arc<PaykitProtocol>) -> Result<ProtocolSet, AppError> {
+    ProtocolSet::new(vec![
+        paykit as Arc<dyn Protocol>,
+        Arc::new(swap_protocol::SwapProtocol),
+    ])
+}
+
+/// Whether the client refused how it was called, such as a protocol set that isn't the
+/// app's.
+pub(crate) fn is_usage(error: &PaykitError) -> bool {
+    matches!(
+        error,
+        PaykitError::Client(AppError::Refused(Refusal::Usage(_)))
+    )
 }
 #[uniffi::export]
 impl WalletHost {
