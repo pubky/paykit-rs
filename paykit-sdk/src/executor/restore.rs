@@ -324,7 +324,7 @@ fn settled_after_accepted_payment(
 }
 
 /// The original request and payer proof agree on the destination and any Billing Period.
-/// Establish this before amount or Allowance attribution (Paykit wire 4.5, 4.9–4.10).
+/// Establish this before amount or Allowance attribution (Paykit wire 4.5, 4.9-4.10).
 struct RequestedPayment<'a> {
     request: &'a StoredMessage,
     body: &'a paykit_lib::bodies::PaymentRequest,
