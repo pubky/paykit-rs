@@ -406,7 +406,7 @@ async fn stored_request_with(
         paykit_sdk::RequestStatus::Unrecorded
     );
     let mut other = w.wallet("other").await;
-    requests(&w, &other, held, "a");
+    requests(w, &other, held, "a");
     other.receive(None).await.unwrap();
     assert_eq!(recorded(&other).await, held);
     (wallet, other, request)
