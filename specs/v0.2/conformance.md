@@ -550,7 +550,7 @@ Required cases for a carried proof (Section 7.2, What a restore loses): a paymen
 
 ### Time remaining for handoff
 
-The handoff window (Section 7.2 step 1): `orphan_after` at least the payment method's longest time plus the allowance before the handoff, a handoff only within that allowance, and a repeat only while the method's longest time fits before the orphan age. Relevant wallet tests include `test_fence_attempt_past_its_pre_handoff_budget_not_paid`, `test_orphan_after_below_the_floor_refused`, `test_default_config_takes_a_one_day_rail` and `test_repeat_too_close_to_the_orphan_age_not_made` cover it, and the conformance case `handoff_window`, below, states it.
+The handoff window (Section 7.2 step 1): `orphan_after` at least the payment method's longest time plus the allowance before the handoff, and every handoff, first or repeated, only while the method's longest time fits before the orphan age. A first handoff also needs a verified view of the attempt no older than the allowance. Relevant wallet tests include `test_fence_attempt_past_its_pre_handoff_budget_not_paid`, `test_orphan_after_below_the_floor_refused`, `test_default_config_takes_a_one_day_rail` and `test_repeat_too_close_to_the_orphan_age_not_made`. The conformance case `handoff_window`, below, states the rule.
 
 ### Restored certificate
 
@@ -662,8 +662,8 @@ Applies to Sections 7.2, What a restore loses, and 8.1 to 8.3.
 Applies to Section 7.2 step 1.
 
 - *Setup:* payer identity A with one app P holding `paykit_pay` and `paykit_contacts`, paying through a method that declares its longest time L and isn't idempotent; payee identity B with an app S holding `paykit_request`, `paykit_settlements` and `paykit_contacts`. S sends R, a one-time request.
-- *Steps:* P writes the `attempt` for R. (a) The handoff is delayed, after the `attempt`'s answer, until P's allowance before the handoff has passed. (b) P is configured with an `orphan_after` below L plus that allowance.
-- *Expected:* (a) P submits nothing and writes `failed`, and S sees no acceptance. (b) P refuses the configuration before it writes any `attempt`.
+- *Steps:* P writes the `attempt` for R. (a) The handoff is delayed, after the `attempt`'s answer, until P's allowance before the handoff has passed, and P reads nothing again. (b) P is configured with an `orphan_after` below L plus that allowance. (c) P journals that the attempt waits, and stops. It starts again after the allowance has passed, while L still fits before the orphan age, and is told to go on. (d) As (c), but S's cancellation of R has reached P before it is told to go on. (e) As (c), but L no longer fits before the orphan age. (f) As (c), but R's payment deadline has passed.
+- *Expected:* (a) P submits nothing and writes `failed`, and S sees no acceptance. (b) P refuses the configuration before it writes any `attempt`. (c) On the restart P leaves the attempt open, S sees no acceptance, and another app of A can't attempt R. Told to go on, P reads the claim again, makes every check of step 1 again and hands the payment off once, under the same attempt ID; only then does S see the acceptance. (d), (e) and (f) P submits nothing and writes `failed`, and S sees no acceptance.
 
 ### `multi_protocol_own_lifecycle`
 
