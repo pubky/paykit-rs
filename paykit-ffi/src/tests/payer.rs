@@ -182,10 +182,16 @@ async fn pay_without_request(world: &World) -> TestResult {
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), malformed_app)).await,
         "list app",
     );
+    // Each case below pins the app and identifier, so it fails only its own check.
+    let pinned = || PaymentOptions {
+        list_app: Some(vec![3; 16]),
+        endpoint: Some("btc-lightning-bolt11".into()),
+        ..default()
+    };
     let short_hash = PaymentOptions {
         public_endpoints_confirmed: true,
         expected_payload_hash: Some(vec![5; 31]),
-        ..default()
+        ..pinned()
     };
     invalid(
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), short_hash)).await,
@@ -211,7 +217,7 @@ async fn pay_without_request(world: &World) -> TestResult {
     }
     let private_hash = PaymentOptions {
         expected_payload_hash: Some(vec![5; 32]),
-        ..default()
+        ..pinned()
     };
     invalid(
         Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), private_hash)).await,
