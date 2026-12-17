@@ -562,19 +562,21 @@ pub trait Rail: Send + Sync {
     /// it can't place wins too, over every other method's answer, an outcome included, since
     /// the attempt may be a funded swap's. That holds only while it can't place the attempt:
     /// one it can place as no swap's goes to the other methods, and while it can't, only a
-    /// maker it can show never held `swap` leaves the attempt to them (item 5). Of the other answers, an error wins over
-    /// `Ok(None)`, since the method that failed to answer may hold the attempt; it
-    /// answers `Ok(None)` only when it asked at least one method and each answered
-    /// `Ok(None)`, and [`RailError::Unavailable`] when the maker used none it can ask.
+    /// maker it can show never held `swap` leaves the attempt to them (item 5).
+    ///
+    /// Of the other answers, an error wins over `Ok(None)`, since the method that failed to
+    /// answer may hold the attempt; it answers `Ok(None)` only when it asked at least one
+    /// method and each answered `Ok(None)`, and [`RailError::Unavailable`] when the maker used
+    /// none it can ask.
     ///
     /// A method never answers `Ok(None)` for an attempt on the ground that its maker never
     /// used it. For this app's own attempt, the SDK reads `None` within the history's
     /// retention as never started and writes it `failed`, freeing the claim for a second
     /// payment; only a restored handoff on a method whose history doesn't survive a restore
-    /// stays uncertain instead. A maker it can't account for, a removed app included, counts as one that may
-    /// have used it. The method answers from its history when it can read it, and
-    /// [`RailError::Unavailable`] while it can't place the attempt or can't yet answer for it
-    /// safely, such as a swap whose contract it reads but whose funding isn't recorded yet
+    /// stays uncertain instead. A maker it can't account for, a removed app included, counts
+    /// as one that may have used it. The method answers from its history when it can read it,
+    /// and [`RailError::Unavailable`] while it can't place the attempt or can't yet answer for
+    /// it safely, such as a swap whose contract it reads but whose funding isn't recorded yet
     /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
     ///
     /// # Errors
