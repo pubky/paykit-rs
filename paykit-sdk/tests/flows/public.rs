@@ -2518,6 +2518,97 @@ async fn test_public_payment_bound_to_the_reviewed_payload() {
 }
 
 #[tokio::test]
+async fn test_public_payload_replaced_after_the_attempt_fails_it_unsubmitted() {
+    // Alice reviews bob's public endpoint and pays it: the record read at payment time still
+    // offers the reviewed payload, so it passes the first comparison and the attempt is
+    // recorded. Just after, bob replaces the payload under the same identifier and the copy
+    // ages, so the record is read again before the handoff and offers the replacement:
+    // nothing is handed off and the attempt is written `failed` (Paykit spec 7.2, 8.4).
+    let w = World::new();
+    let base = std::sync::Arc::new(crate::period_payments::StageStore::default());
+    let mut wallet = w
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&base)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let original = publish(&w, tip_jar(), expires);
+    let read = w.clock.now_ms();
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = json!({
+        "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+        "public_endpoints": { "btc-lightning-bolt12": "lno1replaced" }
+    });
+    // Signed now, served only once the attempt is recorded.
+    let replacement = publish_at(&w, replaced, read + 1, expires);
+    serve(&w, &original);
+    w.clock.set_ms(read + 9 * 60_000);
+    let clock = std::sync::Arc::clone(&w.clock);
+    let homeserver = std::sync::Arc::clone(&w.homeserver);
+    let (bob, path) = (w.bob_id(), app_record_path(&reviewed.app_id));
+    base.on_stage("recorded", move || {
+        homeserver.put(bob, &path, replacement);
+        clock.set_ms(read + 10 * 60_000 + 20_000);
+    });
+    let payment = UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+        PayOptions::default()
+            .with_mode(PaymentMode::Public(UserConfirmed::new()))
+            .with_list_app(reviewed.app_id)
+            .with_endpoint(reviewed.endpoint_id.clone())
+            .with_expected_payload_hash(reviewed.payload_hash()),
+    );
+    let refused = wallet
+        .pay_without_request(payment)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(base.fired(), "{refused:?}");
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::AttemptFailed(inner)) if matches!(&**inner, Refusal::Destination(_))
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let attempt = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
+    assert_eq!(w.rail.pay_calls(&attempt.attempt_id), 0);
+
+    // The user chooses the current endpoint again, and it is paid.
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    assert_eq!(current.payload.as_str(), "lno1replaced");
+    let outcome = wallet
+        .pay_without_request(
+            UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+                PayOptions::default()
+                    .with_mode(PaymentMode::Public(UserConfirmed::new()))
+                    .with_list_app(current.app_id)
+                    .with_endpoint(current.endpoint_id.clone())
+                    .with_expected_payload_hash(current.payload_hash()),
+            ),
+        )
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
 async fn test_public_expected_payload_refused_for_a_request_with_its_own_endpoints() {
     // A request that names its own endpoints is paid to them, never to a public endpoint, so
     // an expected payload hash for it is the caller's mistake (Paykit spec 8.4).
