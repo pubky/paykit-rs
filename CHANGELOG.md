@@ -38,8 +38,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   for a staged attempt whose wait already ended before its handoff (finished,
   abandoned or still writing its `failed`, also after a resume), instead of
   `Refusal::Usage`. A restored entry and one that went on to its handoff are
-  still refused as `Refusal::Usage`. Entries journaled by earlier builds show no
-  such end and are refused as before.
+  still refused as `Refusal::Usage`.
 - A first handoff by hand stops on a record that shows the request paid,
   rejected or cancelled by anyone but the payee whose cancellation crosses it,
   and a repeat judges the own certificate by the service time (Paykit spec
