@@ -37,6 +37,7 @@ use pubky_dispatch_core::ops::Condition;
 use serde_json::{Map, Value};
 
 use crate::activity::{self, ActivityTarget, KeptSide, Role, SideTag};
+use crate::deletions::RetainedCredit;
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::pay::{BlockedPayment, WriteStamp};
@@ -111,7 +112,10 @@ pub struct RequestDraft {
     pub metadata: Option<Map<String, Value>>,
     /// An invitation to present when delivering this request to the payer's Dispatch
     /// (Dispatch spec 7). It is transport data, outside the signed payment request body,
-    /// and grants no payment approval. `None` uses ordinary admission.
+    /// and grants no payment approval. `None` uses ordinary admission. Once a delivery that
+    /// presented the code is answered `403 not_admitted`, later tries present no code: the
+    /// request is delivered only by ordinary admission, and arrives with no invitation
+    /// reference (Dispatch spec 11).
     pub invite_code: Option<String>,
 }
 
@@ -236,6 +240,9 @@ impl RequestDraft {
 
     /// Present `code` when the Dispatch delivers this request. Queuing and retrying keep
     /// the same signed request; the code is not payment consent (Dispatch spec 7, 11).
+    /// Once a delivery that presented the code is answered `403 not_admitted`, later tries
+    /// present no code: the request is delivered only by ordinary admission, and arrives
+    /// with no invitation reference (Dispatch spec 11).
     #[must_use]
     pub fn with_invite_code(mut self, code: String) -> Self {
         self.invite_code = Some(code);
@@ -410,7 +417,8 @@ pub enum RequestStatus {
     Open,
     /// This app's attempt is open.
     BeingPaidHere,
-    /// "Being handled by your other wallet": another own app's attempt is open.
+    /// "Being handled by your other wallet": another own app's attempt is open and not
+    /// orphaned.
     BeingHandledByOtherWallet,
     /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, or a
     /// one-time request whose payer record lost its payment history to deletion (Paykit spec
@@ -536,7 +544,8 @@ pub enum PayeeStatus {
     /// Cancelled by either side.
     Cancelled,
     /// A proof is held, not credited: the payee verifies it by its own method. One whose
-    /// settlement credits another occurrence already stays so (Paykit spec 8.4).
+    /// settlement credits another occurrence already stays so (Paykit spec 8.4); the app
+    /// that finds this raises [`crate::NoticeKind::SettlementCreditedElsewhere`] for it.
     ProofReceived,
     /// Credited: the record holds the payee's receipt and the payer's proof it confirms.
     Receipted,
@@ -976,7 +985,18 @@ impl Paykit {
     /// too. Its proof stays in its record and gets no receipt. The settlement is the one the
     /// payment method names ([`crate::Rail::settlement_id`]): whether one transaction can
     /// pay two occurrences is the method's rule, not Paykit's. A proof without a receipt,
-    /// such as late evidence, credits nothing.
+    /// such as late evidence, credits nothing. When two occurrences present one
+    /// settlement, either may be credited.
+    ///
+    /// Only a `None` for a settlement credited to another occurrence raises
+    /// [`crate::NoticeKind::SettlementCreditedElsewhere`], naming this record and its proof,
+    /// once per record and proof (Paykit spec 8.1 step 4), so the host can tell it from any
+    /// other `None`: a payment the method doesn't confirm, a proof outside the request's
+    /// terms, or an occurrence a retained receipt credits already while its record holds no
+    /// receipt. Those raise no notice. The notice tells only that the settlement the
+    /// proof names is credited to another occurrence: the app may know that from its
+    /// retained receipts or other records before its payment method checks this proof, so
+    /// it doesn't say the proof is valid.
     ///
     /// # Errors
     ///
@@ -989,6 +1009,14 @@ impl Paykit {
     /// occurrence doesn't allow: before the request's `created_at` less the method's declared
     /// tolerance, after its payment deadline, or outside the validity of the destination or
     /// rates it was paid by, unless the record holds its receipt already; the rail's errors.
+    /// [`Paykit::confirm_payment`] runs these checks too, and refuses further as its own list
+    /// says. This call also refuses with [`Refusal::SettlementBucketFull`] when the
+    /// settlement's bucket can't take its mark, [`Refusal::CreditHistoryLost`] when the
+    /// record lost its credit history to a delete, and [`Refusal::HeldForUser`] with
+    /// [`crate::HeldForUserReason::RecordUnreadable`] while the record's current write wasn't
+    /// accepted. It reads the settlement's bucket and can raise
+    /// [`crate::NoticeKind::CreditNeedsUser`] and [`crate::NoticeKind::SettlementBucketFull`].
+    /// Only [`Paykit::confirm_payment_with`] carries the user's confirmation.
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -1231,9 +1259,17 @@ impl Paykit {
         let settlement_id = self
             .rail
             .settlement_id(&proof.payment_endpoint_identifier, &proof.proof);
+        // The settlement this proof names is credited to another occurrence: the record keeps
+        // the proof without a receipt, and the user is told, once per record and proof
+        // (Paykit spec 8.1 step 4). Before the method's check, this tells only where the
+        // settlement is credited, not that this proof is valid.
+        let credited_elsewhere = crate::SettlementSubject::CreditedElsewhere {
+            record: *record,
+            proof: proof_stored.hash(),
+        };
         let mut other_uncertain = false;
         if bound.receipt.is_none() {
-            if on_heap(|| {
+            match on_heap(|| {
                 self.retained_credit(
                     record,
                     bound.receipt.as_ref().map(|r| r.hash()),
@@ -1242,12 +1278,22 @@ impl Paykit {
             })
             .await?
             {
-                return Ok(None);
+                RetainedCredit::ThisOccurrence => return Ok(None),
+                RetainedCredit::OtherOccurrence => {
+                    self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                        .await?;
+                    return Ok(None);
+                }
+                RetainedCredit::None => {}
             }
             if let Some(settlement) = settlement_id.as_ref() {
                 match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await?
                 {
-                    OtherCredit::Credited => return Ok(None),
+                    OtherCredit::Credited => {
+                        self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                            .await?;
+                        return Ok(None);
+                    }
                     OtherCredit::CantTell => other_uncertain = true,
                     _ => {}
                 }
@@ -1344,7 +1390,11 @@ impl Paykit {
                         }
                         return Ok(None);
                     }
-                    SettlementCredit::AlreadyCredited => return Ok(None),
+                    SettlementCredit::AlreadyCredited => {
+                        self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
+                            .await?;
+                        return Ok(None);
+                    }
                     SettlementCredit::Write(write) => Some(*write),
                 }
             } else {
@@ -1491,8 +1541,12 @@ impl Paykit {
     /// Verify the proof in `record` and, when the payment method confirms it, send the
     /// payer a receipt (Paykit spec 8.1 step 4, Paykit wire 4.11), recorded in the record in
     /// the batch that queues it: a credit always leaves its receipt in the record. Returns
-    /// the receipt's `msg_id`, or `None` when the method doesn't confirm the payment, or
-    /// its settlement is credited to another occurrence already ([`Paykit::verify_payment`]).
+    /// the receipt's `msg_id`, or `None` when it credits nothing ([`Paykit::verify_payment`]).
+    /// Only a `None` whose settlement is credited to another occurrence already raises
+    /// [`crate::NoticeKind::SettlementCreditedElsewhere`]; on some paths the app knows it
+    /// before the method checks the proof. Any other `None` raises no notice and doesn't say
+    /// why: the method may not confirm the payment, the proof may fall outside the request's
+    /// terms, or a retained receipt may credit this occurrence already.
     ///
     /// # Errors
     ///
@@ -1500,7 +1554,14 @@ impl Paykit {
     /// record, or another of the same payer, was seen divergent and its user hasn't
     /// confirmed it as the refusal shows it, that it may hold a credit
     /// ([`crate::DivergentRecord::may_hold_credit`]), or the messages kept over it wait to
-    /// be written.
+    /// be written; [`Refusal::SettlementBucketFull`], unless the user confirmed an unmarked
+    /// credit, when the Dispatch refuses the write of the settlement's bucket without
+    /// keeping the batch, as for its size (`too_large`, Paykit wire 5.7);
+    /// [`PaykitError::SettlementNoticeUnavailable`] when
+    /// a new bucket gets no record slot, the batch stays kept, and its warning can't be
+    /// saved; [`PaykitError::Conflict`] when the record keeps changing under the write;
+    /// [`Refusal::NotNow`] with [`crate::NotNowReason::CallAgain`] when the receipt's
+    /// message ID was already used in the record.
     pub async fn confirm_payment(&mut self, record: &[u8; 32]) -> Result<Option<String>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -2354,9 +2415,37 @@ impl Paykit {
         if let Some(view) = view {
             match view.status {
                 ClaimStatus::Settled => return Ok(RequestStatus::Paid),
+                ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
+                    return Ok(RequestStatus::BeingPaidHere);
+                }
                 ClaimStatus::Attempting => {
-                    return Ok(if view.owner == Some(self.app_id()) {
-                        RequestStatus::BeingPaidHere
+                    // Another own app's attempt stays open once orphaned, until it is
+                    // reconciled: it may be paid, not being handled (Paykit spec 7.1, 7.3;
+                    // Dispatch wire 6.8). On the evidence paying refuses on: an open attempt
+                    // the kept view shows orphaned, whose owner the app's copy of
+                    // `identity.json` lists as removed, or whose orphan age has passed on the
+                    // highest service time verified, which the Dispatch has reached too. The
+                    // three clauses mirror the orphan rule of Dispatch spec 10.2 and Dispatch
+                    // wire 6.8 ("Orphaned"): owner not current, `now >= opened_at +
+                    // orphan_after`, or rebuilt from an upload, which only the view's flag
+                    // carries. The Dispatch's `Attempt::orphaned` encodes that rule, but on
+                    // the service's `Attempt` and a known `now`; the app holds an
+                    // `AttemptView` and may have verified no service time yet. The kept view
+                    // is rendered when the claim was last read, so neither a later removal nor
+                    // the passing age shows in its flag. An owner that copy doesn't list yet
+                    // may have just joined, and its attempt is still live.
+                    let doc = self.app.own_identity();
+                    let orphaned = view.attempts.iter().any(|a| {
+                        a.outcome == Outcome::Open
+                            && (a.orphaned
+                                || doc.lists_removed(&a.owner)
+                                || self.reached(Some(
+                                    a.opened_at
+                                        .saturating_add(a.orphan_after.saturating_mul(1000)),
+                                )))
+                    });
+                    return Ok(if orphaned {
+                        RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
                     });

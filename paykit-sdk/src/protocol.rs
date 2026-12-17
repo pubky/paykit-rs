@@ -2620,9 +2620,14 @@ impl Protocol for PaykitProtocol {
         if check_certificate(own).is_err() {
             return Ok(());
         }
+        // The Err is the bare rule: the Dispatch puts the error kind in front of it itself
+        // (Dispatch wire 5.1 check 8), so an `Invalid` gives back only its rule.
         PaykitKindRules::for_certificate(own)
             .check_scopes(message, sender)
-            .map_err(|error| error.to_string())
+            .map_err(|error| match error {
+                pubky_dispatch_core::Error::Invalid(rule) => rule,
+                other => other.to_string(),
+            })
     }
 
     /// Paykit's member under a renewed certificate, from the record's one
@@ -4051,6 +4056,39 @@ mod receive_tests {
         // Under a pay-only own certificate no message is judged, and nothing is accepted.
         assert_eq!(
             protocol_of(&pay_only).check_scopes(request.message(), &bob.cert, &pay_only.cert),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn test_protocol_check_scopes_reason_is_the_bare_rule() {
+        // The Dispatch puts the error kind in front of a check-8 reason itself, so Paykit hands
+        // back only the rule (Dispatch wire 5.1 check 8).
+        let wallet = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let pay_only = Party::new("alice", "phone", &["paykit_pay"]);
+        let proof = Message::new(
+            "paykit.payment_proof",
+            pubky_dispatch_core::message::Sender::of_app(pay_only.id(), &pay_only.keys),
+            bob.id(),
+            NOW,
+            vec![[1; 32]],
+            object(json!({})),
+        )
+        .unwrap();
+        let error = protocol_of(&bob)
+            .check_scopes(&proof, &pay_only.cert, &bob.cert)
+            .unwrap_err();
+        assert!(error.starts_with("Paykit "), "{error}");
+        assert!(!error.starts_with("invalid:"), "{error}");
+        // A valid payee app's request to a paying wallet passes.
+        let request = bob.message(&wallet, "paykit.payment_request", vec![], request_body());
+        assert_eq!(
+            protocol_of(&wallet).check_scopes(request.message(), &bob.cert, &wallet.cert),
             Ok(())
         );
     }

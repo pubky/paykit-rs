@@ -51,3 +51,12 @@ updates:
       - dependency-name: "@babel/*"
         update-types:
           - version-update:semver-major
+
+  - package-ecosystem: npm
+    directory: /paykit-browser/rig
+    # The browser test rig pins Playwright exactly. No other file states the
+    # version: CI installs the browser builds that the locked version names.
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

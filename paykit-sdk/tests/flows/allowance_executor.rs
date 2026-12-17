@@ -7367,6 +7367,465 @@ async fn test_executor_pays_after_compacting_reservation_key_retirement() {
 }
 
 #[tokio::test]
+async fn test_executor_holds_a_settled_tombstone_on_every_read_until_corroborated() {
+    // The payer record of the tombstone's payment is never dated: every read holds, not
+    // only the first (Paykit spec 8.3).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(first_read_of_a_settled_tombstone(false)))
+        .await;
+}
+
+#[tokio::test]
+async fn test_executor_pays_after_corroborating_a_settled_tombstone() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(first_read_of_a_settled_tombstone(true)))
+        .await;
+}
+
+/// A non-restored executor's first read with the method's history finds a `done` entry
+/// whose claim is a settled tombstone, its opening's key retired, and keeps no sighting of
+/// it from before. The read takes it as paid only once the payer record corroborates it
+/// with the method's proof on a dated write (Paykit spec 8.3; Dispatch spec 4.3).
+/// `receipted`: the shop's receipt rewrote that payer record in the current generation,
+/// which dates the proof; otherwise its only write is under the retired key.
+async fn first_read_of_a_settled_tombstone(receipted: bool) {
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let second = Box::pin(crate::allowances::advance_allowance_generation(
+        &world, &mut payer,
+    ))
+    .await;
+    let generation = second.generation();
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    // One payment hangs at the method, so the ledger keeps an entry without an outcome;
+    // the next goes through at once. Both reservations are written in this generation.
+    let hanging = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "2",
+    ))
+    .await;
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Paid { attempt_id, .. } = paid else {
+        panic!("{paid:?}");
+    };
+
+    // The account-wide history is unavailable from here on, so no read with it sees the
+    // payment before its claim's opening is retired.
+    world.rail.set_history_payer(shop.identity());
+    let third = Box::pin(change_dropping(&world, &second, &mut payer, &[], [75; 32])).await;
+    // The hanging payment settles, and its outcome supersedes the ledger in this
+    // generation. The shop's receipts supersede the payer records it confirms.
+    world.rail.settle(&hanging, true);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    for outcome in &outcomes {
+        payer.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut shop)).await;
+    for sale in shop.payee_activity().await.unwrap() {
+        if !receipted && sale.request_hash == Some(request.request_hash) {
+            continue;
+        }
+        Box::pin(shop.confirm_payment(&sale.record))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    let (ledger, version) = only_ledger(&payer).await;
+    assert_eq!(version.generation, third.generation());
+    let entry = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(entry.outcome, Some(EntryOutcome::Done));
+
+    let _moved = Box::pin(change_dropping(
+        &world,
+        &third,
+        &mut payer,
+        &[generation],
+        [76; 32],
+    ))
+    .await;
+    let claim = payer
+        .app_mut()
+        .read_claim(&entry.obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(claim.view.tombstone && claim.entries.is_empty());
+    world.rail.set_history_payer(payer.identity());
+    let calls = world.rail.all_pay_calls().len();
+    let facts = format!("jf/{}", attempt_id.to_text());
+    if receipted {
+        for read in ["the first read", "a later read"] {
+            let usage = Box::pin(payer.reconcile_allowance(&key))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(usage.lifetime().as_str(), "12");
+            // Once corroborated, the sighting keeps the settled claim's signed `done`, strong
+            // enough that later reads skip the tombstoned claim.
+            let sighted = crate::local_state::held_json(&payer, &facts).await;
+            assert_eq!(
+                sighted["d"]["paid_seen"]["source"],
+                json!({ "kind": "signed_done" }),
+                "{read}: {sighted}"
+            );
+        }
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+        assert_eq!(world.rail.all_pay_calls().len(), calls + 1);
+        return;
+    }
+    for read in ["the first read", "a later read"] {
+        let usage = Box::pin(payer.reconcile_allowance(&key)).await.unwrap();
+        assert!(usage.is_none(), "{read} counts {usage:?}");
+        // Uncorroborated, the sighting stays no stronger than the method's proof.
+        let sighted = crate::local_state::held_json(&payer, &facts).await;
+        assert_eq!(
+            sighted["d"]["paid_seen"]["source"],
+            json!({ "kind": "method_proof" }),
+            "{read}: {sighted}"
+        );
+    }
+    assert!(
+        Box::pin(pays_under(&world, &mut shop, &mut payer, &key, "1"))
+            .await
+            .outcome
+            .is_err()
+    );
+    assert_eq!(world.rail.all_pay_calls().len(), calls);
+}
+
+#[tokio::test]
+async fn test_executor_counts_a_settled_tombstone_seen_paid_before_without_reading_it() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(settled_tombstone_seen_paid_before(
+        LaterRead::Same,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn test_executor_holds_a_settled_tombstone_seen_paid_before_at_another_amount() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(settled_tombstone_seen_paid_before(
+        LaterRead::OtherAmount,
+    )))
+    .await;
+}
+
+#[tokio::test]
+async fn test_executor_restored_holds_a_settled_tombstone_seen_paid_before() {
+    paykit_sdk::with_early_ledger_compaction(Box::pin(settled_tombstone_seen_paid_before(
+        LaterRead::Restored,
+    )))
+    .await;
+}
+
+/// Who reads the Allowance in [`settled_tombstone_seen_paid_before`] once the claim is a
+/// settled tombstone.
+#[derive(Clone, Copy, Debug)]
+enum LaterRead {
+    /// The same executor, the method's history as it was.
+    Same,
+    /// The same executor, reloaded on a method whose history shows the payment for another
+    /// amount than the entry's.
+    OtherAmount,
+    /// The executor restored from a backup taken then.
+    Restored,
+}
+
+/// A payment method whose history shows `attempt` transferred for `amount`, whatever was
+/// paid; it is [`paykit_sdk::rail::FakeRail`] otherwise.
+struct OtherAmountRail {
+    fake: std::sync::Arc<paykit_sdk::rail::FakeRail>,
+    attempt: paykit_lib::AttemptId,
+    amount: paykit_lib::PaymentAmount,
+}
+
+impl paykit_sdk::Rail for OtherAmountRail {
+    fn declaration(&self) -> paykit_sdk::rail::RailDeclaration {
+        self.fake.declaration()
+    }
+
+    fn select_endpoints(
+        &self,
+        candidates: &[paykit_sdk::rail::PaymentEndpointCandidate],
+        amount: Option<&paykit_lib::PaymentAmount>,
+    ) -> Result<paykit_sdk::rail::EndpointSelection, paykit_sdk::rail::RailError> {
+        self.fake.select_endpoints(candidates, amount)
+    }
+
+    fn endpoint_identifiers(&self) -> Vec<paykit_lib::PaymentEndpointIdentifier> {
+        self.fake.endpoint_identifiers()
+    }
+
+    fn transfer(
+        &self,
+        endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
+        payload: &paykit_lib::PaymentEndpointPayload,
+        amount: &paykit_lib::PaymentAmount,
+    ) -> paykit_sdk::rail::Transfer {
+        self.fake.transfer(endpoint_id, payload, amount)
+    }
+
+    fn fraction_digits(&self, endpoint_id: &paykit_lib::PaymentEndpointIdentifier) -> Option<u32> {
+        self.fake.fraction_digits(endpoint_id)
+    }
+
+    fn pay(
+        &self,
+        payment: paykit_sdk::rail::RailPayment,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<paykit_sdk::rail::RailOutcome, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.pay(payment)
+    }
+
+    fn payment(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.payment(idempotency_key)
+    }
+
+    fn payment_by(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.payment_by(idempotency_key, maker)
+    }
+
+    fn allowance_history(
+        &self,
+        payer: [u8; 32],
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<paykit_sdk::rail::AllowanceHandoff>>, paykit_sdk::rail::RailError>,
+    > {
+        Box::pin(async move {
+            let history = self.fake.allowance_history(payer).await?;
+            Ok(history.map(|mut handoffs| {
+                for handoff in &mut handoffs {
+                    if handoff.attempt_id == self.attempt {
+                        handoff.amount = self.amount.clone();
+                    }
+                }
+                handoffs
+            }))
+        })
+    }
+
+    fn verify(
+        &self,
+        check: paykit_sdk::rail::ProofCheck,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<u64>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.verify(check)
+    }
+
+    fn settlement_id(
+        &self,
+        endpoint_id: &paykit_lib::PaymentEndpointIdentifier,
+        proof: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<u8>> {
+        self.fake.settlement_id(endpoint_id, proof)
+    }
+}
+
+/// As [`first_read_of_a_settled_tombstone`] without the shop's receipt, except that a read
+/// with the method's history ran right after the payment, while its claim was live: this
+/// installation keeps a sighting of it from the claim's signed `done`. The tombstone's read,
+/// which holds every read in [`first_read_of_a_settled_tombstone`], is then left unread by
+/// the same executor, and the `done` entry counts spent at the usage counted before. That
+/// skip never skips the check of the method's history against the entry: an amount that
+/// differs still holds. A restored executor reads every claim, the tombstone included, and
+/// holds (Paykit spec 8.3, Outcomes in the ledger and Resuming the same executor).
+async fn settled_tombstone_seen_paid_before(later: LaterRead) {
+    let storage = crate::common::store();
+    let (world, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(storage.clone(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    let second = Box::pin(crate::allowances::advance_allowance_generation(
+        &world, &mut payer,
+    ))
+    .await;
+    let generation = second.generation();
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    let hanging = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "2",
+    ))
+    .await;
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let paid = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Paid { attempt_id, .. } = paid else {
+        panic!("{paid:?}");
+    };
+    // A read with the method's history while the claim is live keeps the claim's signed
+    // `done`, a source independent of the method's own proof.
+    let before = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    let facts = format!("jf/{}", attempt_id.to_text());
+    let sighted = crate::local_state::held_json(&payer, &facts).await;
+    assert_eq!(
+        sighted["d"]["paid_seen"]["source"],
+        json!({ "kind": "signed_done" }),
+        "{sighted}"
+    );
+
+    // From here as in `first_read_of_a_settled_tombstone`: the payer record of the payment
+    // is never dated, and its claim's opening is retired with the earlier key.
+    world.rail.set_history_payer(shop.identity());
+    let third = Box::pin(change_dropping(&world, &second, &mut payer, &[], [75; 32])).await;
+    world.rail.settle(&hanging, true);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    for outcome in &outcomes {
+        payer.acknowledge_payment_outcome(outcome).await.unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut shop)).await;
+    for sale in shop.payee_activity().await.unwrap() {
+        if sale.request_hash == Some(request.request_hash) {
+            continue;
+        }
+        Box::pin(shop.confirm_payment(&sale.record))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    Box::pin(crate::common::finish_listing(&mut payer)).await;
+    let (ledger, version) = only_ledger(&payer).await;
+    assert_eq!(version.generation, third.generation());
+    let entry = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt_id)
+        .unwrap()
+        .clone();
+    assert_eq!(entry.outcome, Some(EntryOutcome::Done));
+    let _moved = Box::pin(change_dropping(
+        &world,
+        &third,
+        &mut payer,
+        &[generation],
+        [76; 32],
+    ))
+    .await;
+    let claim = payer
+        .app_mut()
+        .read_claim(&entry.obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(claim.view.tombstone && claim.entries.is_empty());
+    world.rail.set_history_payer(payer.identity());
+    let calls = world.rail.all_pay_calls().len();
+
+    match later {
+        LaterRead::Same => {
+            for read in ["the first read", "a later read"] {
+                let usage = Box::pin(payer.reconcile_allowance(&key))
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{read} holds"));
+                assert_eq!(usage.lifetime(), before.lifetime(), "{read}");
+                assert_eq!(usage.lifetime().as_str(), "12", "{read}");
+                let sighted = crate::local_state::held_json(&payer, &facts).await;
+                assert_eq!(
+                    sighted["d"]["paid_seen"]["source"],
+                    json!({ "kind": "signed_done" }),
+                    "{read}: {sighted}"
+                );
+            }
+            Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "1")).await;
+            assert_eq!(world.rail.all_pay_calls().len(), calls + 1);
+        }
+        LaterRead::OtherAmount => {
+            let app_id = payer.app_id();
+            drop(payer);
+            let rail = std::sync::Arc::new(OtherAmountRail {
+                fake: std::sync::Arc::clone(&world.rail),
+                attempt: attempt_id,
+                amount: paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new("4").unwrap(),
+                    asset: entry.asset.clone(),
+                },
+            });
+            let mut reloaded = Box::pin(paykit_sdk::Paykit::load(
+                world.env(&world.alice, storage),
+                paykit_sdk::PaykitConfig::default(),
+                app_id,
+                rail as std::sync::Arc<dyn paykit_sdk::Rail>,
+                world.timer(),
+            ))
+            .await
+            .unwrap();
+            let usage = Box::pin(reloaded.reconcile_allowance(&key)).await.unwrap();
+            assert!(usage.is_none(), "counts {usage:?}");
+            assert!(
+                Box::pin(pays_under(&world, &mut shop, &mut reloaded, &key, "1"))
+                    .await
+                    .outcome
+                    .is_err()
+            );
+            assert_eq!(world.rail.all_pay_calls().len(), calls);
+        }
+        LaterRead::Restored => {
+            let backup = Box::pin(payer.backup()).await.unwrap();
+            drop(payer);
+            let mut restored = Box::pin(paykit_sdk::Paykit::restore(
+                world.env(&world.alice, crate::common::store()),
+                Default::default(),
+                &backup,
+                world.rail.clone(),
+                world.timer(),
+            ))
+            .await
+            .unwrap();
+            Box::pin(crate::common::finish_listing(&mut restored)).await;
+            let usage = Box::pin(restored.reconcile_allowance(&key)).await.unwrap();
+            assert!(usage.is_none(), "counts {usage:?}");
+            assert!(
+                Box::pin(pays_under(&world, &mut shop, &mut restored, &key, "1"))
+                    .await
+                    .outcome
+                    .is_err()
+            );
+            assert_eq!(world.rail.all_pay_calls().len(), calls);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_allowance_finished_handoff_stays_counted_while_pending_and_spends_when_paid() {
     // An Allowance attempt of 60 (under a 100 lifetime limit) hangs at the payment method and
     // is resolved failed on the claim by the user without a method answer. While pending at

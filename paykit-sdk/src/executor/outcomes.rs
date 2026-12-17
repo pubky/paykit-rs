@@ -433,12 +433,15 @@ impl Paykit {
     /// authenticated claim, and whether a dated payer proof bound to the Allowance shows it
     /// paid; with the attempts only this app's copy of a payer record shows paid, which
     /// count spent but aren't copied into the ledger. A failure counts only from a verified
-    /// claim or a recorded outcome, never from this installation's own journal.
+    /// claim or a recorded outcome, never from this installation's own journal. The payer
+    /// records of the `done` entries in `settled` aren't read: those already count as
+    /// sighted, whatever a record shows (Paykit spec 8.3, Outcomes in the ledger).
     pub(super) async fn allowance_outcomes(
         &mut self,
         ledger: &Ledger,
         claims: &HashMap<AttemptId, ReservationClaim>,
         handed_off: &HashMap<AttemptId, &crate::rail::AllowanceHandoff>,
+        settled: &HashSet<AttemptId>,
         history: &mut PayerHistory,
     ) -> Result<(HashMap<AttemptId, AttemptEvidence>, Vec<AttemptId>)> {
         let mut facts: HashMap<_, _> = claims
@@ -450,7 +453,9 @@ impl Paykit {
             .iter()
             .filter(|e| {
                 e.outcome != Some(EntryOutcome::Done)
-                    || handed_off.contains_key(&e.attempt_id) && !claims.contains_key(&e.attempt_id)
+                    || handed_off.contains_key(&e.attempt_id)
+                        && !claims.contains_key(&e.attempt_id)
+                        && !settled.contains(&e.attempt_id)
             })
             .map(|e| (e.attempt_id, (e.obligation, &e.value)))
             .chain(

@@ -501,6 +501,23 @@ impl std::fmt::Debug for PaykitBackup {
 }
 
 impl PaykitBackup {
+    /// The names of the protocols the app ran when the backup was taken, in the order they
+    /// were registered: each registered protocol writes one layer (Dispatch spec 12.4). A
+    /// host registers the same protocols to restore it.
+    ///
+    /// # Errors
+    ///
+    /// The client's [`AppError::InvalidData`] if a layer doesn't read or two name one
+    /// protocol.
+    pub fn protocol_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .app
+            .layers()?
+            .into_iter()
+            .map(|layer| layer.protocol)
+            .collect())
+    }
+
     /// The backup's bytes.
     ///
     /// # Errors
@@ -804,7 +821,7 @@ pub struct Paykit {
     /// When this handle last left a raise unwritten, on its monotonic clock: none since it
     /// started means every wait is over, the time waited not being known; with it, a clock set
     /// back between checks can't hide time ([`crate::floor::RaiseRetry`]).
-    pub(crate) raise_tried_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) raise_tried_at: std::sync::Mutex<Option<web_time::Instant>>,
     /// How many activity records this handle bound ([`Paykit::activity_binds`]).
     #[cfg(feature = "test-support")]
     pub(crate) activity_binds: std::sync::atomic::AtomicU64,

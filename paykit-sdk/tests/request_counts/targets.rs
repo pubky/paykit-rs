@@ -593,6 +593,38 @@ const RECORD_PUBLIC_PAYMENT_LATE: Row = Row {
     },
 };
 
+/// Section 14's table has no row for reading a payee's public endpoints. Its design rule
+/// allows "at most one call to each Pubky Dispatch involved" and says "The only other calls
+/// allowed are the background and parallel Homeserver calls listed in Section 14", and that
+/// list doesn't name the reads of the payee's `identity.json` and of each of its app records
+/// (Paykit spec 4), which this action makes one after another.
+const READ_PUBLIC_ENDPOINTS: Row = Row {
+    action: "read_public_endpoints",
+    cite: "Paykit spec 14, design rule",
+    target: Target::None {
+        why: "Section 14 has no row for reading a payee's public endpoints, and its design \
+              rule doesn't list the sequential Homeserver reads of the payee's identity.json \
+              and of each of its app records",
+    },
+};
+
+/// [`PAY_PUBLIC_ENDPOINT`] to a payee with several apps, right after
+/// [`READ_PUBLIC_ENDPOINTS`]. "Paying a public endpoint" asks to measure the lookup and to
+/// compare the sequential requests before handoff with and without it, and sets no ceiling
+/// (Paykit spec 14). Its design rule says "The only other calls allowed are the background
+/// and parallel Homeserver calls listed in Section 14", and that list doesn't name the reads
+/// of each of the payee's app records before handoff, which this action makes one after
+/// another.
+const PAY_PUBLIC_ENDPOINT_SEVERAL_APPS: Row = Row {
+    action: "pay_public_endpoint_several_apps",
+    cite: "Paykit spec 14, design rule; Paying a public endpoint",
+    target: Target::None {
+        why: "the spec sets a public payment no ceiling, and its design rule doesn't list \
+              the sequential Homeserver reads of each of the payee's app records before \
+              handoff",
+    },
+};
+
 /// "Reserve and publish a Private Payment List | A read of the own counter record, then
 /// one batch with the conditional counter write and the signed list, then the recipient's
 /// delivery calls" (Paykit spec 14). To a recipient the shop has sent to before, the
@@ -722,6 +754,83 @@ const JOIN_APP: Row = Row {
     },
 };
 
+/// [`JOIN_APP`], of an app that publishes its app record. "New app catch-up | 1 list call
+/// per collection, then the feed" (Paykit spec 14) counts the catch-up by collection, with
+/// no rounds. The design rule says "The only other calls allowed are the background and
+/// parallel Homeserver calls listed in Section 14", and that list doesn't name the
+/// sequential reads and writes of the app record on the app's own Homeserver at its join
+/// (Dispatch spec 12.1).
+const JOIN_PUBLISHING_APP: Row = Row {
+    action: "join_publishing_app",
+    cite: "Paykit spec 14, design rule; New app catch-up",
+    target: Target::None {
+        why: "the spec counts a new app's catch-up by collection with no rounds, and its \
+              design rule doesn't list the sequential Homeserver reads and writes of the app \
+              record a publishing app makes at its join",
+    },
+};
+
+/// The issue that tracks removing, in the Dispatch client, the extra reads of the first
+/// receive after a load.
+const RECEIVE_AFTER_LOAD_ISSUE: &str = "pubky/pubky-dispatch#565";
+
+/// "Receive a message | Delivered on the open long-poll; the shared record batch makes it
+/// durable in 1 round trip" (Paykit spec 14). The load before it, a cold start that Paykit
+/// spec 14 and 18 judge for latency, is counted apart as [`LOAD_FRESH_HANDLE`]; this row
+/// counts the receive that follows. Beyond the warm receive's feed read and durable batch,
+/// the app record's upkeep has the Dispatch client read the app's own directory entry once
+/// after a load (Dispatch spec 4.2, "The base after a load"), a call Section 14's design
+/// rule doesn't list.
+const RECEIVE_AFTER_LOAD: Row = Row {
+    action: "receive_after_load",
+    cite: "Paykit spec 14, Receive a message and the design rule",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 1,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 3,
+                rounds: 3,
+            },
+            reason: "besides reading the feed again, the first receive after a load reads the \
+                     app's own directory entry (`GET directory`) for the app record's upkeep, \
+                     in a round of its own after the batch",
+            tracking: Some(RECEIVE_AFTER_LOAD_ISSUE),
+        }),
+    },
+};
+
+/// [`RECEIVE_AFTER_LOAD`], of a wallet that publishes its app record: "Receive a message |
+/// Delivered on the open long-poll; the shared record batch makes it durable in 1 round
+/// trip" (Paykit spec 14). Beyond the directory read, an app that publishes its record also
+/// reads the record's copy on its own Homeserver (Dispatch spec 4.2, "Where it lives"),
+/// which Section 14's list of Homeserver calls outside the critical path doesn't name.
+const RECEIVE_AFTER_LOAD_PUBLISHING: Row = Row {
+    action: "receive_after_load_publishing",
+    cite: "Paykit spec 14, Receive a message and the design rule",
+    target: Target::Ceiling {
+        upto: Upto::UserSeesResult,
+        ceiling: Cost {
+            requests: 1,
+            rounds: 1,
+        },
+        known_gap: Some(KnownGap {
+            measured: Cost {
+                requests: 4,
+                rounds: 4,
+            },
+            reason: "besides reading the feed again, the first receive after a load reads the \
+                     app record's copy on its own Homeserver and then the app's own directory \
+                     entry (`GET directory`) for the record's upkeep, each in a round of its \
+                     own after the batch",
+            tracking: Some(RECEIVE_AFTER_LOAD_ISSUE),
+        }),
+    },
+};
+
 /// Every counted action's row.
 pub const TARGETS: &[Row] = &[
     SEND_REQUEST_WARM,
@@ -748,6 +857,8 @@ pub const TARGETS: &[Row] = &[
     PAY_PUBLIC_ENDPOINT_WITHOUT_LOOKUP,
     PAY_PUBLIC_ENDPOINT_DISPATCH_UNREACHABLE,
     RECORD_PUBLIC_PAYMENT_LATE,
+    READ_PUBLIC_ENDPOINTS,
+    PAY_PUBLIC_ENDPOINT_SEVERAL_APPS,
     PUBLISH_LIST_TO,
     PROPOSE_ALLOWANCE,
     ACCEPT_ALLOWANCE,
@@ -757,6 +868,9 @@ pub const TARGETS: &[Row] = &[
     RESTORE_AND_RECONCILE,
     APPROVE_APP,
     JOIN_APP,
+    JOIN_PUBLISHING_APP,
+    RECEIVE_AFTER_LOAD,
+    RECEIVE_AFTER_LOAD_PUBLISHING,
 ];
 
 /// The actions of [`TARGETS`] counted on the scripted backend only: the service never

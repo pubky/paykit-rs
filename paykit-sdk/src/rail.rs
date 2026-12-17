@@ -52,8 +52,9 @@ pub use fake::{
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RailError {
-    /// The method can't be reached now, or its call timed out: a payment may have been
-    /// submitted, and the SDK reads it as nothing yet.
+    /// The method can't be reached now, or its call timed out, or, from
+    /// [`Rail::payment_by`], it can't place the attempt or can't yet answer for it safely: a
+    /// payment may have been submitted, and the SDK reads it as nothing yet.
     #[error("the payment method is unavailable: {0}")]
     Unavailable(String),
     /// Authoritative: nothing was and nothing will be submitted for this call. A rail returns
@@ -533,6 +534,11 @@ pub trait Rail: Send + Sync {
     /// The method's history of the handoff under `idempotency_key`, with its proof and
     /// verified payment time; `None` when the history shows none (Paykit spec 7.2, 7.3).
     ///
+    /// The SDK asks only through [`Rail::payment_by`], whose default calls this. A `Rail`
+    /// that wraps another forwards [`Rail::payment_by`] too, or the inner method never learns
+    /// the attempt's maker; a wrapper that changes the answer, such as one converting the
+    /// proof, changes it in both methods.
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the history can't be read now.
@@ -540,6 +546,51 @@ pub trait Rail: Send + Sync {
         &self,
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>>;
+
+    /// [`Rail::payment`] for an attempt the SDK knows `maker` made: the App ID of the own
+    /// app that wrote the attempt, from the claim's `attempt` record or this app's journal.
+    /// A method that can tell from the maker that an attempt isn't its own, such as one only
+    /// some own apps can make, overrides this; the default asks [`Rail::payment`].
+    ///
+    /// An override uses the maker only to narrow what it can't place. A `Rail` routing among
+    /// the wallet's methods checks the maker before it asks each one: it skips a method the
+    /// maker never used and answers from the rest, so a method a maker never used isn't asked
+    /// about its attempts. A swap's answer wins over its funding method's, which knows the
+    /// same attempt ID, an error from either included: funding isn't completion, and
+    /// completion comes from the swap's history (`specs/v0.2/capabilities-and-routing.md`
+    /// Section 4.2 items 4 and 5). The swap method's [`RailError::Unavailable`] for an attempt
+    /// it can't place wins too, over every other method's answer, an outcome included, since
+    /// the attempt may be a funded swap's. That holds only while it can't place the attempt:
+    /// one it can place as no swap's goes to the other methods, and while it can't, only a
+    /// maker it can show never held `swap` leaves the attempt to them (item 5).
+    ///
+    /// Of the other answers, an error wins over `Ok(None)`, since the method that failed to
+    /// answer may hold the attempt; it answers `Ok(None)` only when it asked at least one
+    /// method and each answered `Ok(None)`, and [`RailError::Unavailable`] when the maker used
+    /// none it can ask.
+    ///
+    /// A method never answers `Ok(None)` for an attempt on the ground that its maker never
+    /// used it. For this app's own attempt, the SDK reads `None` within the history's
+    /// retention as never started and writes it `failed`, freeing the claim for a second
+    /// payment; only a restored handoff on a method whose history doesn't survive a restore
+    /// stays uncertain instead. A maker it can't account for, a removed app included, counts
+    /// as one that may have used it. The method answers from its history when it can read it,
+    /// and [`RailError::Unavailable`] while it can't place the attempt or can't yet answer for
+    /// it safely, such as a swap whose contract it reads but whose funding isn't recorded yet
+    /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2 item 5).
+    ///
+    /// # Errors
+    ///
+    /// As [`Rail::payment`], and [`RailError::Unavailable`] while the method can't place the
+    /// attempt or can't yet answer for it safely.
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        let _ = maker;
+        self.payment(idempotency_key)
+    }
 
     /// Read the complete history of this payer's wallet accounts, across installations,
     /// methods and manual or automatic paths (Paykit spec 8.3). Start at the accounts'

@@ -787,6 +787,19 @@ async fn assert_entry_less_doubtful(
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// How often the method's history was asked about `attempt`, each time naming `maker` as the
+/// app that made it (Paykit spec 7.2, 7.3).
+fn asked_as(w: &World, attempt: &AttemptId, maker: [u8; 16]) -> usize {
+    let makers = w.rail.makers_asked(attempt);
+    assert!(makers.iter().all(|m| *m == maker), "{makers:?}");
+    assert_eq!(
+        makers.len(),
+        w.rail.lookups_asked(attempt),
+        "a lookup named no maker"
+    );
+    makers.len()
+}
+
 async fn reconcile_stale_paid_again(w: &World, restored: &mut Paykit, attempt_id: AttemptId) {
     restored
         .end_reconcile(pubky_dispatch_client::app::UserConfirmed::new())
@@ -799,9 +812,12 @@ async fn reconcile_stale_paid_again(w: &World, restored: &mut Paykit, attempt_id
 #[tokio::test]
 async fn test_resume_reconcile_ignores_stale_paid_history_after_backup() {
     let (w, mut restored, attempt_id) = restored_attempt_after_backup(Some(true), true).await;
+    let before = asked_as(&w, &attempt_id, restored.app_id());
     let report = restored.reconcile().await.unwrap();
     assert_entry_less_doubtful(&w, &restored, &report, attempt_id).await;
     assert!(crate::local_state::held(&restored, "pp").await.is_none());
+    // The attempt is this app's, made after the backup: asked about with this app's ID.
+    assert!(asked_as(&w, &attempt_id, restored.app_id()) > before);
 
     reconcile_stale_paid_again(&w, &mut restored, attempt_id).await;
 }
@@ -1130,6 +1146,7 @@ async fn test_resume_offline_restore_ignores_stale_paid_history() {
     .await
     .unwrap();
     restored.receive(None).await.unwrap();
+    let before = asked_as(&w, &attempt_id, restored.app_id());
     let outcomes = restored.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -1138,6 +1155,8 @@ async fn test_resume_offline_restore_ignores_stale_paid_history() {
         ),
         "{outcomes:?}"
     );
+    // The offline attempt is this app's: asked about with this app's ID.
+    assert!(asked_as(&w, &attempt_id, restored.app_id()) > before);
     assert_eq!(stage(&restored, &attempt_id).await, Stage::Paying);
     assert!(!restored.payments().await.unwrap()[0].paid_by_method);
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
@@ -1758,6 +1777,7 @@ async fn test_resume_rechecks_every_failed_payment_past_a_lookup_it_cant_read() 
         wallet.acknowledge_payment_outcome(outcome).await.unwrap();
     }
     w.rail.set_lookup_unavailable(&first, false);
+    let before = asked_as(&w, &first, wallet.app_id());
     let outcomes = wallet.resume_payments().await.unwrap();
     assert!(
         matches!(
@@ -1766,6 +1786,8 @@ async fn test_resume_rechecks_every_failed_payment_past_a_lookup_it_cant_read() 
         ),
         "{outcomes:?}"
     );
+    // The recheck asks about the failed payment with the ID of the app that made it.
+    assert!(asked_as(&w, &first, wallet.app_id()) > before);
     for attempt in [first, second] {
         assert_eq!(w.rail.pay_calls(&attempt), 1);
     }
@@ -3365,6 +3387,20 @@ async fn test_resume_finished_handoff_keeps_asking_after_method_failed_and_stops
                 Box::pin(async { Ok(None) })
             } else {
                 self.inner.payment(idempotency_key)
+            }
+        }
+        fn payment_by<'a>(
+            &'a self,
+            idempotency_key: paykit_lib::AttemptId,
+            maker: [u8; 16],
+        ) -> pubky_dispatch_client::transport::BoxFuture<
+            'a,
+            Result<Option<paykit_sdk::RailOutcome>, paykit_sdk::RailError>,
+        > {
+            if self.hide.load(std::sync::atomic::Ordering::SeqCst) {
+                Box::pin(async { Ok(None) })
+            } else {
+                self.inner.payment_by(idempotency_key, maker)
             }
         }
         fn verify<'a>(

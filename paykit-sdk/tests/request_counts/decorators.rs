@@ -605,6 +605,14 @@ impl Rail for RecordingRail {
         Box::pin(self.timed("payment", self.inner.payment(idempotency_key)))
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        Box::pin(self.timed("payment", self.inner.payment_by(idempotency_key, maker)))
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

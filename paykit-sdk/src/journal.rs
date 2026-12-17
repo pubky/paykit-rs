@@ -315,7 +315,7 @@ impl KeptPeriod {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct JournalEntry {
     /// The user started the original attempt. Its occurrence's manual-only mark keeps an
-    /// automatic attempt from repeating, but permits this user's idempotent repeat (§8.3).
+    /// automatic attempt from repeating, but permits this user's idempotent repeat (Paykit spec 8.3).
     pub(crate) user_started: bool,
     /// The original executor grant that authorized this attempt's reservation.
     #[serde(deserialize_with = "Option::deserialize")]

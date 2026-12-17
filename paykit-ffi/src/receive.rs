@@ -202,26 +202,42 @@ impl NativeWallet {
         .await
     }
 
-    /// Recover the outstanding Paykit-owned duties after reopening or a failed receive.
+    /// Recover the outstanding duties after reopening or a failed receive: Paykit's, and for a
+    /// wallet that runs `swap`, that protocol's too.
     pub async fn unacknowledged_events(&self) -> Result<Vec<WalletEvent>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
-                Ok(app
-                    .app_mut()
-                    .unacknowledged_events_for("paykit")
-                    .await?
-                    .into_iter()
-                    .map(|e| event(app, e))
-                    .collect())
+                // A wallet that runs `swap` lists that protocol's duties too: these bindings
+                // acknowledge them with Paykit's (`acknowledge_events`).
+                let client = app.app_mut();
+                let events = if client.protocols().contains(swap_protocol::PROTOCOL) {
+                    client.unacknowledged_events().await?
+                } else {
+                    client.unacknowledged_events_for("paykit").await?
+                };
+                Ok(events.into_iter().map(|e| event(app, e)).collect())
             })
         })
         .await
     }
     /// Acknowledge the already handled Paykit prefix through the last duty in a successful report.
+    /// A wallet that runs `swap` acknowledges that protocol's duties through the same event,
+    /// in one commit: its receive reports and `unacknowledged_events` list them beside
+    /// Paykit's, and an unacknowledged duty stays kept in the store and its backups.
     pub async fn acknowledge_events(&self, through: Vec<u8>) -> Result<(), WalletError> {
         let id = EventId::from_bytes(&through).map_err(|_| WalletError::invalid("event id"))?;
         self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.app_mut().ack_events_for("paykit", id).await?) })
+            Box::pin(async move {
+                let client = app.app_mut();
+                // Paykit and `swap` are every protocol the app runs: one commit acknowledges
+                // the duties for both.
+                if client.protocols().contains(swap_protocol::PROTOCOL) {
+                    client.ack_events(id).await?;
+                } else {
+                    client.ack_events_for("paykit", id).await?;
+                }
+                Ok(())
+            })
         })
         .await
     }
