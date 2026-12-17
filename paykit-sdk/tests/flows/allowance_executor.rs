@@ -723,6 +723,42 @@ async fn test_allowance_resume_asks_each_failed_attempt_once() {
 }
 
 #[tokio::test]
+async fn test_allowance_resume_asks_a_failing_lookup_once_and_reports_it() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A lookup that fails is kept with its error for the rest of the resume: it isn't asked
+    // again in that resume, its failure still reaches the caller, and the next resume asks
+    // anew (Paykit spec 7.2).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    world.rail.set_lookup_refused(&attempt_id, true);
+    for _ in 0..2 {
+        let asked = world.rail.lookups_asked(&attempt_id);
+        assert!(Box::pin(payer.resume_payments()).await.is_err());
+        assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
+    }
+    world.rail.set_lookup_refused(&attempt_id, false);
+    let asked = world.rail.lookups_asked(&attempt_id);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
+}
+
+#[tokio::test]
 async fn test_allowance_own_lookups_keep_a_pending_failure_counted() {
     use paykit_sdk::Resolution;
 
