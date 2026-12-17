@@ -763,16 +763,15 @@ impl Paykit {
             .ok_or_else(crate::PaykitError::corrupt)?;
         let sender = stored.sender();
         // The receive step's rule ([`crate::receive::hold_of`]), on what this app keeps of the
-        // lists outside a step: its read of them, which must be fresh with no deny change told
-        // since, its copy of the deny list with its own blocks, and its copy of the flagged
-        // senders. The client's own copy isn't readable outside a step.
+        // lists outside a step, where the client's own copy isn't readable: its read of them,
+        // which no restore keeps and a provider loss voids, as the client's copy then isn't
+        // known complete either; its copy of the deny list with its own blocks; and its copy
+        // of the flagged senders.
         if crate::receive::reads_lists(self.app.cert().scopes()) {
-            let read = self.lists_read_at().await?;
+            let read = self.lists_read_at().await?.is_some();
             let standing = crate::receive::Standing {
-                lists_read: read.is_some(),
-                lists_complete: read
-                    .is_some_and(|read| crate::receive::lists_read_is_fresh(read, self.now()))
-                    && self.local_get::<u64>(key::LISTS_TOLD).await?.is_none(),
+                lists_read: read,
+                lists_complete: read,
                 blocked: self.denied_with(&mut None, &sender).await?,
                 flagged: self
                     .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
