@@ -1,12 +1,13 @@
 //! Repository-wide checks: relative Markdown links resolve, and code and configuration files
-//! are ASCII. Both read the files git tracks, so local output and build folders never count.
+//! are ASCII. Both know only the files git tracks, so local output and build folders never count.
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-/// Broken links in specifications, as `(file, target)`: a specification changes in its own
-/// pull request, which removes its entry here.
+/// Links known to be broken, as `(file, target)`: the v0.1 specification names a README that
+/// `paykit-lib` no longer has.
 const LINK_EXCEPTIONS: &[(&str, &str)] = &[(
     "specs/payment-endpoint-identifier.md",
     "../paykit-lib/README.md",
@@ -73,25 +74,43 @@ fn relative_links(text: &str) -> Vec<(usize, String)> {
     links
 }
 
+/// The path a link in `document` leads to from the repository root, or `None` outside it.
+fn resolve(document: &str, target: &str) -> Option<String> {
+    let file = target.split('#').next().unwrap_or("");
+    let from = match file.strip_prefix('/') {
+        Some(_) => Path::new(""),
+        None => Path::new(document).parent().unwrap_or(Path::new("")),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let path = from.join(file.trim_start_matches('/'));
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Normal(name) => parts.push(name.to_str()?),
+            _ => {}
+        }
+    }
+    Some(parts.join("/"))
+}
+
 #[test]
 fn test_repository_relative_markdown_links_resolve() {
     let root = root();
-    let mut broken = Vec::new();
-    let documents: Vec<String> = tracked_files()
-        .into_iter()
-        .filter(|p| p.ends_with(".md"))
+    let tracked = tracked_files();
+    // Every tracked file, and every directory that holds one.
+    let known: BTreeSet<&str> = tracked
+        .iter()
+        .flat_map(|p| Path::new(p).ancestors().filter_map(Path::to_str))
         .collect();
-    assert!(documents.iter().any(|p| p == "README.md"));
-    for path in documents {
-        let text = fs::read_to_string(root.join(&path)).expect("read Markdown");
-        let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
+    let mut broken = Vec::new();
+    assert!(known.contains("README.md"));
+    for path in tracked.iter().filter(|p| p.ends_with(".md")) {
+        let text = fs::read_to_string(root.join(path)).expect("read Markdown");
         for (line, target) in relative_links(&text) {
-            let file = target.split('#').next().unwrap_or("");
-            let resolved = match file.strip_prefix('/') {
-                Some(from_root) => root.join(from_root),
-                None => root.join(dir).join(file),
-            };
-            if !resolved.exists() && !LINK_EXCEPTIONS.contains(&(path.as_str(), target.as_str())) {
+            let resolves = resolve(path, &target).is_some_and(|p| known.contains(p.as_str()));
+            if !resolves && !LINK_EXCEPTIONS.contains(&(path.as_str(), target.as_str())) {
                 broken.push(format!("{path}:{line}: {target}"));
             }
         }
@@ -112,13 +131,31 @@ fn test_repository_link_reader_skips_code_and_external_links() {
 }
 
 #[test]
+fn test_repository_links_resolve_from_their_document() {
+    for (target, expected) in [
+        ("wire-format.md#part", Some("specs/v0.2/wire-format.md")),
+        ("../swap/spec.md", Some("specs/swap/spec.md")),
+        ("/README.md", Some("README.md")),
+        ("../..", Some("")),
+        ("../../../outside.md", None),
+    ] {
+        assert_eq!(
+            resolve("specs/v0.2/spec.md", target).as_deref(),
+            expected,
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn test_repository_code_and_config_files_are_ascii() {
     let root = root();
     let checked: Vec<String> = tracked_files()
         .into_iter()
         .filter(|p| {
             [
-                ".rs", ".toml", ".yml", ".yaml", ".sh", ".py", ".swift", ".kt", ".kts",
+                ".rs", ".toml", ".yml", ".yaml", ".sh", ".py", ".swift", ".kt", ".kts", ".js",
+                ".mjs", ".ts", ".tsx", ".json", ".gradle",
             ]
             .iter()
             .any(|e| p.ends_with(e))
