@@ -97,8 +97,13 @@ impl From<paykit_sdk::RequestStatus> for OneTimeRequestStatus {
 pub struct PaymentOptions {
     /// The Payment Endpoint Identifier to pay; the first usable one when `None`.
     pub endpoint: Option<String>,
-    /// The payee app whose Private Payment List to pay, for a destination that isn't the
-    /// request's own; any current one when `None`.
+    /// The payee app to pay, for a destination that isn't the request's own; any current one
+    /// when `None`. It selects the app whose Private Payment List is paid and, with
+    /// `public_endpoints_confirmed`, the app whose public endpoints are paid (Paykit spec 4).
+    /// Several apps of a payee may publish the same identifier with different payloads; the
+    /// payment method is then handed each of them, ordered by App ID, and may pay an app other
+    /// than the one the user chose. To pay the `PayeePublicEndpoint` the user chose, set
+    /// `list_app` to its `app_id` and `endpoint` to its `identifier`.
     pub list_app: Option<Vec<u8>>,
     /// The user explicitly chose to pay using public endpoints.
     pub public_endpoints_confirmed: bool,

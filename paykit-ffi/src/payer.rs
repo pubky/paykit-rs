@@ -9,9 +9,13 @@ use std::fmt;
 
 /// A public Payment Endpoint a payee's current app publishes in its signed record, as a
 /// payer reads it (Paykit spec 4).
+///
+/// To pay this endpoint, pass `PaymentOptions` with `public_endpoints_confirmed`, `endpoint`
+/// set to `identifier` and `list_app` set to `app_id`. Without `list_app`, another app of the
+/// payee that publishes the same identifier may be paid instead.
 #[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PayeePublicEndpoint {
-    /// The payee app that published it.
+    /// The payee app that published it, for `PaymentOptions.list_app`.
     pub app_id: Vec<u8>,
     /// The Payment Endpoint Identifier (Paykit wire 1.4), for `PaymentOptions.endpoint`.
     pub identifier: String,
@@ -52,7 +56,15 @@ impl NativeWallet {
     /// (`PaymentOptions.public_endpoints_confirmed`). The wallet never switches between the
     /// two on its own. A payee with no usable list is refused with `waiting_for_list`, and the
     /// app asks the payee for its list; one with nothing payable left with `no_destination`.
+    /// A missing or unusable list can also be refused with `waiting_for_list_clock_behind`
+    /// (`NeedsUser`) or `unsupported_endpoint` (`NotSent`). To pay one public endpoint the user
+    /// chose, set `list_app` and `endpoint` from its `PayeePublicEndpoint`.
     /// The result carries the outcome or refusal as `pay_request`'s does.
+    ///
+    /// Every call is a new payment with a fresh attempt ID, and a call runs to its end even
+    /// when the caller stops waiting. The host guards against duplicate submits, and after an
+    /// interrupted call reads `payments`, `payment_outcomes` or `resume_payments` before it
+    /// pays a reusable endpoint again (Paykit spec 7.2).
     pub async fn pay_without_request(
         &self,
         payee: Vec<u8>,
@@ -80,7 +92,9 @@ impl NativeWallet {
     /// apps that may be paid now, read from their records on the payee's Homeserver, and each
     /// app whose endpoints couldn't be used. Use it to offer the user a payment to public
     /// endpoints, which only the user chooses (Paykit spec 8.4), and to name the endpoint
-    /// paid. `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose
+    /// paid. Several apps may publish the same identifier with different payloads: to pay
+    /// the row the user chose, pass its `app_id` as `PaymentOptions.list_app` with its
+    /// `identifier` as `PaymentOptions.endpoint`. `unconfirmed_identity_confirmed` is the user's confirmation for a payee whose
     /// Dispatch couldn't confirm its apps (`identity_unconfirmed`; Dispatch spec 4.3).
     pub async fn payee_public_endpoints(
         &self,
