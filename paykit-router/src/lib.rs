@@ -1,8 +1,8 @@
-//! # paykit-solver
+//! # paykit-router
 //!
-//! Paykit's route solver: given the routes a wallet can pay a Payee by, it ranks them in the
-//! user's preference mode, `cheapest`, `fastest` or `most_private`, as
-//! `specs/solver/solver-modes.md` specifies.
+//! The Paykit Router: it plans, ranks and executes the routes a wallet can pay a Payee by, ranking
+//! them in the user's preference mode, `cheapest`, `fastest` or `most_private`, as
+//! `specs/router/router-modes.md` specifies.
 //!
 //! - [`rank`] orders candidates by the facts adapters supply ([`Candidate`]); it knows no provider
 //!   by name. The same function pre-ranks candidates before quoting, from indicative prices.
@@ -16,7 +16,7 @@
 //! - [`token`] holds the direct and service-leg candidates for other assets, such as USDT on
 //!   Arbitrum, the rest of that module's routing. When every candidate compared spends one
 //!   asset, they compare in it with no rate; otherwise a debit in another asset is priced by the
-//!   host's reference rates (solver-modes Section 2.1).
+//!   host's reference rates (router-modes Section 2.1).
 //!
 //! It does no I/O and reads no clock: every function that depends on time takes it as an
 //! argument. `paykit-lib` and `paykit-sdk` don't depend on it; routing is a layer above them
@@ -48,5 +48,5 @@ pub use plan::{
 };
 pub use rank::{
     ends_discovery, fits_deadline, rank, route_id, Atomicity, AtomicityFloor, Candidate, EtaBucket,
-    Group, Mode, Policy, SolverError, TrustPolicy,
+    Group, Mode, Policy, RouterError, TrustPolicy,
 };

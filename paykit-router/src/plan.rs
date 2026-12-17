@@ -1,8 +1,8 @@
 //! Route planning (`plan`), single-route confirmed execution (`execute`), Stage A/B hard
-//! eligibility gates, and provider adapter seams (`specs/solver/solver-modes.md` Sections 3-6;
+//! eligibility gates, and provider adapter seams (`specs/router/router-modes.md` Sections 3-6;
 //! `specs/v0.2/capabilities-and-routing.md` Sections 3.1-3.3).
 //!
-//! Like the rest of `paykit-solver`, this module does no I/O and reads no wall clock: hosts
+//! Like the rest of `paykit-router`, this module does no I/O and reads no wall clock: hosts
 //! supply their own [`QuoteAdapter`], [`RouteExecutor`], and clock callback `now_ms`.
 
 use std::collections::{HashMap, HashSet};
@@ -16,14 +16,14 @@ use crate::identifiers::{IdentifierFacts, IdentifierTable};
 use crate::math::mul_div;
 use crate::rank::{
     comparable_spend, ends_discovery, fits_deadline, logged_route_id, rank, Atomicity, Candidate,
-    Group, LoggedRouteId, Mode, Policy, SolverError, TrustPolicy,
+    Group, LoggedRouteId, Mode, Policy, RouterError, TrustPolicy,
 };
 
 /// Minimum seconds a binding quote's `valid_until_unix` must lie ahead of `now_ms` (Gate 8;
-/// `specs/solver/solver-modes.md` Section 5).
+/// `specs/router/router-modes.md` Section 5).
 pub const DEFAULT_MIN_QUOTE_FRESHNESS_S: u64 = 5;
 
-/// Deadlines governing a plan and its confirmed execution (`specs/solver/solver-modes.md`
+/// Deadlines governing a plan and its confirmed execution (`specs/router/router-modes.md`
 /// Section 3 item 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -44,7 +44,7 @@ impl PlanDeadlines {
         }
     }
 
-    /// The effective deadline that applies to a route (`specs/solver/solver-modes.md` Section 3
+    /// The effective deadline that applies to a route (`specs/router/router-modes.md` Section 3
     /// item 3): `payment_deadline_ms`, tightened to `rates_expire_at_ms` when the route pays at
     /// Period details' rates.
     pub fn effective_for(&self, uses_period_rates: bool) -> Option<u64> {
@@ -60,7 +60,7 @@ impl PlanDeadlines {
     }
 
     /// Whether `now_ms` alone has already missed an applicable deadline or expired the Period
-    /// details' rates (`specs/solver/solver-modes.md` Section 3 item 3).
+    /// details' rates (`specs/router/router-modes.md` Section 3 item 3).
     ///
     /// `payment_deadline_ms` is inclusive (`now_ms <= payment_deadline_ms` fits an `eta_s == 0`
     /// route), while `rates_expire_at_ms` is strictly exclusive (`now_ms < rates_expire_at_ms`;
@@ -73,7 +73,7 @@ impl PlanDeadlines {
     }
 }
 
-/// Hard-gate and ranking policy for [`plan`] (`specs/solver/solver-modes.md` Sections 3.1, 4-5;
+/// Hard-gate and ranking policy for [`plan`] (`specs/router/router-modes.md` Sections 3.1, 4-5;
 /// `specs/v0.2/capabilities-and-routing.md` Section 3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -82,11 +82,11 @@ pub struct PlanPolicy {
     /// `rfq_timeout_s`, `private_wait_s`).
     pub rank: Policy,
     /// Gate 3 atomicity floor, per-asset amount floors, and `trust`/`via` allowlists
-    /// (`specs/solver/solver-modes.md` Section 3.1; default `atomicity_min` is
+    /// (`specs/router/router-modes.md` Section 3.1; default `atomicity_min` is
     /// [`Atomicity::ProviderTrusted`]).
     pub trust: TrustPolicy,
     /// Maximum total fee over the requested amount in basis points (Gates 5 & 8); `None`
-    /// disables the solver-level fee cap.
+    /// disables the router-level fee cap.
     ///
     /// When set, any priced candidate whose `spend` cannot be converted to the requested asset
     /// using `reference_rates` fails closed.
@@ -99,7 +99,7 @@ pub struct PlanPolicy {
     /// Whether the host can wake in the background to complete reverse HTLC claims (Gate 4).
     pub push_wake_available: bool,
     /// When `true` (`AllowanceAutoPay`), excludes `provider_trusted` and `fiat_attested` legs
-    /// (`specs/solver/solver-modes.md` Section 4.5; Gate 6).
+    /// (`specs/router/router-modes.md` Section 4.5; Gate 6).
     pub allowance_auto_pay: bool,
 }
 
@@ -151,7 +151,7 @@ impl PlanPolicy {
     }
 
     /// Configure this policy for unattended Allowance automatic execution (Gates 4 & 6;
-    /// `specs/solver/solver-modes.md` Section 4.5).
+    /// `specs/router/router-modes.md` Section 4.5).
     #[must_use]
     pub fn with_allowance_auto_pay(mut self, allowance_auto_pay: bool) -> Self {
         self.allowance_auto_pay = allowance_auto_pay;
@@ -196,7 +196,7 @@ pub struct IndicativeRoute {
     /// validated against the normative identifier facts table, Gate 2).
     pub source_id: Option<PaymentEndpointIdentifier>,
     /// Whether pricing this candidate sends an RFQ carrying the payment's amount or
-    /// destination to a provider (`specs/solver/solver-modes.md` Section 4.4).
+    /// destination to a provider (`specs/router/router-modes.md` Section 4.4).
     pub needs_rfq: bool,
     /// Whether execution requires interactive foreground user confirmation (Gate 4).
     pub requires_foreground: bool,
@@ -325,14 +325,14 @@ impl fmt::Debug for QuotedRoute {
 /// Host-supplied quoting seam called by [`plan`] for locally quoted routes and RFQ routes.
 ///
 /// Implementations own any network transport, `rfq_timeout_s` enforcement, and protocol state
-/// outside `paykit-solver`. Returning `None` indicates refusal, timeout, or an unquotable route.
+/// outside `paykit-router`. Returning `None` indicates refusal, timeout, or an unquotable route.
 pub trait QuoteAdapter {
     /// Price or request a binding quote for `route` at `now_ms`, waiting at most `timeout_s`
-    /// seconds for an external RFQ answer (`specs/solver/solver-modes.md` Section 4.4).
+    /// seconds for an external RFQ answer (`specs/router/router-modes.md` Section 4.4).
     fn quote(&self, route: &IndicativeRoute, now_ms: u64, timeout_s: u64) -> Option<QuotedRoute>;
 
     /// Request binding quotes for `routes` in parallel at `now_ms`, waiting at most `timeout_s`
-    /// seconds per RFQ (`specs/solver/solver-modes.md` Section 4.4).
+    /// seconds per RFQ (`specs/router/router-modes.md` Section 4.4).
     ///
     /// Used by `cheapest` and `fastest` to dispatch up to `Policy::concurrency(mode)` RFQs in
     /// parallel (`fanout_budget` per kind). The returned vector must align element-for-element
@@ -365,7 +365,7 @@ pub struct PlannedRoute {
     pub valid_until_unix: Option<u64>,
     /// Recommended Paykit `attempt` `orphan_after` horizon in seconds.
     pub orphan_after_s: Option<u64>,
-    /// Whether this route is priced by Period details' expiring rates (derived by the solver from
+    /// Whether this route is priced by Period details' expiring rates (derived by the router from
     /// `amount_for_endpoint` and `PlanDeadlines::rates_expire_at_ms`).
     pub uses_period_rates: bool,
     /// Whether this route was quoted via an external RFQ and therefore requires a
@@ -387,7 +387,7 @@ impl fmt::Debug for PlannedRoute {
     }
 }
 
-/// Result of [`plan`] (`specs/solver/solver-modes.md` Section 6).
+/// Result of [`plan`] (`specs/router/router-modes.md` Section 6).
 ///
 /// `routes[0]` is the winning route for the review screen; the rest are still-valid ranked
 /// backup quotes. Nothing is committed or funded during `plan`.
@@ -407,7 +407,7 @@ impl RoutePlan {
     }
 }
 
-/// Inputs for [`plan`] (`specs/solver/solver-modes.md` Sections 3-6).
+/// Inputs for [`plan`] (`specs/router/router-modes.md` Sections 3-6).
 pub struct PlanRequest<'a> {
     /// User's preference mode (`Cheapest`, `Fastest`, or `MostPrivate`).
     pub mode: Mode,
@@ -420,11 +420,11 @@ pub struct PlanRequest<'a> {
     /// Optional Request or Period details conversion rates (used by Gate 7 to compute exact
     /// delivered amount per destination endpoint; never used to compare cross-asset spends).
     pub conversion_rates: Option<&'a [Rate]>,
-    /// Host's reference rates for comparing spends in other assets (`solver-modes.md` Section 2.1).
+    /// Host's reference rates for comparing spends in other assets (`router-modes.md` Section 2.1).
     pub reference_rates: &'a [Rate],
-    /// Payment and Period-rate deadlines (`solver-modes.md` Section 3 item 3).
+    /// Payment and Period-rate deadlines (`router-modes.md` Section 3 item 3).
     pub deadlines: PlanDeadlines,
-    /// `route_id`s whose attempts already failed for this payment (`solver-modes.md` Section 3
+    /// `route_id`s whose attempts already failed for this payment (`router-modes.md` Section 3
     /// item 4), excluded before Stage A.
     pub excluded_routes: &'a [String],
     /// Normative Payment Endpoint Identifier facts table (Gate 2).
@@ -557,7 +557,7 @@ fn passes_stage_a(
     if !policy.trust.admits(&route.candidate, requested) {
         return None;
     }
-    // Gate 6 / solver-modes Section 4.5: AllowanceAutoPay excludes provider_trusted / fiat_attested.
+    // Gate 6 / router-modes Section 4.5: AllowanceAutoPay excludes provider_trusted / fiat_attested.
     if policy.allowance_auto_pay
         && matches!(
             route.candidate.atomicity,
@@ -696,7 +696,7 @@ fn rank_planned(
     reference_rates: &[Rate],
     policy: &PlanPolicy,
     routes: Vec<PlannedRoute>,
-) -> Result<Vec<PlannedRoute>, SolverError> {
+) -> Result<Vec<PlannedRoute>, RouterError> {
     let mut by_id: HashMap<String, PlannedRoute> = HashMap::with_capacity(routes.len());
     let mut candidates = Vec::with_capacity(routes.len());
     for route in routes {
@@ -721,7 +721,7 @@ fn finalize_order(
     deadlines: PlanDeadlines,
     routes: Vec<PlannedRoute>,
     now_ms: u64,
-) -> Result<Vec<PlannedRoute>, SolverError> {
+) -> Result<Vec<PlannedRoute>, RouterError> {
     let live: Vec<PlannedRoute> = routes
         .into_iter()
         .filter(|route| {
@@ -741,7 +741,7 @@ fn privacy_and_atomicity(candidate: &Candidate) -> (bool, bool, u32, bool, Atomi
     )
 }
 
-/// Plan a payment across direct and routed candidates (`specs/solver/solver-modes.md`
+/// Plan a payment across direct and routed candidates (`specs/router/router-modes.md`
 /// Sections 3-6; `specs/v0.2/capabilities-and-routing.md` Sections 3.1-3.3).
 ///
 /// Nothing commits or pays during `plan`. Direct and locally quoted candidates run through
@@ -753,28 +753,28 @@ fn privacy_and_atomicity(candidate: &Candidate) -> (bool, bool, u32, bool, Atomi
 ///
 /// # Errors
 ///
-/// - [`SolverError::ZeroAmount`] when `request.requested` is zero.
-/// - [`SolverError::DuplicateRouteId`] when two indicative routes share a `route_id`.
+/// - [`RouterError::ZeroAmount`] when `request.requested` is zero.
+/// - [`RouterError::DuplicateRouteId`] when two indicative routes share a `route_id`.
 pub fn plan(
     request: PlanRequest<'_>,
     quoter: &dyn QuoteAdapter,
     now_ms: &dyn Fn() -> u64,
-) -> Result<RoutePlan, SolverError> {
+) -> Result<RoutePlan, RouterError> {
     if request.requested.value.scaled() == 0 {
-        return Err(SolverError::ZeroAmount);
+        return Err(RouterError::ZeroAmount);
     }
 
     // Check route_id uniqueness across all supplied candidates before filtering.
     let mut seen_ids = HashSet::new();
     for route in &request.indicative {
         if !seen_ids.insert(route.candidate.route_id.as_str()) {
-            return Err(SolverError::DuplicateRouteId(logged_route_id(
+            return Err(RouterError::DuplicateRouteId(logged_route_id(
                 &route.candidate.route_id,
             )));
         }
     }
 
-    // Excluded routes are removed before Stage A (solver-modes Section 3 item 4).
+    // Excluded routes are removed before Stage A (router-modes Section 3 item 4).
     let excluded: HashSet<&str> = request.excluded_routes.iter().map(String::as_str).collect();
     let stage_a_now = now_ms();
     let mut local = Vec::new();
@@ -806,7 +806,7 @@ pub fn plan(
     let timeout_s = request.policy.rank.rfq_timeout_s;
 
     // Evaluate all direct and locally quoted candidates through Stage B before sending any RFQ
-    // (solver-modes Section 3 item 2).
+    // (router-modes Section 3 item 2).
     let mut in_hand = Vec::new();
     for entry in &local {
         let quote_now = now_ms();
@@ -859,7 +859,7 @@ pub fn plan(
     }
 
     // Pre-rank Stage-A routed candidates that need an RFQ on indicative values
-    // (solver-modes Sections 4.3, 4.4).
+    // (router-modes Sections 4.3, 4.4).
     let mut rfq_map: HashMap<String, StageARoute> = HashMap::with_capacity(rfq_needed.len());
     let mut pre_candidates = Vec::with_capacity(rfq_needed.len());
     for entry in rfq_needed {
@@ -1003,7 +1003,7 @@ pub fn plan(
         });
     }
 
-    // Mode::Cheapest and Mode::Fastest (solver-modes Section 4.4): select up to fanout_budget
+    // Mode::Cheapest and Mode::Fastest (router-modes Section 4.4): select up to fanout_budget
     // candidates of each kind (non-new-party and new-party) that still pass Stage A deadline
     // checks, and dispatch them in parallel via `quote_many` in batches up to `concurrency(mode)`.
     let mut rfqs_known: usize = 0;
@@ -1259,7 +1259,7 @@ fn passes_pre_funding_time_checks(
 }
 
 /// Execute ONLY the single confirmed route `route` in strict Paykit paying order
-/// (`capabilities-and-routing.md` Sections 3.1 & 3.3; `specs/solver/solver-modes.md` Section 3
+/// (`capabilities-and-routing.md` Sections 3.1 & 3.3; `specs/router/router-modes.md` Section 3
 /// item 3):
 ///
 /// 0. Re-check quote freshness and deadline fit with the route's whole `eta_s` at `now_ms()`; if
@@ -2437,7 +2437,7 @@ mod tests {
         let table = IdentifierTable::current();
         let policy = PlanPolicy::default();
 
-        // IndicativeRoute carries no uses_period_rates flag: the solver derives it from
+        // IndicativeRoute carries no uses_period_rates flag: the router derives it from
         // EndpointAmount::ByRate + deadlines.rates_expire_at_ms.
         let result = plan(
             PlanRequest {
