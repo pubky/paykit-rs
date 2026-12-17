@@ -341,6 +341,8 @@ impl PendingRequest {
 /// - no scope of a protocol the wallet doesn't run;
 /// - of swap's scopes, only `swap`, and only when the request asked for it: a wallet never
 ///   provides swaps (`specs/swap/spec.md` Section 2);
+/// - `swap` when the request asked for it: the signer issues the scopes requested, and a user
+///   may decline only Homeserver paths (Dispatch wire 3.9);
 /// - with `swap`, `permissions` exactly what Paykit's scopes and `swap` need, in the
 ///   Dispatch's order (Dispatch wire 3.1, Several protocols).
 pub(crate) fn wallet_certificate(
@@ -363,6 +365,9 @@ pub(crate) fn wallet_certificate(
         } else if !paykit_lib::scopes::is_paykit_root(&root(scope)) {
             return None;
         }
+    }
+    if !swap && requested.iter().any(|scope| is_own_root(scope)) {
+        return None;
     }
     if swap {
         let paykit = paykit_lib::scopes::permissions_for(granted);
@@ -513,11 +518,6 @@ mod wallet_certificate_tests {
             wallet_certificate(&swap.scopes, &swap.scopes, &swap.permissions),
             Some(true)
         );
-        // The user may decline `swap`: the wallet then runs Paykit alone.
-        assert_eq!(
-            wallet_certificate(&swap.scopes, &paykit.scopes, &paykit.permissions),
-            Some(false)
-        );
     }
 
     #[test]
@@ -555,6 +555,11 @@ mod wallet_certificate_tests {
             wallet_certificate(&swap.scopes, &only_swap, SwapScope::Swap.permissions()),
             None
         );
+        // An approval that drops the `swap` asked for.
+        assert_eq!(
+            wallet_certificate(&swap.scopes, &paykit.scopes, &paykit.permissions),
+            None
+        );
         // Another protocol's scope.
         let mut chat = swap.scopes.clone();
         chat.push("chat".into());
@@ -564,9 +569,8 @@ mod wallet_certificate_tests {
         more.push(Permission::ListsManage);
         more.sort_by_key(|p| Permission::ALL.iter().position(|q| q == p));
         more.dedup();
-        if more != swap.permissions {
-            assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &more), None);
-        }
+        assert_ne!(more, swap.permissions);
+        assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &more), None);
         let fewer: Vec<Permission> = swap.permissions[1..].to_vec();
         assert_eq!(wallet_certificate(&swap.scopes, &swap.scopes, &fewer), None);
     }

@@ -194,7 +194,10 @@ impl NativeWallet {
     /// End `swap` reconciliation, once the host has done that protocol's restore steps and
     /// the user confirmed: it read `swap.swaps` and the swaps' claims, marked uncertain any
     /// own attempt missing from its journal, and released or withdrew the swap messages the
-    /// restore held (`specs/swap/spec.md` Section 9.3). A wallet that doesn't run `swap`
+    /// restore held (`specs/swap/spec.md` Section 9.3). These bindings have no call for those
+    /// steps yet, and none that sends a swap message or starts a swap: until they do, the host
+    /// calls this right after [`Self::end_confirmed_reconciliation`]. A swap message a restore
+    /// held stays undelivered after it (Dispatch spec 12.4). A wallet that doesn't run `swap`
     /// refuses it as invalid input.
     pub async fn end_swap_reconciliation(&self) -> Result<(), WalletError> {
         self.with_wallet(move |app| {

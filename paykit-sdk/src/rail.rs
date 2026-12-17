@@ -555,10 +555,11 @@ pub trait Rail: Send + Sync {
     /// An override uses the maker only to narrow what it can't place. A `Rail` routing among
     /// the wallet's methods checks the maker before it asks each one: it skips a method the
     /// maker never used and answers from the rest, so a method a maker never used isn't asked
-    /// about its attempts. An error from any method it asked wins over every other answer,
-    /// an outcome included, since a swap's funding method knows the same attempt ID, and a
-    /// swap's outcome wins over its funding method's, since funding isn't completion
-    /// (`specs/v0.2/capabilities-and-routing.md` Section 4.2); it
+    /// about its attempts. A swap's answer wins over its funding method's, which knows the
+    /// same attempt ID, an error from either included: funding isn't completion, and
+    /// completion comes from the swap's history (`specs/v0.2/capabilities-and-routing.md`
+    /// Section 4.2 items 4 and 5). Of the other answers, an error wins over `Ok(None)`, since
+    /// the method that failed to answer may hold the attempt; it
     /// answers `Ok(None)` only when it asked at least one method and each answered
     /// `Ok(None)`, and [`RailError::Unavailable`] when the maker used none it can ask.
     ///
