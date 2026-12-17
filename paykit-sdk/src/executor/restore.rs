@@ -18,7 +18,7 @@ use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
 use super::outcomes::PayerHistory;
 use super::ExecutorHistory;
-use super::{own_attempts_inventory, reconciled_usage, wallet_history, Accounting};
+use super::{reconciled_usage, wallet_history, Accounting};
 use crate::allowances::allowance_target;
 use crate::state::key;
 use crate::{Paykit, Result};
@@ -949,8 +949,8 @@ impl Paykit {
             Some(Some(inventory)) => Some(inventory),
             Some(None) if !checkpoint.restored && own_grants => {
                 own_lookups = true;
-                own_attempts_inventory(&*self.rail, self.app_id(), &proposed.terms.asset, &ledger)
-                    .await
+                self.own_attempts_inventory(&proposed.terms.asset, &ledger)
+                    .await?
             }
             Some(None) | None => None,
         };

@@ -62,70 +62,116 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
     rail.allowance_history(payer).await.ok()
 }
 
-/// This executor's own method's answer for each attempt its ledger lists that isn't `done`,
-/// in place of the account-wide history, for an executor that was never restored and has
-/// held every grant of the Allowance (Paykit spec 8.3, Own lookups outside a restore). Every
-/// attempt in such an executor's ledger is one this app made: the initial ledger is empty,
-/// and only its own executor batches add entries; the host answers the lookup for every
-/// installation of the App ID (Paykit spec 11). So its method's lookup answers for each of them, and `None` from a method that
-/// keeps its history for good means the attempt was never handed off ("Not listed"), the
-/// reading Paykit spec 7.2 already makes of an own attempt within the retention. A method
-/// whose history has a retention gives no answer this way, since an attempt's age can't be
-/// told from the ledger alone: `None`, which holds automatic payment, as an unreadable
-/// history does. A method without history, or a lookup that fails, answers `None` too.
-///
-/// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
-/// history. Outside a restore none exists without a rollback: the executor journals the
-/// attempt and writes its ledger entry and claim opening in one batch before the handoff
-/// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
-/// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
-async fn own_attempts_inventory(
-    rail: &dyn Rail,
-    maker: [u8; 16],
-    asset: &paykit_lib::Asset,
-    ledger: &Ledger,
-) -> Option<Vec<AllowanceHandoff>> {
-    let declaration = rail.declaration();
-    if !declaration.history || declaration.history_retention_ms.is_some() {
-        return None;
-    }
-    let open = ledger
-        .entries
-        .iter()
-        .filter(|entry| entry.outcome != Some(paykit_lib::allowances::EntryOutcome::Done))
-        .map(|entry| (entry.attempt_id, &entry.asset, &entry.value));
-    let compacted = ledger
-        .failed
-        .iter()
-        .map(|item| (item.attempt_id, asset, &item.value));
-    let mut handoffs = Vec::new();
-    for (attempt_id, asset, value) in open.chain(compacted) {
-        if let Some(handoff) = own_lookup(rail, maker, attempt_id, asset, value).await? {
-            handoffs.push(handoff);
-        }
-    }
-    Some(handoffs)
-}
+/// A lookup's answer for one attempt, as a resume keeps it: `None` for a lookup that failed,
+/// `Some(None)` for an attempt the method doesn't know.
+pub(crate) type LookupAnswer = Option<Option<RailOutcome>>;
 
-/// The own method's answer for one attempt, as [`own_attempts_inventory`] takes it:
-/// `Some(None)` for an attempt it doesn't know, which isn't listed, and `None` for a lookup
-/// that fails, which is no answer.
-async fn own_lookup(
-    rail: &dyn Rail,
-    maker: [u8; 16],
-    attempt_id: AttemptId,
-    asset: &paykit_lib::Asset,
-    value: &paykit_lib::Decimal,
-) -> Option<Option<AllowanceHandoff>> {
-    let outcome = rail.payment_by(attempt_id, maker).await.ok()?;
-    Some(outcome.map(|outcome| AllowanceHandoff {
-        attempt_id,
-        amount: paykit_lib::PaymentAmount {
-            value: value.clone(),
-            asset: asset.clone(),
-        },
-        outcome,
-    }))
+impl crate::Paykit {
+    /// This executor's own method's answer for each attempt its ledger lists that isn't
+    /// `done`, in place of the account-wide history, for an executor that was never restored
+    /// and has held every grant of the Allowance (Paykit spec 8.3, Own lookups outside a
+    /// restore). Every attempt in such an executor's ledger is one this app made: the initial
+    /// ledger is empty, and only its own executor batches add entries; the host answers the
+    /// lookup for every installation of the App ID (Paykit spec 11). So its method's lookup
+    /// answers for each of them, and `None` from a method that keeps its history for good
+    /// means the attempt was never handed off ("Not listed"), the reading Paykit spec 7.2
+    /// already makes of an own attempt within the retention. A method whose history has a
+    /// retention gives no answer this way, since an attempt's age can't be told from the
+    /// ledger alone: `None`, which holds automatic payment, as an unreadable history does. A
+    /// method without history, or a lookup that fails, answers `None` too.
+    ///
+    /// Each paid answer is kept with its proof as soon as it comes ([`Self::keep_own_paid`]),
+    /// before a later lookup can fail, and an attempt a resume already asked about takes the
+    /// answer it got, a failed lookup included: at most one lookup per attempt per resume
+    /// (Paykit spec 7.2).
+    ///
+    /// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
+    /// history. Outside a restore none exists without a rollback: the executor journals the
+    /// attempt and writes its ledger entry and claim opening in one batch before the handoff
+    /// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
+    /// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
+    pub(super) async fn own_attempts_inventory(
+        &mut self,
+        asset: &paykit_lib::Asset,
+        ledger: &Ledger,
+    ) -> crate::Result<Option<Vec<AllowanceHandoff>>> {
+        let declaration = self.rail.declaration();
+        if !declaration.history || declaration.history_retention_ms.is_some() {
+            return Ok(None);
+        }
+        let open = ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.outcome != Some(paykit_lib::allowances::EntryOutcome::Done))
+            .map(|entry| {
+                (
+                    entry.attempt_id,
+                    entry.obligation,
+                    &entry.asset,
+                    &entry.value,
+                )
+            });
+        let compacted = ledger
+            .failed
+            .iter()
+            .map(|item| (item.attempt_id, item.obligation, asset, &item.value));
+        let mut handoffs = Vec::new();
+        let mut answered = true;
+        for (attempt_id, obligation, asset, value) in open.chain(compacted) {
+            let known = self
+                .resume_lookups
+                .as_ref()
+                .and_then(|asked| asked.get(&attempt_id).cloned());
+            let answer = match known {
+                Some(answer) => answer,
+                None => {
+                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await.ok();
+                    if let Some(asked) = self.resume_lookups.as_mut() {
+                        asked.insert(attempt_id, answer.clone());
+                    }
+                    answer
+                }
+            };
+            let Some(answer) = answer else {
+                answered = false;
+                continue;
+            };
+            if let Some(RailOutcome::Paid(paid)) = &answer {
+                self.keep_own_paid(attempt_id, obligation, paid.clone())
+                    .await?;
+            }
+            if let Some(outcome) = answer {
+                handoffs.push(AllowanceHandoff {
+                    attempt_id,
+                    amount: paykit_lib::PaymentAmount {
+                        value: value.clone(),
+                        asset: asset.clone(),
+                    },
+                    outcome,
+                });
+            }
+        }
+        Ok(answered.then_some(handoffs))
+    }
+
+    /// Keep the own method's paid answer for an attempt of this app's journal, with its
+    /// proof, as the recheck of a failed entry keeps it (Paykit spec 7.2): the proof then
+    /// goes to the payee, and a backup carries it in the attempt's facts. An attempt the
+    /// journal no longer holds keeps the sighting the reconciliation writes.
+    async fn keep_own_paid(
+        &mut self,
+        attempt: AttemptId,
+        obligation: [u8; 32],
+        paid: crate::rail::RailPaid,
+    ) -> crate::Result<()> {
+        let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
+            return Ok(());
+        };
+        entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
+        let deadline = entry.deadline;
+        self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, false)
+            .await
+    }
 }
 
 /// What the payment method's history shows of an attempt.
