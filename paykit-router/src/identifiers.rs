@@ -1,14 +1,14 @@
 //! Normative Payment Endpoint Identifier facts table (`specs/payment-endpoint-identifier.md`
 //! Section 7).
 //!
-//! For automatic route solving and amount rounding to agree across wallets, payer and payee share
+//! For automatic routing and amount rounding to agree across wallets, payer and payee share
 //! versioned normative facts for each listed identifier: its canonical asset, smallest unit
 //! (`Rail::fraction_digits` / `paykit_lib::amount_for_endpoint`), and network where the identifier
 //! names one, along with informative settling proof-profile names (pending proof-profile
 //! specifications under `specs/v0.2/`).
 //!
 //! An identifier that is missing from the table, or whose entry was introduced in a table version
-//! newer than the reader supports, is ineligible for automatic route solving; user-initiated
+//! newer than the reader supports, is ineligible for automatic routing; user-initiated
 //! manual payments and Paykit spec 8.3 Allowances still work for any identifier the host's
 //! payment method supports.
 

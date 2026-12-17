@@ -94,6 +94,12 @@ Keep that exact archive for the release.
 The iOS build writes the release archive at
 `paykit-ffi/dist/ios/Paykit.xcframework.zip` and the prepared Swift sources under
 `paykit-ffi/dist/ios/Sources/Paykit/`. Keep this exact archive for upload.
+The committed Paykit.swift and WalletRedaction.swift in `paykit-ffi/bindings/ios/`
+belong to the archive the root `Package.swift` names. While `Package.swift` names
+the workspace version and its tag doesn't exist yet, the packages workflow fails
+unless both are byte-for-byte identical to the sources it generates. Once the
+version is tagged they stay as released, and the workflow compiles its consumer
+against fresh sources and a fresh archive instead.
 The AAR is `paykit-ffi/bindings/android/lib/build/outputs/aar/lib-release.aar`.
 For local debugging, run `paykit-ffi/build_ios.sh` or `paykit-ffi/build_android.sh`.
 
@@ -141,11 +147,22 @@ minification. An app that minifies should run its own build against the AAR.
    `Paykit.xcframework.zip` whose checksum you checked against `Package.swift`.
    Mark an alpha or candidate as a prerelease, then publish the release.
    Publishing starts both package workflows.
-3. The **Gradle Package** workflow checks out the tag, builds the AAR and
-   publishes `com.synonym:paykit-android:$VERSION` to GitHub Packages.
-   If publication has not occurred, the workflow also accepts the version
-   or tag as a manual input.
-4. The **npm Package** workflow checks that the tag, the workspace version and
+3. Each workflow takes the commit the tag named when the release was published,
+   the release event's commit, checks out the tag, and fails before building
+   unless the checkout is that commit. A tag moved after publication builds
+   nothing. The release's `target_commitish` isn't read: for a release made for
+   an existing tag, GitHub sets it to the default branch. The npm Package
+   workflow then checks out that one commit in every later job.
+   What the workflows check is that they build the commit the tag named. That the
+   commit is the approved one rests on the signed tag and on who may push `v*`
+   tags and publish releases (see [Before the first release](#before-the-first-release)).
+4. The **Gradle Package** workflow builds the AAR and publishes
+   `com.synonym:paykit-android:$VERSION` to GitHub Packages. If publication has
+   not occurred, run it by hand with the version or tag and the full 40-hex SHA
+   of the release commit; it builds only if the tag points at that commit. A
+   manual run trusts the person who starts it to name the approved commit:
+   only the tag check stands between that input and a publication.
+5. The **npm Package** workflow checks that the tag, the workspace version and
    `paykit-react-native/package.json` agree, builds the XCFramework and the
    Android libraries and bindings with the production `ubrn.config.yaml`, runs
    `npm run pack:check` and publishes `@synonymdev/react-native-paykit` with

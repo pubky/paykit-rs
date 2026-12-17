@@ -1,8 +1,11 @@
 //! Re-sends (Paykit spec 9, Paykit wire 4.12): an app that missed a message asks its sender,
 //! which re-sends what the request selects, at most once an hour per message.
 
-use paykit_sdk::ResendSelection;
+use paykit_lib::allowances::AllowanceTerms;
+use paykit_sdk::{AllowanceRole, AppScopes, Paykit, ResendSelection};
+use pubky_dispatch_client::app::AppEvent;
 use pubky_dispatch_client::clock::Clock;
+use serde_json::json;
 
 use crate::common::{draft, World, HOUR_MS};
 
@@ -116,4 +119,111 @@ async fn test_resend_time_selector_matches_a_later_resend_acceptance() {
     shop.receive(None).await.unwrap();
     let got = tablet.receive(None).await.unwrap();
     assert!(got.applied.contains(&sent.msg_id), "{got:?}");
+}
+
+/// The keys under `prefix` in `app`'s own Paykit state.
+async fn kept(app: &Paykit, prefix: &[u8]) -> usize {
+    app.app()
+        .protocol_scan("paykit", prefix)
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Whether `app` reads the message `msg_id`, or a copy of one it holds, in one receive.
+async fn reads(app: &mut Paykit, msg_id: &str) -> bool {
+    let summary = app.receive(None).await.unwrap();
+    summary.applied.iter().any(|id| id == msg_id)
+        || summary
+            .report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::Duplicate { .. }))
+}
+
+/// Sending a `resend_request` takes `paykit_contacts` (Paykit spec 3.1 "Outbound
+/// authorization", 3.3): a valid, signed request from an Allowance-only app is dropped at check
+/// 8. Its recipient queues no answer, re-sends nothing and spends none of its re-send budget, so
+/// the same request from an app of the identity holding `paykit_contacts` is answered at once.
+#[tokio::test]
+async fn test_resend_request_from_an_app_without_contacts_dropped() {
+    let w = World::new();
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().allowance().build().unwrap(),
+        )
+        .await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut watcher = w
+        .join(
+            &w.alice,
+            "watcher",
+            AppScopes::new().allowance().build().unwrap(),
+        )
+        .await;
+    watcher.app_mut().invite(&w.bob_id()).await.unwrap();
+    let terms = AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
+        "period_limits": [],
+        "lifetime_amount_limit": "0.10",
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let proposal = shop
+        .propose_allowance(w.alice_id(), AllowanceRole::Allowee, terms)
+        .await
+        .unwrap()
+        .msg_id;
+    assert!(reads(&mut watcher, &proposal).await);
+
+    // The Allowance-only app takes the proposal, so on its word alone bob would re-send it.
+    let ask = json!({ "msg_ids": [proposal.clone()] })
+        .as_object()
+        .cloned()
+        .unwrap();
+    w.clock.advance_ms(11 * 60_000);
+    let dropped = w.inject(
+        &w.alice,
+        "watcher",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.resend_request",
+        vec![],
+        ask.clone(),
+    );
+    let summary = shop.receive(None).await.unwrap();
+    assert!(!summary.applied.contains(&dropped), "{summary:?}");
+    assert_eq!(summary.resends, 0);
+    assert_eq!(kept(&shop, b"ans/").await, 0);
+    assert_eq!(kept(&shop, b"rs/").await, 0);
+    assert_eq!(kept(&shop, b"rsd/").await, 0);
+    assert!(!reads(&mut watcher, &proposal).await);
+
+    // A phone of alice's holding paykit_contacts joins and asks within the hour: bob re-sends.
+    let mut phone = w
+        .join(
+            &w.alice,
+            "phone",
+            AppScopes::new().allowance().contacts().build().unwrap(),
+        )
+        .await;
+    w.clock.advance_ms(11 * 60_000);
+    let answered = w.inject(
+        &w.alice,
+        "phone",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.resend_request",
+        vec![],
+        ask,
+    );
+    let summary = shop.receive(None).await.unwrap();
+    assert!(summary.applied.contains(&answered), "{summary:?}");
+    assert_eq!(kept(&shop, b"rs/").await, 1);
+    assert!(reads(&mut phone, &proposal).await);
 }
