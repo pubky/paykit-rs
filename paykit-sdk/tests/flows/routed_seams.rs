@@ -2354,3 +2354,29 @@ async fn test_handoff_window_allowance_conflicted_by_another_app_fails_the_waiti
     );
     assert!(w.rail.all_executions().is_empty());
 }
+
+#[tokio::test]
+async fn test_handoff_window_allowance_ended_by_another_app_closes_the_wait_at_the_next_resume() {
+    // Another own app ends the Allowance while the payment waits. Once this app receives
+    // the end, the first resume writes the waiting attempt failed (Paykit spec 8.3).
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (_, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("63", w.clock.now_ms())).await;
+    let mut phone = Box::pin(w.join(
+        &w.alice,
+        "phone",
+        AppScopes::new().allowance().build().unwrap(),
+    ))
+    .await;
+    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    phone.end_allowance(&record).await.unwrap();
+    payer.receive(None).await.unwrap();
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}

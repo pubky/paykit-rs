@@ -29,8 +29,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   back its Allowance reservation. The payment method is asked last, once per
   resume, and a lookup that fails only holds the attempt; an executor reads
   the account inventory again before the handoff, as when it opened the
-  attempt. A claim showing the waiting attempt `unknown` writes it `failed`
-  on the claim.
+  attempt, and checks its limits again with the attempt's own reservation
+  counted once: over a limit no outcome frees it is written `failed`, over one
+  whose room can come back it waits. A destination kept with the attempt that
+  has expired writes it `failed` at the resume as at funding. A claim showing
+  the waiting attempt `unknown` writes it `failed` on the claim.
 - A first handoff by hand stops on a record that shows the request paid,
   rejected or cancelled by anyone but the payee whose cancellation crosses it,
   and a repeat judges the own certificate by the service time (Paykit spec

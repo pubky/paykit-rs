@@ -2551,3 +2551,36 @@ async fn test_public_waiting_payment_without_a_request_held_on_an_unreadable_rec
         paykit_sdk::Stage::Attempted
     );
 }
+
+#[tokio::test]
+async fn test_public_waiting_payment_closed_at_resume_once_its_endpoint_record_expires() {
+    // The public endpoint record a waiting payment pays expires: the resume writes the
+    // attempt failed, as funding would, judging the record kept with it by both clocks with
+    // no read (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + DAY_MS));
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_without_request_staged(
+            public_to_bob(&w)
+                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.clock.advance_ms(DAY_MS + 1);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}

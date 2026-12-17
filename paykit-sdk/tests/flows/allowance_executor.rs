@@ -8049,3 +8049,236 @@ async fn test_allowance_executor_waiting_retry_ends_once_the_inventory_shows_the
     assert_eq!(world.rail.pay_calls(&retry), 0);
     assert_eq!(world.rail.all_pay_calls().len(), 1);
 }
+
+/// Terms with a lifetime limit of `lifetime` and the period limits `periods`.
+fn limited_terms(lifetime: Option<&str>, periods: serde_json::Value) -> AllowanceTerms {
+    AllowanceTerms::from_json(&json!({
+        "asset": "btc", "lifetime_amount_limit": lifetime, "period_limits": periods,
+        "per_payment_amount": null, "active_from": null, "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap()
+}
+
+/// How a staged payment's wait ends: in its commit, or by `fund_staged_attempt`.
+#[derive(Clone, Copy)]
+enum WaitEnds {
+    Proceed,
+    Fund,
+}
+
+/// Under `terms`, the executor pays `first`, which the method settles `first_paid`; then it
+/// stages a payment of `second`. While that waits, a failed first payment completes after all
+/// when `completes`, and the wait ends as `ends` says; one still waiting is then funded.
+/// Returns the second payment's result and attempt, with the world.
+async fn second_after_a_wait(
+    terms: AllowanceTerms,
+    first: &str,
+    first_paid: bool,
+    second: &str,
+    completes: bool,
+    ends: WaitEnds,
+) -> (
+    World,
+    std::result::Result<paykit_sdk::PayOutcome, paykit_sdk::PaykitError>,
+    Option<paykit_lib::AttemptId>,
+) {
+    let (world, mut payer, mut shop, key) =
+        Box::pin(first_grant_in(crate::common::store(), terms)).await;
+    world.rail.set_history_payer(payer.identity());
+    let earlier = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft(first, world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let attempt = Box::pin(payer.pay_under_allowance(&earlier, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    world.rail.settle(&attempt, first_paid);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    let later = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft(second, world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let rail = std::sync::Arc::clone(&world.rail);
+    let staged = Box::pin(payer.pay_under_allowance_staged(
+        &later,
+        &key,
+        |_ctx| async {
+            paykit_sdk::ExecutorDecision::Allow(
+                paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+            )
+        },
+        move |_staged| async move {
+            if completes {
+                rail.complete_after_failure(&attempt);
+            }
+            match ends {
+                WaitEnds::Proceed => paykit_sdk::CommitOutcome::Proceed,
+                WaitEnds::Fund => paykit_sdk::CommitOutcome::Pending,
+            }
+        },
+    ))
+    .await
+    .outcome;
+    // A wait the commit ended and the checks held stays waiting: funding it gives the hold.
+    let result = match (ends, staged) {
+        (_, Ok(paykit_sdk::PayOutcome::Pending { attempt_id, .. })) => {
+            let funded = Box::pin(payer.fund_staged_attempt(attempt_id)).await;
+            return (world, funded, Some(attempt_id));
+        }
+        (_, result) => result,
+    };
+    let attempt = result.as_ref().ok().map(paykit_sdk::PayOutcome::attempt_id);
+    (world, result, attempt)
+}
+
+/// Whether `result` refused the waiting payment for an Allowance limit, writing it failed
+/// when `ended`, or holds it, still pending, otherwise.
+fn refused_for_a_limit(
+    result: &std::result::Result<paykit_sdk::PayOutcome, paykit_sdk::PaykitError>,
+    ended: bool,
+) -> bool {
+    match result.as_ref().err().and_then(|e| e.refusal()) {
+        Some(paykit_sdk::Refusal::AttemptFailed(inner)) => {
+            ended && matches!(**inner, paykit_sdk::Refusal::NotAutomatic(_))
+        }
+        None => !ended && matches!(result, Ok(paykit_sdk::PayOutcome::Pending { .. })),
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_ends_past_the_lifetime_limit_a_late_payment_fills() {
+    // A payment of 60 fails, releasing its room; one of 50 is staged under a lifetime limit
+    // of 100; the 60 completes after all. When the wait ends, the 50 no longer fits, and no
+    // outcome frees the room: it is written failed and not paid (Paykit spec 7.2, 8.3).
+    for ends in [WaitEnds::Fund, WaitEnds::Proceed] {
+        let (world, result, _) = Box::pin(second_after_a_wait(
+            limited_terms(Some("100"), json!([])),
+            "60",
+            false,
+            "50",
+            true,
+            ends,
+        ))
+        .await;
+        assert!(refused_for_a_limit(&result, true), "{result:?}");
+        assert_eq!(world.rail.all_pay_calls().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_holds_past_a_period_limit_a_late_payment_fills() {
+    // The same under a day's amount limit, and under a day's payment count: the room comes
+    // back as the window rolls, so the wait holds, and nothing is paid; without the late
+    // completion, it is paid (Paykit spec 8.3).
+    let day = |amount: serde_json::Value, count: serde_json::Value| {
+        json!([{ "amount_limit": amount, "payment_count_limit": count,
+            "period": {"kind": "rolling", "every": 1, "unit": "day"} }])
+    };
+    // A lifetime limit with room for both, as terms need a monetary ceiling.
+    for periods in [day(json!("100"), json!(null)), day(json!(null), json!(1))] {
+        for ends in [WaitEnds::Fund, WaitEnds::Proceed] {
+            let (world, result, _) = Box::pin(second_after_a_wait(
+                limited_terms(Some("1000"), periods.clone()),
+                "60",
+                false,
+                "50",
+                true,
+                ends,
+            ))
+            .await;
+            assert!(refused_for_a_limit(&result, false), "{result:?}");
+            assert_eq!(world.rail.all_pay_calls().len(), 1);
+            // Without the late completion, the same payment goes out.
+            let (_, paid, _) = Box::pin(second_after_a_wait(
+                limited_terms(Some("1000"), periods.clone()),
+                "60",
+                false,
+                "50",
+                false,
+                ends,
+            ))
+            .await;
+            assert!(
+                matches!(paid, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+                "{paid:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_counts_its_own_reservation_once() {
+    // A payment that uses exactly the room left still goes out after its wait: its own
+    // reservation isn't counted again beside it (Paykit spec 8.3).
+    for ends in [WaitEnds::Fund, WaitEnds::Proceed] {
+        let (world, result, attempt) = Box::pin(second_after_a_wait(
+            limited_terms(Some("100"), json!([])),
+            "50",
+            true,
+            "50",
+            false,
+            ends,
+        ))
+        .await;
+        assert!(
+            matches!(result, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+            "{result:?}"
+        );
+        assert_eq!(world.rail.executions(&attempt.unwrap()), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_holds_while_an_earlier_payment_is_in_doubt() {
+    // The method reported the earlier attempt failed, and then answers it pending: an
+    // automatic payment is never made over that doubt, and it keeps waiting (Paykit spec 7.1).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    let (request, attempt) =
+        Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+    let paykit_sdk::PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = Box::pin(payer.pay_under_allowance_staged(
+        &request,
+        &key,
+        |_ctx| async {
+            paykit_sdk::ExecutorDecision::Allow(
+                paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+            )
+        },
+        |_staged| async { paykit_sdk::CommitOutcome::Pending },
+    ))
+    .await
+    .outcome
+    .unwrap()
+    else {
+        panic!("pending");
+    };
+    world.rail.report_lookup_pending(&attempt);
+    let held = Box::pin(payer.fund_staged_attempt(retry))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(held.refusal(), Some(paykit_sdk::Refusal::MayBePaid { .. })),
+        "{held:?}"
+    );
+    assert_eq!(world.rail.pay_calls(&retry), 0);
+    let waiting = payer
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == retry)
+        .unwrap();
+    assert!(waiting.commit_pending);
+}

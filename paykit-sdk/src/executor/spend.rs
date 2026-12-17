@@ -576,6 +576,30 @@ impl AllowanceReservation {
         Ok(())
     }
 
+    /// Check the limits again for the attempt `attempt`, reserved in this read's ledger,
+    /// as its reservation was checked ([`check_spend_limits`]): against the usage without
+    /// its own entry, so it counts once. Usage that can't hold the entry reserved, or a
+    /// ledger that doesn't list it, holds the payment (Paykit spec 7.2 step 1, 8.3).
+    pub(crate) fn limits_hold_own(&self, attempt: &paykit_lib::AttemptId) -> Result<()> {
+        let unaccounted = || {
+            crate::PaykitError::from(execution_held(
+                "the attempt's reservation isn't accounted for under this Allowance",
+            ))
+        };
+        let checked = &self.checked;
+        let own = checked
+            .ledger
+            .entries
+            .iter()
+            .find(|entry| &entry.attempt_id == attempt)
+            .ok_or_else(unaccounted)?;
+        let others = checked
+            .usage
+            .without_reserved(own, checked.at)
+            .map_err(|_| unaccounted())?;
+        check_spend_limits(&checked.terms, &others, &own.value)
+    }
+
     pub(crate) fn active_window(&self) -> Option<Condition> {
         let terms = &self.checked.terms;
         let start = terms.active_from.as_ref().map(|t| t.ms());
@@ -999,8 +1023,17 @@ impl Paykit {
         };
         let reservation = AllowanceReservation { key, id, checked };
         match reservation.refuse_seen_paid(self, &entry.obligation).await {
+            Ok(()) => {}
+            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                return Ok(true);
+            }
+        }
+        match reservation.limits_hold_own(&entry.attempt()?) {
             Ok(()) => Ok(false),
-            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => Err(error),
+            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
+            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
             Err(error) => {
                 crate::pay::unless_stop(error)?;
                 Ok(true)

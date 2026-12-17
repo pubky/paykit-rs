@@ -8515,12 +8515,14 @@ impl Paykit {
                 .await
             {
                 Ok(held) => Ok(held.then_some(FinalCheck::Hold)),
-                // The executor's fresh read found the Allowance ended or conflicted, or its
-                // inventory the obligation paid: the wait ends (Paykit spec 7.1, 8.3).
+                // The executor's fresh read found the Allowance ended or conflicted, its
+                // inventory the obligation paid, or a limit with no room that comes back: the
+                // wait ends (Paykit spec 7.1, 8.3).
                 Err(PaykitError::Refused(
                     refusal @ (Refusal::AllowanceEnded
                     | Refusal::AllowanceConflicted
-                    | Refusal::AlreadyPaid),
+                    | Refusal::AlreadyPaid
+                    | Refusal::NotAutomatic(_)),
                 )) if renewed => Ok(Some(FinalCheck::Refused(refusal))),
                 Err(error) => Err(error),
             };
@@ -8600,6 +8602,22 @@ impl Paykit {
         }
         if self.payment_deadline_passed(entry, now)? {
             return ended(Refusal::DeadlinePassed);
+        }
+        // The signed destination kept with the attempt, judged with no read by both clocks,
+        // as the handoff judges it: one past its expiry is never paid (Paykit spec 7.2).
+        let clocks = crate::destination::Clocks {
+            device: now,
+            service: self.service_time(),
+        };
+        if let Err(why) = crate::destination::carries_under(
+            &entry.payee,
+            &entry.destination,
+            &entry.kept_carrier(&self.identity())?,
+            entry.request_hash()?.as_ref(),
+            None,
+            clocks,
+        ) {
+            return ended(Refusal::Destination(why));
         }
         if allowance_expired(entry, now, self.service_time()) {
             return ended(Refusal::NotAutomatic(

@@ -466,8 +466,11 @@ automatic payment marked manual only, held by a block floor raised past its
 request or past its Billing Period's automatic window, or too little time left
 before the attempt's orphan age. The payment method is asked about earlier
 attempts only after these checks, and an executor reads the account inventory
-again before the handoff; a lookup that fails, or an earlier payment still in
-doubt for an automatic one, leaves the attempt waiting. A hold placed during
+and checks the Allowance's limits again before the handoff, counting the
+attempt's own reservation once; a lookup that fails, an earlier payment still in
+doubt for an automatic one, or a limit whose room can come back leaves the
+attempt waiting, while a limit no outcome frees, or a destination past its
+expiry, writes it `failed`. A hold placed during
 the wait, such as a `missed` feed item, returns `Refusal::HeldAfterRestore`,
 and a record that doesn't read returns `Refusal::NotNow`; both leave the
 attempt waiting: show the hold, and

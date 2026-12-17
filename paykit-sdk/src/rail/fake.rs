@@ -179,6 +179,15 @@ impl FakeRail {
         true
     }
 
+    /// Answer a lookup of `key` ([`crate::rail::Rail::payment`]) as still pending from now
+    /// on, as a method that reported the payment failed and then doubts it, while the account
+    /// inventory keeps its outcome.
+    pub fn report_lookup_pending(&self, key: &AttemptId) {
+        self.lock()
+            .held_lookup_outcomes
+            .insert(*key, RailOutcome::Pending);
+    }
+
     /// Keep reporting the current outcome in the account inventory while the
     /// payment and its individual proof can complete. Returns whether it was known.
     pub fn hold_history_outcome(&self, key: &AttemptId) -> bool {
