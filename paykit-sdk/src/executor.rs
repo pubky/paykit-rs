@@ -62,9 +62,9 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
     rail.allowance_history(payer).await.ok()
 }
 
-/// A lookup's answer for one attempt, as a resume keeps it: `None` for a lookup that failed,
-/// `Some(None)` for an attempt the method doesn't know.
-pub(crate) type LookupAnswer = Option<Option<RailOutcome>>;
+/// A lookup's answer for one attempt, as a resume keeps it: the method's error for a lookup
+/// that failed, `Ok(None)` for an attempt the method doesn't know.
+pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailError>;
 
 /// The method lookups a resume made, by attempt, kept only while that resume runs: each
 /// attempt is asked at most once per resume (Paykit spec 7.2). The resume holds a
@@ -102,6 +102,11 @@ impl ResumeLookups {
         self.held()
             .as_ref()
             .and_then(|asked| asked.get(attempt).cloned())
+    }
+
+    /// Whether a resume is running.
+    pub(crate) fn active(&self) -> bool {
+        self.held().is_some()
     }
 
     /// Keep `answer` for `attempt` while a resume runs; nothing outside one.
@@ -167,12 +172,12 @@ impl crate::Paykit {
             let answer = match self.resume_lookups.get(&attempt_id) {
                 Some(answer) => answer,
                 None => {
-                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await.ok();
+                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
                     self.resume_lookups.note(attempt_id, answer.clone());
                     answer
                 }
             };
-            let Some(answer) = answer else {
+            let Ok(answer) = answer else {
                 answered = false;
                 continue;
             };
@@ -197,34 +202,40 @@ impl crate::Paykit {
     /// Keep the own method's paid answer for an attempt of this app's journal, with its
     /// proof, as the recheck of a failed entry keeps it (Paykit spec 7.2): the proof then
     /// goes to the payee, and a backup carries it in the attempt's facts. Every paid answer
-    /// also leaves a sighting of the payment, an attempt the journal no longer holds or
-    /// whose payment the pay flow still finishes included.
+    /// for an attempt the journal holds also leaves a sighting of the payment, one whose
+    /// payment the pay flow still finishes included.
     async fn keep_own_paid(
         &mut self,
         attempt: AttemptId,
         obligation: [u8; 32],
         paid: crate::rail::RailPaid,
     ) -> crate::Result<()> {
-        let entry = self.journal_entry_on(&attempt, &obligation).await?;
-        // The sighting first, for every entry: one the pay flow still owns, or one the journal
-        // no longer holds, keeps at least that (Paykit spec 7.1, No new attempt once paid).
-        // An entry with no deadline left keeps it as one without a deadline does.
-        let deadline = entry.as_ref().and_then(|entry| entry.deadline);
-        self.saw_paid(
-            &attempt,
-            obligation,
-            crate::journal::PaidSource::PaidHistory,
-            deadline,
-        )
-        .await?;
-        let Some(mut entry) = entry else {
+        // An attempt the journal no longer holds is past its obligation's deadline and 30
+        // days: its sighting comes from the reconciliation's own read, with the claim's
+        // deadline, and isn't named again here (Paykit spec 7.1).
+        let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
             return Ok(());
         };
-        // Only a finished entry learns the proof here ([`Self::keep_paid_answer`]); its claim
-        // shows `failed` as the recheck reads it.
+        let source = crate::journal::PaidSource::PaidHistory;
+        if !self
+            .held_sighting(&attempt, obligation)
+            .await?
+            .is_some_and(|seen| seen.source.standing() >= source.standing())
+        {
+            self.saw_paid(&attempt, obligation, source, entry.deadline)
+                .await?;
+        }
+        // A finished entry the recheck asks about learns the proof there, in this resume,
+        // with its report (Paykit spec 7.2); outside a resume, or for another finished entry,
+        // it learns it here ([`Self::keep_paid_answer`]), its claim showing `failed` as the
+        // recheck reads it.
+        if self.resume_lookups.active() && (entry.failed_by_method || entry.ask_method) {
+            return Ok(());
+        }
         if entry.stage == crate::journal::Stage::Finished {
             entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
         }
+        let deadline = entry.deadline;
         self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, false)
             .await
     }
@@ -514,13 +525,15 @@ mod tests {
         // guard drops with its future (Paykit spec 7.2).
         let lookups = ResumeLookups::default();
         let id = AttemptId::from_bytes([5; 16]);
-        lookups.note(id, Some(Some(RailOutcome::Failed)));
+        lookups.note(id, Ok(Some(RailOutcome::Failed)));
         assert!(lookups.get(&id).is_none());
         let guard = lookups.start();
-        lookups.note(id, Some(Some(RailOutcome::Failed)));
-        assert_eq!(lookups.get(&id), Some(Some(Some(RailOutcome::Failed))));
+        assert!(lookups.active());
+        lookups.note(id, Ok(Some(RailOutcome::Failed)));
+        assert_eq!(lookups.get(&id), Some(Ok(Some(RailOutcome::Failed))));
         drop(guard);
         assert!(lookups.get(&id).is_none());
+        assert!(!lookups.active());
     }
 
     #[test]

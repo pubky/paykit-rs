@@ -718,7 +718,7 @@ async fn test_allowance_resume_asks_each_failed_attempt_once() {
     for _ in 0..2 {
         let asked = world.rail.lookups_asked(&attempt_id);
         Box::pin(payer.resume_payments()).await.unwrap();
-        assert!(world.rail.lookups_asked(&attempt_id) <= asked + 1);
+        assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
     }
 }
 
