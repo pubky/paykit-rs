@@ -50,6 +50,9 @@ pub const RECOVERY: &str = "paykit_recovery";
 pub const CONTACTS: &str = "paykit_contacts";
 /// `paykit_manage_contacts`: change the contacts and the deny list (Paykit spec 3.1).
 pub const MANAGE_CONTACTS: &str = "paykit_manage_contacts";
+/// `paykit_prune`: delete `payer_activity`, `payee_activity` and `payment_lists` records; no
+/// v0.2 certificate holds it (Paykit spec 3.1, 6).
+pub const PRUNE: &str = "paykit_prune";
 /// `paykit_ext`, the name of the extension scopes `paykit_ext:<prefix>` (Paykit spec 3.1).
 pub const EXTENSION: &str = "paykit_ext";
 
@@ -350,6 +353,11 @@ pub fn check_scopes(scopes: &[String]) -> Result<()> {
     let mut extensions = 0usize;
     let mut labels = 0usize;
     for name in scopes {
+        // Paykit spec 3.1, 6: `paykit_prune` is held by no app in v0.2, so verifiers and the
+        // signer refuse any certificate or request naming it.
+        if name == PRUNE {
+            return invalid("Paykit spec 3.1: no v0.2 certificate holds paykit_prune");
+        }
         match PaykitScope::classify(name) {
             ScopeName::Malformed => {
                 return invalid("Paykit wire 3.1: a malformed extension or labelled selling scope");
@@ -1515,5 +1523,23 @@ mod tests {
         check_scopes(&scopes).unwrap();
         assert!(permissions_for(&scopes).is_empty());
         assert!(!holds_paykit_scope(&scopes));
+    }
+
+    #[test]
+    fn test_scopes_reject_paykit_prune_in_v02() {
+        // Paykit spec 3.1, 6: no v0.2 certificate or app request holds `paykit_prune`, and it
+        // adds no permissions or scope keys.
+        let prune = owned(&[PRUNE]);
+        assert!(check_scopes(&prune).is_err());
+        assert!(check_requested_scopes(&prune).is_err());
+        assert!(permissions_for(&prune).is_empty());
+        assert!(keyed_scopes(&prune).is_empty());
+        assert!(!holds_paykit_scope(&prune));
+        assert!(!holds_other_protocol(&prune));
+        let with_pay = owned(&[PAY, CONTACTS, PRUNE]);
+        assert!(check_scopes(&with_pay).is_err());
+        assert!(check_requested_scopes(&with_pay).is_err());
+        let with_other = owned(&["chat", PRUNE]);
+        assert!(check_scopes(&with_other).is_err());
     }
 }

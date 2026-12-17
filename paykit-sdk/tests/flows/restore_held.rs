@@ -101,7 +101,9 @@ async fn released(app: &mut Paykit, id: &str) {
     panic!("the held message {id} was never released");
 }
 
-async fn cancellation_backup(w: &World) -> (Paykit, RequestRef, String, PaykitBackup) {
+/// The shop's cancellation of the request it sent, recorded in its sale and queued, never
+/// sent: the wallet and the shop, the request, the sale's record key and the cancellation.
+async fn queued_cancellation(w: &World) -> (Paykit, Paykit, RequestRef, [u8; 32], String) {
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
@@ -110,6 +112,11 @@ async fn cancellation_backup(w: &World) -> (Paykit, RequestRef, String, PaykitBa
     shop.app_mut().hold_queued(&w.alice_id()).await.unwrap();
     let id = shop.cancel_sent_request(&sale, None).await.unwrap();
     shop.app_mut().release_queued(&w.alice_id()).await.unwrap();
+    (wallet, shop, request, sale, id)
+}
+
+async fn cancellation_backup(w: &World) -> (Paykit, RequestRef, String, PaykitBackup) {
+    let (wallet, mut shop, request, _, id) = Box::pin(queued_cancellation(w)).await;
     let backup = shop.backup().await.unwrap();
     (wallet, request, id, backup)
 }
@@ -1497,29 +1504,59 @@ async fn test_restore_held_rejection_of_a_subscription_accepted_elsewhere_is_tol
 #[tokio::test]
 async fn test_restore_held_payer_only_cancellation_without_its_record_is_withdrawn() {
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let wallet = w.wallet("wallet").await;
     // A cancellation with no side kept and no payer record: a payer-only app can't hold it
     // as a payee's, so it is withdrawn rather than left to wait (Paykit spec 7.2).
-    let mut cancellation = OutgoingMessage::new(
-        w.bob_id(),
-        "paykit.payment_request_cancellation",
-        Default::default(),
-    );
-    cancellation.refs.push([7; 32]);
-    let id = wallet.app_mut().queue(cancellation).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    let mut withdrawn = 0;
-    for _ in 0..8 {
-        let report = wallet.receive(None).await.unwrap();
-        withdrawn += report.held_messages.withdrawn;
-        if !report.report.more && report.records_unlisted.is_none() {
-            break;
-        }
-    }
-    assert_eq!(withdrawn, 1);
-    assert!(!held(&wallet, &id).await);
+    Box::pin(unrecorded_cancellation_withdrawn(&w, wallet, &w.alice)).await;
+}
+
+/// A held stop with no kept side, under a certificate that neither pays nor reads the
+/// payee's records: no record of this app's can hold it, so it is withdrawn and told as
+/// every withdrawal of a message that may have been delivered is, as `DeliveryUnknown`, and
+/// no `StopNotRecorded` notice follows, at once or at a later receive (Paykit spec 7.2).
+#[tokio::test]
+async fn test_restore_held_cancellation_of_unknown_side_is_withdrawn_under_a_certificate_that_does_not_pay(
+) {
+    let w = World::new();
+    let app = w
+        .join(
+            &w.alice,
+            "budget",
+            AppScopes::new().allowance().build().unwrap(),
+        )
+        .await;
+    Box::pin(unrecorded_cancellation_withdrawn(&w, app, &w.alice)).await;
+}
+
+/// `app`, signed by `who`, queues a cancellation of bob's request with no side kept and no
+/// record of it, is backed up and restored: the restore withdraws the cancellation, told as
+/// `DeliveryUnknown`, and no `StopNotRecorded` notice follows.
+async fn unrecorded_cancellation_withdrawn(w: &World, mut app: Paykit, who: &TestSigner) {
+    let request = RequestRef {
+        payee: w.bob_id(),
+        request_hash: [7; 32],
+    };
+    let id = queue_unrecorded_stop(
+        &mut app,
+        &request,
+        paykit_lib::Kind::PaymentRequestCancellation,
+    )
+    .await;
+    let backup = app.backup().await.unwrap();
+    drop(app);
+    let mut app = Box::pin(restore(w, who, store(), &backup)).await;
+    Box::pin(assert_stop_withdrawn_silently(&mut app, &id)).await;
+}
+
+/// `stop` is withdrawn and told as every withdrawal of a message that may have been
+/// delivered is, as `DeliveryUnknown`, and no `StopNotRecorded` notice follows, at once or
+/// at a later receive.
+async fn assert_stop_withdrawn_silently(app: &mut Paykit, stop: &str) {
+    assert!(held(app, stop).await);
+    Box::pin(assert_stop_withdrawn(app, stop)).await;
+    assert!(!held(app, stop).await);
+    app.receive(None).await.unwrap();
+    assert!(stop_notice_ids(app, stop).await.is_empty());
 }
 
 async fn pay_with_period_details(
@@ -1660,6 +1697,17 @@ async fn queued_shop_end(w: &World) -> (Paykit, Paykit, [u8; 32], String) {
 async fn allowance_record(app: &Paykit, key: &[u8; 32]) -> AllowanceRecord {
     let held = app.app().shared_record(key).await.unwrap().unwrap();
     AllowanceRecord::read(held.content.value().unwrap(), &app.identity()).unwrap()
+}
+
+/// The activity record `app` holds at `key`, read as `who`'s on `side`.
+async fn activity_record(
+    app: &Paykit,
+    key: &[u8; 32],
+    who: &[u8; 32],
+    side: ActivitySide,
+) -> ActivityRecord {
+    let held = app.app().shared_record(key).await.unwrap().unwrap();
+    ActivityRecord::read(held.content.value().unwrap(), who, side).unwrap()
 }
 
 // A carried Allowance end waits for the key to its record. Once the record opens,
@@ -1868,82 +1916,6 @@ async fn test_restore_held_divergent_allowance_end_released_after_confirmation()
     Box::pin(confirm_held_divergent(&mut shop, record, &end)).await;
 }
 
-async fn mark_payer_loss(wallet: &mut Paykit, request: &RequestRef) -> ActivityRecord {
-    let target = outcome_record::payer_record(request);
-    let key = wallet.app().record_key(&target).unwrap();
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let own = wallet.identity();
-    let mut record =
-        ActivityRecord::read(held.content.value().unwrap(), &own, ActivitySide::Payer).unwrap();
-    record.lost_to_delete = Some([73; 32]);
-    let written = wallet
-        .app_mut()
-        .put_record(&target, &record.to_json().unwrap(), Vec::new())
-        .await
-        .unwrap();
-    let current =
-        ActivityRecord::read(written.content.value().unwrap(), &own, ActivitySide::Payer).unwrap();
-    assert_eq!(current.lost_to_delete, record.lost_to_delete);
-    current
-}
-
-// restore_held.rs:615 returns the marked record so line 542 can release its exact proof.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_releases_the_recorded_proof() {
-    let w = World::new();
-    let (mut wallet, mut shop, request, (attempt, proof), backup) =
-        Box::pin(carried_proof(&w)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.proof.unwrap().message().msg_id, proof);
-    assert!(record.receipt.is_none());
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    Box::pin(released(&mut wallet, &proof)).await;
-    receive_message(&mut shop, &proof).await;
-    assert_eq!(w.rail.pay_calls(&attempt), 1);
-}
-
-// restore_held.rs:482 releases the recorded rejection even when the record names a delete.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_releases_the_recorded_rejection() {
-    let w = World::new();
-    let (mut wallet, request, stop, mut shop, backup) =
-        Box::pin(carried_rejection(&w, store())).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.response.unwrap().message().msg_id, stop);
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    Box::pin(released(&mut wallet, &stop)).await;
-    receive_message(&mut shop, &stop).await;
-}
-
-// restore_held.rs:535 withdraws a proof when the marked record holds its attempt's receipt.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_withdraws_the_receipted_proof() {
-    let w = World::new();
-    let (mut wallet, mut shop, request, (attempt, proof), backup) =
-        Box::pin(carried_proof(&w)).await;
-    let receipt = Box::pin(deliver_proof_and_receipt(&mut wallet, &mut shop, &proof)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert_eq!(record.proof.unwrap().message().msg_id, proof);
-    assert_eq!(record.receipt.unwrap().message().msg_id, receipt);
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    assert!(held(&wallet, &proof).await);
-    let counts = decisions_through_listing(&mut wallet).await;
-    // The acceptance and the receipted proof are both in the backup.
-    assert_eq!(
-        (
-            counts.released,
-            counts.withdrawn,
-            counts.still_held.unwrap()
-        ),
-        (0, 2, 0)
-    );
-    assert!(!held(&wallet, &proof).await);
-    assert_eq!(w.rail.pay_calls(&attempt), 1);
-}
-
 /// The subject of the one stop notice of the held stop `id`.
 async fn stop_subject(app: &Paykit, id: &str) -> paykit_sdk::Notice {
     let mut notices: Vec<_> = app
@@ -2090,22 +2062,6 @@ async fn stop_notice_ids(app: &Paykit, id: &str) -> Vec<String> {
         .filter(|n| n.kind == NoticeKind::StopNotRecorded && n.msg_id.as_deref() == Some(id))
         .map(|n| n.id)
         .collect()
-}
-
-// restore_held.rs:499 checks whether the marked request is open when its rejection is absent.
-#[tokio::test]
-async fn test_restore_held_lost_to_delete_withdraws_the_unrecorded_rejection() {
-    let w = World::new();
-    let (mut wallet, request, stop, backup) = Box::pin(unrecorded_rejection(&w)).await;
-    let record = mark_payer_loss(&mut wallet, &request).await;
-    assert!(record.response.is_none() && record.cancellation.is_none());
-    drop(wallet);
-    let mut wallet = Box::pin(restore(&w, &w.alice, store(), &backup)).await;
-    assert!(held(&wallet, &stop).await);
-    withdrawn(&mut wallet).await;
-    assert!(!held(&wallet, &stop).await);
-    wallet.receive(None).await.unwrap();
-    assert_eq!(stop_notice_ids(&wallet, &stop).await.len(), 1);
 }
 
 async fn queue_list_request(wallet: &mut Paykit, to: [u8; 32]) -> String {
@@ -2381,7 +2337,7 @@ async fn test_restore_held_expired_list_without_history_still_sends_a_fresh_with
     let original = queue_unpublished_list(&w, &mut shop, to).await;
     assert!(shop
         .app()
-        .records_of("private_list_publications")
+        .records_of("paykit.private_list_publications")
         .await
         .unwrap()
         .is_empty());
@@ -2915,13 +2871,7 @@ async fn test_restore_held_kept_payee_cancellation_holds_the_payer_rejection() {
     let cancellation = shop.cancel_sent_request(&sale, None).await.unwrap();
     let kept = crate::one_time::stop_key(&w, &wallet, request.request_hash);
     assert_held_for_placement(&mut wallet, &stop, &kept).await;
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let before = ActivityRecord::read(
-        held.content.value().unwrap(),
-        &w.alice_id(),
-        ActivitySide::Payer,
-    )
-    .unwrap();
+    let before = activity_record(&wallet, &key, &w.alice_id(), ActivitySide::Payer).await;
     assert_eq!(before.response.unwrap().message().msg_id, stop);
     assert!(before.cancellation.is_none());
 
@@ -2933,14 +2883,85 @@ async fn test_restore_held_kept_payee_cancellation_holds_the_payer_rejection() {
         .await
         .unwrap()
         .is_none());
-    let held = wallet.app().shared_record(&key).await.unwrap().unwrap();
-    let after = ActivityRecord::read(
-        held.content.value().unwrap(),
-        &w.alice_id(),
-        ActivitySide::Payer,
-    )
-    .unwrap();
+    let after = activity_record(&wallet, &key, &w.alice_id(), ActivitySide::Payer).await;
     assert_eq!(after.cancellation.unwrap().message().msg_id, cancellation);
+}
+
+/// The payer's rejection, refused by the sale's record and kept as a stored entry, holds
+/// the shop's carried cancellation until it is written. The record then holds the payer's
+/// stop, which makes the cancellation moot: it is withdrawn with no notice (Paykit spec 7.2).
+#[tokio::test]
+async fn test_restore_held_stored_payer_rejection_holds_the_payee_cancellation() {
+    let w = World::new();
+    let (mut wallet, mut shop, request, sale, stop) = Box::pin(queued_cancellation(&w)).await;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let (mut shop, placement) = Box::pin(restore_before_placement(&w, &w.bob, &backup, sale)).await;
+    let rejection = wallet.reject_request(&request, None).await.unwrap();
+    wallet.flush().await.unwrap();
+    let note = format!(
+        "se/{}/{rejection}",
+        pubky_dispatch_core::enc::b64(&w.alice_id())
+    );
+    Box::pin(assert_held_for_placement(&mut shop, &stop, note.as_bytes())).await;
+    assert_note_unplaced(&shop, &note).await;
+    assert!(stop_notice_ids(&shop, &stop).await.is_empty());
+
+    placement.refusing.store(false, Ordering::Relaxed);
+    Box::pin(assert_stop_withdrawn(&mut shop, &stop)).await;
+    assert!(shop
+        .app()
+        .protocol_get("paykit", note.as_bytes())
+        .await
+        .unwrap()
+        .is_none());
+    let record = activity_record(&shop, &sale, &w.bob_id(), ActivitySide::Payee).await;
+    assert_eq!(record.response.unwrap().message().msg_id, rejection);
+}
+
+/// A carried cancellation whose side was not kept, under a certificate that reads the
+/// payee's records: the sale holds it, so it is released and its side is kept again
+/// (Paykit spec 7.2, 8.1).
+#[tokio::test]
+async fn test_restore_held_cancellation_of_unknown_side_is_released_from_the_payee_record() {
+    let w = World::new();
+    let (mut wallet, mut shop, request, _, stop) = Box::pin(queued_cancellation(&w)).await;
+    let side = format!("side/{stop}");
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Delete {
+                key: side.clone().into_bytes(),
+            }],
+        )
+        .await
+        .unwrap();
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let mut shop = Box::pin(restore(&w, &w.bob, store(), &backup)).await;
+    assert!(shop
+        .app()
+        .protocol_get("paykit", side.as_bytes())
+        .await
+        .unwrap()
+        .is_none());
+
+    Box::pin(released(&mut shop, &stop)).await;
+    assert!(stop_notice_ids(&shop, &stop).await.is_empty());
+    let kept = shop
+        .app()
+        .protocol_get("paykit", side.as_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(kept["d"]["msg_id"], stop.as_str());
+    assert_eq!(kept["d"]["side"], "payee");
+    receive_message(&mut wallet, &stop).await;
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        RequestStatus::Cancelled
+    );
 }
 
 // allowances/delivery.rs:288 waits for the kept end before releasing our recorded end.

@@ -6,7 +6,8 @@ use std::sync::Arc;
 /// One event in a receive report, with its durable duty identity when applicable.
 #[derive(uniffi::Record)]
 pub struct WalletEvent {
-    /// Opaque duty ID to use when acknowledging a processed prefix.
+    /// Opaque duty ID to use when acknowledging a processed prefix. For a `RecordBaseUnread`
+    /// with `EntryUnverified`, also the `told` argument of `build_on_held_record`.
     pub id: Option<Vec<u8>>,
     /// The protocols that still own this duty.
     pub owners: Vec<String>,

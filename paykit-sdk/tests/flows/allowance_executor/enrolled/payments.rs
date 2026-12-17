@@ -26,7 +26,7 @@ pub(super) async fn unanswered_reservation(
     Box::pin(finish_listing(&mut payer)).await;
     let initial = payer
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await?
         .pop()
         .ok_or("missing initial ledger")?;
@@ -464,7 +464,7 @@ async fn restore_after_first_payment(
     world.advance_ms(paykit_sdk::LISTS_REFRESH_MS + 1);
     Box::pin(finish_listing(&mut payer)).await;
     Box::pin(finish_listing(&mut payer)).await;
-    let floors = payer.app().records_of("block_floor").await?;
+    let floors = payer.app().records_of("paykit.block_floor").await?;
     assert_eq!(floors.len(), 1);
     let floor = paykit_lib::records::BlockFloorRecord::read(floors[0].content.value().unwrap())?;
     let after = floor.floor_ms + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1;

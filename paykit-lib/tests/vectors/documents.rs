@@ -144,7 +144,7 @@ fn check_certificate_rejections(keys: &Keys, d: &Value) {
     let alice = pubky(ALICE);
     let identity = keys.identity(&alice);
     let cases = arr(&d["certificate_rejections"], "cases");
-    assert_eq!(cases.len(), 2);
+    assert_eq!(cases.len(), 3);
     for case in cases {
         let name = st(case, "name");
         let doc = signed(&case["signed"]);
@@ -174,10 +174,17 @@ fn check_certificate_rejections(keys: &Keys, d: &Value) {
             "{name}"
         );
         let error = verify_certificate(&doc, &alice).unwrap_err().to_string();
-        assert!(
-            error.contains("Paykit spec 3.2") && error.contains("permissions"),
-            "{name}: {error}"
-        );
+        if name.starts_with("paykit_prune:") {
+            assert!(
+                error.contains("Paykit spec 3.1") && error.contains("paykit_prune"),
+                "{name}: {error}"
+            );
+        } else {
+            assert!(
+                error.contains("Paykit spec 3.2") && error.contains("permissions"),
+                "{name}: {error}"
+            );
+        }
     }
 }
 
@@ -867,7 +874,7 @@ pub(crate) fn generate(keys: &Keys) {
 }
 
 /// The cases of `certificate_rejections`: their names, scopes and permissions.
-const CERTIFICATE_REJECTIONS: [CertCase; 2] = [
+const CERTIFICATE_REJECTIONS: [CertCase; 3] = [
     (
         "extra: lists.manage kept after paykit_manage_contacts is gone",
         "wallet",
@@ -889,6 +896,17 @@ const CERTIFICATE_REJECTIONS: [CertCase; 2] = [
             Permission::ClaimsWrite,
             LISTS_READ,
             Permission::ListsManage,
+        ],
+    ),
+    (
+        "paykit_prune: held by no v0.2 certificate",
+        "wallet",
+        &["paykit_pay", "paykit_contacts", "paykit_prune"],
+        &[
+            Permission::ClaimsRead,
+            Permission::ClaimsWrite,
+            LISTS_READ,
+            ADD,
         ],
     ),
 ];

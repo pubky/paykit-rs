@@ -1529,80 +1529,6 @@ async fn restore_before_original_completion(answered: bool, priced: bool) {
 }
 
 #[tokio::test]
-async fn test_period_payments_retained_delete_holds_the_period_after_claim_retention() {
-    let w = World::new();
-    let mut shop = w.shop().await;
-    let mut first = w.wallet("payer").await;
-    let (request, _) = subscribed(&w, &mut shop, &mut first).await;
-    let period = january();
-    let attempt = by_user(&mut first, &request, period, PayOptions::default())
-        .await
-        .unwrap()
-        .attempt_id();
-    let obligation = period_obligation(&first, period).await;
-    let issued = period_record(&w, &first, &request, period).await.unwrap();
-    assert_eq!(proof_of(&issued).1.attempt_id, attempt);
-    let mut other = w.wallet("other-payer").await;
-    let natural = period_natural(&request, period);
-    let deleted = other
-        .app_mut()
-        .delete_record(&natural_target(&natural), Vec::new())
-        .await
-        .unwrap();
-    assert_eq!(
-        deleted.content,
-        pubky_dispatch_client::app::RecordContent::Deleted
-    );
-    w.clock.advance_ms(401 * DAY_MS);
-    let base = store();
-    let mut wallet = w.wallet_on("later-payer", Arc::clone(&base)).await;
-    let id = wallet.app_id();
-    assert!(wallet
-        .app_mut()
-        .read_claim(&obligation)
-        .await
-        .unwrap()
-        .is_none());
-    let key = period_key(&wallet, &request, period);
-    let mut backup = None;
-    for visit in 0..3 {
-        wallet.receive(None).await.unwrap();
-        let before = puts(&w, &wallet, &natural).len();
-        let attempts_before = attempt_conditions(&w, &obligation).len();
-        let error = by_user(&mut wallet, &request, period, PayOptions::default())
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error.refusal(), Some(Refusal::RecordHeld(_))),
-            "visit {visit}: {error:?}"
-        );
-        let held = wallet
-            .app()
-            .shared_record(&key)
-            .await
-            .unwrap()
-            .expect("pay_period checked the retained deletion");
-        assert_eq!(held.version, deleted.version, "visit {visit}");
-        assert_eq!(held.content, deleted.content);
-        assert_eq!(puts(&w, &wallet, &natural).len(), before);
-        assert_eq!(attempt_conditions(&w, &obligation).len(), attempts_before);
-        assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
-        if visit == 0 {
-            backup = Some(wallet.backup().await.unwrap());
-            drop(wallet);
-            wallet = w
-                .load_on_clock(&w.alice, Arc::clone(&base), id, Arc::clone(&w.clock))
-                .await;
-        } else if visit == 1 {
-            drop(wallet);
-            wallet = restored(&w, backup.as_ref().unwrap()).await;
-            wallet.reconcile().await.unwrap();
-            wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
-        }
-    }
-}
-
-#[tokio::test]
 async fn test_period_payments_restore_the_original_paid_proof_with_its_receipt() {
     Box::pin(restore_before_original_completion(true, false)).await;
 }
@@ -4332,4 +4258,121 @@ async fn test_period_payments_clock_note_kept_when_another_destination_fails() {
         "{refused:?}"
     );
     assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_period_payments_missing_history_holds_the_period_after_claim_retention() {
+    // A recurring request accepted before a provider loss keeps its Billing Period held
+    // (`Refusal::MayBePaid { doubt: None }`) even after the claim is absent past claim
+    // retention and across reload and restore (Paykit spec 6, "Missing history"; Paykit
+    // spec 7.3, 8.2).
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let base = store();
+    let mut wallet = w.wallet_on("payer", Arc::clone(&base)).await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    let period = january();
+    let attempt = by_user(&mut wallet, &request, period, PayOptions::default())
+        .await
+        .unwrap()
+        .attempt_id();
+    let obligation = period_obligation(&wallet, period).await;
+    let issued = period_record(&w, &wallet, &request, period).await.unwrap();
+    assert_eq!(proof_of(&issued).1.attempt_id, attempt);
+    let req_natural = natural_key::request_record(&request.payee, &request.request_hash);
+    let req_target = natural_target(&req_natural);
+    let req_key = wallet.app().record_key(&req_target).unwrap();
+    let req_bytes = wallet
+        .app()
+        .shared_record(&req_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .content
+        .value()
+        .unwrap()
+        .to_vec();
+
+    // Provider loss opens generation 2 with no records and no claims; follow the loss, then
+    // leave only the recurring request record on generation 2 (with January's period record
+    // and claim absent) and advance past claim retention (401 days).
+    let period_key_val = period_key(&wallet, &request, period);
+    let next = crate::provider_loss::declare_loss(&w);
+    let _ = crate::provider_loss::follow_loss(&mut wallet).await;
+    // Leave only the recurring request record on generation 2, dropping any uploaded period
+    // record so January's period record and claim are genuinely absent.
+    let _ = next.drop_record(&period_key_val);
+    if next.record(&req_key).is_none() {
+        wallet
+            .app_mut()
+            .put_record(&req_target, &req_bytes, Vec::new())
+            .await
+            .unwrap();
+    }
+    drop(wallet);
+
+    w.clock.advance_ms(401 * DAY_MS);
+    let later_base = store();
+    let join_req = w.approve(
+        &w.alice,
+        "later-payer",
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+    );
+    next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
+        .unwrap();
+    let mut wallet = Paykit::join(
+        w.env(&w.alice, Arc::clone(&later_base)),
+        PaykitConfig::default(),
+        join_req,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let wallet_id = wallet.app_id();
+    crate::common::finish_listing(&mut wallet).await;
+    assert!(wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .is_none());
+
+    let natural = period_natural(&request, period);
+    let mut backup = None;
+    for visit in 0..3 {
+        wallet.receive(None).await.unwrap();
+        let before = puts(&w, &wallet, &natural).len();
+        let attempts_before = attempt_conditions(&w, &obligation).len();
+        let error = by_user(&mut wallet, &request, period, PayOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.refusal(),
+                Some(Refusal::MayBePaid { doubt: None, .. })
+            ),
+            "visit {visit}: {error:?}"
+        );
+        assert_eq!(puts(&w, &wallet, &natural).len(), before);
+        assert_eq!(attempt_conditions(&w, &obligation).len(), attempts_before);
+        assert_eq!(w.rail.all_executions().values().sum::<u64>(), 1);
+        if visit == 0 {
+            backup = Some(wallet.backup().await.unwrap());
+            drop(wallet);
+            wallet = w
+                .load_on_clock(
+                    &w.alice,
+                    Arc::clone(&later_base),
+                    wallet_id,
+                    Arc::clone(&w.clock),
+                )
+                .await;
+        } else if visit == 1 {
+            drop(wallet);
+            wallet = restored(&w, backup.as_ref().unwrap()).await;
+            wallet.reconcile().await.unwrap();
+            wallet.end_reconcile(UserConfirmed::new()).await.unwrap();
+        }
+    }
 }

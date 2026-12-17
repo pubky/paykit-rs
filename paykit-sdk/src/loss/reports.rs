@@ -161,7 +161,7 @@ impl Paykit {
     }
 
     async fn current_opening(&mut self, loss: &LossBoundary) -> Result<IdentityDoc> {
-        let current = self.decisive_loss().await?.map(|item| item.boundary);
+        let current = self.real_decisive_loss().await?.map(|item| item.boundary);
         if current.as_ref() != Some(loss) {
             return Err(Refusal::LossChanged { decisive: current }.into());
         }
@@ -201,7 +201,7 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.refresh_recovery_reader().await?;
-        let Some(current) = self.decisive_loss().await? else {
+        let Some(current) = self.real_decisive_loss().await? else {
             return Ok(None);
         };
         let loss = current.boundary;

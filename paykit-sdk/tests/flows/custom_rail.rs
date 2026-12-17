@@ -152,6 +152,21 @@ impl Rail for LedgerRail {
         })
     }
 
+    fn payment_by(
+        &self,
+        idempotency_key: AttemptId,
+        maker: [u8; 16],
+    ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        // A wrapper that changes the answer does so in both methods.
+        Box::pin(async move {
+            Ok(self
+                .fake
+                .payment_by(idempotency_key, maker)
+                .await?
+                .map(|o| self.outcome(idempotency_key, o)))
+        })
+    }
+
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         let mut check = check;
         check.proof = self.to_fake(&check.proof);
@@ -600,113 +615,6 @@ fn test_custom_rail_paykit_reads_no_proof_itself() {
             assert!(!text.contains(needle), "{}: {needle}", path.display());
         }
     }
-}
-
-#[tokio::test]
-async fn test_payee_deletion_a_restored_custom_receipt_waits_for_its_payment_method() {
-    use paykit_lib::collections::Collection;
-    use pubky_dispatch_client::app::{Collection as DispatchCollection, RecordTarget};
-    let w = World::new();
-    let rail = Arc::new(LedgerRail {
-        fake: Arc::clone(&w.rail),
-        last: Mutex::new(None),
-        supplies_id: true,
-        lookalike: false,
-        outputs: Mutex::new(None),
-    });
-    let mut wallet = joined(
-        &w,
-        &w.alice,
-        "wallet",
-        AppScopes::new().pay().build().unwrap(),
-        &rail,
-    )
-    .await;
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    let mut shop = joined(
-        &w,
-        &w.bob,
-        "shop",
-        AppScopes::new().request().build().unwrap(),
-        &rail,
-    )
-    .await;
-    let version = list_version(1, 1);
-    w.list_to_alice(&mut shop, &[wallet.app_id()], version)
-        .await;
-    wallet.receive(None).await.unwrap();
-    let outcome = wallet
-        .pay_without_request(
-            UnrequestedPayment::new(w.bob_id(), btc("0.0015")).with_options(
-                PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12")),
-            ),
-        )
-        .await
-        .outcome
-        .unwrap();
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    // The payee credits it, by the settlement its rail reads from the ledger's proof.
-    shop.receive(None).await.unwrap();
-    assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
-
-    let key = shop.payee_activity().await.unwrap()[0].record;
-    let receipt = shop.confirm_payment(&key).await.unwrap().unwrap();
-    let proof = rail.last.lock().unwrap().clone().unwrap();
-    let target = RecordTarget::new(
-        DispatchCollection::new(
-            Collection::PayeeActivity.name(),
-            Collection::PayeeActivity.fixed_policy(),
-        ),
-        &paykit_lib::derive::natural_key::payee_payment_record(
-            &endpoint("btc-lightning-bolt12"),
-            &rail
-                .settlement_id(&endpoint("btc-lightning-bolt12"), &proof)
-                .unwrap(),
-        ),
-    );
-    let mut seller_wallet = joined(
-        &w,
-        &w.bob,
-        "seller-wallet",
-        AppScopes::new().request().build().unwrap(),
-        &rail,
-    )
-    .await;
-    seller_wallet
-        .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    shop.receive(None).await.unwrap();
-    let backup = shop.backup().await.unwrap();
-    let mut unavailable = Paykit::restore(
-        w.env(&w.bob, store()),
-        Default::default(),
-        &backup,
-        w.rail.clone(),
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    assert!(unavailable
-        .retained_payee_receipts()
-        .await
-        .unwrap()
-        .is_empty());
-    let kept = unavailable.backup().await.unwrap();
-    let mut restored = Paykit::restore(
-        w.env(&w.bob, store()),
-        Default::default(),
-        &kept,
-        rail,
-        w.timer(),
-    )
-    .await
-    .unwrap();
-    let receipts = restored.retained_payee_receipts().await.unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].record, key);
-    assert_eq!(receipts[0].receipt.message().msg_id, receipt);
 }
 
 #[tokio::test]

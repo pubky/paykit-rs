@@ -1,5 +1,4 @@
 use crate::{NativeWallet, WalletError};
-use std::sync::Arc;
 
 /// What a notice tells the user.
 #[derive(uniffi::Enum)]
@@ -43,6 +42,12 @@ pub enum WalletNoticeKind {
     SettlementMarksChanged,
     /// One settlement was credited to different occurrences.
     SettlementCreditedTwice,
+    /// The settlement a payment proof names is credited to another occurrence already, so this
+    /// occurrence's record keeps the proof and gets no receipt (Paykit spec 8.1 step 4).
+    /// `NoticeSubject::CreditedElsewhere` names the record and the proof. It doesn't say the
+    /// proof is valid: the wallet may know the settlement is credited elsewhere before its
+    /// payment method checks this proof. Raised once per record and proof.
+    SettlementCreditedElsewhere,
     /// A bounded recovery family discarded a window before a request covering it was delivered.
     DroppedMessagesLost,
     /// The identity's block floor is held after it was seen divergent: no automatic one-time
@@ -90,6 +95,7 @@ impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
             K::CreditNeedsUser => Self::CreditNeedsUser,
             K::SettlementMarksChanged => Self::SettlementMarksChanged,
             K::SettlementCreditedTwice => Self::SettlementCreditedTwice,
+            K::SettlementCreditedElsewhere => Self::SettlementCreditedElsewhere,
             K::DroppedMessagesLost => Self::DroppedMessagesLost,
             K::BlockFloorHeld => Self::BlockFloorHeld,
             K::FloorRaiseWaiting => Self::FloorRaiseWaiting,
@@ -139,6 +145,14 @@ pub enum NoticeSubject {
         /// The original payment proof's hash.
         proof: Vec<u8>,
     },
+    /// A payment proof whose settlement is credited to another occurrence already
+    /// (`WalletNoticeKind::SettlementCreditedElsewhere`).
+    CreditedElsewhere {
+        /// The payee activity record of the occurrence not credited.
+        record: Vec<u8>,
+        /// The signed payment proof's hash.
+        proof: Vec<u8>,
+    },
     /// A native case that this binding does not recognize.
     Other,
 }
@@ -167,6 +181,10 @@ impl From<paykit_sdk::SettlementSubject> for NoticeSubject {
             },
             S::Tag(tag) => Self::Tag { tag: tag.into() },
             S::RequestedProof { record, proof, .. } => Self::RequestedProof {
+                record: record.into(),
+                proof: proof.into(),
+            },
+            S::CreditedElsewhere { record, proof } => Self::CreditedElsewhere {
                 record: record.into(),
                 proof: proof.into(),
             },
@@ -267,40 +285,6 @@ pub struct WalletNotice {
     /// for that kind and never for another.
     pub stop: Option<StopSubject>,
 }
-/// The original retained deletion notice that the host can acknowledge.
-#[derive(uniffi::Object)]
-pub struct DeletionNotice(paykit_sdk::PayeeDeletionNotice);
-/// A deletion to show the user (Paykit spec 6).
-#[derive(uniffi::Record)]
-pub struct DeletedRecord {
-    /// The record the delete named.
-    pub record: Vec<u8>,
-    /// The generation of the deletion.
-    pub generation: u64,
-    /// The sequence of the signed deletion in its generation.
-    pub version: u64,
-    /// The authenticated deletion revision.
-    pub deletion: Vec<u8>,
-    /// The deleting App ID when the app could prove its predecessor was protected.
-    pub writer: Option<Vec<u8>>,
-    /// The verified service time of the original feed page, absent on a listing alone.
-    pub page_time_ms: Option<u64>,
-}
-#[uniffi::export]
-impl DeletionNotice {
-    /// Read the authenticated deletion and the affected record before acknowledging it.
-    pub fn details(&self) -> DeletedRecord {
-        let n = &self.0;
-        DeletedRecord {
-            record: n.record.into(),
-            generation: n.generation,
-            version: n.version,
-            deletion: n.delete.into(),
-            writer: n.writer.map(Vec::from),
-            page_time_ms: n.page_time_ms,
-        }
-    }
-}
 #[uniffi::export]
 impl NativeWallet {
     /// List the Paykit notices awaiting individual acknowledgment.
@@ -359,28 +343,41 @@ impl NativeWallet {
         self.with_wallet(move |app| Box::pin(async move { Ok(app.acknowledge_notice(&id).await?) }))
             .await
     }
-    /// List pending notices about deleted payee records.
-    pub async fn payee_deletion_notices(&self) -> Result<Vec<Arc<DeletionNotice>>, WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move {
-                Ok(app
-                    .payee_deletion_notices()
-                    .await?
-                    .into_iter()
-                    .map(|n| Arc::new(DeletionNotice(n)))
-                    .collect())
-            })
-        })
-        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_notice_maps_settlement_credited_elsewhere() {
+        assert!(matches!(
+            WalletNoticeKind::from(paykit_sdk::NoticeKind::SettlementCreditedElsewhere),
+            WalletNoticeKind::SettlementCreditedElsewhere
+        ));
+        assert!(matches!(
+            NoticeSubject::from(paykit_sdk::SettlementSubject::CreditedElsewhere {
+                record: [6; 32],
+                proof: [7; 32],
+            }),
+            NoticeSubject::CreditedElsewhere { record, proof }
+                if record == [6; 32] && proof == [7; 32]
+        ));
     }
-    /// Acknowledge the exact deletion notice after handling it.
-    pub async fn acknowledge_payee_deletion(
-        &self,
-        notice: Arc<DeletionNotice>,
-    ) -> Result<(), WalletError> {
-        self.with_wallet(move |app| {
-            Box::pin(async move { Ok(app.acknowledge_payee_deletion(&notice.0).await?) })
-        })
-        .await
+
+    #[test]
+    fn test_notice_keeps_other_settlement_subjects_distinct() {
+        assert!(matches!(
+            NoticeSubject::from(paykit_sdk::SettlementSubject::RequestedProof {
+                record: [6; 32],
+                proof: [7; 32],
+            }),
+            NoticeSubject::RequestedProof { record, proof }
+                if record == [6; 32] && proof == [7; 32]
+        ));
+        assert!(matches!(
+            WalletNoticeKind::from(paykit_sdk::NoticeKind::SettlementCreditedTwice),
+            WalletNoticeKind::SettlementCreditedTwice
+        ));
     }
 }

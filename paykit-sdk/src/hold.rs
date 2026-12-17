@@ -879,9 +879,6 @@ impl Paykit {
         let Some(record) = self.held_activity(&target).await? else {
             return Err(self.request_record_refusal(&target).await?);
         };
-        if record.lost_to_delete.is_some() {
-            return Err(crate::requests::payment_history_lost().into());
-        }
         if let Some(end) = self.pass_hold(&record_key, &record, Some(held)).await? {
             self.local_put(&end.confirmation(), &true).await?;
         }
@@ -936,16 +933,6 @@ impl Paykit {
         {
             if held.mark.clamp(bound) {
                 tx.put(&format!("{}{rest}", family.prefix()), &held)?;
-            }
-        }
-        // So is the raise of the block floor owed (`crate::floor`).
-        if let Some(mut pending) = self
-            .local_get::<crate::floor::PendingUnblocks>(key::BLOCK_FLOOR)
-            .await?
-        {
-            if pending.to_ms > bound {
-                pending.to_ms = bound;
-                tx.put(key::BLOCK_FLOOR, &pending)?;
             }
         }
         // A missed item's window and a restore's first list read have independent effects

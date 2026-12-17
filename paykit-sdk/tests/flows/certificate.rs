@@ -62,13 +62,14 @@ pub(crate) fn renew_for(
     scopes: &RequestedScopes,
     after_ms: u64,
 ) -> AppCert {
+    w.clock.advance_ms(after_ms);
     let keys = signer.identity().app_keys(name);
     let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
     let renewed = issue_cert(
         signer.identity().key(),
         &keys,
         &AppSpec::new(&names).with_permissions(&scopes.permissions),
-        w.clock.now_ms() + after_ms,
+        w.clock.now_ms(),
     )
     .unwrap();
     signer
@@ -712,14 +713,20 @@ async fn test_certificate_renewal_dropping_pay_keeps_a_dispatched_payment() {
 
 #[tokio::test]
 async fn test_certificate_issued_ahead_of_the_apps_clock_keeps_its_acceptance_backed_up() {
-    // The signer's clock runs ahead of the app's: a renewal is issued a minute "later" than
-    // the app's clock reads, and the app signs an acceptance under it at once. No reader
-    // judges a certificate by its issue time, so neither does the journal: the backup takes
-    // the payment.
+    // The signer's and service's clock runs ahead of the app's device clock: a renewal is
+    // issued a minute "later" than the app's device clock reads, and the app signs an
+    // acceptance under it at once. No reader judges a certificate by its issue time against
+    // the device clock, so neither does the journal: the backup takes the payment.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
+    let app_clock = w.device_clock(w.clock.now_ms());
+    let base = store();
+    let wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
     let me = wallet.app_id();
     let old = wallet.app().cert().clone();
+    drop(wallet);
+    let mut wallet = w
+        .load_on_clock(&w.alice, Arc::clone(&base), me, Arc::clone(&app_clock))
+        .await;
     let ahead = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 60_000);
     let _ = wallet.receive(None).await;
     list(&w, me, &old, &ahead);
@@ -742,7 +749,7 @@ async fn test_certificate_issued_ahead_of_the_apps_clock_keeps_its_acceptance_ba
         matches!(paid, paykit_sdk::PayOutcome::Paid { .. }),
         "{paid:?}"
     );
-    assert!(ahead.issued_at() > w.clock.now_ms());
+    assert!(ahead.issued_at() > app_clock.now_ms());
     let backup = wallet.backup().await.unwrap();
     let restored = Paykit::restore(
         w.env(&w.alice, store()),
@@ -757,6 +764,79 @@ async fn test_certificate_issued_ahead_of_the_apps_clock_keeps_its_acceptance_ba
         restored.payments().await.unwrap()[0].stage,
         paykit_sdk::Stage::Finished
     );
+}
+
+#[tokio::test]
+async fn test_certificate_restored_non_surviving_paid_history_waits_without_pay() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(false),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    w.rail.settle(&attempt_id, true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let resumed = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: pending, .. }] if *pending == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying);
+    assert!(!payments[0].paid_by_method);
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
 
 #[tokio::test]
@@ -806,6 +886,18 @@ async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay(
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
+    // The scope reduction rotated the receive key after the backup was taken (Dispatch spec 3.2,
+    // 3.6); confirm that registration so the restored app can proceed.
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
     for _ in 0..2 {
         let resumed = restored.resume_payments().await.unwrap();
         assert!(
@@ -1084,13 +1176,20 @@ fn payer_pass_owed(error: &PaykitError) -> bool {
     )
 }
 
-#[tokio::test]
-async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile_under_pay() {
+async fn certificate_restore_without_pay_reconciles_paid_history(history_survives_restore: bool) {
     // Paid after the backup, then the app is renewed to `paykit_contacts` and its device lost. The
     // restored app reconciles without `paykit_pay`, so without the payer pass, and the host ends
     // reconcile mode. Renewed to `paykit_pay` again, no payment goes until a reconcile runs the
     // pass: it finds the payment made after the backup, and the other request is paid once.
     let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(history_survives_restore),
+    );
     let mut wallet = w.wallet("wallet").await;
     let me = wallet.app_id();
     let mut shop = w.shop().await;
@@ -1135,6 +1234,18 @@ async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile
     .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.app().cert().hash(), reduced.hash());
+    // The scope reduction rotated the receive key after the backup was taken (Dispatch spec 3.2,
+    // 3.6); confirm that registration before ending reconcile mode.
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
     let report = restored.reconcile().await.unwrap();
     assert!(report.payer_skipped, "{report:?}");
     restored
@@ -1155,14 +1266,21 @@ async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile
         assert!(payer_pass_owed(&refused), "{refused:?}");
     }
     assert_eq!(w.rail.all_executions().len(), 1);
-    // A reconcile under `paykit_pay` runs the pass: the payment made after the backup is found and
-    // reported, and payments go again.
+    // A reconcile under `paykit_pay` runs the pass. Surviving history resolves the payment made
+    // after the backup; non-surviving history leaves its doubt. Payments go again in either case.
     let report = restored.reconcile().await.unwrap();
     assert!(!report.payer_skipped, "{report:?}");
-    assert!(
-        matches!(report.resolved.as_slice(), [paykit_sdk::PayOutcome::Paid { attempt_id: a, .. }] if *a == attempt_id),
-        "{report:?}"
-    );
+    if history_survives_restore {
+        assert!(report.doubtful.is_empty(), "{report:?}");
+        assert!(
+            matches!(report.resolved.as_slice(), [paykit_sdk::PayOutcome::Paid { attempt_id: a, .. }] if *a == attempt_id),
+            "{report:?}"
+        );
+    } else {
+        assert!(report.resolved.is_empty(), "{report:?}");
+        assert_eq!(report.doubtful.len(), 1, "{report:?}");
+        assert_eq!(report.doubtful[0].attempts, vec![attempt_id]);
+    }
     assert!(restored
         .pay_request(&paid, crate::common::over_hold(&restored, &paid).await)
         .await
@@ -1180,6 +1298,16 @@ async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile
     );
     assert_eq!(w.rail.all_executions().len(), 2);
     assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_restore_without_pay_attempts_nothing_until_a_reconcile_under_pay() {
+    certificate_restore_without_pay_reconciles_paid_history(true).await;
+}
+
+#[tokio::test]
+async fn test_certificate_restore_without_pay_keeps_non_surviving_paid_history_doubtful() {
+    certificate_restore_without_pay_reconciles_paid_history(false).await;
 }
 
 #[tokio::test]
@@ -2268,16 +2396,6 @@ async fn narrowed_then_renewed_back(narrowed: Narrowed) {
     // The data epoch rotates too, and no bundle brings its keys: the client can't list the
     // records until they come, so the copy still lacks the request's record at later reads.
     w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
-    payer.receive(None).await.unwrap();
-    let paid = payer
-        .pay_request(&request, paykit_sdk::PayOptions::default())
-        .await
-        .outcome
-        .unwrap();
-    assert!(
-        matches!(paid, paykit_sdk::PayOutcome::Paid { .. }),
-        "{paid:?}"
-    );
     let acceptance = "paykit.payment_request_acceptance";
     if narrowed == Narrowed::Stopped {
         fault.refuse_puts_as_too_large_once(b"p/paykit/lc");
@@ -2296,6 +2414,23 @@ async fn narrowed_then_renewed_back(narrowed: Narrowed) {
         assert!(!received(&summary, acceptance), "{summary:?}");
     }
     assert_eq!(wallet.app().cert().hash(), again.hash());
+    let summary = wallet.receive(None).await.unwrap();
+    assert!(summary.scope_keys_awaited, "{summary:?}");
+    assert!(!received(&summary, acceptance), "{summary:?}");
+    // The scope reduction cut off earlier receive keys (Dispatch spec 3.2, 3.6); now that the
+    // wallet holds `again` and has published its fresh receive key and app record while still
+    // waiting for `again`'s scope keys, bob pays and his acceptance reaches the wallet before
+    // any listing.
+    payer.receive(None).await.unwrap();
+    let paid = payer
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(paid, paykit_sdk::PayOutcome::Paid { .. }),
+        "{paid:?}"
+    );
     let summary = wallet.receive(None).await.unwrap();
     assert!(summary.scope_keys_awaited, "{summary:?}");
     assert!(!received(&summary, acceptance), "{summary:?}");
@@ -2383,12 +2518,20 @@ async fn narrowed_on_the_payer_side_then_back(narrowed: RequestedScopes) {
     let back = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 2_000);
     wallet.receive(None).await.unwrap();
     list(&w, me, &mixed, &back);
+    // Rotate the data epoch without delivering its bundle yet so the wallet takes `back` and
+    // publishes its post-reduction receive key and app record (Dispatch spec 3.2, 3.6) while
+    // `payer_activity` remains unlisted until the scope key arrives.
+    w.alice.next_doc(|body| body.data_epoch += 1).unwrap();
+    let summary = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.app().cert().hash(), back.hash());
+    assert!(summary.scope_keys_awaited, "{summary:?}");
     shop.receive(None).await.unwrap();
     let sale = shop.payee_activity().await.unwrap()[0].record;
     assert!(shop.confirm_payment(&sale).await.unwrap().is_some());
     let summary = wallet.receive(None).await.unwrap();
-    assert_eq!(wallet.app().cert().hash(), back.hash());
+    assert!(summary.scope_keys_awaited, "{summary:?}");
     assert!(!received(&summary, "paykit.payment_receipt"), "{summary:?}");
+    store_bundle(&w, me, &back);
     let mut receipts = 0;
     for _ in 0..3 {
         let summary = wallet.receive(None).await.unwrap();
@@ -2843,17 +2986,19 @@ async fn test_certificate_duty_event_raised_by_the_sdks_listing_reaches_a_report
     let mut wallet = w
         .load_with_transport(&w.alice, Arc::clone(&base), me, transport)
         .await;
-    let mut events = wallet.receive(None).await.unwrap().report.events;
+    // The post-load base read takes the wider certificate and the receive lists the first
+    // pages of the client's owed listing. The following SDK reads finish that listing, then
+    // run Paykit's own listing under the new certificate, which takes the oversized write.
+    let first = wallet.receive(None).await.unwrap();
     assert_eq!(wallet.app().cert().hash(), wider.hash());
-    // The native read lists the first pages after it acquires the wider keys. The
-    // following SDK call finishes that listing, then lists under the new certificate.
-    let partial = wallet.app_mut().receive(None).await.unwrap();
-    assert!(partial.more);
+    assert!(first.report.more);
     assert!(wallet.app().listing_owed().await.unwrap());
-    assert!(!partial
+    assert!(!first
+        .report
         .events
         .iter()
         .any(|e| matches!(e, AppEvent::RecordUncheckable { .. })));
+    let mut events = first.report.events;
     for _ in 0..3 {
         events.extend(wallet.receive(None).await.unwrap().report.events);
     }
@@ -3736,7 +3881,7 @@ async fn test_certificate_keys_awaited_after_a_restore_raise_no_floor_alarm() {
     let me = wallet.app_id();
     let floor = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
@@ -3804,7 +3949,7 @@ async fn test_certificate_renewed_without_pay_raises_no_floor_alarm_after_a_rest
     let me = wallet.app_id();
     let floor = pubky_dispatch_client::app::RecordTarget::new(
         pubky_dispatch_client::app::Collection::new(
-            "block_floor",
+            "paykit.block_floor",
             paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),

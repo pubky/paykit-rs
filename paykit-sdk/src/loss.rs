@@ -49,7 +49,7 @@
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::StoredMessage;
 use pubky_dispatch_client::app::{
-    LocalView, LocalWrite, ProviderLoss, StoreFailure, UserConfirmed,
+    LocalView, LocalWrite, ProviderLoss, ReceiveContext, StoreFailure, UserConfirmed,
 };
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
@@ -144,8 +144,17 @@ impl LossBoundary {
         let held = request
             .accepted_at()
             .is_none_or(|at| at < self.uncertain_until_ms);
-        held || request.message().created_at_ms
-            < self.uncertain_until_ms.saturating_add(CLOCK_TOLERANCE_MS)
+        held || self.occurrence_uncertain(Some(request.message().created_at_ms))
+    }
+
+    /// Whether an occurrence whose parent request was created at `request_created_at_ms`
+    /// could have been credited at the lost service before this boundary ended, including
+    /// the clock tolerance (Paykit spec 6, "Continuous history"; Paykit spec 7.3).
+    pub(crate) fn occurrence_uncertain(&self, request_created_at_ms: Option<u64>) -> bool {
+        self.declared_at_ms == 0
+            || request_created_at_ms.is_none_or(|created| {
+                created < self.uncertain_until_ms.saturating_add(CLOCK_TOLERANCE_MS)
+            })
     }
 }
 
@@ -188,36 +197,165 @@ fn writes_over(kept: Option<LossBoundary>, boundary: LossBoundary) -> Result<Vec
 
 /// The loss that decides the doubt: the boundary kept, or the client's view of a newer loss
 /// it follows; and whether the user's statements count, which they do for the kept one only.
-struct Decisive {
-    boundary: LossBoundary,
-    statements_count: bool,
+pub(crate) struct Decisive {
+    pub(crate) boundary: LossBoundary,
+    pub(crate) statements_count: bool,
 }
 
-/// Why a statement about `loss` doesn't count against `decisive`, the loss that decides the
-/// doubt now, or `None` when it counts (Paykit spec 7.3): another loss decides; the loss is
-/// followed but its step hasn't run, which the step clears; or no loss is followed, which
-/// leaves nothing to state.
-fn statement_refused(decisive: Option<Decisive>, loss: &LossBoundary) -> Option<Refusal> {
-    match decisive {
-        Some(Decisive {
+/// The provider-loss and chain-continuity state governing holds and doubts: keeps an active
+/// chain gap or uncovered `recovery_from` / `LOSS_RECORDED` hold separate from a real kept
+/// or followed [`Decisive`] boundary so loss reports never see a synthetic `{0, 0}` boundary
+/// and [`Paykit::confirm_not_paid_before_loss`] returns a non-retryable refusal while history
+/// is unverified.
+pub(crate) enum LossState {
+    /// No provider loss and no active unverified chain gap.
+    None,
+    /// A real kept or followed provider loss covers the identity's `recovery_from` and
+    /// `LOSS_RECORDED`, and there is no active unverified chain gap.
+    Decisive(Decisive),
+    /// History continuity is held because of an active unverified chain gap or an uncovered
+    /// `recovery_from` / `LOSS_RECORDED` without a covering `LossBoundary`.
+    Unverified {
+        real: Option<Decisive>,
+        chain_gap: bool,
+    },
+}
+
+impl LossState {
+    /// The real kept or followed [`LossBoundary`], if any (never a synthetic placeholder).
+    pub(crate) fn real_boundary(&self) -> Option<LossBoundary> {
+        match self {
+            Self::None => None,
+            Self::Decisive(decisive) => Some(decisive.boundary),
+            Self::Unverified { real, .. } => real.as_ref().map(|d| d.boundary),
+        }
+    }
+}
+
+/// Whether a provider loss or unverified continuity hold leaves an obligation in doubt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LossDoubt {
+    None,
+    Boundary(LossBoundary),
+    Unverified { real: Option<LossBoundary> },
+}
+
+impl LossDoubt {
+    pub(crate) fn is_doubtful(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) fn real_boundary(&self) -> Option<LossBoundary> {
+        match self {
+            Self::None => None,
+            Self::Boundary(boundary) => Some(*boundary),
+            Self::Unverified { real } => *real,
+        }
+    }
+}
+
+/// Why a statement about `loss` doesn't count against `state`, the loss/continuity state that
+/// decides the doubt now, or `None` when it counts (Paykit spec 7.3): another loss decides;
+/// the loss is followed but its step hasn't run, which the step clears; continuity or the
+/// loss boundary is unverified (non-retryable); or no loss is followed, which leaves nothing
+/// to state.
+fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
+    match state {
+        LossState::Decisive(Decisive {
             boundary,
             statements_count: true,
         }) if boundary == *loss => None,
-        Some(Decisive { boundary, .. }) if boundary != *loss => Some(Refusal::LossChanged {
-            decisive: Some(boundary),
-        }),
-        Some(_) => Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+        LossState::Decisive(Decisive { boundary, .. }) if boundary != *loss => {
+            Some(Refusal::LossChanged {
+                decisive: Some(boundary),
+            })
+        }
+        LossState::Decisive(_) => Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
             "Paykit spec 7.3: the provider loss followed has no step run yet, so nothing is in \
              doubt after it",
         ))),
-        None => Some(Refusal::Usage(
+        LossState::Unverified {
+            chain_gap: true, ..
+        } => Some(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+            "Paykit spec 6: chain continuity is unverified; finish reconciliation before \
+             confirming payments before a provider loss",
+        ))),
+        LossState::Unverified {
+            chain_gap: false, ..
+        } => Some(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+            "Paykit spec 7.3: the provider loss boundary is unavailable, so no statement about \
+             it can be recorded",
+        ))),
+        LossState::None => Some(Refusal::Usage(
             "Paykit spec 7.3: no provider loss is kept, so nothing is in doubt after one".into(),
         )),
     }
 }
 
+/// Continuity snapshot of the Dispatch client's in-memory state, mirrored onto
+/// [`crate::PaykitProtocol`] so receive-step intake can check history continuity
+/// (Paykit spec 6, "Continuous history" and "Missing history").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Continuity {
+    /// `identity.json`'s `recovery_from`, if any.
+    pub(crate) recovery_from: Option<u64>,
+    /// Whether the Dispatch client currently holds any alarm (including rollback).
+    pub(crate) alarm: bool,
+}
+
+/// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
+/// inside a receive step (Paykit spec 6, "Continuous history" and "Missing history";
+/// Paykit spec 7.3).
+///
+/// Requires no alarm, no unverified chain gap (read directly from `cx` so mid-receive
+/// transitions such as a provider move's chain gap take effect in the same `App::receive`),
+/// complete listing, and either no provider loss or a known `LossBoundary` covering the
+/// recorded loss and `identity.json`'s `recovery_from` whose residual window
+/// (`accepted_at >= uncertain_until_ms` and `created_at >= uncertain_until_ms + CLOCK_TOLERANCE_MS`)
+/// `list` is past. Note: a clean backup restore without a chain gap or provider loss still
+/// has continuous history (`Paykit spec 6, "First creation"`), so we check `cx.chain_gap()`
+/// rather than `cx.reconcile_mode()`.
+pub(crate) fn continuous_history_for_list_in_cx(
+    cx: &ReceiveContext<'_>,
+    continuity: Continuity,
+    list: &StoredMessage,
+) -> std::result::Result<bool, crate::receive::Fail> {
+    if continuity.alarm || cx.chain_gap() {
+        return Ok(false);
+    }
+    let kept = state::cx_get::<LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    let recorded = state::cx_get::<u64>(cx, key::LOSS_RECORDED)?;
+    let has_loss = continuity.recovery_from.is_some() || recorded.is_some() || kept.is_some();
+    if !has_loss {
+        return Ok(true);
+    }
+    let Some(boundary) = kept else {
+        return Ok(false);
+    };
+    if recorded.is_some_and(|gen| gen > boundary.generation) {
+        return Ok(false);
+    }
+    if continuity
+        .recovery_from
+        .is_some_and(|from| boundary.generation <= from)
+    {
+        return Ok(false);
+    }
+    Ok(!boundary.uncertain(Some(list)))
+}
+
 impl Paykit {
-    async fn decisive_loss(&self) -> Result<Option<Decisive>> {
+    /// Whether an unproved stretch of the chain currently leaves history continuity
+    /// unverified (Paykit spec 6, "Continuous history"; Dispatch spec 8.3). Read directly
+    /// from the Dispatch client's durable chain-gap state, which clears when reconciliation
+    /// finishes ([`Paykit::end_reconcile`]).
+    pub(crate) fn chain_gap(&self) -> bool {
+        self.app.chain_gap()
+    }
+
+    /// The real kept or followed provider loss boundary, without substituting a synthetic
+    /// placeholder for unverified continuity or uncovered recovery state.
+    pub(crate) async fn real_decisive_loss(&self) -> Result<Option<Decisive>> {
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
         let following = self
             .app
@@ -243,9 +381,35 @@ impl Paykit {
         })
     }
 
+    /// The loss / continuity state governing holds, doubts, and statements.
+    pub(crate) async fn loss_state(&self) -> Result<LossState> {
+        let real = self.real_decisive_loss().await?;
+        let recovery_from = self.app.own_identity().body().recovery_from;
+        let uncovered_identity = recovery_from
+            .is_some_and(|from| real.as_ref().is_none_or(|d| d.boundary.generation <= from));
+        // Only check `p/rl` when a boundary or identity recovery is already known, avoiding an
+        // extra store read on warm non-loss paths.
+        let recorded = if real.is_some() || recovery_from.is_some() {
+            self.local_get::<u64>(key::LOSS_RECORDED).await?
+        } else {
+            None
+        };
+        let uncovered_recorded =
+            recorded.is_some_and(|gen| real.as_ref().is_none_or(|d| d.boundary.generation < gen));
+        let chain_gap = self.chain_gap();
+        if uncovered_identity || uncovered_recorded || chain_gap {
+            return Ok(LossState::Unverified { real, chain_gap });
+        }
+        Ok(match real {
+            Some(decisive) => LossState::Decisive(decisive),
+            None => LossState::None,
+        })
+    }
+
     /// Whether the shared post-loss hold stands (module docs): the newest own `identity.json`
     /// the app has verified carries a non-null `recovery_from`, or the app holds a recorded
-    /// loss, kept or followed. Having none gives no clearance by itself: the identity decides.
+    /// loss, kept or followed, or an active unverified chain gap. Having none gives no
+    /// clearance by itself: the identity decides.
     ///
     /// # Errors
     ///
@@ -256,43 +420,70 @@ impl Paykit {
         {
             return Ok(true);
         }
-        Ok(self.decisive_loss().await?.is_some())
+        Ok(!matches!(self.loss_state().await?, LossState::None))
+    }
+
+    /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
+    /// (Paykit spec 6, "Continuous history" and "Missing history"; Paykit spec 7.3): no
+    /// rollback/other alarm, no unverified chain gap, complete listing of the payer's side,
+    /// and either no provider loss or `list`'s inbox acceptance is at or after
+    /// `uncertain_until_ms` and its signed `created_at` is at or after `uncertain_until_ms`
+    /// plus the clock tolerance.
+    pub(crate) async fn continuous_history_for_list(&self, list: &StoredMessage) -> Result<bool> {
+        if self.app.alarm().is_some() || self.chain_gap() {
+            return Ok(false);
+        }
+        if self.side_unlisted(crate::hold::RecordSide::Payer).await?
+            || self.app.listing_owed().await?
+        {
+            return Ok(false);
+        }
+        match self.loss_state().await? {
+            LossState::None => Ok(true),
+            LossState::Unverified { .. } => Ok(false),
+            LossState::Decisive(loss) => Ok(!loss.boundary.uncertain(Some(list))),
+        }
     }
 
     /// The newest declared loss known to this wallet or its current service.
     pub(crate) async fn settlement_loss(&self) -> Result<Option<LossBoundary>> {
-        Ok(self.decisive_loss().await?.map(|loss| loss.boundary))
+        Ok(self.real_decisive_loss().await?.map(|loss| loss.boundary))
     }
 
-    /// The provider loss that leaves `obligation`, of `request` or of its Billing Period
-    /// named by `period`, in doubt (Paykit spec 7.3), its claim at the new
-    /// service not SETTLED, which the caller judges first: the loss that decides now, when
-    /// it makes the obligation uncertain ([`LossBoundary::uncertain`]) and the user hasn't
-    /// stated a one-time request wasn't paid before it. An unresolved Billing Period
-    /// remains held even after user confirmation. `request` is `None` for one the app holds no copy
-    /// of, which it can't place.
+    /// Whether a provider loss or unverified continuity hold leaves `obligation`, of `request`
+    /// or of its Billing Period named by `period`, in doubt (Paykit spec 7.3), its claim at
+    /// the new service not SETTLED, which the caller judges first: the loss that decides now,
+    /// when it makes the obligation uncertain ([`LossBoundary::uncertain`]) and the user
+    /// hasn't stated a one-time request wasn't paid before it. An unresolved Billing Period
+    /// remains held even after user confirmation. `request` is `None` for one the app holds
+    /// no copy of, which it can't place.
     pub(crate) async fn loss_doubt(
         &self,
         obligation: &[u8; 32],
         request: Option<&StoredMessage>,
         period: Option<PeriodRef>,
-    ) -> Result<Option<LossBoundary>> {
-        let Some(loss) = self.decisive_loss().await? else {
-            return Ok(None);
-        };
-        if !loss.boundary.uncertain(request) {
-            return Ok(None);
+    ) -> Result<LossDoubt> {
+        match self.loss_state().await? {
+            LossState::None => Ok(LossDoubt::None),
+            LossState::Unverified { real, .. } => Ok(LossDoubt::Unverified {
+                real: real.map(|d| d.boundary),
+            }),
+            LossState::Decisive(loss) => {
+                if !loss.boundary.uncertain(request) {
+                    return Ok(LossDoubt::None);
+                }
+                if period.is_none()
+                    && loss.statements_count
+                    && self
+                        .local_get::<bool>(&key::not_paid_before_loss(obligation))
+                        .await?
+                        .is_some()
+                {
+                    return Ok(LossDoubt::None);
+                }
+                Ok(LossDoubt::Boundary(loss.boundary))
+            }
         }
-        if period.is_none()
-            && loss.statements_count
-            && self
-                .local_get::<bool>(&key::not_paid_before_loss(obligation))
-                .await?
-                .is_some()
-        {
-            return Ok(None);
-        }
-        Ok(Some(loss.boundary))
     }
 
     /// Whether a provider loss leaves `obligation` in doubt ([`Paykit::loss_doubt`]).
@@ -305,7 +496,7 @@ impl Paykit {
         Ok(self
             .loss_doubt(obligation, request, period)
             .await?
-            .is_some())
+            .is_doubtful())
     }
 
     /// Recheck the signed subscription of a journaled payment before reserving or
@@ -314,8 +505,10 @@ impl Paykit {
         let Some(period) = entry.period()? else {
             return Ok(false);
         };
-        let Some(loss) = self.decisive_loss().await? else {
-            return Ok(false);
+        let loss = match self.loss_state().await? {
+            LossState::None => return Ok(false),
+            LossState::Unverified { .. } => return Ok(true),
+            LossState::Decisive(loss) => loss,
         };
         let request = entry.request.as_ref().ok_or_else(PaykitError::corrupt)?;
         let stored = request.stored(&self.identity())?;
@@ -338,8 +531,10 @@ impl Paykit {
     /// proof the entry doesn't hold or that doesn't read. A resume never repeats it
     /// (Paykit spec 7.3).
     pub(crate) async fn handed_off_before_loss(&self, entry: &JournalEntry) -> Result<bool> {
-        let Some(loss) = self.decisive_loss().await? else {
-            return Ok(false);
+        let loss = match self.loss_state().await? {
+            LossState::None => return Ok(false),
+            LossState::Unverified { .. } => return Ok(true),
+            LossState::Decisive(loss) => loss,
         };
         let generation = entry
             .attempt_proof
@@ -372,7 +567,8 @@ impl Paykit {
     /// [`crate::Refusal::LossChanged`] when `loss` isn't the loss that decides the doubt now,
     /// with the one that does; [`crate::Refusal::Usage`] while the app follows no provider
     /// loss, so nothing is in doubt after one; [`crate::Refusal::NotNow`] while the one
-    /// followed, `loss`, has no step run yet.
+    /// followed, `loss`, has no step run yet; [`crate::Refusal::HeldForUser`] while chain
+    /// continuity or the provider loss boundary is unverified.
     /// [`crate::PaykitError::Lib`] for a certificate Paykit refuses; a store failure.
     pub async fn confirm_not_paid_before_loss(
         &mut self,
@@ -383,7 +579,7 @@ impl Paykit {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
-        if let Some(refusal) = statement_refused(self.decisive_loss().await?, loss) {
+        if let Some(refusal) = statement_refused(self.loss_state().await?, loss) {
             return Err(refusal.into());
         }
         self.local_put(&key::not_paid_before_loss(obligation), &true)
@@ -503,13 +699,13 @@ mod tests {
             boundary: at(2),
             statements_count: true,
         };
-        assert_eq!(statement_refused(Some(kept), &at(2)), None);
+        assert_eq!(statement_refused(LossState::Decisive(kept), &at(2)), None);
         let other = Decisive {
             boundary: at(3),
             statements_count: true,
         };
         assert_eq!(
-            statement_refused(Some(other), &at(2)),
+            statement_refused(LossState::Decisive(other), &at(2)),
             Some(Refusal::LossChanged {
                 decisive: Some(at(3))
             })
@@ -523,7 +719,7 @@ mod tests {
             statements_count: false,
         };
         assert!(matches!(
-            statement_refused(Some(followed), &at(2)),
+            statement_refused(LossState::Decisive(followed), &at(2)),
             Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(_)))
         ));
     }
@@ -531,8 +727,51 @@ mod tests {
     #[test]
     fn test_loss_statement_without_a_loss_is_a_usage_error() {
         assert!(matches!(
-            statement_refused(None, &at(2)),
+            statement_refused(LossState::None, &at(2)),
             Some(Refusal::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn test_loss_statement_under_unverified_continuity_is_non_retryable() {
+        assert!(matches!(
+            statement_refused(
+                LossState::Unverified {
+                    real: None,
+                    chain_gap: true,
+                },
+                &at(2),
+            ),
+            Some(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                _
+            )))
+        ));
+        assert!(matches!(
+            statement_refused(
+                LossState::Unverified {
+                    real: Some(Decisive {
+                        boundary: at(2),
+                        statements_count: true,
+                    }),
+                    chain_gap: true,
+                },
+                &at(2),
+            ),
+            Some(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                _
+            )))
+        ));
+        assert!(matches!(
+            statement_refused(
+                LossState::Unverified {
+                    real: None,
+                    chain_gap: false,
+                },
+                &at(2),
+            ),
+            Some(Refusal::HeldForUser(crate::HeldForUserReason::Unresolved(
+                _
+            )))
         ));
     }
 

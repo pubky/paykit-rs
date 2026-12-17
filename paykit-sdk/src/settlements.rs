@@ -83,7 +83,8 @@ impl Paykit {
             .filter(|record| record.policy == Collection::Settlements.fixed_policy())
         {
             if let Some(bucket) = record.content.value().and_then(|json| {
-                SettlementBucket::bind(json, number, self.app.naming_key(), &key).ok()
+                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), &key)
+                    .ok()
             }) {
                 seen.add(&bucket)?;
             }
@@ -125,6 +126,7 @@ impl Paykit {
                 &tag,
                 kind,
                 occurrence,
+                &self.identity(),
                 self.app.naming_key(),
                 current,
                 &seen,
@@ -185,6 +187,8 @@ impl Paykit {
 
     /// Apply the receipt and the requested delivery in one batch. After a definite
     /// size refusal the user can omit the bucket and still compare its checked state.
+    /// A quota refusal leaves the batch kept and is never credited by hand, whatever
+    /// the user confirmed (Paykit wire 5.7).
     pub(crate) async fn submit_settlement_credit(
         &mut self,
         batch: OpBatch,
@@ -215,12 +219,9 @@ impl Paykit {
         if creates_bucket {
             if let pubky_dispatch_core::ops::OpKind::RecordPut(put) = &mut operation {
                 // A covering hosted absence can coexist with a retained pre-loss
-                // value. Create at strict zero with its actual blinded name inputs.
+                // value. Create at strict zero; `record_op` already populated the
+                // blinded record name inputs (Dispatch wire 6.2).
                 put.expected_version = RecordVersion::NONE;
-                put.id_inputs = Some(pubky_dispatch_core::ops::IdInputs {
-                    collection: write.target.collection.name.clone(),
-                    blinded_key: self.app.naming_key().blind(&write.target.natural_key),
-                });
                 conditions.clone_from(&write.conditions);
             }
         }
@@ -234,6 +235,8 @@ impl Paykit {
         if let AppError::Kept { error: cause, .. } = &error {
             // The receipt updates its checked live occurrence. Only the new bucket
             // needs another record slot (Paykit wire 5.7, Dispatch wire 6.4 and 9.3).
+            // A quota refusal leaves this batch kept with its receipt and mark, sent
+            // again once room frees (Dispatch spec 6.4).
             if creates_bucket && refused_record_key(cause) {
                 if let Err(storage) = self
                     .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
@@ -247,8 +250,10 @@ impl Paykit {
                 }
             }
         } else if matches!(&error, AppError::Dispatch(answer)
-            if matches!(answer.code(), Some(ErrorCode::QuotaExceeded | ErrorCode::TooLarge)))
+            if answer.code() == Some(ErrorCode::TooLarge))
         {
+            // Only a size refusal is dropped by the client and arrives bare, and only
+            // it opens the receipt-only path (Paykit wire 5.7).
             self.raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
                 .await?;
             if unmarked_confirmed {
@@ -381,10 +386,11 @@ mod tests {
 
     #[test]
     fn test_distinct_occurrences_compare_one_settlement_bucket() {
+        let own = [21; 32];
         let naming = NamingKey::from_bytes([23; 32]);
         let tag = settlement_tag(&naming, b"one cleared settlement");
         let number = settlement_bucket(&tag);
-        let key = SettlementBucket::record_key(number, &naming).unwrap();
+        let key = SettlementBucket::record_key(number, &own, &naming).unwrap();
         let seen = SeenMarks::new(number);
         let kind = OccurrenceKind::OneTimeRequest;
         let requests = [[1; 32], [2; 32]]
@@ -399,6 +405,7 @@ mod tests {
             &other,
             kind,
             [0; 8],
+            &own,
             &naming,
             CurrentBucket::Absent,
             &seen,
@@ -409,7 +416,7 @@ mod tests {
         };
         let initial = initial.to_json().unwrap();
         let decide = |occurrence, current| {
-            SettlementBucket::decide_credit(&tag, kind, occurrence, &naming, current, &seen)
+            SettlementBucket::decide_credit(&tag, kind, occurrence, &own, &naming, current, &seen)
                 .unwrap()
         };
         for (version, current) in [
@@ -464,6 +471,7 @@ mod tests {
                     &tag,
                     kind,
                     requests[1],
+                    &own,
                     &naming,
                     CurrentBucket::Opened {
                         json: &first,

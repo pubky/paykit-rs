@@ -29,6 +29,11 @@ pub enum WalletError {
     /// The reference already belongs to another authentication request or approval.
     #[error("the enrollment is bound to another approval or authentication request")]
     EnrollmentConflict,
+    /// This identity already has a Dispatch account or another active signer installation,
+    /// so the host must obtain user confirmation and call `WalletHost::restore_own_signer`
+    /// to restore the signer from its Homeserver backup before approving (Dispatch spec 12.8).
+    #[error("restore the signer from its homeserver backup before approving")]
+    SignerRestoreRequired,
     /// The approval failed verification against the chosen identity and authentication request.
     #[error("approval verification failed")]
     ApprovalRefused,
@@ -627,6 +632,7 @@ fn app_refusal_category(refusal: &AppRefusal) -> (Category, &'static str) {
         AppRefusal::RecoveryRequired { .. } => (Recovery, "recovery_required"),
         AppRefusal::Certificate { .. } => (Recovery, "certificate_refused"),
         AppRefusal::Approval(_) => (Permanent, "approval_refused"),
+        AppRefusal::BackupNamingKey => (Recovery, "backup_naming_key"),
         // Text only, from reconcile mode to the clocks: shown, never retried by itself.
         AppRefusal::NotNow(_) => (NeedsUser, "client_not_now"),
         AppRefusal::KeptBatchesAhead(_) => KEPT_BATCHES_AHEAD,

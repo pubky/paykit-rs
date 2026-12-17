@@ -5,6 +5,8 @@
 mod first_handoff;
 #[path = "settlement_credit/quota.rs"]
 mod quota;
+#[path = "settlement_credit/reused_proof.rs"]
+mod reused_proof;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -106,6 +108,17 @@ fn invoice(endpoint_id: &str, payload: &str) -> TestResult<RequestDraft> {
         PaymentReference::new("invoice")?,
         RequestDestination::Endpoints(endpoints),
     ))
+}
+
+/// The notices `wallet` holds that a proof's settlement is credited to another occurrence
+/// (Paykit spec 8.1 step 4).
+async fn credited_elsewhere(wallet: &Paykit) -> TestResult<Vec<paykit_sdk::Notice>> {
+    Ok(wallet
+        .notices()
+        .await?
+        .into_iter()
+        .filter(|n| n.kind == paykit_sdk::NoticeKind::SettlementCreditedElsewhere)
+        .collect())
 }
 
 /// How many times [`paid_request`]'s buyer pays again after a payment held at the last check.
@@ -310,6 +323,10 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
     );
     let receipt = first_receipt?.ok_or("first seller wallet could not confirm the paid request")?;
     assert_eq!(second_receipt?, Some(receipt.clone()));
+    // Both credited the same occurrence: neither tells of a credit elsewhere.
+    for wallet in [&seller_wallet, &labelled] {
+        assert!(credited_elsewhere(wallet).await?.is_empty());
+    }
     buyer.receive(None).await?;
     let receipts = buyer.receipts(ReceiptsOf::Request(winner)).await?;
     assert_eq!(receipts.len(), 1);
@@ -343,6 +360,9 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         Box::pin(other_wallet.confirm_payment(&first_record)).await?,
         Some(receipt.clone())
     );
+    for wallet in [&reopened, &other_wallet] {
+        assert!(credited_elsewhere(wallet).await?.is_empty());
+    }
     let checks = rail.proof_checks();
     let id = rail
         .settlement_id(&checks[0].endpoint_id, &checks[0].proof)
@@ -351,7 +371,7 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         let naming = reader.app().naming_key();
         let tag = settlement_tag(naming, &id);
         let number = settlement_bucket(&tag);
-        let key = SettlementBucket::record_key(number, naming)?;
+        let key = SettlementBucket::record_key(number, &reader.identity(), naming)?;
         let records = reader
             .app()
             .records_of(Collection::Settlements.name())
@@ -364,6 +384,7 @@ async fn competing_seller_wallets(world: &World) -> TestResult {
         let view = SettlementBucket::bind(
             bucket.content.value().ok_or("bucket unreadable")?,
             number,
+            &reader.identity(),
             naming,
             &key,
         )?;
@@ -515,9 +536,11 @@ async fn confirm_after_other_credit(
         paykit_lib::records::ActivitySide::Payee,
     )?;
     assert!(activity.receipt.is_none());
-    let Some(paykit_lib::Body::PaymentProof(proof)) =
-        activity.proof.as_ref().map(|signed| signed.body())
-    else {
+    let signed = activity
+        .proof
+        .as_ref()
+        .ok_or("missing losing occurrence's proof")?;
+    let paykit_lib::Body::PaymentProof(proof) = signed.body() else {
         return Err("missing losing occurrence's proof".into());
     };
     let checked = rail.proof_checks().len();
@@ -530,6 +553,21 @@ async fn confirm_after_other_credit(
     assert_eq!(checks.len(), checked + 1);
     assert_eq!(checks[checked].attempt_id, proof.attempt_id);
     assert_eq!(checks[checked].proof, proof.proof);
+    // The bucket's mark decided it after the method's check, and the loser shows its user,
+    // once, that the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+    let subject = paykit_sdk::SettlementSubject::CreditedElsewhere {
+        record: *losing_key,
+        proof: signed.hash(),
+    };
+    let told: Vec<_> = credited_elsewhere(loser)
+        .await?
+        .into_iter()
+        .filter(|n| n.settlement == Some(subject))
+        .collect();
+    let [notice] = told.as_slice() else {
+        return Err(format!("expected one credited-elsewhere notice, got {told:?}").into());
+    };
+    assert_eq!(notice.counterparty, Some(signed.sender()));
     let current = loser
         .app()
         .shared_record(losing_key)
@@ -589,7 +627,7 @@ async fn two_transactions(world: &World) -> TestResult {
     let naming = wallets.seller_wallet.app().naming_key();
     let [first, second] = transactions_in_one_bucket(naming)?;
     let number = settlement_bucket(&first.1);
-    let key = SettlementBucket::record_key(number, naming)?;
+    let key = SettlementBucket::record_key(number, &wallets.seller_wallet.identity(), naming)?;
     assert!(wallets
         .seller_wallet
         .app()
@@ -623,12 +661,45 @@ async fn two_transactions(world: &World) -> TestResult {
         );
         let (a, b) = (a?, b?);
         assert_ne!(a.is_some(), b.is_some());
+        let (winning_wallet, winning_key) = if a.is_some() {
+            (&wallets.seller_wallet, &plain_key)
+        } else {
+            (&wallets.labelled, &label_key)
+        };
+        // The app whose credit applied is told nothing about its own occurrence.
+        assert!(!credited_elsewhere(winning_wallet)
+            .await?
+            .iter()
+            .any(|n| matches!(
+                n.settlement,
+                Some(paykit_sdk::SettlementSubject::CreditedElsewhere { record, .. })
+                    if record == *winning_key
+            )));
         let (loser, losing_key) = if a.is_some() {
             (&mut wallets.labelled, &label_key)
         } else {
             (&mut wallets.seller_wallet, &plain_key)
         };
+        // The racing call whose credit batch did not apply has shown its user already that
+        // the settlement is credited to another occurrence (Paykit spec 8.1 step 4).
+        let about_loser = |notices: Vec<paykit_sdk::Notice>| {
+            notices
+                .into_iter()
+                .filter(|n| {
+                    matches!(
+                        n.settlement,
+                        Some(paykit_sdk::SettlementSubject::CreditedElsewhere { record, .. })
+                            if record == *losing_key
+                    )
+                })
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let raced = about_loser(credited_elsewhere(loser).await?);
+        assert_eq!(raced.len(), 1);
         Box::pin(confirm_after_other_credit(loser, losing_key, &wallets.rail)).await?;
+        // The second confirm raised no other notice, so the raced one names the losing proof.
+        assert_eq!(about_loser(credited_elsewhere(loser).await?), raced);
         wallets.buyer.receive(None).await?;
         wallets.other.receive(None).await?;
         let receipt_ids = |receipts: Vec<paykit_sdk::ReceivedReceipt>| {
@@ -658,6 +729,7 @@ async fn two_transactions(world: &World) -> TestResult {
             let bucket = SettlementBucket::bind(
                 record.content.value().ok_or("unreadable bucket")?,
                 number,
+                &seller_wallet.identity(),
                 seller_wallet.app().naming_key(),
                 &key,
             )?;
@@ -964,6 +1036,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
     let snapshot = SettlementBucket::bind(
         older.content.value().ok_or("first bucket unreadable")?,
         number,
+        &seller_wallets.labelled.identity(),
         seller_wallets.labelled.app().naming_key(),
         &key,
     )?;
@@ -995,6 +1068,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
             .value()
             .ok_or("cannot open complete bucket")?,
         number,
+        &seller_wallets.seller_wallet.identity(),
         seller_wallets.seller_wallet.app().naming_key(),
         &key,
     )?;
@@ -1099,6 +1173,7 @@ async fn repair_recovered_bucket(world: &World) -> TestResult {
             .value()
             .ok_or("repaired bucket unreadable")?,
         number,
+        &seller_wallets.labelled.identity(),
         seller_wallets.labelled.app().naming_key(),
         &key,
     )?;
@@ -1280,7 +1355,7 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     let paid_at = match when {
         SettlementTime::Before => boundary - 1,
         SettlementTime::At => boundary,
-        SettlementTime::After => boundary + 1,
+        SettlementTime::After => boundary + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1,
     };
     world.advance_ms(
         paid_at
@@ -1320,6 +1395,7 @@ async fn credit_after_loss(world: &World, when: SettlementTime) -> TestResult {
     let bucket = SettlementBucket::bind(
         current.content.value().ok_or("unreadable rebuilt bucket")?,
         number,
+        &seller.identity(),
         seller.app().naming_key(),
         &key,
     )?;

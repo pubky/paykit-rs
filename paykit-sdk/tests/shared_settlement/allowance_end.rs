@@ -156,7 +156,14 @@ async fn ends(w: &World) -> TestResult {
             !placed
         );
     }
-    assert_eq!(payer.app().records_of("allowance_ledgers").await?.len(), 1);
+    assert_eq!(
+        payer
+            .app()
+            .records_of("paykit.allowance_ledgers")
+            .await?
+            .len(),
+        1
+    );
     assert!(rail.all_executions().is_empty());
     Ok(())
 }
@@ -267,10 +274,8 @@ struct Withdrawn {
 // the normal 16 MiB request limit (Dispatch wire 7.1, 7.4.14).
 async fn retain_large_inventory(payer: &mut Paykit) -> TestResult {
     use pubky_dispatch_client::app::{Collection, RecordTarget};
-    let collection = Collection::new(
-        "notes",
-        pubky_dispatch_core::ident::Policy::new("paykit_allowance", &["paykit_allowance"]),
-    );
+    let family = paykit_lib::Collection::PayerActivity;
+    let collection = Collection::new(family.name(), family.fixed_policy());
     let value = serde_json::to_vec(&"a".repeat(200 << 10))?;
     for number in 0u8..36 {
         let target = RecordTarget::new(collection.clone(), &[number]);
@@ -715,7 +720,7 @@ async fn receive_fenced_acceptance(
         assert!(payer.app().shared_record(&offer.record).await?.is_none());
         assert!(payer
             .app()
-            .records_of("allowance_ledgers")
+            .records_of("paykit.allowance_ledgers")
             .await?
             .is_empty());
         assert!(payer
@@ -774,7 +779,7 @@ async fn receive_fenced_acceptance(
         assert!(payer.app().shared_record(&offer.record).await?.is_none());
         assert!(payer
             .app()
-            .records_of("allowance_ledgers")
+            .records_of("paykit.allowance_ledgers")
             .await?
             .is_empty());
         assert!(payer
@@ -817,7 +822,7 @@ async fn receive_fenced_acceptance(
         assert!(payer.app().shared_record(&offer.record).await?.is_none());
         assert!(payer
             .app()
-            .records_of("allowance_ledgers")
+            .records_of("paykit.allowance_ledgers")
             .await?
             .is_empty());
         assert!(payer
@@ -1350,7 +1355,7 @@ async fn withdraw_after_restore(w: &World, role: AllowanceRole) -> TestResult {
     assert!(restored.app().shared_record(&offer.record).await?.is_none());
     assert!(restored
         .app()
-        .records_of("allowance_ledgers")
+        .records_of("paykit.allowance_ledgers")
         .await?
         .is_empty());
     if role == AllowanceRole::Allowee {

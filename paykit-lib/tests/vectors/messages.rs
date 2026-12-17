@@ -253,6 +253,7 @@ fn check_contents(keys: &Keys, read: &HashMap<String, Read>) {
     };
     let key = Collection::Allowances
         .record_key(
+            &alice,
             &alice_nk,
             &natural_key::allowance(&bob, &AllowanceId::parse(ALLOWANCE_ID).unwrap()),
             None,
@@ -538,9 +539,11 @@ fn executor_notice_json(keys: &Keys, json: &str) -> String {
     let Body::ExecutorNotice(notice) = check_body(&message, json.as_bytes()).unwrap() else {
         panic!("a notice")
     };
+    let alice = pubky(ALICE);
     let key = Collection::Allowances
         .record_key(
-            &keys.identity(&pubky(ALICE)).naming_key(),
+            &alice,
+            &keys.identity(&alice).naming_key(),
             &natural_key::allowance(&pubky(BOB), &AllowanceId::parse(ALLOWANCE_ID).unwrap()),
             None,
         )

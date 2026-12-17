@@ -145,7 +145,7 @@ async fn restore(
 }
 
 #[tokio::test]
-async fn test_payee_deletion_offline_custom_receipt_waits_for_its_method() {
+async fn test_payee_receipt_offline_custom_receipt_waits_for_its_method() {
     let Payment {
         world: w,
         shop,
@@ -169,11 +169,6 @@ async fn test_payee_deletion_offline_custom_receipt_waits_for_its_method() {
     .await;
     seller_wallet
         .app_mut()
-        .delete_record(&target, Vec::new())
-        .await
-        .unwrap();
-    seller_wallet
-        .app_mut()
         .put_record(&target, &proof_only, Vec::new())
         .await
         .unwrap();
@@ -187,19 +182,16 @@ async fn test_payee_deletion_offline_custom_receipt_waits_for_its_method() {
         .unwrap()
         .is_empty());
     unavailable.receive(None).await.unwrap();
-    assert!(unavailable
-        .payee_deletion_notices()
-        .await
-        .unwrap()
-        .is_empty());
     let backup = unavailable.backup().await.unwrap();
     drop(unavailable);
-    let mut restored = Box::pin(restore(&w, &device, &backup, rail)).await.unwrap();
+    // On an empty store, the receipt comes from the backup alone.
+    let mut restored = Box::pin(restore(&w, &store(), &backup, rail))
+        .await
+        .unwrap();
     let kept = restored.retained_payee_receipts().await.unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].receipt.message().msg_id, receipt);
     assert_eq!(kept[0].record, key);
-    assert!(kept[0].deletions.is_empty());
     restored.receive(None).await.unwrap();
     let writes = w.record_writes(&w.bob, &key);
     assert_eq!(restored.confirm_payment(&key).await.unwrap(), None);
@@ -226,34 +218,56 @@ async fn receipt_row(shop: &Paykit) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn test_payee_deletion_unresolved_source_limit_preserves_the_installation() {
+async fn test_payee_receipt_unresolved_source_limit_preserves_the_installation() {
     let Payment {
         world: w,
         mut shop,
-        device,
         rail,
-        earlier,
         key,
         receipt,
         signed,
         ..
     } = Box::pin(issue()).await;
-    let app_id = shop.app_id();
+    // A second payee installation without the custom method installed observes the receipt
+    // and its misplaced copies while the method is unavailable, keeping their keys pending
+    // (Paykit spec 6, "Verified receipts").
+    let observer_device = store();
+    let mut observer = Paykit::join(
+        w.env(&w.bob, observer_device.clone()),
+        Default::default(),
+        w.approve(
+            &w.bob,
+            "observer",
+            &AppScopes::new().request().build().unwrap(),
+        ),
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let app_id = observer.app_id();
+    let observer_earlier = observer.backup().await.unwrap();
     for i in 1..8 {
         shop.app_mut()
             .put_record(&target(&[i]), &signed, Vec::new())
             .await
             .unwrap();
     }
-    drop(shop);
-    let mut pending = Box::pin(restore(&w, &device, &earlier, w.rail.clone()))
-        .await
-        .unwrap();
+    observer.receive(None).await.unwrap();
+    drop(observer);
+    let mut pending = Box::pin(restore(
+        &w,
+        &observer_device,
+        &observer_earlier,
+        w.rail.clone(),
+    ))
+    .await
+    .unwrap();
     let initial = receipt_row(&pending).await;
     assert_eq!(initial["source"]["pending"].as_array().unwrap().len(), 8);
     let weak = pending.backup().await.unwrap();
     drop(pending);
-    let mut pending = Box::pin(restore(&w, &device, &weak, w.rail.clone()))
+    let mut pending = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone()))
         .await
         .unwrap();
     assert_eq!(receipt_row(&pending).await, initial);
@@ -265,7 +279,7 @@ async fn test_payee_deletion_unresolved_source_limit_preserves_the_installation(
         .await
         .unwrap();
     drop(pending);
-    let overflow = Box::pin(restore(&w, &device, &weak, w.rail.clone())).await;
+    let overflow = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone())).await;
     // The restore carries the refusal as the protocol's failure, by its text (Paykit spec 6).
     let overflow = overflow.err().unwrap().to_string();
     assert!(
@@ -273,7 +287,7 @@ async fn test_payee_deletion_unresolved_source_limit_preserves_the_installation(
         "{overflow}"
     );
     let mut installed = Paykit::load(
-        w.env(&w.bob, device.clone()),
+        w.env(&w.bob, observer_device.clone()),
         Default::default(),
         app_id,
         rail,
@@ -300,26 +314,42 @@ async fn test_payee_deletion_unresolved_source_limit_preserves_the_installation(
     let bound = receipt_row(&installed).await;
     assert!(bound["source"]["bound"].is_object());
     drop(installed);
-    let imported = Box::pin(restore(&w, &device, &weak, w.rail.clone()))
+    let imported = Box::pin(restore(&w, &observer_device, &weak, w.rail.clone()))
         .await
         .unwrap();
     assert_eq!(receipt_row(&imported).await, bound);
 }
 
 #[tokio::test]
-async fn test_payee_deletion_a_misplaced_custom_receipt_does_not_count_as_credit() {
+async fn test_payee_receipt_a_misplaced_custom_receipt_does_not_count_as_credit() {
     let Payment {
         world: w,
         mut shop,
-        device,
         rail,
-        earlier,
         target: original,
         key,
         signed,
         proof_only,
         ..
     } = Box::pin(issue()).await;
+    // A second payee installation without the custom method never saw the genuine receipt
+    // at `original`; it only sees the misplaced copy after `original` was overwritten with
+    // `proof_only`.
+    let observer_device = store();
+    let mut observer = Paykit::join(
+        w.env(&w.bob, observer_device.clone()),
+        Default::default(),
+        w.approve(
+            &w.bob,
+            "observer-misplaced",
+            &AppScopes::new().request().build().unwrap(),
+        ),
+        w.rail.clone(),
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let observer_earlier = observer.backup().await.unwrap();
     shop.app_mut()
         .put_record(&target(b"other activity"), &signed, Vec::new())
         .await
@@ -328,10 +358,16 @@ async fn test_payee_deletion_a_misplaced_custom_receipt_does_not_count_as_credit
         .put_record(&original, &proof_only, Vec::new())
         .await
         .unwrap();
-    drop(shop);
-    let mut unavailable = Box::pin(restore(&w, &device, &earlier, w.rail.clone()))
-        .await
-        .unwrap();
+    observer.receive(None).await.unwrap();
+    drop(observer);
+    let mut unavailable = Box::pin(restore(
+        &w,
+        &observer_device,
+        &observer_earlier,
+        w.rail.clone(),
+    ))
+    .await
+    .unwrap();
     assert!(unavailable
         .retained_payee_receipts()
         .await
@@ -340,7 +376,9 @@ async fn test_payee_deletion_a_misplaced_custom_receipt_does_not_count_as_credit
     unavailable.receive(None).await.unwrap();
     let weak = unavailable.backup().await.unwrap();
     drop(unavailable);
-    let mut installed = Box::pin(restore(&w, &device, &weak, rail)).await.unwrap();
+    let mut installed = Box::pin(restore(&w, &observer_device, &weak, rail))
+        .await
+        .unwrap();
     assert!(installed
         .retained_payee_receipts()
         .await

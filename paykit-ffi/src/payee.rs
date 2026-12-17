@@ -2,7 +2,7 @@
 
 use crate::{
     fixed, lists::list_endpoints, Amount, BillingPeriod, ListEndpoint, MessageDelivery,
-    NativeWallet, Receipt, RequestId, Version, WalletError,
+    NativeWallet, Receipt, RequestId, WalletError,
 };
 use paykit_lib::{
     bodies::Conversion,
@@ -97,7 +97,9 @@ pub struct Recurrence {
     pub anchor: u64,
     /// An instant in the first period, in Unix milliseconds (Paykit wire 4.4).
     pub starts_at: u64,
-    /// The exclusive end of the recurrence, in Unix milliseconds, if given (Paykit wire 4.4).
+    /// The end of the recurrence, in Unix milliseconds, if given. The last Billing Period is
+    /// the one containing the instant just before it, whole, so it may end after this time
+    /// (Paykit wire 4.4).
     pub ends_at: Option<u64>,
 }
 
@@ -485,15 +487,14 @@ impl TryFrom<ReceiptDetails> for sdk::ReceiptDetails {
     }
 }
 
-/// The original signed receipt and the deletions observed for it (Paykit spec 6).
+/// A verified receipt the payee app keeps, with its original signature (Paykit spec 6,
+/// "Verified receipts").
 #[derive(uniffi::Record)]
 pub struct RetainedReceipt {
     /// The original activity record key (Paykit wire 5.3).
     pub record: Vec<u8>,
     /// The original verified receipt signed by the payee (Paykit wire 4.11, 5.2).
     pub receipt: SignedReceipt,
-    /// The observed deletions, possibly empty after restoring a receipt (Paykit spec 6).
-    pub deletions: Vec<ReceiptDeletion>,
 }
 
 /// A Payment Receipt with its signed message frame and app certificate (Paykit wire 4.11, 5.2).
@@ -513,19 +514,6 @@ pub struct SignedReceipt {
     pub accepted_at_ms: Option<u64>,
 }
 
-/// A deletion observed for a retained receipt (Paykit spec 6).
-#[derive(uniffi::Record)]
-pub struct ReceiptDeletion {
-    /// The signed deletion's item hash (Dispatch wire 6.6).
-    pub delete: Vec<u8>,
-    /// The deletion's generation and sequence (Dispatch wire 1.7).
-    pub version: Version,
-    /// The deleting App ID when the signed predecessor held the receipt (Paykit spec 6).
-    pub writer: Option<Vec<u8>>,
-    /// The original verified feed page's service time, in Unix milliseconds (Dispatch spec 8.2).
-    pub page_time_ms: Option<u64>,
-}
-
 impl From<sdk::RetainedPayeeReceipt> for RetainedReceipt {
     fn from(value: sdk::RetainedPayeeReceipt) -> Self {
         let receipt = value.receipt;
@@ -540,16 +528,6 @@ impl From<sdk::RetainedPayeeReceipt> for RetainedReceipt {
                 plaintext: receipt.plaintext().encode(),
                 accepted_at_ms: receipt.accepted_at(),
             },
-            deletions: value
-                .deletions
-                .into_iter()
-                .map(|d| ReceiptDeletion {
-                    delete: d.delete.into(),
-                    version: d.version.into(),
-                    writer: d.writer.map(Vec::from),
-                    page_time_ms: d.page_time_ms,
-                })
-                .collect(),
         }
     }
 }
@@ -681,8 +659,22 @@ impl NativeWallet {
     }
 
     /// Check the proof against its destination, amount and time limits. Return the method's
-    /// verified payment time in Unix milliseconds, or no time for an unconfirmed payment
-    /// or a settlement credited elsewhere (Paykit spec 8.1, 8.4).
+    /// verified payment time in Unix milliseconds, or no time when this call credits nothing
+    /// (Paykit spec 8.1, 8.4). Only no time for a settlement credited to another occurrence
+    /// raises the `SettlementCreditedElsewhere` notice, naming this record and its proof
+    /// (Paykit spec 8.1 step 4). No time without that notice doesn't say why: the method may
+    /// not confirm the payment, the proof may fall outside the request's terms, or a retained
+    /// receipt may credit this occurrence already.
+    ///
+    /// `confirm_payment` runs every check this call runs, so either can fail with
+    /// `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and
+    /// `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). A time
+    /// from this call doesn't promise a credit: `confirm_payment` can also fail with
+    /// `divergent` (`NeedsUser`), with `settlement_bucket_full` when the Dispatch refuses the
+    /// bucket's write for its size, and with `conflict`. It writes no receipt, but reads the
+    /// settlement's bucket and can raise the `CreditNeedsUser` and `SettlementBucketFull`
+    /// notices. It can't carry the user's confirmation: only `confirm_payment` with
+    /// `ReceiptDetails` can.
     pub async fn verify_payment(&self, record: Vec<u8>) -> Result<Option<u64>, WalletError> {
         let record = fixed(record, "record")?;
         self.with_wallet(move |app| Box::pin(async move { Ok(app.verify_payment(&record).await?) }))
@@ -690,8 +682,23 @@ impl NativeWallet {
     }
 
     /// Verify the payment, record its signed receipt and send it unless storing only. Return the
-    /// existing receipt ID on repeat, or no ID for an unconfirmed or already credited settlement.
-    /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire 4.11).
+    /// existing receipt ID on repeat, or no ID when this call credits nothing. Only a settlement
+    /// already credited to another occurrence raises the `SettlementCreditedElsewhere` notice
+    /// (Paykit spec 8.1 step 4); no ID without it doesn't say why, as for `verify_payment`.
+    /// A requested payment uses the request's reference (Paykit spec 8.1, Paykit wire
+    /// 4.11).
+    ///
+    /// It can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`),
+    /// `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable`
+    /// (`NeedsUser`), as `verify_payment` does. It can also fail with `divergent` (`NeedsUser`)
+    /// while this record, or another of the same payer, is held as divergent. Show the risk,
+    /// and only on the user's explicit confirmation call again with the `ReceiptDetails` flag
+    /// that answers that refusal: `maybe_credited_confirmed` for `maybe_credited`,
+    /// `unmarked_credit_confirmed` for `settlement_bucket_full`. Each flag lifts a different
+    /// double-credit check, so set each one only after the user confirms the risk its own
+    /// refusal names. When calling again for the same record, keep every flag the user has
+    /// already confirmed for it: one credit can need both, as when the bucket is full and an
+    /// earlier credit can't be ruled out.
     pub async fn confirm_payment(
         &self,
         record: Vec<u8>,

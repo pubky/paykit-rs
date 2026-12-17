@@ -140,8 +140,7 @@ pub(crate) fn holds_delivery(
     let body = paykit_lib::bodies::check_body(message, delivery.plaintext().json())?;
     let id = named_allowance(&body).ok_or_else(PaykitError::corrupt)?;
     let target = allowance_record_target(Collection::AllowanceProposals, &message.to, id);
-    let blind = |input: &[u8]| delivery.blind(input);
-    let binder = Binder::new(delivery.local().identity(), delivery.cert(), &blind);
+    let binder = Binder::for_delivery(delivery);
     let key = binder.record_key(&target)?;
     let permanent = binder.record_key(&super::allowance_target(&message.to, id))?;
     if super::evidence::holds_delivery(delivery, &key, &permanent)? {
@@ -1094,7 +1093,7 @@ impl Paykit {
                 return None;
             };
             if put.key != held.key
-                || put.collection != target.collection.id(&identity)
+                || put.collection != app.collection_id(&target.collection.name)
                 || put.policy != target.collection.policy
                 || put.expected_version.generation != held.version.generation
                 || op.body().generation != held.version.generation

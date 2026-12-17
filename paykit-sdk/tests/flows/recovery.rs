@@ -1062,37 +1062,6 @@ async fn test_recovery_repeat_withheld_by_a_kept_stop_it_couldnt_place() {
     assert!(value["cancellation"].is_null(), "{value}");
 }
 
-#[tokio::test]
-async fn test_recovery_repeat_withheld_when_the_request_record_is_gone() {
-    // The phone deleted the request record while the payment was in flight: nothing shows
-    // the request still open, so the repeat is withheld, the attempt left "may be paid".
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
-    w.rail.next(Behaviour::Hang);
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_request(&request, PayOptions::default())
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
-    w.rail.set_declaration(idempotent_without_history());
-    phone.receive(None).await.unwrap();
-    crate::outcome_record::phone_writes(&mut phone, &request, None).await;
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
-        "{resumed:?}"
-    );
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-}
-
 /// The payment in flight, the method keeping no history, as a resume would repeat it.
 async fn in_flight_without_history(
     w: &World,

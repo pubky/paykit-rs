@@ -31,9 +31,10 @@
 //! services and the Dispatch service on PostgreSQL, as the journeys do, and a failure names
 //! its backend. The service backend needs `PUBKY_DISPATCH_TEST_DATABASE_URL`. Without it the
 //! service run is skipped, as in the other service tests, unless `PUBKY_DISPATCH_REQUIRE_DB`
-//! is set, which CI sets; with it, a database that can't be reached fails the test. Two
-//! counts are the scripted backend's only: the growth with history (`growth.rs`) and the
-//! idle window (see "Outside the count").
+//! is set, which CI sets; with it, a database that can't be reached fails the test. Three
+//! counts are the scripted backend's only: the growth with history (`growth.rs`), the
+//! growth with earlier Allowance payments (`allowance_growth.rs`) and the idle window (see
+//! "Outside the count").
 //!
 //! # Rounds and the virtual clock
 //!
@@ -157,6 +158,10 @@
 //! and checks that their requests and rounds stay the same and that the store work of an
 //! action on one record doesn't grow with unrelated history, a known growth recorded as
 //! such. Its files are `request_counts/observed/growth/<action>.txt`.
+//! `request_counts/allowance_growth.rs` pays six requests one after another under one
+//! Allowance and checks that from the second on, each costs the same requests, rounds and
+//! claim reads before money moves, whatever was paid under it before (Paykit spec 8.3, 14);
+//! it writes no file.
 //!
 //! # The other journeys
 //!
@@ -165,7 +170,8 @@
 //! payer's own Dispatch unreachable; a Private Payment List published; an Allowance
 //! proposed, accepted and paid under, once and for a Billing Period; the payer's follow-ups
 //! until the receipt is visible; a restore; and an app's enrolment, its signer's approval
-//! counted too (`approve_app`).
+//! counted too (`approve_app`). It also counts the join of an app that publishes its app
+//! record, and a payee with three apps whose public endpoints are read and then paid.
 //!
 //! # Outside the count
 //!
@@ -183,6 +189,8 @@
 //!   service fails at once if any other action sends such a read.
 #![recursion_limit = "256"]
 
+#[path = "request_counts/allowance_growth.rs"]
+mod allowance_growth;
 #[path = "request_counts/base.rs"]
 mod base;
 #[path = "request_counts/cache_states.rs"]

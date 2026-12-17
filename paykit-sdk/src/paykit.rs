@@ -59,15 +59,27 @@ pub fn orphan_floor_s(declaration: &RailDeclaration) -> u64 {
 
 /// Refuse a `config` whose `orphan_after_s` is set below the floor its rail needs.
 pub(crate) fn check_orphan_window(config: &PaykitConfig, rail: &dyn Rail) -> Result<()> {
+    check_orphan_window_override(None, config, rail)
+}
+
+/// Refuse an explicit per-attempt `orphan_after_s` override or `config.orphan_after_s`
+/// below the floor `rail` needs (Dispatch spec 10.2).
+pub(crate) fn check_orphan_window_override(
+    override_s: Option<u64>,
+    config: &PaykitConfig,
+    rail: &dyn Rail,
+) -> Result<()> {
     let floor = orphan_floor_s(&rail.declaration());
-    match config.orphan_after_s {
-        Some(set) if set < floor => Err(paykit_lib::Error::Validation(format!(
-            "Dispatch spec 10.2: orphan_after_s {set} is below the rail's floor of {floor} s, its \
-             longest completion plus the pre-handoff budget"
-        ))
-        .into()),
-        _ => Ok(()),
+    for set in [config.orphan_after_s, override_s].into_iter().flatten() {
+        if set < floor {
+            return Err(paykit_lib::Error::Validation(format!(
+                "Dispatch spec 10.2: orphan_after_s {set} is below the rail's floor of {floor} s, its \
+                 longest completion plus the pre-handoff budget"
+            ))
+            .into());
+        }
     }
+    Ok(())
 }
 
 /// The default number of messages re-sent to one requester identity a day (Paykit spec 9).
@@ -178,6 +190,295 @@ impl Default for PaykitConfig {
 #[derive(Clone)]
 pub struct PaykitBackup {
     app: AppBackup,
+    taken_service_ms: Option<u64>,
+}
+
+mod backup_bytes {
+    use std::fmt;
+
+    use pubky_dispatch_client::app::{AppBackup, AppError, SCHEMA_VERSION};
+    use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    struct VersionFields {
+        v: u32,
+    }
+
+    struct Version {
+        v: u32,
+    }
+
+    struct VersionVisitor;
+
+    impl<'de> Deserialize<'de> for Version {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(VersionVisitor)
+        }
+    }
+
+    impl<'de> Visitor<'de> for VersionVisitor {
+        type Value = Version;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a backup version")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            VersionFields::deserialize(de::value::MapAccessDeserializer::new(map))
+                .map(|fields| Version { v: fields.v })
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let v = seq
+                .next_element::<u32>()?
+                .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(Version { v })
+        }
+    }
+
+    pub(super) fn from_slice(bytes: &[u8]) -> Result<(AppBackup, Option<u64>), AppError> {
+        let mut preflight = serde_json::Deserializer::from_slice(bytes);
+        let version = Version::deserialize(&mut preflight).map_err(|_| unread())?;
+        preflight.end().map_err(|_| unread())?;
+        if version.v != SCHEMA_VERSION {
+            return Err(AppError::InvalidData(
+                "the backup is of another schema version".into(),
+            ));
+        }
+
+        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+        let mut version = None;
+        let mut taken_service_ms = None;
+        let app = AppBackup::deserialize(Capture {
+            inner: &mut deserializer,
+            version: &mut version,
+            taken_service_ms: &mut taken_service_ms,
+        });
+        if version.is_some_and(|version| version != SCHEMA_VERSION) {
+            return Err(AppError::InvalidData(
+                "the backup is of another schema version".into(),
+            ));
+        }
+        let app = app.map_err(|_| unread())?;
+        deserializer.end().map_err(|_| unread())?;
+        Ok((app, taken_service_ms))
+    }
+
+    fn unread() -> AppError {
+        AppError::InvalidData("the backup doesn't read".into())
+    }
+
+    struct Capture<'a, D> {
+        inner: D,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+    }
+
+    impl<'de, D> Deserializer<'de> for Capture<'_, D>
+    where
+        D: Deserializer<'de>,
+    {
+        type Error = D::Error;
+
+        fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.inner.deserialize_any(CaptureVisitor {
+                inner: visitor,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+            })
+        }
+
+        fn deserialize_struct<V>(
+            self,
+            name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error>
+        where
+            V: Visitor<'de>,
+        {
+            self.inner.deserialize_struct(
+                name,
+                fields,
+                CaptureVisitor {
+                    inner: visitor,
+                    version: self.version,
+                    taken_service_ms: self.taken_service_ms,
+                },
+            )
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            enum identifier ignored_any
+        }
+    }
+
+    struct CaptureVisitor<'a, V> {
+        inner: V,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+    }
+
+    impl<'de, V> Visitor<'de> for CaptureVisitor<'_, V>
+    where
+        V: Visitor<'de>,
+    {
+        type Value = V::Value;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            self.inner.expecting(formatter)
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            self.inner.visit_map(CaptureMap {
+                inner: map,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+                field: Field::Other,
+            })
+        }
+
+        fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            self.inner.visit_seq(CaptureSeq {
+                inner: seq,
+                version: self.version,
+                taken_service_ms: self.taken_service_ms,
+                position: 0,
+            })
+        }
+    }
+
+    struct CaptureSeq<'a, A> {
+        inner: A,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+        position: usize,
+    }
+
+    impl<'de, A> SeqAccess<'de> for CaptureSeq<'_, A>
+    where
+        A: SeqAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+        where
+            T: DeserializeSeed<'de>,
+        {
+            let position = self.position;
+            self.position = self.position.saturating_add(1);
+            match position {
+                0 => {
+                    let Some(version) = self.inner.next_element::<u32>()? else {
+                        return Ok(None);
+                    };
+                    *self.version = Some(version);
+                    seed.deserialize(serde_json::Value::from(version))
+                        .map(Some)
+                        .map_err(de::Error::custom)
+                }
+                33 => {
+                    let Some(time) = self.inner.next_element::<Option<u64>>()? else {
+                        return Ok(None);
+                    };
+                    *self.taken_service_ms = time;
+                    let replay = time.map_or(serde_json::Value::Null, serde_json::Value::from);
+                    seed.deserialize(replay)
+                        .map(Some)
+                        .map_err(de::Error::custom)
+                }
+                _ => self.inner.next_element_seed(seed),
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Field {
+        Other,
+        Version,
+        TakenServiceMs,
+    }
+
+    struct CaptureMap<'a, A> {
+        inner: A,
+        version: &'a mut Option<u32>,
+        taken_service_ms: &'a mut Option<u64>,
+        field: Field,
+    }
+
+    impl<'de, A> MapAccess<'de> for CaptureMap<'_, A>
+    where
+        A: MapAccess<'de>,
+    {
+        type Error = A::Error;
+
+        fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+        where
+            K: DeserializeSeed<'de>,
+        {
+            let Some(key) = self.inner.next_key::<String>()? else {
+                return Ok(None);
+            };
+            self.field = match key.as_str() {
+                "v" => Field::Version,
+                "taken_service_ms" => Field::TakenServiceMs,
+                _ => Field::Other,
+            };
+            seed.deserialize(de::value::StringDeserializer::new(key))
+                .map(Some)
+        }
+
+        fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+        where
+            V: DeserializeSeed<'de>,
+        {
+            match self.field {
+                Field::Other => self.inner.next_value_seed(seed),
+                Field::Version => {
+                    let version = self.inner.next_value::<u32>()?;
+                    *self.version = Some(version);
+                    seed.deserialize(serde_json::Value::from(version))
+                        .map_err(de::Error::custom)
+                }
+                Field::TakenServiceMs => {
+                    let time = self.inner.next_value::<Option<u64>>()?;
+                    *self.taken_service_ms = time;
+                    let replay = time.map_or(serde_json::Value::Null, serde_json::Value::from);
+                    seed.deserialize(replay).map_err(de::Error::custom)
+                }
+            }
+        }
+
+        fn size_hint(&self) -> Option<usize> {
+            self.inner.size_hint()
+        }
+    }
 }
 
 /// The client's completed read, before the SDK's outgoing recovery work.
@@ -215,9 +516,15 @@ impl PaykitBackup {
     ///
     /// The client's error for bytes that don't read as a backup.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let (app, taken_service_ms) = backup_bytes::from_slice(bytes)?;
         Ok(Self {
-            app: AppBackup::from_bytes(bytes)?,
+            app,
+            taken_service_ms,
         })
+    }
+
+    fn taken_service_ms(&self) -> Option<u64> {
+        self.taken_service_ms
     }
 }
 
@@ -497,7 +804,7 @@ pub struct Paykit {
     /// When this handle last left a raise unwritten, on its monotonic clock: none since it
     /// started means every wait is over, the time waited not being known; with it, a clock set
     /// back between checks can't hide time ([`crate::floor::RaiseRetry`]).
-    pub(crate) raise_tried_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub(crate) raise_tried_at: std::sync::Mutex<Option<web_time::Instant>>,
     /// How many activity records this handle bound ([`Paykit::activity_binds`]).
     #[cfg(feature = "test-support")]
     pub(crate) activity_binds: std::sync::atomic::AtomicU64,
@@ -558,7 +865,7 @@ impl Paykit {
         rail: Arc<dyn Rail>,
         timer: Arc<dyn Timer>,
     ) -> Self {
-        Self {
+        let paykit = Self {
             clock: app.clock(),
             homeserver: app.homeserver_reader(),
             app,
@@ -585,7 +892,9 @@ impl Paykit {
             #[cfg(feature = "test-support")]
             activity_binds: std::sync::atomic::AtomicU64::new(0),
             certificates: std::sync::Mutex::default(),
-        }
+        };
+        paykit.sync_continuity();
+        paykit
     }
 
     /// How many activity records this handle has bound since it was built: each bind checks
@@ -870,6 +1179,7 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
@@ -949,9 +1259,16 @@ impl Paykit {
             check_orphan_window(&config, rail.as_ref())?;
             crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
+            if let Some(taken_service_ms) = backup.taken_service_ms() {
+                protocol.set_restore_unblock_bound(
+                    taken_service_ms
+                        .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
+                );
+            }
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
             // An app restored opens as one loaded does.
@@ -975,11 +1292,15 @@ impl Paykit {
         // as the hold (`crate::floor`), whatever the receive that met it got to, under a
         // refused certificate too: it is this app's own state.
         on_heap(|| self.keep_held_floor()).await?;
-        // So does the loss marker of a list record the client holds, read before the receive
-        // that would keep it (`Paykit::place_held_lists`).
-        on_heap(|| self.keep_list_loss_markers()).await?;
+        let taken_service_ms = self.app.highest_service_time();
+        self.protocol
+            .set_restore_unblock_bound(taken_service_ms.map_or(u64::MAX, |time| {
+                time.saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
+            }));
+        let app = self.app.backup_layered().await?;
         Ok(PaykitBackup {
-            app: self.app.backup_layered().await?,
+            app,
+            taken_service_ms,
         })
     }
 
@@ -994,18 +1315,16 @@ impl Paykit {
     /// The client's app, mutable, for what Paykit doesn't wrap, such as contacts and invite
     /// codes. Calls made through it bypass Paykit's gates, such as the refusal of every
     /// Paykit action under a certificate Paykit refuses ([`Paykit::certificate_refused`]):
-    /// a host that flushes the client's outbox itself sends what is queued in it, and a
-    /// `payment_lists` value naming a delete that the host reads itself is sure to be kept
-    /// as a hold only once the next [`Paykit::receive`] or [`Paykit::backup`] has run
-    /// (Paykit spec 6). After a
+    /// a host that flushes the client's outbox itself sends what is queued in it. After a
     /// restore, the host must run [`Paykit::receive`], or [`Paykit::read_first_after_restore`],
     /// before such calls; Paykit's outgoing methods make that first read themselves (Dispatch
     /// spec 12.4). Calls through it bypass
     /// Paykit's gates, the telling of a held endpoint change and the decisions on messages
     /// held at a restore included: sign or clear Paykit's member, and release or withdraw
-    /// Paykit's held messages, only through Paykit. After a restore, Paykit decides every held
-    /// message of its own kinds, a hold of one message included, by Paykit spec 7.2: a host
-    /// holds a counterparty (`hold_queued`), never one of Paykit's messages (`hold_message`).
+    /// Paykit's held messages, only through Paykit. A host holds a counterparty
+    /// (`hold_queued`), not one of Paykit's messages (`hold_message`): a host's hold of one
+    /// of Paykit's messages does not keep it queued in every case. The host guide section
+    /// "Messages held at restore" gives the rule (Paykit spec 7.2, 8.1).
     pub fn app_mut(&mut self) -> &mut App {
         &mut self.app
     }
@@ -1103,7 +1422,15 @@ impl Paykit {
         check_own_certificate(self.app.cert())?;
         self.protocol
             .set_own(self.app.identity(), self.app.cert().clone());
+        self.sync_continuity();
         Ok(())
+    }
+
+    pub(crate) fn sync_continuity(&self) {
+        self.protocol.set_continuity(crate::loss::Continuity {
+            recovery_from: self.app.own_identity().body().recovery_from,
+            alarm: self.app.alarm().is_some(),
+        });
     }
 
     /// Note a counterparty with Paykit activity, for re-sends after a `missed` item or a
@@ -1260,7 +1587,9 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
+        self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received
             .as_ref()
@@ -1775,6 +2104,13 @@ mod tests {
         assert_send(&wallet.end_reconcile(confirmed));
         assert_send(&wallet.request_resend(key, ResendSelection::default()));
         assert_send(&wallet.held_lists());
+        let held_list = crate::HeldList {
+            payee: key,
+            app_id: [0; 16],
+            version: paykit_lib::ListVersion::new(1, 1).unwrap(),
+            msg_id: String::new(),
+        };
+        assert_send(&wallet.confirm_held_list(&held_list, confirmed));
         assert_send(&wallet.set_list_endpoints(std::collections::BTreeMap::new()));
         assert_send(&wallet.publish_list_to(key));
         assert_send(&wallet.withdraw_list_from(key));

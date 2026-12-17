@@ -3,7 +3,6 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivitySide, StoredMessage};
 use pubky_dispatch_client::app::{KeptOp, RecordRead, RecordTarget, SharedRecord};
-use pubky_dispatch_core::ident::collection_id;
 use pubky_dispatch_core::ops::{Condition, OpKind, SignedOp};
 use pubky_dispatch_core::records::{AppCert, IdentityDoc};
 use pubky_dispatch_core::sealed::RecordValue;
@@ -47,6 +46,7 @@ impl ReceiptApplication {
         identity: &[u8; 32],
         app_id: &[u8; 16],
         record: &[u8; 32],
+        payee_activity_collection: &[u8; 32],
     ) -> Option<SignedOp> {
         let doc = IdentityDoc::verify(&self.identity, identity).ok()?;
         let cert = AppCert::verify(&self.write.cert, identity).ok()?;
@@ -62,7 +62,7 @@ impl ReceiptApplication {
             || cert.app_id() != *app_id
             || !paykit_lib::scopes::certificate_in_force_at_write(&doc, &cert, dated.time)
             || put.key != *record
-            || put.collection != collection_id(Collection::PayeeActivity.name(), identity)
+            || put.collection != *payee_activity_collection
             || put.value_sealed.scope != put.policy.read_scope
             || !put
                 .policy
@@ -231,7 +231,10 @@ impl Paykit {
         current: &SharedRecord,
         target: &ActivityTarget,
     ) -> Result<Option<StoredMessage>> {
-        let Some(op) = applied.original(&self.identity(), &self.app_id(), &current.key) else {
+        let collection = self.app.collection_id(Collection::PayeeActivity.name());
+        let Some(op) =
+            applied.original(&self.identity(), &self.app_id(), &current.key, &collection)
+        else {
             return Ok(None);
         };
         let OpKind::RecordPut(put) = &op.body().kind else {

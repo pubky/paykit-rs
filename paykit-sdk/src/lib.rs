@@ -104,7 +104,7 @@ pub use activity::Role;
 pub use allowances::{AllowanceRole, AllowanceStatus, AllowanceView, SentAllowance};
 pub use approval::{AppScopes, RequestedScopes};
 pub use conversion::{PricedPayment, RateSource};
-pub use deletions::{PayeeDeletionNotice, PayeeReceiptDeletion, RetainedPayeeReceipt};
+pub use deletions::RetainedPayeeReceipt;
 pub use destination::IDENTITY_GRACE_MS;
 pub use divergent::DivergentRecord;
 pub use error::{PaykitError, Refusal, Result};
@@ -116,8 +116,9 @@ pub use marks::MAX_DROPPED_MARKS;
 pub use notices::{Notice, NoticeKind, SettlementSubject, StopSubject};
 pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
-    BlockedPayment, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode, TransferQuote,
-    UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
+    BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,
+    ExecutorPayOptions, PayOptions, PayOutcome, PayResult, PaymentDoubt, PaymentMode,
+    StagedAttempt, TransferQuote, UnrequestedPayment, UNREQUESTED_DEADLINE_MS,
 };
 pub use paykit::{
     orphan_floor_s, HeldMessages, Paykit, PaykitBackup, PaykitConfig, ReceiveSummary,

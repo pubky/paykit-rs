@@ -79,6 +79,7 @@ impl ApprovedOpening {
         let ledger = AppliedRecord::retained_for(app, &target, &source.ledger, purpose)?;
         let zero = bind_ledger(
             &ledger.value,
+            &own,
             app.naming_key(),
             &app.record_key(&target).ok()?,
             &record,

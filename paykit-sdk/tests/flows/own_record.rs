@@ -2,6 +2,7 @@
 //! a payee app that publishes its record, with `expires_at` and renewal past half its
 //! lifetime, and the capabilities of a paying app.
 
+mod go_ahead;
 mod receive_upkeep;
 mod restored_publication;
 mod saved_edits;
@@ -1331,6 +1332,17 @@ impl paykit_sdk::Rail for ShiftingRail {
         Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
     > {
         self.fake.payment(idempotency_key)
+    }
+
+    fn payment_by(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
+    > {
+        self.fake.payment_by(idempotency_key, maker)
     }
 
     fn verify(

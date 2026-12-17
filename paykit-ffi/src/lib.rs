@@ -7,6 +7,7 @@ mod allowances;
 #[path = "../tests/hosts/checkout.rs"]
 mod checkout;
 mod config;
+mod contacts;
 mod dispatch_refusal;
 mod enrollment;
 mod environment;
@@ -37,6 +38,7 @@ mod requests;
 mod restore;
 mod review;
 mod runtime;
+mod self_enroll;
 mod store;
 mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
@@ -45,6 +47,7 @@ pub use allowances::*;
 #[cfg(feature = "test-wallet")]
 pub use checkout::{enrolled_test_checkout, CheckoutFixture};
 pub use config::*;
+pub use contacts::*;
 pub use enrollment::*;
 pub use environment::*;
 pub use error::*;
@@ -80,6 +83,7 @@ pub use reconcile::*;
 pub use requests::*;
 pub use restore::*;
 pub use review::*;
+pub use self_enroll::*;
 pub use store::*;
 pub use wallet::*;
 uniffi::setup_scaffolding!();

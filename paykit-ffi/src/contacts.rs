@@ -1,0 +1,229 @@
+//! Contact management: allow lists, kept contacts, reply grants, and blocking
+//! (Dispatch spec 7; Paykit spec 8.1).
+
+use crate::{fixed, NativeWallet, WalletError};
+use pubky_dispatch_client::client::answers::{
+    AllowList as ClientAllowList, Flagged, InviteCodeStatus as ClientInviteCodeStatus,
+};
+use pubky_dispatch_core::admission::{
+    PeerEntry, ReplyGrant as CoreReplyGrant, ReplyOrigin as CoreReplyOrigin,
+};
+
+/// Who first granted a peer's current reply admission (Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum ReplyOrigin {
+    /// The 16-byte App ID that granted reply access.
+    App {
+        /// The granting App ID.
+        app_id: Vec<u8>,
+    },
+    /// The 32-byte hash of the invitation code redeemed to grant reply access.
+    Invite {
+        /// The redeemed invitation code hash.
+        code_hash: Vec<u8>,
+    },
+}
+
+impl From<CoreReplyOrigin> for ReplyOrigin {
+    fn from(origin: CoreReplyOrigin) -> Self {
+        match origin {
+            CoreReplyOrigin::App(app_id) => Self::App {
+                app_id: app_id.into(),
+            },
+            CoreReplyOrigin::Invite(code_hash) => Self::Invite {
+                code_hash: code_hash.into(),
+            },
+        }
+    }
+}
+
+/// One continuous grant of reply access to a peer (Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ReplyGrant {
+    /// Who originally granted reply access.
+    pub origin: ReplyOrigin,
+    /// When the grant was created, in Unix milliseconds.
+    pub at_ms: u64,
+    /// When an inbox append last used the grant, in Unix milliseconds, if any.
+    pub last_used_ms: Option<u64>,
+}
+
+impl From<CoreReplyGrant> for ReplyGrant {
+    fn from(grant: CoreReplyGrant) -> Self {
+        Self {
+            origin: grant.origin.into(),
+            at_ms: grant.at,
+            last_used_ms: grant.last_used,
+        }
+    }
+}
+
+/// One admitted peer in the Dispatch allow list (Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AllowedPeer {
+    /// The peer's 32-byte identity key.
+    pub pubky: Vec<u8>,
+    /// Whether a managing app explicitly kept the peer (`keep_peer`).
+    pub kept: bool,
+    /// The peer's current reply grant, when one exists (`allow_connect` / invitation).
+    pub reply: Option<ReplyGrant>,
+}
+
+impl From<PeerEntry> for AllowedPeer {
+    fn from(entry: PeerEntry) -> Self {
+        Self {
+            pubky: entry.pubky.into(),
+            kept: entry.kept,
+            reply: entry.reply.map(Into::into),
+        }
+    }
+}
+
+/// A sender flagged for repeatedly hitting rate limits (Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FlaggedSender {
+    /// The sender's 32-byte identity key.
+    pub pubky: Vec<u8>,
+    /// How many times the sender hit a rate limit.
+    pub hits: u64,
+}
+
+impl From<Flagged> for FlaggedSender {
+    fn from(flagged: Flagged) -> Self {
+        Self {
+            pubky: flagged.pubky.into(),
+            hits: flagged.hits,
+        }
+    }
+}
+
+/// A live invitation code in the Dispatch allow list (Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct InviteCodeStatus {
+    /// The 32-byte hash of the invitation code.
+    pub code_hash: Vec<u8>,
+    /// When the code expires, in Unix milliseconds.
+    pub expires_at_ms: u64,
+    /// Maximum permitted redemptions.
+    pub max_uses: u64,
+    /// Redemptions used so far.
+    pub uses: u64,
+    /// The 16-byte App ID that registered the code.
+    pub written_by: Vec<u8>,
+}
+
+impl From<ClientInviteCodeStatus> for InviteCodeStatus {
+    fn from(code: ClientInviteCodeStatus) -> Self {
+        Self {
+            code_hash: code.code_hash.into(),
+            expires_at_ms: code.expires_at,
+            max_uses: code.max_uses,
+            uses: code.uses,
+            written_by: code.written_by.into(),
+        }
+    }
+}
+
+/// The Dispatch admission lists from `GET /allow` (Dispatch spec 7; Dispatch wire 7.4.6).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AllowList {
+    /// Peers holding at least one admission reason (`kept` or `reply`), in encoded Pubky ID order.
+    pub peers: Vec<AllowedPeer>,
+    /// Blocked 32-byte identity keys on the deny list.
+    pub deny: Vec<Vec<u8>>,
+    /// Senders flagged for hitting rate limits.
+    pub flagged: Vec<FlaggedSender>,
+    /// Live invitation codes.
+    pub invite_codes: Vec<InviteCodeStatus>,
+}
+
+impl From<ClientAllowList> for AllowList {
+    fn from(list: ClientAllowList) -> Self {
+        Self {
+            peers: list.peers.into_iter().map(Into::into).collect(),
+            deny: list.deny.into_iter().map(Into::into).collect(),
+            flagged: list.flagged.into_iter().map(Into::into).collect(),
+            invite_codes: list.invite_codes.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[uniffi::export]
+impl NativeWallet {
+    /// Fetch the signed Dispatch admission lists (`GET /allow`, requires `paykit_contacts` /
+    /// `lists.read`) with Paykit's effective deny list, including owed provider-loss deny
+    /// entries and pending local block/unblock changes (Dispatch spec 7; Paykit spec 8.1).
+    pub async fn allow_list(&self) -> Result<AllowList, WalletError> {
+        self.with_wallet(|app| Box::pin(async move { Ok(app.allow_list().await?.into()) }))
+            .await
+    }
+
+    /// Check locally whether `peer` is currently admitted (kept or holding a reply grant) and
+    /// not denied under Paykit's effective block state, including pending local blocks and
+    /// provider-loss deny entries (Dispatch spec 7; Paykit spec 8.1).
+    pub async fn admits(&self, peer: Vec<u8>) -> Result<bool, WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.admits(&identity).await?) }))
+            .await
+    }
+
+    /// Explicitly keep `peer` on the allow list (`allow.put` with reason `kept`, requires
+    /// `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). A restored wallet completes
+    /// its required first read before writing (Dispatch spec 12.4).
+    pub async fn keep_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.read_first_after_restore().await?;
+                Ok(app.app_mut().keep_peer(&identity).await?)
+            })
+        })
+        .await
+    }
+
+    /// Remove the explicit `kept` admission reason for `peer` (`allow.delete` with reason
+    /// `kept`, requires `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). Any
+    /// reply grant the peer holds stays until removed with `remove_reply`. A restored wallet
+    /// completes its required first read before writing (Dispatch spec 12.4).
+    pub async fn remove_kept_peer(&self, peer: Vec<u8>) -> Result<(), WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.read_first_after_restore().await?;
+                Ok(app.app_mut().remove_kept_peer(&identity).await?)
+            })
+        })
+        .await
+    }
+
+    /// Remove the `reply` grant for `peer` (`allow.delete` with reason `reply`, requires
+    /// `paykit_manage_contacts` / `lists.manage`; Dispatch spec 7). Any explicit `kept` reason
+    /// the peer holds stays until removed with `remove_kept_peer`. A restored wallet completes
+    /// its required first read before writing (Dispatch spec 12.4).
+    pub async fn remove_reply(&self, peer: Vec<u8>) -> Result<(), WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.read_first_after_restore().await?;
+                Ok(app.app_mut().remove_reply(&identity).await?)
+            })
+        })
+        .await
+    }
+
+    /// Block `peer` on the deny list and update Paykit's local block state and automatic
+    /// payment pause (requires `paykit_manage_contacts`; Paykit spec 8.1, Dispatch spec 7).
+    pub async fn block(&self, peer: Vec<u8>) -> Result<(), WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.block(&identity).await?) }))
+            .await
+    }
+
+    /// Unblock `peer`, raising the shared block floor first for payers before removing the
+    /// deny entry (requires `paykit_manage_contacts`; Paykit spec 8.1, Dispatch spec 7).
+    pub async fn unblock(&self, peer: Vec<u8>) -> Result<(), WalletError> {
+        let identity = fixed(peer, "peer identity")?;
+        self.with_wallet(move |app| Box::pin(async move { Ok(app.unblock(&identity).await?) }))
+            .await
+    }
+}

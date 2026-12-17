@@ -190,14 +190,16 @@ fn derived(keys: &Keys) -> Vec<(Place<'static>, Value)> {
 }
 
 const POLICIES_DESCRIPTION: &str = "Wire 1.5, Dispatch wire 1.5: the policies of Paykit's \
-collections, each with its read scope, its write scopes and its policy hash, \
-hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., write_scope_n)), \
-hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its name, \
+collections, each with its read scope, its write scopes, any delete scope or permanent \
+generation, and its policy hash, \
+hash(lp(\"pubky-dispatch/v1/policy\", read_scope, u64(n), write_scope_1, ..., write_scope_n, ...)), \
+hashed_bytes_hex being the bytes hashed: the fixed policy of each collection, by its canonical \
+name, a delete-scoped policy appending two more parts, \"delete-scope\" and delete_scope, \
 a permanent policy appending two more parts, \"permanent\" and u64(generation), \
 zero for a null generation, and, last, \
-payee_activity's policy for a request labelled shop1.";
+paykit.payee_activity's policy for a request labelled shop1.";
 
-/// `policies`: each collection's fixed policy, and `payee_activity`'s under the label
+/// `policies`: each collection's fixed policy, and `paykit.payee_activity`'s under the label
 /// `shop1`.
 fn policies() -> Value {
     let shop1 = Label::parse(SHOP1).unwrap();
@@ -206,7 +208,10 @@ fn policies() -> Value {
         .map(|c| (c.name().to_owned(), c.fixed_policy()))
         .collect();
     named.push((
-        format!("payee_activity of a request labelled {SHOP1}"),
+        format!(
+            "{} of a request labelled {SHOP1}",
+            Collection::PayeeActivity.name()
+        ),
         Collection::PayeeActivity.policy(Some(&shop1)),
     ));
     let cases: Vec<Value> = named
@@ -247,6 +252,12 @@ fn policies() -> Value {
                 "read_scope": policy.read_scope,
                 "write_scopes": policy.write_scopes,
             });
+            if let Some(scope) = &policy.create_scope {
+                case["create_scope"] = json!(scope);
+            }
+            if let Some(scope) = &policy.delete_scope {
+                case["delete_scope"] = json!(scope);
+            }
             if let Some(permanent) = policy.permanent {
                 case["permanent"] = json!({"generation": permanent.generation});
             }
@@ -269,6 +280,16 @@ fn check_policies(v: &Value) {
             None => Collection::PayeeActivity.policy(Some(&shop1)),
         };
         assert_eq!(
+            case.get("create_scope").and_then(Value::as_str),
+            policy.create_scope.as_deref(),
+            "{name}"
+        );
+        assert_eq!(
+            case.get("delete_scope").and_then(Value::as_str),
+            policy.delete_scope.as_deref(),
+            "{name}"
+        );
+        assert_eq!(
             case.get("permanent").cloned(),
             policy
                 .permanent
@@ -285,24 +306,26 @@ fn check_policies(v: &Value) {
 }
 
 const RECORD_KEYS_DESCRIPTION: &str = "Wire 1.5, Dispatch wire 1.5: the record keys of \
-Paykit's natural keys, each in its collection under its policy, blinded with the naming key \
-of the identity whose Dispatch holds it (identity, keys.json): natural_key (and \
-natural_key_hex) is the natural key, blinded_natural_key its blind, \
-derive(\"pubky-dispatch/v1/name\", naming_key, natural_key), key_material_hex the input of \
-the record key, lp(collection, blinded_natural_key, policy_hash), and record_key \
-derive(\"pubky-dispatch/v1/record\", collection, blinded_natural_key, policy_hash). The \
-request hashes are those of messages.json's payment_request, payment_request_recurring \
-(its February period, 1772236800) and payment_request_labelled, whose payee record is under \
-the policy of its label shop1. The last is the settlements bucket of the settlement \
-of the payment without a request, whose settlement ID is the UTF-8 bytes of settlement_id, \
-given as such rather than read from a proof, held at bob's Dispatch: \
-settlement_tag_input_hex is lp(settlement ID), blinded_settlement_tag_input its blind, \
-settlement_tag_hex the settlement's tag, derive(\"paykit/v1/settlement\", \"tag\", \
-blinded_settlement_tag_input), bucket u16_be(tag[0..2]) >> 6, mark_settlement_tag_hex bytes 2 \
-to 13 of the tag, which its mark stores, and natural_key lp(u64(bucket)); occurrence_tag_hex \
-is the first 8 bytes of derive(\"paykit/v1/settlement\", \"occurrence\", \
-occurrence_blinded_natural_key), the blind of the natural key of the occurrence it was \
-credited to, bob's payee record of that payment.";
+Paykit's natural keys, each in its collection under its policy, derived with the identity \
+and naming key of the identity whose Dispatch holds it (identity, keys.json): collection_id \
+is derive(\"pubky-dispatch/v1/collection-id\", identity, naming_key, collection), \
+natural_key (and natural_key_hex) is the natural key, blinded_natural_key its collection-\
+scoped blind, derive(\"pubky-dispatch/v1/record-blind\", naming_key, collection_id, \
+natural_key), key_material_hex the input of the record key, lp(collection_id, \
+blinded_natural_key, policy_hash), and record_key derive(\"pubky-dispatch/v1/record\", \
+collection_id, blinded_natural_key, policy_hash). The request hashes are those of \
+messages.json's payment_request, payment_request_recurring (its February period, 1772236800) \
+and payment_request_labelled, whose payee record is under the policy of its label shop1. \
+The settlement bucket case is the settlements bucket of the settlement of the payment \
+without a request, whose settlement ID is the UTF-8 bytes of settlement_id, given as such \
+rather than read from a proof, held at bob's Dispatch: settlement_tag_input_hex is \
+lp(settlement ID), blinded_settlement_tag_input its blind, settlement_tag_hex the \
+settlement's tag, derive(\"paykit/v1/settlement\", \"tag\", blinded_settlement_tag_input), \
+bucket u16_be(tag[0..2]) >> 6, mark_settlement_tag_hex bytes 2 to 13 of the tag, which its \
+mark stores, and natural_key lp(u64(bucket)); occurrence_tag_hex is the first 8 bytes of \
+derive(\"paykit/v1/settlement\", \"occurrence\", occurrence_blinded_natural_key), the plain \
+blind of the natural key of the occurrence it was credited to, bob's payee record of that \
+payment.";
 
 /// `record_keys` (Paykit wire 1.5): Paykit's natural keys, each blinded into its record key
 /// with the naming key of the identity whose Dispatch holds it.
@@ -402,18 +425,20 @@ fn record_keys(keys: &Keys) -> Value {
         .iter()
         .map(|(name, collection, holder, natural, label)| {
             let nk = keys.identity(holder).naming_key();
+            let cid = collection.id(holder, &nk);
             let policy_hash = collection.policy(*label).hash().unwrap();
-            let blinded = nk.blind(natural);
-            let material = lp(&[collection.name().as_bytes(), &blinded, &policy_hash]);
-            let key = collection.record_key(&nk, natural, *label).unwrap();
+            let blinded = nk.record_blind(&cid, natural);
+            let material = lp(&[&cid, &blinded, &policy_hash]);
+            let key = collection.record_key(holder, &nk, natural, *label).unwrap();
             assert_eq!(
-                record_key_from_blinded(collection.name(), &blinded, &policy_hash),
+                record_key_from_blinded(&cid, &blinded, &policy_hash),
                 key,
                 "{name}"
             );
             json!({
                 "blinded_natural_key": b64(&blinded),
                 "collection": collection.name(),
+                "collection_id": b64(&cid),
                 "identity": pubky_id(holder),
                 "key_material_hex": hex(&material),
                 "name": name,
@@ -445,13 +470,11 @@ fn settlement_bucket_case(keys: &Keys, settlement: &str) -> Value {
     let bucket = settlement_bucket(&tag);
     let natural = natural_key::settlement_bucket(bucket);
     let collection = Collection::Settlements;
+    let cid = collection.id(&bob, &nk);
     let policy_hash = collection.fixed_policy().hash().unwrap();
-    let blinded = nk.blind(&natural);
-    let key = SettlementBucket::record_key(bucket, &nk).unwrap();
-    assert_eq!(
-        record_key_from_blinded(collection.name(), &blinded, &policy_hash),
-        key
-    );
+    let blinded = nk.record_blind(&cid, &natural);
+    let key = SettlementBucket::record_key(bucket, &bob, &nk).unwrap();
+    assert_eq!(record_key_from_blinded(&cid, &blinded, &policy_hash), key);
     let occurrence = natural_key::payee_payment_record(
         &PaymentEndpointIdentifier::parse("btc-bitcoin-p2wpkh").unwrap(),
         id,
@@ -461,8 +484,9 @@ fn settlement_bucket_case(keys: &Keys, settlement: &str) -> Value {
         "blinded_settlement_tag_input": b64(&blinded_id),
         "bucket": bucket,
         "collection": collection.name(),
+        "collection_id": b64(&cid),
         "identity": pubky_id(&bob),
-        "key_material_hex": hex(&lp(&[collection.name().as_bytes(), &blinded, &policy_hash])),
+        "key_material_hex": hex(&lp(&[&cid, &blinded, &policy_hash])),
         "mark_settlement_tag_hex": hex(&mark_settlement_tag(&tag)),
         "name": SETTLEMENT_BUCKET_CASE,
         "natural_key": b64(&natural),

@@ -26,8 +26,12 @@ done
 mkdir -p "$package"
 headers=$(mktemp -d)
 trap 'rm -rf "$headers"' EXIT
-cp "$generated/PaykitFFI.h" "$headers/"
-cp "$generated/PaykitFFI.modulemap" "$headers/module.modulemap"
+# The headers go in a folder named after the module: Xcode copies every static XCFramework's
+# headers into one shared include directory, so a module.modulemap at the top would collide
+# with another library's, such as bitkit-core's.
+mkdir "$headers/PaykitFFI"
+cp "$generated/PaykitFFI.h" "$headers/PaykitFFI/"
+cp "$generated/PaykitFFI.modulemap" "$headers/PaykitFFI/module.modulemap"
 xcodebuild -create-xcframework -library "$device" -headers "$headers" \
     -library "$simulator" -headers "$headers" -output "$package/PaykitFFI.xcframework"
 mkdir -p "$package/Sources/Paykit"

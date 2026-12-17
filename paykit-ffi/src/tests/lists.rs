@@ -123,7 +123,7 @@ async fn retain(
             let record = app.app().record_key(target)?;
             let write = LocalWrite::Put {
                 key: format!("{family}/{}", b64(&record)).into_bytes(),
-                value: serde_json::to_vec(&json!({ "v": 2, "d": data }))?,
+                value: serde_json::to_vec(&json!({ "v": 3, "d": data }))?,
             };
             app.app_mut().protocol_commit("paykit", &[write]).await?;
             Ok(())
@@ -207,7 +207,7 @@ async fn check_conflicts(wallet: &NativeWallet, recipient: &[u8; 32]) -> TestRes
     let publisher = fixed(wallet.app_id().await?, "publisher")?;
     let target = RecordTarget::new(
         DispatchCollection::new(
-            "private_list_publications",
+            "paykit.private_list_publications",
             Policy::new("paykit_request", &["paykit_request"]).permanent(Some(3)),
         ),
         &natural_key::list_publication(&publisher, recipient, 3),

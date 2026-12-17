@@ -29,6 +29,10 @@ async fn party(w: &World, name: &str, scopes: AppScopes, lists_read: bool) -> Ap
         w.env(&w.alice, store()),
         Arc::new(TestProtocol::new(ProtocolSpec {
             name: "paykit".into(),
+            collections: vec![DispatchCollection::new(
+                Collection::RecoveryUploads.name(),
+                Collection::RecoveryUploads.fixed_policy(),
+            )],
             ..spec()
         })),
         PaykitConfig::default().app,

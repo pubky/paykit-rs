@@ -648,6 +648,40 @@ async fn test_allowance_refusals_a_count_limit_of_none_is_final() {
 }
 
 #[tokio::test]
+async fn test_allowance_refusals_final_limit_refusal_names_the_lifetime_limit() {
+    // At most 2 payments a rolling day, and 100 for the Allowance's lifetime.
+    let terms = terms_with(json!({
+        "period_limits": [{
+            "amount_limit": null,
+            "payment_count_limit": 2,
+            "period": {"kind": "rolling", "every": 1, "unit": "day"},
+        }],
+    }));
+    let (w, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms)).await;
+    w.rail.set_history_payer(payer.identity());
+    // Two payments of 1: the count limit is used up for the day, 2 of 100 spent.
+    Box::pin(pays(&w, &mut shop, &mut payer, &key)).await;
+    Box::pin(pays(&w, &mut shop, &mut payer, &key)).await;
+    // 101 is over the count limit, which fails first and rolls with the window, and over the
+    // lifetime limit however much is reserved: the lifetime limit makes it final, and the
+    // reason names it (Paykit spec 8.3).
+    let over = Box::pin(one_time(&w, &mut shop, &mut payer, "101")).await;
+    assert_eq!(
+        refused(Box::pin(payer.pay_under_allowance(&over, &key)).await),
+        Refusal::NotAutomatic("the lifetime limit has no room".into())
+    );
+    // 1 is over the count limit only: it waits for the window, naming that limit.
+    let waits = Box::pin(one_time(&w, &mut shop, &mut payer, "1")).await;
+    assert_eq!(
+        refused(Box::pin(payer.pay_under_allowance(&waits, &key)).await),
+        Refusal::NotNow(paykit_sdk::NotNowReason::AllowanceLimit {
+            limit: "period_count".into()
+        })
+    );
+    assert_eq!(w.rail.all_executions().len(), 2);
+}
+
+#[tokio::test]
 async fn test_allowance_refusals_confirmation_needed_after_restore_until_confirmed() {
     let (w, mut payer, _shop, key) = Box::pin(first_grant_in(store(), terms())).await;
     w.rail.set_history_payer(payer.identity());
@@ -1272,7 +1306,7 @@ async fn test_allowance_refusals_missed_mark_waits_with_its_reason() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":2,"d":true}"#.to_vec(),
+                value: br#"{"v":3,"d":true}"#.to_vec(),
             }],
         )
         .await
@@ -1406,7 +1440,7 @@ impl HoldOnLanding {
         out.put(
             &ns,
             b"p/paykit/he".to_vec(),
-            format!(r#"{{"v":2,"d":"{epoch}"}}"#),
+            format!(r#"{{"v":3,"d":"{epoch}"}}"#),
         )
         .unwrap();
         out
@@ -1610,7 +1644,7 @@ async fn test_allowance_refusals_removal_comes_before_a_missed_mark() {
             "paykit",
             &[LocalWrite::Put {
                 key: b"mc".to_vec(),
-                value: br#"{"v":2,"d":true}"#.to_vec(),
+                value: br#"{"v":3,"d":true}"#.to_vec(),
             }],
         )
         .await

@@ -41,12 +41,18 @@ impl From<HomeserverError> for TransportError {
         }
     }
 }
-/// Use the authenticated session for the given identity on writes. A missing public
-/// file is a successful null read. A successful write or deletion is already durable.
+/// Use the authenticated session for the given identity on every write, every deletion, and
+/// every read under `/priv/` (such as `/priv/pubky-dispatch/v1/signer-backup.json` during
+/// `WalletHost::approve_own_enrollment` and `WalletHost::restore_own_signer`). Public paths
+/// (`/pub/...`) may be read publicly. Return null only for a confirmed absent file; an
+/// authentication or authorization refusal must return [`HomeserverError::Refused`], never
+/// null. A successful write or deletion is already durable.
 #[uniffi::export(with_foreign)]
 #[async_trait::async_trait]
 pub trait WalletHomeserver: Send + Sync {
-    /// Read the named public path. Return null only for an absent file.
+    /// Read the named path for `identity`. Reads under `/priv/` must use `identity`'s
+    /// authenticated session. Return null only for a confirmed absent file; an authentication
+    /// or authorization refusal must return [`HomeserverError::Refused`], never null.
     async fn get(
         &self,
         identity: Vec<u8>,

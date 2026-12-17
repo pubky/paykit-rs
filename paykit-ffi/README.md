@@ -2,11 +2,52 @@
 
 `WalletEnrollment` prepares a wallet application for the signer and keeps the selected approval on the device. Both languages use the same native implementation. The Kotlin package is `com.synonym.paykit`. The Swift module is `Paykit`.
 
+React Native hosts use [`paykit-react-native/`](../paykit-react-native/), the `@synonymdev/react-native-paykit` npm package. It is generated from this same crate, so it has the same calls and the same host traits: the store, the Homeserver and the payment method.
+
 Use a host-owned, protected store with process-wide and cross-process writer exclusion for each physical namespace. Implement key reads and an atomic, durable commit that verifies the exact owner in the same transaction. Report an unknown outcome when a commit may have applied. If acquisition may have applied before its answer was lost, report an unknown outcome. A release can be retried with the original token. It must leave a newer owner intact. A process exit must release its ownership. Keep signing material and the protected approval out of system backups and logs.
+
+No production `WalletStore` ships for Kotlin or Swift: the host writes one that meets the duties above. `EnrollmentStore` in `tests/hosts/WalletConsumer.kt` and `tests/hosts/WalletConsumer.swift` is an in-memory test double. It shows the calls, but it gives no durability, no protection and no cross-process exclusion. `DeviceStore` in `src/tests/storage.rs` is Rust test code: a SQLite file with a file lock per namespace for writer ownership, and no encryption.
 
 1. Save a random 16-byte enrollment reference, then call `beginEnrollment` for its App ID and public record path.
 2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
 3. Call `acceptApproval` with the user's selected identity and the original signed companion claim. It verifies the identity, the request, certificate and scope keys before committing the original result. An interrupted host reopens the same reference.
+
+## Enroll with the user's identity key
+
+Use this path when the host holds the user's Pubky identity secret key itself. There is then no external signer, and no Pubky auth request to copy values from. The host approves its own request (Paykit spec 3.1, 3.2, Dispatch spec 12.1).
+
+1. Save a random 16-byte enrollment reference. Call `beginEnrollment(reference)` for the App ID and `appRecordPath`.
+2. Make the four auth values below and keep them with the reference. Call `prepareEnrollment(reference, clientId, clientKey, capabilities, authSecret, scopes)`. It returns an `EnrollmentRequest`. Pass its `signedRequest` to step 3.
+3. Create the `WalletHost`. Call its `approveOwnEnrollment(identitySecret, dispatchOrigin, signedRequest, clientId, clientKey, capabilities, authSecret)`. It returns a `SelfEnrollmentApproval`.
+4. Call `acceptApproval(reference, identity, claim)` on the `WalletEnrollment` of steps 1 and 2, with the approval's `identity` and `claim`.
+5. Call `completeEnrollment(reference)` on the `WalletHost`.
+
+`SelfEnrollmentApproval` has three fields. `identity` is the 32-byte Ed25519 public key of the identity that approved. `claim` is the approval claim to pass to `acceptApproval`. `caps` is the Homeserver capabilities the approval granted (Dispatch spec 12.1).
+
+### The auth values
+
+An external signer reads `clientId`, `clientKey`, `capabilities` and `authSecret` from the Pubky auth request (Dispatch wire 3.9). A self-enrolling host makes them itself. Keep them with the enrollment reference: `prepareEnrollment`, `approveOwnEnrollment` and every retry must get the same four. A retry of `prepareEnrollment` with other values returns `EnrollmentConflict`. `approveOwnEnrollment` with values that the signed request doesn't bind returns `ApprovalRefused`.
+
+- `clientId` is a string that names the app. Dispatch wire 3.9 defines it as the auth request's client ID.
+- `clientKey` is exactly 32 bytes. Dispatch wire 3.9 defines it as the auth request's client key. The bindings check only its length: another length is `InvalidInput` with field `auth client key`.
+- `capabilities`: pass `appRecordPath + ":rw"`, as the test hosts do. The rule is Dispatch wire 3.9 step 3. The value names only the app's own paths, each as `path:rw` and each once, joined by `,`. It always names the app's record. It may also name the app's backup folder. It never names a path that covers `identity.json` or the signer backup. On its first call for a reference, `prepareEnrollment` refuses any other value with `InvalidInput`, field `capabilities`. The bindings give only `appRecordPath`.
+- `authSecret` is 32 fresh bytes from the platform's secure random generator. Another length is `InvalidInput` with field `auth secret`. `prepareEnrollment` keeps it in the store with the pending request.
+
+### The identity secret and the Dispatch origin
+
+`identitySecret` is the user's 32-byte Pubky identity secret key. Another length is `InvalidInput` with field `identity secret`. Paykit clears its own copy when the call ends. It never stores the key, logs it or puts it in an error. Some copies stay uncleared. The bindings' generated code copies the key into a transfer buffer in Paykit's native memory, and frees that buffer without clearing it: neither Paykit nor the host can clear it. Paykit doesn't clear the `ByteArray` or `Data` the host passed, or any copy the platform made of it: those are the host's. Clear them and keep them out of logs. The signer's records go in the host's `WalletStore`.
+
+`dispatchOrigin` has the form `https://host[:port]`, with no path, query, fragment, user information or trailing slash (Dispatch wire 3.3). Any other value is `InvalidInput` with field `dispatch origin`. Paykit sets no default origin. On first use for an identity, the call enrolls the identity at that Dispatch. It publishes the identity's `identity.json` and signer backup before it approves. An origin other than the one stored for the identity returns `EnrollmentConflict`.
+
+After a crash or a failure, repeat the call with the same `signedRequest` and `dispatchOrigin`. It resumes an unfinished step and returns the original claim.
+
+### When the identity already has a signer
+
+`approveOwnEnrollment` returns `SignerRestoreRequired` when the identity already has a Dispatch account or another signer installation. Ask the user to confirm that this device takes over signing. Then call `restoreOwnSigner(identitySecret)`, and call `approveOwnEnrollment` again (Dispatch spec 12.8). Never call `restoreOwnSigner` without that confirmation. Its `identitySecret` follows the same rules as above.
+
+### The Homeserver session
+
+The `WalletHomeserver` given to that `WalletHost` must act with a session of the identity. That session must read and write `/pub/pubky-dispatch/v1/` and `/priv/pubky-dispatch/v1/signer-backup.json`. An app's grant never covers `identity.json` or the signer backup (Dispatch spec 3.4, Dispatch wire 3.9 step 3), so this is the identity's own session. Creating and keeping that session is the host's duty.
 
 ## Threads, waiting and the payment method
 
@@ -14,7 +55,7 @@ Every wallet call runs on Paykit's own threads. The thread that calls only waits
 
 Paykit calls the host's store, Homeserver and payment method from its own threads, never the main thread. Do not move a callback to the main thread and wait for it there. Never call the wallet from inside a callback. A synchronous callback that calls the wallet on its own thread gets `Reentrant`. A callback that waits on another thread that calls the wallet hangs the wallet, because that call waits for the callback. Store calls and the method's synchronous calls (`selectEndpoints`, `transfer`, `settlementId`) must answer at local speed, with no network and no user interface. A synchronous call that throws never crashes the wallet: a thrown `selectEndpoints` pays no endpoint of that request, a thrown `transfer` reads as an amount the method can't tell before paying, which the user confirms, and a thrown `settlementId` as no settlement ID. That is not retried: a proof of a payment that names no request is then dropped for good, since the payee's feed moves past it and a resend of it is dropped as already processed, and a requested proof skips the duplicate checks and asks the user whether it is credited already. Never throw `settlementId` for a fault that may pass. Paykit waits at most 10 seconds for a lookup (`payment`, `allowanceHistory`, `verify`); after that the lookup counts as not available now. It also waits at most 10 seconds for a Homeserver call; a write past that limit has an unknown outcome, as for any transport timeout.
 
-On Kotlin, a callback that throws something other than its declared error, an `Error` such as `AssertionError` included, answers Paykit as a failure whose outcome is unknown: the store's, the Homeserver's and the payment method's unknown failures, and for `pay` a possibly sent payment. Only a fixed text crosses to Paykit for it. A declared error is the host's own answer and goes as it is: a `MethodException` carries its reason to Paykit, and `NotSubmitted` from `pay` records the payment failed, which lets a replacement be paid. An `Error` is then thrown on, so the platform reports it as before: JNA's callback exception handler for a synchronous callback, which can't undo Paykit's answer even if it throws, and the thread's uncaught exception handler for an async one, which on Android ends the process. An async callback's cancellation cancels its call and reaches no handler. An `Error` that leaves the runtime unable to go on, such as an `OutOfMemoryError` or a `StackOverflowError`, can stop the answer itself: the call then waits out its limit, as a callback that never answers does. On Swift a callback throws only `Error` values, and a trap stops the process.
+On Kotlin, a callback that throws something other than its declared error, an `Error` such as `AssertionError` included, answers Paykit as a failure whose outcome is unknown: the store's and the payment method's unknown failures, and for `pay` a possibly sent payment. Only a fixed text crosses to Paykit for it. A `WalletHomeserver` callback is the exception: what it throws other than a `HomeserverException`, an `Error` included, answers Paykit as `Unavailable`, which means nothing was sent (see "Answer the Homeserver callbacks" below). A declared error is the host's own answer and goes as it is: a `MethodException` carries its reason to Paykit, and `NotSubmitted` from `pay` records the payment failed, which lets a replacement be paid. An `Error` is then thrown on, so the platform reports it as before: JNA's callback exception handler for a synchronous callback, which can't undo Paykit's answer even if it throws, and the thread's uncaught exception handler for an async one, which on Android ends the process. An async callback's cancellation cancels its call and reaches no handler. An `Error` that leaves the runtime unable to go on, such as an `OutOfMemoryError` or a `StackOverflowError`, can stop the answer itself: the call then waits out its limit, as a callback that never answers does. On Swift a callback throws only `Error` values, and a trap stops the process.
 
 `pay` saves the attempt ID durably, submits the payment with that ID as its idempotency key, and answers. If the payment is not settled yet, answer `Pending`; never wait for settlement. Answer with a refusal only if nothing was submitted and nothing will be. A thrown error counts as possibly sent. Paykit waits at most 30 seconds for `pay`, a fixed limit for now. After that it stops waiting and records the payment as possibly sent, and the attempt stays open. Your `pay` keeps running to its end. When it answers, the wallet that is open for that store resumes its payments by itself. A paid or failed answer is kept and recorded by that resume, or by the next wallet opened in the same process if none is open, and the resume is retried until it records it; the host calls nothing, and reads `payments()` again to see it. After any other answer that resume asks `payment`. If the process ended first, the next `resumePayments` asks `payment` with the attempt ID. While `pay` runs, Paykit doesn't ask `payment` about that attempt; a `pay` that hasn't answered after four times the limit no longer counts as running, and Paykit asks `payment` again, so a null answered while `pay` is still submitting lets the payment be made twice. A kept answer, with its proof, and the record of a `pay` that never answers stay in memory until a wallet of that app opens and records it, or the process ends.
 
@@ -43,7 +84,43 @@ A failed operation says what to do next by its error case, and each of the six c
 
 The enrollment, restore and store failures keep their own cases, and so do four that carry no `WalletFailure`: `Closed` (the wallet was shut down), `Reentrant` (a callback called the wallet), `PaymentMethodWithoutLookup` (the method can't look up a payment) and `RuntimeUnavailable` (the bindings' runtime couldn't start). Codes are fixed with the first packaged release; a code a host doesn't know is handled by its case. The "Wallet errors" table of the [host guide](../docs/paykit-host-guide.md#wallet-errors) lists every code, where it comes from, its case and what the host does.
 
-A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`. Use `kind()` for its data. `reason()` is fixed text, the refusal's code and what its case means: the SDK's own refusal text can quote what the Dispatch or the network said, so it never leaves the bindings. For example, `IdentityUnavailable` means the wallet needs a fresh identity before it can resume a payment. A `Divergent` refusal identifies the affected records and versions. `attemptedFailure()` exposes the original refusal when an attempt failed before handoff. A failure from the Dispatch client can also carry a typed `dispatchRefusal`, including the generation requiring recovery. `KeptBatchesAhead` identifies the earlier batch and its answer window. The separate `keptBatch` field identifies a batch retained for this call. A refusal the bindings don't recognize has the code `unknown` and comes as `Permanent`: show it, and never retry or confirm it.
+Log a wallet error by matching its case (`when` in Kotlin, `switch` in Swift). Its generated description is redacted whatever the case: in Kotlin, `toString()` and `message` give `WalletException(<redacted>)`, and in Swift, `description` and `debugDescription` give `WalletError(<redacted>)`. For the six cases above, log `failure.code()` and `failure.context()`. For `InvalidInput`, log `field`: the field's name, never its contents. For `Storage`, log the case of `failure`, as below. For the other cases, log a name the host writes itself. The descriptions of `HomeserverException` and `StorageException` (`HomeserverError` and `StorageError` in Swift) aren't redacted. In Swift, log a `StorageError` or `HomeserverError` as it is: its description isn't renamed. On Android, don't log class names: a shrinker such as R8 can rename them. That includes a `StorageException` or `HomeserverException` logged as it is: its `toString()` starts with its class name, and the bindings' `consumer-rules.pro` doesn't keep those classes. Match its case with `when` instead, and log a name the host writes, with `size` and `cap` for `StorageException.TooLarge` and `limit` for `HomeserverException.TooLarge`.
+
+A failure from the payment rules carries a `PaymentRefusal` in `failure.refusal`. Use `kind()` for its data. `reason()` is fixed text, the refusal's code and what its case means: the SDK's own refusal text can quote what the Dispatch or the network said, so it never leaves the bindings. For example, `IdentityUnavailable` means the wallet needs a fresh identity before it can resume a payment. A `Divergent` refusal identifies the affected records and versions. `attemptedFailure()` exposes the original refusal when an attempt failed before handoff. A failure from the Dispatch client can also carry a typed `dispatchRefusal`, including the generation requiring recovery. `KeptBatchesAhead` identifies the earlier batch and its answer window. With no `keptBatch`, it means that batch's resend failed first and the Dispatch client kept and sent nothing of this call: the failure comes as `NotSent`, unless its case is `Recovery`, under the code of what the resend met, and the case governs. Call `receive`, then make the call again if it is still needed. A pay that failed this way can leave its attempt open in the journal: call `resumePayments` after `receive` and before paying again. Until then, a pay of the same request or Billing Period is refused with `payment_in_progress`; a payment without a request is not refused and starts a new attempt. The separate `keptBatch` field identifies a batch retained for this call. A refusal the bindings don't recognize has the code `unknown` and comes as `Permanent`: show it, and never retry or confirm it.
+
+## Answer the Homeserver callbacks
+
+`WalletHomeserver` has three calls: `get`, `put` and `delete`. Each gets an `identity` and a `path`.
+
+- `identity` is the 32-byte Ed25519 public key of the Pubky identity whose Homeserver the call is for. The host's Pubky client finds that Homeserver; Paykit doesn't.
+- `path` is the absolute path on that Homeserver. It starts with `/pub/` or `/priv/`. Pass it on as it is.
+
+Use that identity's authenticated session for every `put`, every `delete` and every `get` under `/priv/`. A `get` under `/pub/` may read publicly.
+
+Answer `get` with null only when the Homeserver confirmed that the file is absent (HTTP 404). Answer every other failure with a `HomeserverException` (`HomeserverError` in Swift), never with null:
+
+- An authentication or authorization refusal (HTTP 401 or 403) is `Refused`.
+- No answer in time is `Timeout`.
+- A Homeserver that could not be reached is `Unavailable`.
+- A body over the host's byte limit is `TooLarge`, with that limit.
+- Any other failure is an error too, never null.
+
+`put` replaces what is at the path. Answer it only once the write is durable. A `delete` of a file that isn't there succeeds. Answer `delete` only once the delete is durable.
+
+Paykit takes `Unavailable` and `Refused` to mean that nothing was sent. For a `put` or a `delete`, answer one of them only when the write did not take effect. Answer `Timeout` when it may have.
+
+Catch what the Pubky client throws and choose the case. Paykit takes anything else a callback throws as `Unavailable`, which means nothing was sent. So never let another exception escape a write that may have applied. The limit on how long Paykit waits for a Homeserver call is in "Threads, waiting and the payment method" above.
+
+A Homeserver failure reaches the wallet's caller in one of four ways. None of them is a `transport` code of the "Wallet errors" table in the [host guide](../docs/paykit-host-guide.md#wallet-errors): those codes come from the wallet's own HTTPS transport.
+
+- From `approveOwnEnrollment` and `restoreOwnSigner`, a Homeserver failure, `Refused` included, comes as `RetryLater` with code `homeserver`. A `homeserver` failure there that persists can mean that the session lacks the paths in "The Homeserver session" above.
+- In a public-mode payment, a failed read of a payee app's record is that app's failure only. The app comes in the result's `publicFailures` with kind `Homeserver`, and the payment can still use the other apps' endpoints. When no app is usable, the payment fails as `NotSent` with code `no_destination` (Paykit spec 4).
+- A failed read or write while publishing the wallet's own app record fails no call. `setPublicEndpoint`, `removePublicEndpoint`, `setPublicEndpoints` and `updateOwnRecord` return `PublicationState.Owed` when the write failed, or when the read that checks the Homeserver copy failed while a write was owed. They return `PublicationState.Unchecked` when only that read failed. Its `error` is `connect` for `Unavailable`, `refused` for `Refused`, `timeout` for `Timeout` and `too_large` for `TooLarge`. `Owed` also comes as the event `AccountEvent.RecordPublishFailed`. A `receive` that meets such a failure goes on. The next `receive` or `updateOwnRecord` tries the write again.
+- A failed read of an `identity.json` fails a call only where the call needs that copy:
+  - For a counterparty's `identity.json`, the call uses the copy the wallet holds. With none held, a payment fails as `RetryLater` with code `identity_unavailable`, and `proposeAllowance` with role `Allowee`, for one, fails as `NeedsUser` with code `client_not_now`.
+  - A payment needs the wallet's own `identity.json` confirmed in the last 60 seconds (Paykit spec 4). When the Homeserver can't be read and no confirmation is that recent, the payment fails as `RetryLater` with code `identity_unavailable`. After a restore, the first `receive` fails the same way until a read confirms the wallet's own copy. `recoveryMembers` fails as `RetryLater` with code `read_again` when a read can't confirm it.
+  - A payment that has already written its attempt can fail as `attempt_failed` instead, still `RetryLater`, with the `identity_unavailable` refusal in `attemptedFailure()`.
+  - The Dispatch client's other reads of an `identity.json`, such as the check of a feed entry's sender, never fail a call with a Homeserver failure.
 
 ## Restore the wallet from a protected backup
 
@@ -51,7 +128,8 @@ Ask whether the source device is still in the user's possession or known to have
 
 1. Run the normal foreground `receive`. Follow additional pages and handle its recovery or availability notices. `restoreState` reports the current cursor verdict, any questioned registrations and whether reconciliation continues. After interruption, load the same App ID and read this state again.
 2. Show the questioned registrations to the user and ask whether the original device ran after the backup. Call `confirmRestoredRegistrations` with the displayed numbers only if the user recognizes them. Otherwise, `refuseRestoredRegistrations` stops the app and requests revocation. Read the resulting alarm. If the question changed, show its current registrations before asking again.
-   A receive can also report `AccountEvent.RecordBaseUnread`: the read couldn't take the record the Dispatch holds for the app, and the app's record isn't changed or published until one does (Dispatch spec 4.2). Each later `receive` looks again. Only for the cause `EntryUnverified` may the user choose to go on from the record this device holds: call `buildOnHeldRecord` then, and never unasked. The [host guide](../docs/paykit-host-guide.md) says when that choice ends and is asked again.
+   The question is non-empty only when the app has a receive key registration made after the backup's newest receive key, under a key the restored app doesn't hold (Dispatch spec 12.4). Each one is either the original device's own, as when it rotated its receive key after the backup, or one made with a copy of the app's signing key (Dispatch spec 3.6). The wallet can't tell which, and neither does the time since the backup, so the user is asked. These bindings use the default rotation interval, a day; the [host guide](../docs/paykit-host-guide.md#restoring-a-backup) gives the full rule.
+   A receive can also report `AccountEvent.RecordBaseUnread`: the read couldn't take the record the Dispatch holds for the app, and the app's record isn't changed or published until one does (Dispatch spec 4.2). Each later `receive` looks again. Show the user the newest `RecordBaseUnread`, whatever its cause. Only when that cause is `EntryUnverified` may the user choose to go on from the record this device holds: pass `buildOnHeldRecord` the `id` of the `WalletEvent` that carried that report, the one the user answered, and never call it unasked. The [host guide](../docs/paykit-host-guide.md) says when that choice ends and is asked again.
 3. Call `reconcile` and show any doubtful payments. If `payerSkipped` is set, the payer pass still needs the proper certificate and record coverage. Show the user that an uncertain attempt may already have paid, using its `attemptId()` for display. After the user chooses paid, failed or unknown, pass the same handle to `resolveConfirmedAttempt` with that resolution. An absent receipt alone cannot establish failure.
 
    A provider loss can leave a payment in doubt with an empty attempt list. With `paykit_recovery`, call `recoveryMembers()` to see the original apps, verified reports and removals for that loss. Deciding the payment still requires evidence for the obligation (Paykit spec 7.3).
@@ -75,6 +153,20 @@ A one-time obligation can appear in `reconcile` with a provider-loss boundary an
 
 After an interrupted payment, shut down the old handle, reopen the same App ID and use `resumePayments` to look up the original attempt. Use `reconcile` for obligations with an unknown outcome and show the remaining doubt before any user-confirmed resolution. Every payment outcome stays durably readable via `paymentOutcomes` (and returned by `resumePayments` and `reconcile`) across background settles, cancelled calls and restarts until the host passes that exact outcome to `acknowledgePaymentOutcome`; once acknowledged, no later call reports that same outcome again unless a more conclusive outcome supersedes it. `requestReceipts` returns the signed seller receipt after it arrives. On a newly restored store that lookup can be held until the first inventory completes. `notices` and the payee deletion notices each have their own acknowledgement, separate from feed duties, whose `WalletEventData` variants are grouped into domain families (`InboxEvent`, `DeliveryEvent`, `RecordEvent`, `KeyEvent`, `AccountEvent`, `RecoveryEvent`).
 
+## Sell and credit a payment
+
+A selling app holds `request` or `requestLabels` in its `WalletScopes`. An app that holds more than one label, and not `request`, sets `sellingLabel` in `WalletConfig` to the label it sends under; otherwise `sendRequest` fails with `label`.
+
+Write the order to the host's own store, then call `sendRequest` with the payer and a `RequestDraft`. It signs the request, writes its record in the batch that queues it, and returns a `SentRequest`: store its `request?.requestHash` on the order (`request` is optional, though `sendRequest` always sets it). `payeeActivity` lists each `PayeeRequest` with its `record`, payer, request hash, amount, label and `status`. A recurring request lists its Billing Periods in `periods`, each with its own `record`.
+
+When a `receive` shows a record with the `ProofReceived` status, call `confirmPayment` with its `record` and no `ReceiptDetails` to credit it, or `verifyPayment` to check it without a receipt. A recurring request's own record stays `Accepted` after its Billing Periods are paid, since each period's proof goes into that period's own record: credit each `periods` entry whose `paid` is true and `credited` is false by calling `confirmPayment` or `verifyPayment` with that period's own `record`. The same failures apply. `confirmPayment` runs every check `verifyPayment` runs, so either can fail with `maybe_credited` and `settlement_bucket_full` (`NeedsUser`), `credit_history_lost` and `payment_time_outside` (`Permanent`), and `record_unreadable` (`NeedsUser`). `confirmPayment` can also fail with `divergent` (`NeedsUser`) while this record, or another of the same payer, is held as divergent, with `settlement_bucket_full` when the Dispatch refuses the bucket's write for its size, and with `conflict` (`NotSent`). A quota refusal of that write leaves the batch of the receipt and its mark kept, and it may still apply: the call then fails as `OutcomeUnknown` with its `keptBatch`, or with `settlement_warning_unsaved` (`NeedsUser`). A time from `verifyPayment` doesn't promise that `confirmPayment` will credit the record. For `maybe_credited` or `settlement_bucket_full`, show the user the risk. Only on the user's explicit confirmation, call `confirmPayment` again with the `ReceiptDetails` flag that answers that refusal: `maybeCreditedConfirmed` for `maybe_credited`, `unmarkedCreditConfirmed` for `settlement_bucket_full`. Each flag lifts a different double-credit check, so set each one only after the user confirms the risk its own refusal names. When calling again for the same record, keep every flag the user has already confirmed for it: one credit can need both, as when the bucket is full and an earlier credit can't be ruled out. `verifyPayment` can't carry that confirmation. A payment method whose `settlementId` gives no settlement ID for a proof makes every requested payment it confirms fail with `maybe_credited` until the user confirms it.
+
+Both calls can raise settlement notices, which `notices` lists and `acknowledgeNotice` acknowledges. A `CreditNeedsUser` notice carries its subject in `WalletNotice.settlement`. `NoticeSubject.RequestedProof` names the record and the proof's hash. `NoticeSubject.Tag` is a blinded settlement tag that names no record, and the wallet raises it once per settlement, so match it to records through the calls that failed with `maybe_credited`. The two don't match one to one: a `maybe_credited` failure can come with no new notice, and a call with `maybeCreditedConfirmed` set can raise a notice and not fail. Its `counterparty` is the payer whose proof first raised it, and its `attemptId`, `messageId` and `requestHash` are null.
+
+`cancelSentRequest` cancels a sent request and returns the cancellation's message ID. It fails with `cancelled` when the record holds a cancellation already, from either side. A proof that crosses the cancellation still counts as payment. `retainedPayeeReceipts` lists the signed receipts this app keeps, each once, including those recovered from a previous installation.
+
+`PayeeRequest` doesn't say which side cancelled, and carries neither the request's Payment Reference nor its proposal expiry or payment deadline: keep them with the order. A request stays `Requested` after its proposal expiry, because a payment started before then can still be credited when the payment method dates it by the payment deadline, even when its proof arrives after that deadline. After a crash between `sendRequest` and storing its request hash, a record can be matched to its order only by payer, amount and label, among records whose `requestHash` is set and whose `recurring` matches the order. A payment without a request has no request hash and is never a candidate. Send the request again only after a `receive` since reopening that succeeded with `more` and `stopped` both false and reported no `KeptBatchesWaiting` event, and only while `payeeActivity` still shows no such record. The "Selling with a request" section of the [host guide](../docs/paykit-host-guide.md#selling-with-a-request) gives the rules for each of these.
+
 ## Generate both languages
 
 From the workspace root, build the generator and native library from this same checkout. Set `OUT` to a scratch directory. The commands below use the standard Cargo target directory. Substitute your configured target directory when it differs.
@@ -85,21 +177,48 @@ paykit-ffi/generate-bindings.sh target/release/paykit-bindgen \
     target/release/libpaykit.dylib "$OUT"
 ```
 
-Generate into a fresh `OUT` folder whenever the generated names change: the Swift commands below compile `"$OUT"/swift/*.swift`, and an older generated file left beside the new one would be compiled with it. Otherwise pass `Paykit.swift` and `WalletRedaction.swift` explicitly. On Linux use `libpaykit.so` for generation. Use the generated Swift support files and Kotlin source together with their matching native library. Default descriptions redact approval requests, protected store values, payment journal entries and their related payment data. Read typed fields explicitly when displaying a payment to the user.
+Generate into a fresh `OUT` folder whenever the generated names change: the Swift commands below compile `"$OUT"/swift/*.swift`, and an older generated file left beside the new one would be compiled with it. Otherwise pass `Paykit.swift` and `WalletRedaction.swift` explicitly. On Linux use `libpaykit.so` for generation. Use the generated Swift support files and Kotlin source together with their matching native library. Default descriptions redact approval requests, protected store values, payment journal entries, their related payment data and wallet errors. Read typed fields explicitly when displaying a payment to the user.
 
 ### Android
 
-Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
+The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command. It builds for size, as `build_android.sh` does: the `release-smaller` profile, and only the cdylib, since Cargo runs no LTO for a library that is also a lib.
 
 ```sh
-cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" build --locked --release -p paykit-ffi --lib
+cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" rustc --locked --profile release-smaller -p paykit-ffi --lib --crate-type cdylib
 ```
 
-Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Package JNA's Android AAR and Kotlin coroutines in the consuming application. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
+
+The library module compiles the generated Kotlin, so it declares JNA and Kotlin coroutines itself:
+
+```kotlin
+dependencies {
+    api("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+}
+```
+
+Use JNA's `@aar` artifact: it carries JNA's Android native library, `libjnidispatch.so`, and the plain jar does not. JNA is an `api` dependency because public constructors of the generated classes take a JNA `Pointer`. The generated Kotlin uses coroutines internally, so an application whose own code uses coroutines declares `kotlinx-coroutines-android` as well.
+
+JNA's AAR carries `libjnidispatch.so` for more ABIs than a host usually builds `libpaykit.so` for. Without an ABI filter, the application can install on a device whose ABI has no `libpaykit.so`, and then fail when it loads the library. In the application module, set `abiFilters` to exactly the ABIs in `$OUT/jniLibs`:
+
+```kotlin
+android {
+    defaultConfig {
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+}
+```
+
+JNA finds native functions, callback methods and structure fields by name, and its AAR ships no keep rules. If the host minifies with R8 or ProGuard, copy [`bindings/android/lib/consumer-rules.pro`](bindings/android/lib/consumer-rules.pro) into the host's project. Name the copy in `consumerProguardFiles` in a library module, or in `proguardFiles` in an application module. No check in this repository runs a minified build, so these rules are not exercised here. Before releasing the application, run its minified build and exercise the wallet's callbacks.
+
+A host can use the packaged AAR instead of building the bindings. A release publishes it as `com.synonym:paykit-android:<version>` to GitHub Packages at `https://maven.pkg.github.com/pubky/paykit-rs`, as [RELEASE.md](RELEASE.md) describes. Replace `<version>` with a published v0.2 release. GitHub Packages requires credentials even to read a package: a GitHub user name and a token with the `read:packages` scope. Keep the token out of source control. The AAR requires API 28 or later (`minSdk = 28`), carries `libpaykit.so` for arm64-v8a, armeabi-v7a and x86_64, carries the rules in `consumer-rules.pro`, and brings JNA as a compile dependency. Set the application's `abiFilters` to those ABIs or a subset of them. The AAR's POM gives `kotlinx-coroutines-android` runtime scope, so an application whose own code uses coroutines declares that dependency itself.
 
 ### Apple
 
-Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
+The Swift package requires iOS 15 or later. Build arm64 device and simulator archives from the same checkout. Use a fresh destination for the local Swift package.
 
 ```sh
 cargo build --locked --release -p paykit-ffi --lib --target aarch64-apple-ios

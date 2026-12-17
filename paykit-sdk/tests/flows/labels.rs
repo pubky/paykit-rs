@@ -608,11 +608,15 @@ async fn test_labels_stored_payer_reply_preserves_the_siblings_sale() {
         )
         .await;
     let mut seller_wallet = w.shop().await;
+    let store = std::sync::Arc::new(crate::outcome_record::NoSeenMarks::default());
     let mut wallet = w
-        .join(
+        .join_with(
             &w.bob,
             "wallet",
             AppScopes::new().pay().request().build().unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            std::sync::Arc::clone(&store)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
         )
         .await;
     wallet.app_mut().invite(&w.alice_id()).await.unwrap();
@@ -636,7 +640,13 @@ async fn test_labels_stored_payer_reply_preserves_the_siblings_sale() {
     refuse_record_writes(&w, &mut wallet, 2).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(local_count(&wallet, b"se/").await, 1);
-    crate::allowances::write_record(&mut seller_wallet, &sale, None).await;
+    store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::allowances::write_record(
+        &mut seller_wallet,
+        &sale,
+        Some(crate::outcome_record::INVALID),
+    )
+    .await;
     wallet.app_mut().read_record(&sale).await.unwrap();
     let stop = send_stop(&w, "buyer", wallet.app_id(), request.request_hash);
     let read = wallet.receive(None).await.unwrap();

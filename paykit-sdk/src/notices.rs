@@ -117,6 +117,13 @@ pub enum NoticeKind {
     SettlementMarksChanged,
     /// One settlement was credited to different occurrences.
     SettlementCreditedTwice,
+    /// The settlement a payment proof names is credited to another occurrence already, so
+    /// this occurrence's record keeps the proof and gets no receipt (Paykit spec 8.1 step 4).
+    /// [`SettlementSubject::CreditedElsewhere`] names the record and the proof. It says only
+    /// that the settlement is credited elsewhere: the app may know that before its payment
+    /// method checks this proof, so it doesn't say the proof is valid. Raised once per record
+    /// and proof; an acknowledged one stays acknowledged.
+    SettlementCreditedElsewhere,
     /// A bounded recovery family discarded a window before a request covering it was
     /// delivered. Recovery of those messages is no longer tracked (Paykit spec 9).
     DroppedMessagesLost,
@@ -180,6 +187,7 @@ impl NoticeKind {
             Self::CreditNeedsUser => "credit_needs_user",
             Self::SettlementMarksChanged => "settlement_marks_changed",
             Self::SettlementCreditedTwice => "settlement_credited_twice",
+            Self::SettlementCreditedElsewhere => "settlement_credited_elsewhere",
             Self::DroppedMessagesLost => "dropped_lost",
             Self::BlockFloorHeld => "floor_held",
             Self::FloorRaiseWaiting => "raise_waiting",
@@ -244,6 +252,14 @@ pub enum SettlementSubject {
         /// The signed proof's hash.
         proof: [u8; 32],
     },
+    /// The occurrence whose proof names a settlement credited to another occurrence already
+    /// ([`NoticeKind::SettlementCreditedElsewhere`]).
+    CreditedElsewhere {
+        /// The payee's activity record key of the occurrence not credited.
+        record: [u8; 32],
+        /// The signed proof's hash.
+        proof: [u8; 32],
+    },
 }
 
 impl SettlementSubject {
@@ -267,6 +283,9 @@ impl SettlementSubject {
             Self::Tag(tag) => format!("tag/{}", b64(&tag)),
             Self::RequestedProof { record, proof } => {
                 format!("proof/{}/{}", b64(&record), b64(&proof))
+            }
+            Self::CreditedElsewhere { record, proof } => {
+                format!("elsewhere/{}/{}", b64(&record), b64(&proof))
             }
         }
     }
@@ -313,11 +332,14 @@ impl SettlementSubject {
                 }
             }
             "tag" => Self::Tag(unb64_array(data).ok()?),
-            "proof" => {
+            "proof" | "elsewhere" => {
                 let (record, proof) = data.split_once('/')?;
-                Self::RequestedProof {
-                    record: unb64_array(record).ok()?,
-                    proof: unb64_array(proof).ok()?,
+                let record = unb64_array(record).ok()?;
+                let proof = unb64_array(proof).ok()?;
+                if family == "proof" {
+                    Self::RequestedProof { record, proof }
+                } else {
+                    Self::CreditedElsewhere { record, proof }
                 }
             }
             _ => return None,
@@ -331,6 +353,7 @@ impl SettlementSubject {
             Self::Changed { .. } => NoticeKind::SettlementMarksChanged,
             Self::Conflicting { .. } => NoticeKind::SettlementCreditedTwice,
             Self::Tag(_) | Self::RequestedProof { .. } => NoticeKind::CreditNeedsUser,
+            Self::CreditedElsewhere { .. } => NoticeKind::SettlementCreditedElsewhere,
         }
     }
 }
@@ -1336,11 +1359,15 @@ impl Paykit {
     /// the endpoints `classes` names, if known ([`NoticeKind::PublicEndpointChangeNotPublished`]).
     /// Each telling is at a key of its own, the ID of what it keeps: told again,
     /// as after a crash before its clear, it is the same notice, left as it is, acknowledged
-    /// or not, and acknowledging one telling never takes another's.
+    /// or not, and acknowledging one telling never takes another's. A value at that key that
+    /// doesn't read, isn't the notice its key names, or that the store itself reports
+    /// corrupt, is written over, as the held ask's own key treats one
+    /// (`Paykit::settle_held_endpoint_change`): that loses only its acknowledgement, so the
+    /// host may be shown the change again.
     ///
     /// # Errors
     ///
-    /// A store failure, or a kept notice that doesn't read.
+    /// A store failure, other than a corrupt value at the telling's key.
     pub(crate) async fn endpoint_change_not_published(
         &mut self,
         telling: crate::own_record::Telling,
@@ -1349,8 +1376,16 @@ impl Paykit {
         let classes = classes.filter(|classes| !classes.is_empty());
         let id = crate::own_record::telling_id(&telling.base, &telling.target, classes.as_ref());
         let key = key::endpoint_change_notice(&id);
-        if self.kept_notice(&key).await?.is_some() {
-            return Ok(());
+        // Audit: the key is the telling ID (a hash of base, target, classes), so only this
+        // telling's notice can live here. A value that doesn't read (another local version
+        // included), or that the store reports corrupt, is written over, losing only its
+        // acknowledgement, so the host may see the change again; kept, it fails every gated call.
+        // Any other store failure is returned: a kept notice is never lost to a failed read.
+        match self.kept_notice(&key).await {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if error.is_corrupt_state() => {}
+            Err(error) => return Err(error),
         }
         let kind = NoticeKind::PublicEndpointChangeNotPublished;
         let notice = KeptNotice {
@@ -1627,6 +1662,10 @@ mod tests {
                 record: [6; 32],
                 proof: [7; 32],
             },
+            SettlementSubject::CreditedElsewhere {
+                record: [6; 32],
+                proof: [7; 32],
+            },
         ];
         for subject in subjects {
             let path = subject.path();
@@ -1688,6 +1727,14 @@ mod tests {
                 true,
                 false,
             ),
+            (
+                SettlementSubject::CreditedElsewhere {
+                    record: [3; 32],
+                    proof: [7; 32],
+                },
+                true,
+                false,
+            ),
         ] {
             let key = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
             for (peer, valid) in [(Some([9; 32]), with_peer), (None, without_peer)] {
@@ -1702,6 +1749,33 @@ mod tests {
         for bad in ["bucket/1024", "bucket/00", "tag/2", "proof/1", "proof/2/3"] {
             assert!(SettlementSubject::parse(bad).is_none());
         }
+        let elsewhere = SettlementSubject::CreditedElsewhere {
+            record: [3; 32],
+            proof: [7; 32],
+        };
+        let path = elsewhere.path();
+        let (record, proof) = (b64(&[3; 32]), b64(&[7; 32]));
+        assert_eq!(path, format!("elsewhere/{record}/{proof}"));
+        for bad in [
+            "elsewhere/1".to_owned(),
+            "elsewhere/2/3".to_owned(),
+            format!("elsewhere/{record}"),
+            format!("elsewhere/{record}/{proof}/"),
+            format!("elsewhere/{record}/{proof}/{proof}"),
+        ] {
+            assert!(SettlementSubject::parse(&bad).is_none(), "{bad}");
+        }
+        // The same record and proof under the requested-proof family is that notice, not
+        // this one: their keys never collide.
+        let requested = SettlementSubject::RequestedProof {
+            record: [3; 32],
+            proof: [7; 32],
+        };
+        assert_ne!(requested.path(), path);
+        assert_ne!(requested.kind(), elsewhere.kind());
+        let notice = KeptNotice::settlement(elsewhere, Some([9; 32]), 84);
+        let requested_key = format!("{}{}", key::SETTLEMENT_NOTICES, requested.path());
+        assert!(bind_notice(&requested_key, &notice).is_err());
     }
 
     #[test]

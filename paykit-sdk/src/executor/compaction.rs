@@ -122,6 +122,7 @@ impl CompactionRead<'_> {
         let bind = |write: &AppliedRecord| {
             bind_ledger(
                 &write.value,
+                &app.identity(),
                 app.naming_key(),
                 &self.key,
                 &self.accepted.record,

@@ -194,7 +194,11 @@ fn check_bindings(keys: &Keys, v: &Value) {
     let collections: Vec<&str> = accepted.iter().map(|c| st(c, "collection")).collect();
     assert_eq!(
         collections,
-        ["payment_lists", "allowances", "allowance_ledgers"]
+        [
+            Collection::PaymentLists.name(),
+            Collection::Allowances.name(),
+            Collection::AllowanceLedgers.name(),
+        ]
     );
 
     let list =
@@ -222,9 +226,12 @@ fn check_bindings(keys: &Keys, v: &Value) {
     let terms = b64n::<32>(st(&paykit("identifiers.json")["terms_hash"], "terms_hash"));
     assert_eq!(allowance.terms_hash(), Some(terms));
     assert!(allowance.current_grant(&alice).is_none(), "no grant yet");
-    assert_eq!(allowance.ledger_key(&nk).unwrap(), key(&accepted[2]));
+    assert_eq!(
+        allowance.ledger_key(&alice, &nk).unwrap(),
+        key(&accepted[2])
+    );
     let initial = &v["allowance_initial_ledger"];
-    assert_eq!(key(initial), allowance.ledger_key(&nk).unwrap());
+    assert_eq!(key(initial), allowance.ledger_key(&alice, &nk).unwrap());
     let answer = allowance.response.as_ref().unwrap();
     assert_eq!(answer.message().refs, vec![allowance.proposal.hash()]);
     assert_eq!(b64(&answer.hash()), st(initial, "acceptance"));
@@ -233,9 +240,16 @@ fn check_bindings(keys: &Keys, v: &Value) {
         b64(&answer.hash())
     );
     assert_eq!(value(initial), expected.as_bytes());
-    let empty = bind_ledger(value(initial), &nk, &key(initial), &allowance).unwrap();
+    let empty = bind_ledger(value(initial), &alice, &nk, &key(initial), &allowance).unwrap();
     assert!(empty.entries.is_empty() && empty.spent.is_none() && empty.count == 0);
-    let ledger = bind_ledger(value(&accepted[2]), &nk, &key(&accepted[2]), &allowance).unwrap();
+    let ledger = bind_ledger(
+        value(&accepted[2]),
+        &alice,
+        &nk,
+        &key(&accepted[2]),
+        &allowance,
+    )
+    .unwrap();
     assert!(ledger.entries.is_empty());
     assert_eq!(
         ledger.to_json().unwrap(),
@@ -247,6 +261,7 @@ fn check_bindings(keys: &Keys, v: &Value) {
     let later = &usage["cases"][1]["ledger"];
     let counted = bind_ledger(
         &serde_json::to_vec(later).unwrap(),
+        &alice,
         &nk,
         &key(initial),
         &allowance,
@@ -254,8 +269,14 @@ fn check_bindings(keys: &Keys, v: &Value) {
     .unwrap();
     assert!(!counted.entries.is_empty());
     assert_eq!(counted.acceptance, answer.hash());
-    let round_trip =
-        bind_ledger(&counted.to_json().unwrap(), &nk, &key(initial), &allowance).unwrap();
+    let round_trip = bind_ledger(
+        &counted.to_json().unwrap(),
+        &alice,
+        &nk,
+        &key(initial),
+        &allowance,
+    )
+    .unwrap();
     assert_eq!(round_trip, counted);
     let mirror = AllowanceRecord {
         counterparty: alice,
@@ -263,8 +284,8 @@ fn check_bindings(keys: &Keys, v: &Value) {
     };
     let mirror_naming = keys.identity(&bob).naming_key();
     let mirror_value = Ledger::initial_value(&alice, &mirror.allowance_id, &answer.hash());
-    let mirror_key = mirror.ledger_key(&mirror_naming).unwrap();
-    let error = bind_ledger(&mirror_value, &mirror_naming, &mirror_key, &mirror).unwrap_err();
+    let mirror_key = mirror.ledger_key(&bob, &mirror_naming).unwrap();
+    let error = bind_ledger(&mirror_value, &bob, &mirror_naming, &mirror_key, &mirror).unwrap_err();
     assert!(error.to_string().contains("Allower's account"), "{error}");
 
     let rejection = resigned(
@@ -281,7 +302,14 @@ fn check_bindings(keys: &Keys, v: &Value) {
             response,
             ..allowance.clone()
         };
-        assert!(bind_ledger(&rejected_zero, &nk, &key(initial), &unanswered_or_rejected).is_err());
+        assert!(bind_ledger(
+            &rejected_zero,
+            &alice,
+            &nk,
+            &key(initial),
+            &unanswered_or_rejected
+        )
+        .is_err());
     }
 
     let offered = &initial["allower_proposal"];
@@ -300,7 +328,7 @@ fn check_bindings(keys: &Keys, v: &Value) {
         assert!(holds(seller.cert().scopes(), &PaykitScope::Allowance));
         assert!(holds(seller.cert().scopes(), &PaykitScope::Contacts));
     }
-    let zero = bind_ledger(value(offered), &mirror_naming, &key(offered), &offer).unwrap();
+    let zero = bind_ledger(value(offered), &bob, &mirror_naming, &key(offered), &offer).unwrap();
     assert_eq!(zero, Ledger::empty(alice, offer.allowance_id, reply.hash()));
     let identifiers = paykit("identifiers.json");
     for (payer, ledger) in [(ALICE, initial), (BOB, offered)] {
@@ -315,8 +343,14 @@ fn check_bindings(keys: &Keys, v: &Value) {
     }
 
     for case in arr(initial, "refused") {
-        let err = bind_ledger(st(case, "value").as_bytes(), &nk, &key(initial), &allowance)
-            .expect_err(st(case, "name"));
+        let err = bind_ledger(
+            st(case, "value").as_bytes(),
+            &alice,
+            &nk,
+            &key(initial),
+            &allowance,
+        )
+        .expect_err(st(case, "name"));
         assert!(err.to_string().contains("acceptance"), "{err}");
     }
 
@@ -341,18 +375,29 @@ fn check_bindings(keys: &Keys, v: &Value) {
     assert_eq!(rejections.len(), 8);
     for case in rejections {
         let name = st(case, "name");
-        let error = match st(case, "collection") {
-            "payment_lists" => PaymentListRecord::bind(value(case), &alice, &nk, &key(case)).err(),
-            "allowances" => AllowanceRecord::bind(value(case), &alice, &nk, &key(case)).err(),
-            "allowance_ledgers" => bind_ledger(value(case), &nk, &key(case), &allowance).err(),
-            other => panic!("{name}: collection {other}"),
+        let error = match Collection::from_name(st(case, "collection")) {
+            Some(Collection::PaymentLists) => {
+                PaymentListRecord::bind(value(case), &alice, &nk, &key(case)).err()
+            }
+            Some(Collection::Allowances) => {
+                AllowanceRecord::bind(value(case), &alice, &nk, &key(case)).err()
+            }
+            Some(Collection::AllowanceLedgers) => {
+                bind_ledger(value(case), &alice, &nk, &key(case), &allowance).err()
+            }
+            other => panic!("{name}: collection {other:?}"),
         }
         .unwrap_or_else(|| panic!("{name}: accepted"))
         .to_string();
         let rule = match name {
             "payment_lists: the shop's list at the key of bob's other app" => {
                 let other = Collection::PaymentLists
-                    .record_key(&nk, &natural_key::payment_list(&bob, &keys.app("cap").keys.app_id_bytes()), None)
+                    .record_key(
+                        &alice,
+                        &nk,
+                        &natural_key::payment_list(&bob, &keys.app("cap").keys.app_id_bytes()),
+                        None,
+                    )
                     .unwrap();
                 assert_eq!(key(case), other);
                 "isn't at the key derived from payee and app_id"
@@ -404,7 +449,7 @@ fn check_labelled(keys: &Keys, l: &Value) {
         &request_hash(&message_json("payment_request_labelled")),
     );
     let record_key = Collection::PayeeActivity
-        .record_key(&nk, &natural, Some(&shop1))
+        .record_key(&bob, &nk, &natural, Some(&shop1))
         .unwrap();
     assert_eq!(b64(&record_key), st(l, "record_key"));
 
@@ -724,14 +769,6 @@ fn activity_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
             b.payee_request.clone(),
             &b.payee_request,
         ),
-        keyed(
-            "a payee's request record put back from an older copy",
-            ActivityRecord {
-                lost_to_delete: Some([7; 32]),
-                ..b.payee_request.clone()
-            },
-            &b.payee_request,
-        ),
     ];
     let refused = vec![
         keyed(
@@ -811,10 +848,7 @@ fn activity_cases(keys: &Keys) -> (Vec<ActivityCase>, Vec<ActivityCase>) {
 }
 
 fn side_collection(side: ActivitySide) -> &'static str {
-    match side {
-        ActivitySide::Payer => "payer_activity",
-        ActivitySide::Payee => "payee_activity",
-    }
+    side.collection().name()
 }
 
 /// The top-level description, which names every member.
@@ -1207,38 +1241,12 @@ fn written_member_cases(keys: &Keys) -> Vec<(&'static str, ActivitySide, Vec<u8>
             base_key(keys, record),
         )
     };
-    vec![
-        case(
-            "manual_only false in a payer's period record",
-            &b.period,
-            "manual_only",
-            serde_json::json!(false),
-        ),
-        case(
-            "a null delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            Value::Null,
-        ),
-        case(
-            "a boolean delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!(true),
-        ),
-        case(
-            "a short delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!("AA"),
-        ),
-        case(
-            "a padded delete item hash",
-            &b.payee_request,
-            "lost_to_delete",
-            serde_json::json!(format!("{}=", b64(&[7; 32]))),
-        ),
-    ]
+    vec![case(
+        "manual_only false in a payer's period record",
+        &b.period,
+        "manual_only",
+        serde_json::json!(false),
+    )]
 }
 
 /// A later-write case of `activity_records`: its name, whether the write builds on the
@@ -1433,7 +1441,7 @@ pub(crate) fn generate(keys: &Keys) {
             .expect_err(name)
             .to_string();
         refused.push(serde_json::json!({
-            "collection": "payer_activity",
+            "collection": Collection::PayerActivity.name(),
             "name": name,
             "reason": quoted(&error),
             "record_key": b64(&key),
@@ -1497,7 +1505,8 @@ fn allowance_record_value(keys: &Keys) -> Vec<u8> {
 /// Keep each authored binding error while signing the current proposal and response.
 fn binding_value(keys: &Keys, case: &Value) -> String {
     let text = recertified(keys, st(case, "value"));
-    if st(case, "collection") == "payment_lists" {
+    let collection = binding_collection(st(case, "name"));
+    if collection == Collection::PaymentLists {
         // The stored list is `messages.json`'s, as that file signs it.
         let value: Value = serde_json::from_str(&text).unwrap();
         let list = stored_message(keys, "private_payment_list");
@@ -1510,7 +1519,7 @@ fn binding_value(keys: &Keys, case: &Value) -> String {
             .replace(st(held, "signature"), &b64(&list.plaintext().signature()))
             .replace(st(held, "json"), &b64(list.plaintext().json()));
     }
-    if st(case, "collection") == "allowance_ledgers" {
+    if collection == Collection::AllowanceLedgers {
         // Use the original signed response independently of the ledger input.
         let q = stored_message(keys, "allowance_acceptance").hash();
         let mut record: Value = serde_json::from_str(&text).unwrap();
@@ -1523,7 +1532,7 @@ fn binding_value(keys: &Keys, case: &Value) -> String {
         )
         .unwrap();
     }
-    if st(case, "collection") != "allowances" {
+    if collection != Collection::Allowances {
         return text;
     }
     let value: Value = serde_json::from_str(&text).unwrap();
@@ -1561,8 +1570,20 @@ pub(crate) fn bound_sealed() -> Value {
 /// The Allowance the binding cases name beside the vectors' own.
 const OTHER_ALLOWANCE_ID: &str = "55de1f16-1a9e-4504-bc9c-57efc3a2b38c";
 
+fn binding_collection(name: &str) -> Collection {
+    if name.starts_with("payment_lists") {
+        Collection::PaymentLists
+    } else if name.starts_with("allowance_ledgers") {
+        Collection::AllowanceLedgers
+    } else if name.starts_with("allowances") {
+        Collection::Allowances
+    } else {
+        panic!("no collection for the binding case {name}")
+    }
+}
+
 /// The record key a binding case sits at, by its name: the key of its collection's natural
-/// key, under the collection's fixed policy, blinded with alice's naming key.
+/// key, under the collection's fixed policy, derived with alice's identity and naming key.
 fn binding_key(keys: &Keys, name: &str) -> [u8; 32] {
     use paykit_lib::identifiers::AllowanceId;
     let (alice, bob) = (pubky(ALICE), pubky(BOB));
@@ -1599,7 +1620,7 @@ fn binding_key(keys: &Keys, name: &str) -> [u8; 32] {
         }
         other => panic!("no record key for the binding case {other}"),
     };
-    collection.record_key(&nk, &natural, None).unwrap()
+    collection.record_key(&alice, &nk, &natural, None).unwrap()
 }
 
 /// `binding_accepted` and `binding_rejections`: each value as the file holds it, carrying
@@ -1612,13 +1633,18 @@ fn binding_cases(keys: &Keys) -> Vec<(Place<'static>, Value)> {
     for list in ["binding_accepted", "binding_rejections"] {
         for (i, case) in arr(&file, list).iter().enumerate() {
             let at = format!("/{list}/{i}");
+            let name = st(case, "name");
+            out.push((
+                Place::At(format!("{at}/collection")),
+                Value::String(binding_collection(name).name().into()),
+            ));
             out.push((
                 Place::At(format!("{at}/value")),
                 Value::String(binding_value(keys, case)),
             ));
             out.push((
                 Place::At(format!("{at}/record_key")),
-                Value::String(b64(&binding_key(keys, st(case, "name")))),
+                Value::String(b64(&binding_key(keys, name))),
             ));
         }
     }
@@ -1662,7 +1688,7 @@ fn labelled_cases(keys: &Keys) -> Vec<(Place<'static>, Value)> {
         &request_hash(&message_json("payment_request_labelled")),
     );
     let record_key = Collection::PayeeActivity
-        .record_key(&nk, &natural, Some(&shop1))
+        .record_key(&bob, &nk, &natural, Some(&shop1))
         .unwrap();
     let plaintext = recertified(keys, st(l, "plaintext"));
     // The nonce is the seed of its label, cut to the nonce's length (README "Seeds").
@@ -1768,10 +1794,10 @@ fn check_activity_records(keys: &Keys, v: &Value) {
     for (list, taken) in [("accepted", true), ("refused", false)] {
         for case in arr(m, list) {
             let name = st(case, "name");
-            let side = match st(case, "collection") {
-                "payer_activity" => ActivitySide::Payer,
-                "payee_activity" => ActivitySide::Payee,
-                other => panic!("{name}: collection {other}"),
+            let side = match Collection::from_name(st(case, "collection")) {
+                Some(Collection::PayerActivity) => ActivitySide::Payer,
+                Some(Collection::PayeeActivity) => ActivitySide::Payee,
+                other => panic!("{name}: collection {other:?}"),
             };
             match bind_activity(keys, value(case), side, &key(case)) {
                 Ok(record) => {
@@ -2048,7 +2074,7 @@ fn record_with_request(keys: &Keys, request: Value, json: &str) -> (Vec<u8>, [u8
     record["request"] = request;
     let natural = natural_key::request_record(&pubky(BOB), &request_hash(json.as_bytes()));
     let key = Collection::PayerActivity
-        .record_key(&keys.identity(&alice).naming_key(), &natural, None)
+        .record_key(&alice, &keys.identity(&alice).naming_key(), &natural, None)
         .unwrap();
     (serde_json::to_vec(&record).unwrap(), key)
 }
@@ -2813,7 +2839,7 @@ fn test_ledger_handoff_binds_and_writes_back() {
     let nk = keys.identity(&alice).naming_key();
     let base = AllowanceRecord::read(&allowance_record_value(&keys), &alice).unwrap();
     let handed = handed_on(&keys, &base);
-    let key = handed.record_key(&nk).unwrap();
+    let key = handed.record_key(&alice, &nk).unwrap();
     let json = handed.to_json().unwrap();
     let read = AllowanceRecord::bind(&json, &alice, &nk, &key).unwrap();
     assert_eq!(read.ledger_handoff, handed.ledger_handoff);
@@ -2862,7 +2888,7 @@ fn handoff_with_unknown_versions() -> (Keys, AllowanceRecord, Value) {
     value["ledger_handoff"]["cert"]["note"] = serde_json::json!({"certificate": true});
     value["ledger_handoff"]["note"] = serde_json::json!({"handoff": true});
     let nk = keys.identity(&alice).naming_key();
-    let key = handed.record_key(&nk).unwrap();
+    let key = handed.record_key(&alice, &nk).unwrap();
     let read =
         AllowanceRecord::bind(&serde_json::to_vec(&value).unwrap(), &alice, &nk, &key).unwrap();
     assert!(read.ledger_handoff_counts(&alice).unwrap().is_some());
@@ -2937,8 +2963,9 @@ fn test_ledger_handoff_unread_preserves_nested_version_members() {
     let mut value: Value = serde_json::from_slice(&unread.to_json().unwrap()).unwrap();
     value["ledger_handoff"]["grant"]["note"] = serde_json::json!({"grant": [1, 2, 3]});
     value["ledger_handoff"]["ledger"]["note"] = serde_json::json!({"ledger": [4, 5, 6]});
-    let nk = keys.identity(&pubky(ALICE)).naming_key();
-    let key = read.record_key(&nk).unwrap();
+    let alice = pubky(ALICE);
+    let nk = keys.identity(&alice).naming_key();
+    let key = read.record_key(&alice, &nk).unwrap();
     let read = AllowanceRecord::bind(
         &serde_json::to_vec(&value).unwrap(),
         &pubky(ALICE),
@@ -3335,11 +3362,12 @@ fn initial_ledger(keys: &Keys) -> Value {
         response: Some(response),
         ..allowance.clone()
     };
-    let payer_naming = keys.identity(&offer.proposal.sender()).naming_key();
+    let payer_identity = offer.proposal.sender();
+    let payer_naming = keys.identity(&payer_identity).naming_key();
     let offered = serde_json::json!({
         "allowance": String::from_utf8(offer.to_json().unwrap()).unwrap(),
-        "allowance_key": b64(&offer.record_key(&payer_naming).unwrap()),
-        "record_key": b64(&offer.ledger_key(&payer_naming).unwrap()),
+        "allowance_key": b64(&offer.record_key(&payer_identity, &payer_naming).unwrap()),
+        "record_key": b64(&offer.ledger_key(&payer_identity, &payer_naming).unwrap()),
         "value": String::from_utf8(Ledger::initial_value(&responding_allowee, &offer.allowance_id, &original)).unwrap(),
     });
     serde_json::json!({
@@ -3351,7 +3379,7 @@ fn initial_ledger(keys: &Keys) -> Value {
             {"name": "a ledger missing the original acceptance hash", "value": serde_json::to_string(&missing).unwrap()},
             {"name": "a ledger with a number in the acceptance field", "value": serde_json::to_string(&wrong_type).unwrap()},
         ],
-        "record_key": b64(&allowance.ledger_key(&naming).unwrap()),
+        "record_key": b64(&allowance.ledger_key(&pubky(ALICE), &naming).unwrap()),
         "value": String::from_utf8(value).unwrap(),
     })
 }
@@ -3366,13 +3394,14 @@ fn pending_proposals(keys: &Keys) -> Value {
     let encode = |name: &str, record: &PendingAllowanceRecord| {
         serde_json::json!({
             "name": name,
-            "record_key": b64(&record.record_key(&nk).unwrap()),
+            "record_key": b64(&record.record_key(&own, &nk).unwrap()),
             "value": String::from_utf8(record.to_json().unwrap()).unwrap(),
         })
     };
     let received = encode("the proposal Alice received from Bob", &pending);
     let allowance_key = Collection::Allowances
         .record_key(
+            &own,
             &nk,
             &natural_key::allowance(pending.counterparty(), pending.allowance_id()),
             None,
@@ -3448,7 +3477,7 @@ fn test_pending_proposal_binds_its_signed_messages_and_keeps_unknown_members() {
     assert!(PendingAllowanceRecord::new(&own, response.clone()).is_err());
     let mut pending = PendingAllowanceRecord::new(&own, proposal.clone()).unwrap();
     assert!(pending.note_proposal(response).is_err());
-    let key = pending.record_key(&nk).unwrap();
+    let key = pending.record_key(&own, &nk).unwrap();
     let other_side = PendingAllowanceRecord::new(&pubky(BOB), proposal).unwrap();
     assert!(pending.check_later_write(&other_side).is_err());
     let mut fields: Value = serde_json::from_slice(&pending.to_json().unwrap()).unwrap();
@@ -3480,7 +3509,7 @@ fn allowance_records(keys: &Keys) -> Value {
     let write = |(name, record): &AllowanceCase, taken: bool| -> Value {
         assert_eq!(record.to_json().is_ok(), taken, "{name}: the writer");
         let value = record.to_json_unchecked().unwrap();
-        let key = record.record_key(&nk).unwrap();
+        let key = record.record_key(&alice, &nk).unwrap();
         let mut out = serde_json::json!({
             "name": name,
             "record_key": b64(&key),
@@ -4071,60 +4100,24 @@ fn test_payment_list_record_later_write_keeps_used_entries() {
 }
 
 #[test]
-fn test_payment_list_record_reads_and_writes_lost_to_delete() {
+fn test_payment_list_record_keeps_lost_to_delete_as_unknown_member() {
     let keys = Keys::from_seeds();
     let (held, _) = list_case(&keys, 0);
     let alice = pubky(ALICE);
-    let hash = [7u8; 32];
-    let marked = PaymentListRecord {
-        lost_to_delete: Some(hash),
-        ..held.clone()
-    };
-    // Written as read, and read back: the marker survives a rewrite (Paykit wire 5).
-    let json = marked.to_json().unwrap();
-    let back = PaymentListRecord::read(&json, &alice).unwrap();
-    assert_eq!(back.lost_to_delete, Some(hash));
-    // Absent is the only value meaning no restriction, and a record without it writes none.
-    let plain = PaymentListRecord::read(&held.to_json().unwrap(), &alice).unwrap();
-    assert_eq!(plain.lost_to_delete, None);
-    let written: Value = serde_json::from_slice(&held.to_json().unwrap()).unwrap();
-    assert!(written.get("lost_to_delete").is_none());
-    // Deletion data that doesn't read makes the record invalid (Paykit wire 5).
+    let json = held.to_json().unwrap();
     let mut value: Value = serde_json::from_slice(&json).unwrap();
-    for bad in [
+    for marker in [
         Value::Null,
         Value::Bool(true),
         Value::String("AA".into()),
-        Value::String(format!("{}=", pubky_dispatch_core::enc::b64(&hash))),
+        Value::String(pubky_dispatch_core::enc::b64(&[7u8; 32])),
     ] {
-        value["lost_to_delete"] = bad.clone();
+        value["lost_to_delete"] = marker.clone();
         let bytes = serde_json::to_vec(&value).unwrap();
-        assert!(
-            PaymentListRecord::read(&bytes, &alice).is_err(),
-            "{bad} read"
-        );
+        let read = PaymentListRecord::read(&bytes, &alice).unwrap();
+        let written: Value = serde_json::from_slice(&read.to_json().unwrap()).unwrap();
+        assert_eq!(written["lost_to_delete"], marker);
     }
-}
-
-#[test]
-fn test_payment_list_record_later_write_keeps_lost_to_delete() {
-    let keys = Keys::from_seeds();
-    let (held, _) = list_case(&keys, 0);
-    let marked = PaymentListRecord {
-        lost_to_delete: Some([7; 32]),
-        ..held.clone()
-    };
-    // A later write that drops the marker is refused (Paykit wire 5).
-    let error = marked.check_later_write(&held).unwrap_err().to_string();
-    assert!(error.contains("drops lost_to_delete"), "{error}");
-    // One that keeps or changes it is taken ("Repeated deletes"), and one adding it too.
-    marked.check_later_write(&marked).unwrap();
-    let changed = PaymentListRecord {
-        lost_to_delete: Some([8; 32]),
-        ..held.clone()
-    };
-    marked.check_later_write(&changed).unwrap();
-    held.check_later_write(&marked).unwrap();
 }
 
 #[test]
@@ -4273,144 +4266,6 @@ fn test_record_transitions_compare_versions_of_one_record() {
     };
     assert!(ended.check_later_history(&swapped).is_err());
     assert!(ended.check_later_write(&swapped).is_err());
-}
-
-#[test]
-fn test_issued_payee_receipt_preserves_independent_deletion_restrictions() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let delete = [1; 32];
-    let prior = [2; 32];
-    let eager = ActivityRecord {
-        lost_to_delete: Some(delete),
-        receipt: None,
-        ..paid.clone()
-    };
-    let repaired = paid
-        .merge_issued_payee_receipt(&eager, &delete, true)
-        .unwrap();
-    assert_eq!(repaired.to_json().unwrap(), paid.to_json().unwrap());
-    let indirect = paid
-        .merge_issued_payee_receipt(&eager, &delete, false)
-        .unwrap();
-    assert_eq!(indirect.lost_to_delete, Some(delete));
-    let restricted = ActivityRecord {
-        lost_to_delete: Some(prior),
-        ..paid
-    };
-    let repaired = restricted
-        .merge_issued_payee_receipt(&eager, &delete, true)
-        .unwrap();
-    assert_eq!(repaired.to_json().unwrap(), restricted.to_json().unwrap());
-    assert!(restricted
-        .merge_issued_payee_receipt(&eager, &delete, false)
-        .is_err());
-}
-
-#[test]
-fn test_issued_payee_receipt_merges_notes_and_refuses_conflicting_values() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let note = |field: &str, value: &str, nested_field: &str, nested_value: &str| {
-        let mut json = written(&paid);
-        json[field] = serde_json::json!(value);
-        json["proof"]["cert"][nested_field] = serde_json::json!(nested_value);
-        ActivityRecord::read(
-            &serde_json::to_vec(&json).unwrap(),
-            &pubky(BOB),
-            ActivitySide::Payee,
-        )
-        .unwrap()
-    };
-    let original = note(
-        "merchant_note",
-        "collected",
-        "merchant_reference",
-        "order 5",
-    );
-    let current = note("shipping_note", "delivered", "shipping_reference", "item 8");
-    let merged = original
-        .merge_issued_payee_receipt(&current, &[7; 32], false)
-        .unwrap();
-    let value = written(&merged);
-    assert_eq!(value["merchant_note"], "collected");
-    assert_eq!(value["shipping_note"], "delivered");
-    assert_eq!(value["proof"]["cert"]["merchant_reference"], "order 5");
-    assert_eq!(value["proof"]["cert"]["shipping_reference"], "item 8");
-    assert_eq!(value["receipt"], written(&paid)["receipt"]);
-    assert!(original
-        .merge_issued_payee_receipt(
-            &note("merchant_note", "refunded", "merchant_reference", "order 5"),
-            &[7; 32],
-            false
-        )
-        .is_err());
-    assert!(original
-        .merge_issued_payee_receipt(
-            &note(
-                "shipping_note",
-                "delivered",
-                "merchant_reference",
-                "order 6"
-            ),
-            &[7; 32],
-            false
-        )
-        .is_err());
-}
-
-#[test]
-fn test_issued_receipt_publication_keeps_members_of_each_record_and_nested_object() {
-    let keys = Keys::from_seeds();
-    let paid = ActivityRecord {
-        request: Some(stored_message(&keys, "payment_request")),
-        proof: Some(stored_message(&keys, "payment_proof")),
-        receipt: Some(stored_message(&keys, "payment_receipt")),
-        ..activity(ActivitySide::Payee, pubky(ALICE))
-    };
-    let read = |json: &Value| {
-        ActivityRecord::read(
-            &serde_json::to_vec(json).unwrap(),
-            &pubky(BOB),
-            ActivitySide::Payee,
-        )
-        .unwrap()
-    };
-    let mut prior = written(&paid);
-    prior["merchant_reference"] = "order 5".into();
-    prior["proof"]["cert"]["merchant_note"] = "collected".into();
-    let mut eager = written(&paid);
-    eager["shipping_reference"] = "item 8".into();
-    eager["proof"]["cert"]["shipping_note"] = "delivered".into();
-    let mut union = prior.clone();
-    union["shipping_reference"] = eager["shipping_reference"].clone();
-    union["proof"]["cert"]["shipping_note"] = eager["proof"]["cert"]["shipping_note"].clone();
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&eager)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&eager))
-        .is_err());
-    union["proof"]["cert"]["shipping_note"] = "returned".into();
-    assert!(read(&prior)
-        .check_receipt_publication(&read(&union))
-        .is_ok());
-    assert!(read(&eager)
-        .check_receipt_publication(&read(&union))
-        .is_err());
 }
 
 #[test]
@@ -5325,7 +5180,7 @@ fn settlement_marks(keys: &Keys) -> Value {
         let (bucket, mark) = credited_mark(keys, &c);
         marks.push(mark);
         let plaintext = raw_bucket(&mark.to_bytes()).into_bytes();
-        let record_key = SettlementBucket::record_key(bucket, &nk).unwrap();
+        let record_key = SettlementBucket::record_key(bucket, &bob, &nk).unwrap();
         let nonce: [u8; 24] = crate::common::seed(&nonce_label)[..24].try_into().unwrap();
         let sealed = SealedValue::seal_with_nonce(
             &scope_key,
@@ -5338,7 +5193,7 @@ fn settlement_marks(keys: &Keys) -> Value {
         )
         .unwrap();
         assert_eq!(
-            SettlementBucket::bind(&plaintext, bucket, &nk, &record_key)
+            SettlementBucket::bind(&plaintext, bucket, &bob, &nk, &record_key)
                 .unwrap()
                 .marks(),
             [mark],
@@ -5435,16 +5290,16 @@ fn settlement_marks(keys: &Keys) -> Value {
     let unrequested = credited_mark(keys, &credited()[2]);
     let other = Collection::PayeeActivity.fixed_policy();
     assert_eq!(Collection::Settlements.policy_label(&other), None);
-    let other_key = naming_record_key(&nk, unrequested.0, &other);
+    let other_key = naming_record_key(&bob, &nk, unrequested.0, &other);
     let value = raw_bucket(&unrequested.1.to_bytes()).into_bytes();
-    let error = SettlementBucket::bind(&value, unrequested.0, &nk, &other_key).unwrap_err();
+    let error = SettlementBucket::bind(&value, unrequested.0, &bob, &nk, &other_key).unwrap_err();
     assert_eq!(
         error,
         paykit_lib::Error::Invalid(
             "Paykit wire 5.7: the record isn't at the key of its bucket".into()
         )
     );
-    refused.push(json!({
+    let mut wrong_policy = json!({
         "bucket": unrequested.0,
         "name": "the payment without a request's bucket under payee_activity's policy",
         "policy_hash": b64(&other.hash().unwrap()),
@@ -5453,7 +5308,11 @@ fn settlement_marks(keys: &Keys) -> Value {
         "record_key": b64(&other_key),
         "value": String::from_utf8(value).unwrap(),
         "write_scopes": other.write_scopes,
-    }));
+    });
+    if let Some(scope) = &other.delete_scope {
+        wrong_policy["delete_scope"] = json!(scope);
+    }
+    refused.push(wrong_policy);
     json!({
         "accepted": accepted,
         "merges": settlement_mark_merges(&nk, &marks, &twice, one_time.occurrence),
@@ -5479,8 +5338,9 @@ const VALUE_BUCKET: u16 = 0;
 
 /// `json` read and bound as bucket [`VALUE_BUCKET`] at its key under `nk`.
 fn bucket_at(nk: &NamingKey, json: &[u8]) -> paykit_lib::Result<SettlementBucket> {
-    let key = SettlementBucket::record_key(VALUE_BUCKET, nk).unwrap();
-    SettlementBucket::bind(json, VALUE_BUCKET, nk, &key)
+    let bob = pubky(BOB);
+    let key = SettlementBucket::record_key(VALUE_BUCKET, &bob, nk).unwrap();
+    SettlementBucket::bind(json, VALUE_BUCKET, &bob, nk, &key)
 }
 
 /// A mark merge as `settlement_marks.merges` lists it: the write, if any, whether the bucket
@@ -5626,17 +5486,18 @@ fn check_settlement_mark_merges(nk: &NamingKey, cases: &Value) {
     }
 }
 
-/// The record key of bucket `bucket` under `policy`, with `naming_key` (Dispatch wire 1.5).
+/// The record key of bucket `bucket` under `policy`, with `identity` and `naming_key`
+/// (Dispatch wire 1.5).
 fn naming_record_key(
+    identity: &[u8; 32],
     naming_key: &pubky_dispatch_core::ident::NamingKey,
     bucket: u16,
     policy: &pubky_dispatch_core::ident::Policy,
 ) -> [u8; 32] {
-    naming_key.record_key(
-        Collection::Settlements.name(),
-        &natural_key::settlement_bucket(bucket),
-        &policy.hash().unwrap(),
-    )
+    let cid = Collection::Settlements.id(identity, naming_key);
+    naming_key
+        .record_key(&cid, &natural_key::settlement_bucket(bucket), policy)
+        .unwrap()
 }
 
 /// `settlement_marks` (Paykit wire 5.7): each accepted bucket is its settlement's, its mark
@@ -5671,10 +5532,10 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
             u64::from(bucket),
             "{name}"
         );
-        let record_key = SettlementBucket::record_key(bucket, &nk).unwrap();
+        let record_key = SettlementBucket::record_key(bucket, &bob, &nk).unwrap();
         assert_eq!(b64(&record_key), st(case, "record_key"), "{name}");
         let plaintext = st(case, "plaintext").as_bytes();
-        let read = SettlementBucket::bind(plaintext, bucket, &nk, &record_key).unwrap();
+        let read = SettlementBucket::bind(plaintext, bucket, &bob, &nk, &record_key).unwrap();
         assert_eq!(read.to_json().unwrap(), plaintext, "{name}: writes back");
         let mark = read.find(&mark_settlement_tag(&tag)).copied().unwrap();
         let occurrence = crate::common::unhex(st(case, "occurrence_natural_key_hex"));
@@ -5719,7 +5580,11 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
         let error = match case.get("record_key") {
             None => bucket_at(&nk, value).unwrap_err(),
             Some(key) => {
-                let policy = Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
+                let mut policy =
+                    Policy::new(st(case, "read_scope"), &strings(&case["write_scopes"]));
+                if let Some(scope) = case.get("delete_scope").and_then(Value::as_str) {
+                    policy = policy.with_delete_scope(scope);
+                }
                 assert_eq!(
                     Collection::Settlements.policy_label(&policy),
                     None,
@@ -5727,11 +5592,11 @@ fn check_settlement_marks(keys: &Keys, m: &Value) {
                 );
                 let bucket = case["bucket"].as_u64().unwrap() as u16;
                 let key = b64n::<32>(key.as_str().unwrap());
-                assert_eq!(key, naming_record_key(&nk, bucket, &policy), "{name}");
+                assert_eq!(key, naming_record_key(&bob, &nk, bucket, &policy), "{name}");
                 // The value reads, and binds only at its bucket's key.
-                let own = SettlementBucket::record_key(bucket, &nk).unwrap();
-                SettlementBucket::bind(value, bucket, &nk, &own).unwrap();
-                SettlementBucket::bind(value, bucket, &nk, &key).unwrap_err()
+                let own = SettlementBucket::record_key(bucket, &bob, &nk).unwrap();
+                SettlementBucket::bind(value, bucket, &bob, &nk, &own).unwrap();
+                SettlementBucket::bind(value, bucket, &bob, &nk, &key).unwrap_err()
             }
         };
         assert_eq!(quoted(&error.to_string()), st(case, "reason"), "{name}");

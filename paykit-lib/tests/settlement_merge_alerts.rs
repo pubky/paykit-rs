@@ -5,6 +5,7 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::ident::NamingKey;
 
 const BUCKET: u16 = 17;
+const OWN: [u8; 32] = [2; 32];
 
 /// A value of `marks`, read and bound at bucket [`BUCKET`]'s key.
 fn bound(marks: &[SettlementMark]) -> SettlementBucket {
@@ -13,8 +14,8 @@ fn bound(marks: &[SettlementMark]) -> SettlementBucket {
     let bytes: Vec<u8> = marks.iter().flat_map(|m| m.to_bytes()).collect();
     let json = format!(r#"{{"v":1,"marks":"{}"}}"#, b64(&bytes));
     let nk = NamingKey::from_bytes([3; 32]);
-    let key = SettlementBucket::record_key(BUCKET, &nk).unwrap();
-    SettlementBucket::bind(json.as_bytes(), BUCKET, &nk, &key).unwrap()
+    let key = SettlementBucket::record_key(BUCKET, &OWN, &nk).unwrap();
+    SettlementBucket::bind(json.as_bytes(), BUCKET, &OWN, &nk, &key).unwrap()
 }
 
 /// The marks of values that each held one of `marks`, read at bucket [`BUCKET`].
