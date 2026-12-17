@@ -10,6 +10,7 @@ use paykit_sdk::{
 };
 use pubky_dispatch_client::app::{LocalWrite, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_client::testing::TestSigner;
 use pubky_dispatch_core::enc::b64;
 use serde_json::json;
 
@@ -18,6 +19,11 @@ use crate::common::{draft, request_from, send_request_again, store, World, HOUR_
 /// Bob's shop sends alice's `wallet` `n` one-time requests, each its own, as its inbox
 /// accepts them now.
 fn requests(w: &World, wallet: &Paykit, n: usize, tag: &str) {
+    requests_from(w, &w.bob, wallet, n, tag);
+}
+
+/// [`requests`], from `sender`'s app `shop`.
+fn requests_from(w: &World, sender: &TestSigner, wallet: &Paykit, n: usize, tag: &str) {
     for i in 0..n {
         let body = json!({
             "amount": { "asset": "btc", "value": "1" },
@@ -26,7 +32,7 @@ fn requests(w: &World, wallet: &Paykit, n: usize, tag: &str) {
             "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
         });
         w.inject(
-            &w.bob,
+            sender,
             "shop",
             &w.alice,
             &[wallet.app_id()],
@@ -35,6 +41,45 @@ fn requests(w: &World, wallet: &Paykit, n: usize, tag: &str) {
             body.as_object().cloned().unwrap(),
         );
     }
+}
+
+/// Four senders other than bob, whose 128 requests each the wallet records: the count of all
+/// senders, reached by records the wallet holds. Returns their keys, and their signers and
+/// shops, kept for the test's length.
+async fn fill_total(w: &World, wallet: &mut Paykit) -> (Vec<[u8; 32]>, Vec<(TestSigner, Paykit)>) {
+    let before = recorded(wallet).await;
+    let mut senders = Vec::new();
+    let mut kept = Vec::new();
+    for i in 1..=4 {
+        let signer = w.signer(
+            &format!("sender{i}"),
+            &format!("https://sender{i}-dispatch.example"),
+        );
+        let shop = w
+            .join(&signer, "shop", AppScopes::new().request().build().unwrap())
+            .await;
+        let id = signer.identity().public();
+        wallet.app_mut().invite(&id).await.unwrap();
+        requests_from(
+            w,
+            &signer,
+            wallet,
+            MAX_OPEN_REQUESTS_PER_SENDER,
+            &format!("s{i}"),
+        );
+        senders.push(id);
+        kept.push((signer, shop));
+    }
+    // The reads page through them.
+    for _ in 0..8 {
+        if recorded(wallet).await == before + MAX_OPEN_REQUESTS {
+            break;
+        }
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(recorded(wallet).await, before + MAX_OPEN_REQUESTS);
+    senders.sort();
+    (senders, kept)
 }
 
 async fn recorded(wallet: &Paykit) -> usize {
@@ -52,8 +97,9 @@ async fn told(wallet: &Paykit) -> Vec<paykit_sdk::Notice> {
         .collect()
 }
 
-/// Counted request records of `senders`, `n` each, accepted at `at`, as the wallet's index
-/// holds them for records it read: the count of all senders without writing 512 records.
+/// Index entries of counted requests of `senders`, `n` each, accepted at `at`, whose records
+/// the wallet doesn't hold: entries of records gone. The index takes them as room used until
+/// a count is reached, then reads their records again and drops them.
 async fn seed_counted(wallet: &mut Paykit, senders: &[[u8; 32]], n: usize, at: u64) {
     let window = at / (30 * 24 * HOUR_MS);
     let mut writes = Vec::new();
@@ -72,28 +118,6 @@ async fn seed_counted(wallet: &mut Paykit, senders: &[[u8; 32]], n: usize, at: u
             });
         }
     }
-    wallet
-        .app_mut()
-        .protocol_commit("paykit", &writes)
-        .await
-        .unwrap();
-}
-
-/// The Allowance at a fixed record under which alice is the Allower of `allowee`.
-async fn seed_allower(wallet: &mut Paykit, allowee: &[u8; 32], accepted: bool) {
-    let value = json!({
-        "v": 3,
-        "d": {
-            "allowee": b64(allowee),
-            "accepted": accepted,
-            "active_from_ms": null,
-            "expires_at_ms": null
-        }
-    });
-    let writes = [LocalWrite::Put {
-        key: format!("oa/{}", b64(&[0xaa; 32])).into_bytes(),
-        value: serde_json::to_vec(&value).unwrap(),
-    }];
     wallet
         .app_mut()
         .protocol_commit("paykit", &writes)
@@ -191,27 +215,49 @@ async fn test_open_requests_left_out_request_resent_is_a_duplicate_and_its_cance
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
-    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER - 1, "a");
     wallet.receive(None).await.unwrap();
-    let left_out = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let left_out = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER);
     // The payee cancels the request the wallet left out: taken with no error, nothing
-    // recorded.
-    let record = shop.payee_activity().await.unwrap()[0].record;
+    // recorded, the cancellation kept for the record it names.
+    let record = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.request_hash == Some(left_out.request_hash))
+        .unwrap()
+        .record;
     shop.cancel_sent_request(&record, None).await.unwrap();
     wallet.receive(None).await.unwrap();
-    // Once the count is free, the copy of the left-out request is a duplicate: its pair
-    // stays processed and no record opens.
-    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    assert_eq!(kept_cancellations(&wallet).await, 1);
+    // A proof frees the count within the copy's window: the copy of the left-out request
+    // arrives, a duplicate, its pair processed, and no record opens.
+    wallet
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
     send_request_again(&w, &mut shop, &left_out).await;
-    wallet.receive(None).await.unwrap();
+    let report = wallet.receive(None).await.unwrap().report;
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, pubky_dispatch_client::app::AppEvent::Duplicate { .. })),
+        "{:?}",
+        report.events
+    );
     assert!(wallet
         .requests()
         .await
         .unwrap()
         .iter()
         .all(|r| r.request.request_hash != left_out.request_hash));
+    assert_eq!(kept_cancellations(&wallet).await, 1);
 }
 
 #[tokio::test]
@@ -247,46 +293,22 @@ async fn test_open_requests_total_names_the_most_and_a_block_frees_it() {
         .await;
     wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let _shop = w.shop().await;
-    let senders: Vec<[u8; 32]> = (1..=4u8).map(|b| [b; 32]).collect();
-    let each = MAX_OPEN_REQUESTS / senders.len();
-    seed_counted(&mut wallet, &senders, each, w.clock.now_ms()).await;
+    let (senders, _kept) = fill_total(&w, &mut wallet).await;
     requests(&w, &wallet, 1, "a");
     wallet.receive(None).await.unwrap();
-    assert_eq!(recorded(&wallet).await, 0);
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS);
     let notices = told(&wallet).await;
     assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].counterparty, Some(w.bob_id()));
     assert_eq!(notices[0].request_count, Some(RequestCount::AllSenders));
-    assert_eq!(notices[0].most_counted, senders);
+    let mut most = notices[0].most_counted.clone();
+    most.sort();
+    assert_eq!(most, senders);
     // A blocked sender is left out of the total: bob's next request is recorded.
     wallet.block(&senders[0]).await.unwrap();
     requests(&w, &wallet, 1, "b");
     wallet.receive(None).await.unwrap();
-    assert_eq!(recorded(&wallet).await, 1);
-}
-
-#[tokio::test]
-async fn test_open_requests_allowee_in_force_bound_by_its_own_count_only() {
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let _shop = w.shop().await;
-    let senders: Vec<[u8; 32]> = (1..=4u8).map(|b| [b; 32]).collect();
-    seed_counted(
-        &mut wallet,
-        &senders,
-        MAX_OPEN_REQUESTS / senders.len(),
-        w.clock.now_ms(),
-    )
-    .await;
-    // An Allowance not accepted, or ended, leaves bob under the total.
-    seed_allower(&mut wallet, &w.bob_id(), false).await;
-    requests(&w, &wallet, 1, "a");
-    wallet.receive(None).await.unwrap();
-    assert_eq!(recorded(&wallet).await, 0);
-    // In force, bob is bound by his own count alone.
-    seed_allower(&mut wallet, &w.bob_id(), true).await;
-    requests(&w, &wallet, 1, "b");
-    wallet.receive(None).await.unwrap();
-    assert_eq!(recorded(&wallet).await, 1);
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS + 1);
 }
 
 #[tokio::test]
@@ -352,10 +374,29 @@ async fn test_open_requests_each_payer_app_counts_its_own_copy() {
     assert_eq!(told(&wallet).await.len(), 1);
 }
 
-/// Bob's request, whose record write the wallet's account refuses for good, is stored; the
-/// wallet then holds `held` counted requests of bob's. Returns the wallet and the request.
-async fn stored_request(w: &World, held: usize) -> (Paykit, paykit_sdk::RequestRef) {
-    let mut wallet = w.wallet("wallet").await;
+/// Bob's request, whose record write the wallet's account refuses for good, is stored, on
+/// `store`; another payer app of alice's then records `held` requests of bob's, which the
+/// wallet reads before it writes the stored one again. Returns the wallet, the other app and
+/// the request.
+async fn stored_request(
+    w: &World,
+    held: usize,
+    store: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (Paykit, Paykit, paykit_sdk::RequestRef) {
+    stored_request_with(w, held, store, AppScopes::new().pay().build().unwrap()).await
+}
+
+/// [`stored_request`], the wallet holding `scopes`.
+async fn stored_request_with(
+    w: &World,
+    held: usize,
+    store: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    scopes: paykit_sdk::RequestedScopes,
+) -> (Paykit, Paykit, paykit_sdk::RequestRef) {
+    let mut wallet = w
+        .join_with(&w.alice, "wallet", scopes, PaykitConfig::default(), store)
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
     let mut shop = w.shop().await;
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     crate::common::refuse_writes(&w.alice, 2);
@@ -364,29 +405,372 @@ async fn stored_request(w: &World, held: usize) -> (Paykit, paykit_sdk::RequestR
         wallet.request(&request).await.unwrap().status,
         paykit_sdk::RequestStatus::Unrecorded
     );
-    seed_counted(&mut wallet, &[w.bob_id()], held, w.clock.now_ms()).await;
-    (wallet, request)
+    let mut other = w.wallet("other").await;
+    requests(&w, &other, held, "a");
+    other.receive(None).await.unwrap();
+    assert_eq!(recorded(&other).await, held);
+    (wallet, other, request)
+}
+
+/// The cancellations the wallet keeps for records it doesn't hold.
+async fn kept_cancellations(wallet: &Paykit) -> usize {
+    wallet
+        .app()
+        .protocol_scan("paykit", b"kc/")
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Whether the wallet recorded `request`.
+async fn holds_request(wallet: &Paykit, request: &paykit_sdk::RequestRef) -> bool {
+    wallet
+        .requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.request.request_hash == request.request_hash)
 }
 
 #[tokio::test]
 async fn test_open_requests_stored_request_written_later_under_the_count() {
     let w = World::new();
-    let (mut wallet, request) = stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER - 1).await;
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER - 1, store()).await;
     wallet.receive(None).await.unwrap();
-    assert_ne!(
-        wallet.request(&request).await.unwrap().status,
-        paykit_sdk::RequestStatus::Unrecorded
-    );
+    assert!(holds_request(&wallet, &request).await);
     assert!(told(&wallet).await.is_empty());
 }
 
 #[tokio::test]
 async fn test_open_requests_stored_request_past_the_count_no_longer_stored() {
     let w = World::new();
-    let (mut wallet, request) = stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER).await;
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
     wallet.receive(None).await.unwrap();
-    // Judged at its later write by its own times: left out, no longer stored, told.
+    // Judged at its later write by its own times, against the records the other app wrote:
+    // left out, no longer stored, told.
     assert!(wallet.request(&request).await.is_err());
-    assert!(wallet.requests().await.unwrap().is_empty());
+    assert!(!holds_request(&wallet, &request).await);
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
     assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_waits_while_the_spam_rule_holds_its_sender() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // The copy of the lists shows bob flagged: the stored request isn't judged, stays
+    // stored, and nothing is told.
+    lists.flag(&w.bob_id());
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert!(told(&wallet).await.is_empty());
+    // Admitted again, it is judged: left out by bob's count, and told.
+    lists.unflag(&w.bob_id());
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.request(&request).await.is_err());
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_entry_goes() {
+    let w = World::new();
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let (mut wallet, _other, request) = stored_request(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+    )
+    .await;
+    // Left out, notice and mark committed with the note marked placed; the entry's forget
+    // fails, as a crash right before it would.
+    failing.fail_forgets(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(told(&wallet).await.len(), 1);
+    assert!(!holds_request(&wallet, &request).await);
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    // The next receive forgets the entry, never judging it again: told once, not recorded.
+    failing.fail_forgets(false);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    assert!(wallet.request(&request).await.is_err());
+    assert_eq!(told(&wallet).await.len(), 1);
+    assert!(!holds_request(&wallet, &request).await);
+}
+
+/// Whether the wallet's index holds an entry [`seed_counted`] wrote: their record keys start
+/// with byte `0xee`.
+async fn holds_seeded(wallet: &Paykit) -> bool {
+    wallet
+        .app()
+        .protocol_scan("paykit", b"oc/")
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|(key, _)| {
+            let key = String::from_utf8(key).unwrap();
+            let record =
+                pubky_dispatch_core::enc::unb64_array::<32>(key.rsplit('/').next().unwrap())
+                    .unwrap();
+            record[0] == 0xee
+        })
+}
+
+fn allowance_terms() -> paykit_lib::allowances::AllowanceTerms {
+    paykit_lib::allowances::AllowanceTerms::from_json(&json!({
+        "asset": "btc",
+        "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
+        "period_limits": [],
+        "lifetime_amount_limit": "0.10",
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_open_requests_allowee_left_out_of_the_total_while_its_allowance_is_in_force() {
+    let w = World::new();
+    let mut wallet = w
+        .join(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().allowance().build().unwrap(),
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().allowance().build().unwrap(),
+        )
+        .await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    // Alice's executor app accepts and ends her Allowances.
+    let mut executor = w
+        .join(
+            &w.alice,
+            "executor",
+            AppScopes::new().allowance_execute().build().unwrap(),
+        )
+        .await;
+    executor.app_mut().invite(&w.bob_id()).await.unwrap();
+    // Bob asks to be paid under an Allowance; alice, the Allower, hasn't accepted it yet.
+    shop.propose_allowance(
+        w.alice_id(),
+        paykit_sdk::AllowanceRole::Allowee,
+        allowance_terms(),
+    )
+    .await
+    .unwrap();
+    wallet.receive(None).await.unwrap();
+    let record = wallet.allowances().await.unwrap()[0].record;
+    let (_senders, _kept) = fill_total(&w, &mut wallet).await;
+    // Not accepted: bob is under the total, and his request is left out by it.
+    requests(&w, &wallet, 1, "a");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS);
+    let notices = told(&wallet).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].request_count, Some(RequestCount::AllSenders));
+    wallet.acknowledge_notice(&notices[0].id).await.unwrap();
+    // In force, bob is bound by his own count alone.
+    executor.receive(None).await.unwrap();
+    executor
+        .accept_executable_allowance(&record, UserConfirmed::new())
+        .await
+        .unwrap();
+    requests(&w, &wallet, 2, "b");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS + 2);
+    // Ended, his counted requests add to the total, and his next one is left out by it.
+    w.clock.advance_ms(1_000);
+    executor.end_allowance(&record).await.unwrap();
+    requests(&w, &wallet, 1, "c");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS + 2);
+    let notices = told(&wallet).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].request_count, Some(RequestCount::AllSenders));
+}
+
+#[tokio::test]
+async fn test_open_requests_sender_the_deny_list_copy_holds_left_out_of_the_total() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    let _shop = w.shop().await;
+    let (senders, _kept) = fill_total(&w, &mut wallet).await;
+    requests(&w, &wallet, 1, "a");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS);
+    // Another own app blocks one of them: the wallet's copy of the lists shows it, with no
+    // mark of its own, and the total leaves that sender out.
+    contacts.block(&senders[0]).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    requests(&w, &wallet, 1, "b");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS + 1);
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", format!("bk/{}", b64(&senders[0])).as_bytes())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_open_requests_recurring_request_left_out_as_the_129th() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "plan-1",
+        "proposal_expires_at": pubky_dispatch_core::time::rfc3339(w.clock.now_ms() + 24 * HOUR_MS),
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": {
+            "anchor": "2026-01-31T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-31T00:00:00.000Z",
+            "unit": "month"
+        }
+    });
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_request",
+        Vec::new(),
+        body.as_object().cloned().unwrap(),
+    );
+    wallet.receive(None).await.unwrap();
+    let views = wallet.requests().await.unwrap();
+    assert_eq!(views.len(), MAX_OPEN_REQUESTS_PER_SENDER);
+    assert!(views.iter().all(|v| !v.recurring));
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_entries_of_records_gone_after_a_missed_item_dropped_at_the_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    requests(&w, &wallet, 1, "a");
+    wallet.receive(None).await.unwrap();
+    // Entries of records the app no longer holds.
+    seed_counted(
+        &mut wallet,
+        &[w.bob_id()],
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        w.clock.now_ms(),
+    )
+    .await;
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    crate::common::finish_listing(&mut wallet).await;
+    // The index shows bob's count reached; the records read again show one, so the entries
+    // of records gone are dropped and the request is recorded.
+    requests(&w, &wallet, 1, "b");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, 2);
+    assert!(told(&wallet).await.is_empty());
+    assert!(!holds_seeded(&wallet).await);
+    assert_eq!(
+        wallet
+            .app()
+            .protocol_scan("paykit", b"oc/")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn test_open_requests_entries_of_records_gone_after_a_provider_loss_dropped_at_the_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    seed_counted(
+        &mut wallet,
+        &[w.bob_id()],
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        w.clock.now_ms(),
+    )
+    .await;
+    w.clock.advance_ms(60_000);
+    crate::provider_loss::declare_loss(&w);
+    let uncertain_until_ms = crate::provider_loss::follow_loss(&mut wallet).await;
+    let now = w.clock.now_ms();
+    w.clock
+        .advance_ms(uncertain_until_ms.saturating_sub(now) + 6 * HOUR_MS);
+    let held = recorded(&wallet).await;
+    request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, held + 1);
+    assert!(told(&wallet).await.is_empty());
+    assert!(!holds_seeded(&wallet).await);
+}
+
+#[tokio::test]
+async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation() {
+    let w = World::new();
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let _shop = w.shop().await;
+    requests(&w, &wallet, 1, "a");
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    // After the backup, the installation holds entries of records gone.
+    seed_counted(
+        &mut wallet,
+        &[w.bob_id()],
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        w.clock.now_ms(),
+    )
+    .await;
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, kept),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    assert!(!holds_seeded(&restored).await);
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    requests(&w, &restored, 1, "b");
+    restored.receive(None).await.unwrap();
+    assert_eq!(recorded(&restored).await, 2);
 }

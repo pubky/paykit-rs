@@ -724,15 +724,37 @@ fn would_accept(record: &AllowanceRecord, stored: &StoredMessage) -> bool {
     acceptance(record).is_none() && place(&mut next, stored.clone()) && acceptance(&next).is_some()
 }
 
-/// The status the record shows, `stopped` when this app keeps the counterparty's end,
-/// `conflict` when it keeps a conflicting message as the stop. A conflict shows over all
-/// else, for good; the record's own end or rejection shows over a kept end, which may yet
-/// prove not to be this Allowance's.
 /// Whether the record holds the Allowance's acceptance, and no end, rejection or conflict.
 pub(crate) fn accepted_unstopped(record: &AllowanceRecord) -> bool {
     status(record, false, false) == AllowanceStatus::Accepted
 }
 
+/// [`Paykit::stopped_here`], read in a receive step through its context.
+pub(crate) fn stopped_in(
+    cx: &ReceiveContext<'_>,
+    record: &[u8; 32],
+    counterparty: &[u8; 32],
+) -> std::result::Result<bool, receive::Fail> {
+    if !state::cx_scan::<KeptMessage>(cx, &key::allowance_ends(record))?.is_empty()
+        || state::cx_get::<KeptMessage>(cx, &key::conflict(record))?.is_some()
+    {
+        return Ok(true);
+    }
+    let own = cx.identity();
+    for (_, kept) in state::cx_scan::<KeptMessage>(cx, &key::kept_reply(counterparty, record, ""))?
+    {
+        let stored = kept.stored(&own).map_err(|_| receive::Fail::corrupt())?;
+        if matches!(stored.body(), Body::AllowanceRejection(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The status the record shows, `stopped` when this app keeps the counterparty's end,
+/// `conflict` when it keeps a conflicting message as the stop. A conflict shows over all
+/// else, for good; the record's own end or rejection shows over a kept end, which may yet
+/// prove not to be this Allowance's.
 fn status(record: &AllowanceRecord, stopped: bool, conflict: bool) -> AllowanceStatus {
     if conflict || record.conflicted.is_some() {
         AllowanceStatus::Conflicted
@@ -1834,6 +1856,20 @@ impl Paykit {
                 .await?
                 .is_empty(),
         )
+    }
+
+    /// Whether this app keeps a stop of the Allowance at `record`, whose counterparty is
+    /// `counterparty`, that the record doesn't show yet: an end (`ae/`), a conflicting message
+    /// (`cf/`), or a rejection kept to write (`pr/`). [`stopped_in`] is the same for a
+    /// receive step.
+    pub(crate) async fn stopped_here(
+        &self,
+        record: &[u8; 32],
+        counterparty: &[u8; 32],
+    ) -> Result<bool> {
+        Ok(Box::pin(self.allowance_stopped(record)).await?
+            || Box::pin(self.conflict_kept(record)).await?
+            || Box::pin(self.rejection_kept(record, counterparty)).await?)
     }
 
     /// Whether this app keeps a conflicting proposal or response of the Allowance at

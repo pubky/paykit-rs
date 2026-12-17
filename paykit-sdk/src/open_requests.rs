@@ -9,10 +9,16 @@
 //! app's or this app's own, is observed ([`observe`]), and each request record that counts is
 //! indexed by the window of [`WINDOW_MS`] its request's inbox acceptance falls in
 //! (`oc/<window>/<record key>`). A judgement at an acceptance time reads only the windows it
-//! can count, so a wallet's other records are never scanned. A restore keeps none of it: its
-//! listing, which comes before any request is judged (Paykit spec 8.1, "Records not listed
-//! yet"), observes every record again. The Allowances under which the user is the Allower are
-//! indexed the same way (`oa/<record key>`), read only once a count is reached.
+//! can count, so a wallet's other records are never scanned. The index only shows that there
+//! is room: once it shows a count reached, each record it names in the windows judged is
+//! read again through the record the app holds, and one the app no longer holds, can't read,
+//! or that no longer counts is unindexed before the count is judged again. So an entry never
+//! refuses a request after its record is gone, after a provider loss included. A restore
+//! keeps none of the index, in place too, where the client clears the protocol's state before
+//! writing the layer; its listing, which comes before any request is judged (Paykit spec 8.1,
+//! "Records not listed yet"), observes every record again. The Allowances under which the
+//! user is the Allower are indexed the same way (`oa/<record key>`), read only once a count
+//! is reached.
 //!
 //! The rule itself is [`judge`]; the receive step ([`step_admits`]) and a stored entry's later
 //! write ([`Paykit::admits_stored_request`]) gather what it reads from their own context.
@@ -24,7 +30,8 @@ use paykit_lib::derive::natural_key;
 use paykit_lib::records::{ActivityRecord, ActivitySide, AllowanceRecord, StoredMessage};
 use paykit_lib::{Body, Collection};
 use pubky_dispatch_client::app::{
-    LocalWrite, ReceiveContext, RecordContent, RecordObservation, StoreFailure,
+    LocalWrite, ReceiveContext, RecordContent, RecordObservation, RecordTarget, SharedRecord,
+    StoreFailure,
 };
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ops::Condition;
@@ -35,7 +42,6 @@ use crate::notices::KeptNotice;
 use crate::paykit::Paykit;
 use crate::protocol::{store_failure, view_failure};
 use crate::receive::{keep_local, Fail};
-use crate::records::KeptMessage;
 use crate::state::{self, key, OwnBlockMark};
 
 /// The counted requests of one sender identity at which a payer app records no more of its
@@ -108,13 +114,21 @@ pub(crate) fn window_of(accepted_at_ms: u64) -> u64 {
     accepted_at_ms / WINDOW_MS
 }
 
-/// The windows a judgement at `at` reads: from the one holding the earliest time that still
-/// counts to the one after the later of `at` and the service time the app verified, since a
-/// request accepted later than the incoming one counts too.
-fn windows(at: u64, service: Option<u64>) -> std::ops::RangeInclusive<u64> {
+/// The most windows a judgement scans one by one; past it, it scans the whole index once.
+const WINDOW_SCANS: u64 = 4;
+
+/// The index prefixes a judgement at `at` reads: each window from the one holding the
+/// earliest time that still counts to the one after the later of `at` and the service time
+/// the app verified, since a request accepted later than the incoming one counts too. A
+/// stored request judged long after its acceptance would span many windows: then the whole
+/// index is read once, [`Counts::of`] leaving out what no longer counts.
+fn scan_prefixes(at: u64, service: Option<u64>) -> Vec<String> {
     let low = window_of(at.saturating_sub(WINDOW_MS));
     let high = window_of(at.max(service.unwrap_or(at))).saturating_add(1);
-    low..=high
+    if high.saturating_sub(low) >= WINDOW_SCANS {
+        return vec![key::OPEN_REQUESTS.to_owned()];
+    }
+    (low..=high).map(key::open_requests_in).collect()
 }
 
 /// What a request record counts as: `Some` while it holds a request with its acceptance time,
@@ -221,7 +235,7 @@ fn left_out_writes(
 ) -> Result<Vec<LocalWrite>, crate::PaykitError> {
     let notice = KeptNotice::requests_not_recorded(*sender, reached, most, at);
     Ok(vec![
-        state::local_put(&key::requests_not_recorded(sender), &notice)?,
+        state::local_put(&key::requests_not_recorded(sender, at), &notice)?,
         state::local_put(&key::requests_told(sender), &true)?,
     ])
 }
@@ -250,7 +264,11 @@ fn recorded_writes(
 }
 
 /// The obligations whose claims show an attempt on the request `stored`: its own for a
-/// one-time request, or those of its latest Billing Periods up to `until`.
+/// one-time request; for a recurring one, those of its first [`PERIODS_READ`] Billing
+/// Periods, of the latest [`PERIODS_READ`] up to `until`, and of the [`PERIODS_READ`] after
+/// it, which may be attempted early (Paykit spec 8.2). The client lists no claims, so a
+/// claim of a period outside these isn't read: such a request is then judged on its other
+/// evidence.
 fn obligations(
     stored: &StoredMessage,
     until: u64,
@@ -272,8 +290,15 @@ fn obligations(
             _ => first.index,
         },
     };
-    let from = last.saturating_sub(PERIODS_READ - 1).max(first.index);
-    (from..=last)
+    let mut indexes = BTreeSet::new();
+    indexes.extend(first.index..first.index.saturating_add(PERIODS_READ));
+    indexes.extend(
+        last.saturating_sub(PERIODS_READ - 1).max(first.index)..=last.saturating_add(PERIODS_READ),
+    );
+    let end = recurrence.last().ok().flatten().map(|period| period.index);
+    indexes
+        .into_iter()
+        .filter(|k| end.is_none_or(|end| *k <= end))
         .filter_map(|k| recurrence.rule().period(k).ok())
         .map(|period| obligation(period.starts_at / 1000))
         .collect()
@@ -283,30 +308,47 @@ fn claim_shows_attempt(condition: &Condition) -> bool {
     matches!(condition, Condition::ClaimStep { step, .. } if *step > 0)
 }
 
-/// Whether this app's own state shows the request `hash` of `payee` accepted by its user or
-/// attempted: a journal entry of it or of one of its Billing Periods, a subscription
-/// acceptance held in the outbox, or one the user confirmed to a blocked payee.
-fn own_state_shows(
-    journal: &[state::StoredEntry],
-    queued: &[crate::send_holds::QueuedStop],
+/// Whether the user's confirmation to a blocked payee shows the request `hash` of `payee`
+/// accepted ([`crate::send_holds::ExemptionReason::ConfirmedWhileBlocked`]).
+fn confirmed_while_blocked(
     exemptions: &[crate::send_holds::SendExemption],
     payee: &[u8; 32],
     hash: &[u8; 32],
 ) -> bool {
+    exemptions.iter().any(|e| {
+        matches!(
+            &e.reason,
+            crate::send_holds::ExemptionReason::ConfirmedWhileBlocked { payee: p, request_hash }
+                if p == payee && request_hash == hash
+        )
+    })
+}
+
+/// Whether the journal shows an attempt on the request `hash` of `payee`, or on one of its
+/// Billing Periods. The journal is keyed by attempt, with no lookup by request, so this is
+/// the last check made.
+fn journal_shows(journal: &[state::StoredEntry], payee: &[u8; 32], hash: &[u8; 32]) -> bool {
     journal.iter().any(|entry| entry.names_request(payee, hash))
-        || queued.iter().any(|q| {
-            q.held == crate::send_holds::HeldKind::SubscriptionAcceptance
-                && q.to == *payee
-                && q.request_hash == Some(*hash)
-        })
-        || exemptions.iter().any(|e| {
-            matches!(
-                &e.reason,
-                crate::send_holds::ExemptionReason::ConfirmedWhileBlocked { payee: p, request_hash }
-                    if p == payee && request_hash == hash
-            )
+}
+
+/// Whether the mark of what the app has seen in the request record, the record as it last
+/// read it, holds the user's acceptance of the request from `sender`: an acceptance with no
+/// `allowance_id`. An executor's acceptance under an Allowance doesn't show the user
+/// accepted it.
+fn seen_accepted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> bool {
+    seen.and_then(|seen| ActivityRecord::read(seen, own, ActivitySide::Payer).ok())
+        .is_some_and(|record| {
+            record.counterparty == *sender
+                && record.allowance_id.is_none()
+                && record.response.as_ref().is_some_and(|response| {
+                    matches!(response.body(), Body::PaymentRequestAcceptance(_))
+                })
         })
 }
+
+/// How a record key is derived for a target, by the context at hand.
+type KeyOf<'a> =
+    dyn Fn(&RecordTarget) -> Result<[u8; 32], pubky_dispatch_client::app::AppError> + 'a;
 
 // ---------------------------------------------------------------------------------------
 // The index
@@ -327,13 +369,15 @@ pub(crate) fn observe(
         && record.policy == Collection::PayerActivity.fixed_policy()
     {
         let mut writes = Vec::new();
+        let own = cx.identity();
+        let key_of = |target: &RecordTarget| cx.record_key(target);
         let now = match record.content.value() {
-            Some(value) => request_entry(cx, value, &record.key)?,
+            Some(value) => request_entry(&own, &key_of, value, &record.key)?,
             None => None,
         };
-        // A replaced value indexed in another window, or a delete, leaves the old entry.
+        // A replaced value indexed in another window leaves the old entry.
         if let Some(Some((old, _))) = previous
-            .map(|v| request_entry(cx, v, &record.key))
+            .map(|v| request_entry(&own, &key_of, v, &record.key))
             .transpose()?
         {
             if now.as_ref().is_none_or(|(key, _)| *key != old) {
@@ -364,7 +408,8 @@ pub(crate) fn observe(
         let Some(value) = record.content.value() else {
             return Ok(Vec::new());
         };
-        let Some(entry) = allower_entry(cx, value, &record.key)? else {
+        let key_of = |target: &RecordTarget| cx.record_key(target);
+        let Some(entry) = allower_entry(&cx.identity(), &key_of, value, &record.key)? else {
             return Ok(Vec::new());
         };
         return Ok(vec![state::local_put(&key, &entry).map_err(view_failure)?]);
@@ -376,11 +421,12 @@ pub(crate) fn observe(
 /// counts: `None` for a value that isn't a request record bound to that key, or whose
 /// request has no acceptance time, which never counts.
 fn request_entry(
-    cx: &ReceiveContext<'_>,
+    own: &[u8; 32],
+    key_of: &KeyOf<'_>,
     value: &[u8],
     record: &[u8; 32],
 ) -> Result<Option<(String, Option<Counted>)>, StoreFailure> {
-    let Ok(activity) = ActivityRecord::read(value, &cx.identity(), ActivitySide::Payer) else {
+    let Ok(activity) = ActivityRecord::read(value, own, ActivitySide::Payer) else {
         return Ok(None);
     };
     let Some(request) = activity.request.as_ref() else {
@@ -390,11 +436,7 @@ fn request_entry(
         &activity.counterparty,
         &request.hash(),
     ));
-    if cx
-        .record_key(&target.record_target())
-        .map_err(store_failure)?
-        != *record
-    {
+    if key_of(&target.record_target()).map_err(store_failure)? != *record {
         return Ok(None);
     }
     let Some(at) = request.accepted_at() else {
@@ -409,23 +451,23 @@ fn request_entry(
 /// The index entry of the Allowance at `record`, holding `value`, when the user is its
 /// Allower.
 fn allower_entry(
-    cx: &ReceiveContext<'_>,
+    own: &[u8; 32],
+    key_of: &KeyOf<'_>,
     value: &[u8],
     record: &[u8; 32],
 ) -> Result<Option<AllowerOf>, StoreFailure> {
-    let own = cx.identity();
-    let Ok(allowance) = AllowanceRecord::read(value, &own) else {
+    let Ok(allowance) = AllowanceRecord::read(value, own) else {
         return Ok(None);
     };
     let target =
         crate::allowances::allowance_target(&allowance.counterparty, &allowance.allowance_id);
-    if cx.record_key(&target).map_err(store_failure)? != *record {
+    if key_of(&target).map_err(store_failure)? != *record {
         return Ok(None);
     }
     let Body::AllowanceProposal(proposal) = allowance.proposal.body() else {
         return Ok(None);
     };
-    let proposed_here = allowance.proposal.sender() == own;
+    let proposed_here = allowance.proposal.sender() == *own;
     let allower = matches!(
         (proposal.proposer_role, proposed_here),
         (ProposerRole::Allower, true) | (ProposerRole::Allowee, false)
@@ -442,6 +484,72 @@ fn allower_entry(
 }
 
 // ---------------------------------------------------------------------------------------
+// Confirming against the records
+
+/// The counted entry of the request record held at `record`, read again from the record
+/// itself: `None` when the app no longer holds it, can't read it, it isn't bound to that key,
+/// or it no longer counts. The index only shows there is room; a refusal is confirmed this
+/// way, record by record.
+fn held_counted(
+    own: &[u8; 32],
+    key_of: &KeyOf<'_>,
+    held: Option<&SharedRecord>,
+    record: &[u8; 32],
+) -> Result<Option<Counted>, StoreFailure> {
+    let Some(held) = held.filter(|held| {
+        held.collection == Collection::PayerActivity.name()
+            && held.policy == Collection::PayerActivity.fixed_policy()
+    }) else {
+        return Ok(None);
+    };
+    let Some(value) = held.content.value() else {
+        return Ok(None);
+    };
+    Ok(request_entry(own, key_of, value, record)?.and_then(|(_, counted)| counted))
+}
+
+/// The Allowance held at `record` under which the user is the Allower, read again from the
+/// record itself, as [`held_counted`] reads a request record.
+fn held_allower(
+    own: &[u8; 32],
+    key_of: &KeyOf<'_>,
+    held: Option<&SharedRecord>,
+    record: &[u8; 32],
+) -> Result<Option<AllowerOf>, StoreFailure> {
+    let Some(held) = held.filter(|held| {
+        held.collection == Collection::Allowances.name()
+            && held.policy == Collection::Allowances.fixed_policy()
+    }) else {
+        return Ok(None);
+    };
+    let Some(value) = held.content.value() else {
+        return Ok(None);
+    };
+    allower_entry(own, key_of, value, record)
+}
+
+/// The record key the rest of an index key names.
+fn record_of(name: &str) -> Option<[u8; 32]> {
+    let rest = name.rsplit('/').next()?;
+    pubky_dispatch_core::enc::unb64_array(rest).ok()
+}
+
+/// The judgement of a request that would open its record, `None` while it may be recorded:
+/// `counts` confirmed against the records, `blocked` the senders known blocked, `allowees`
+/// the Allowees of the user's Allowances in force. A blocked sender is never taken as an
+/// Allowee.
+fn judge_confirmed(
+    counts: &Counts,
+    sender: &[u8; 32],
+    blocked: &BTreeSet<[u8; 32]>,
+    allowees: &BTreeSet<[u8; 32]>,
+) -> Option<RequestCount> {
+    let left_out: BTreeSet<[u8; 32]> = blocked.union(allowees).copied().collect();
+    let allowee = allowees.contains(sender) && !blocked.contains(sender);
+    judge(counts, sender, &left_out, allowee)
+}
+
+// ---------------------------------------------------------------------------------------
 // The receive step
 
 /// Whether the receive step may open the request record `record` for `stored`, a request
@@ -455,53 +563,106 @@ pub(crate) fn step_admits(
 ) -> Result<bool, Fail> {
     let at = stored.accepted_at().ok_or_else(Fail::corrupt)?;
     let sender = stored.sender();
-    let mut entries = Vec::new();
-    for window in windows(at, cx.highest_service_time()) {
-        for (name, entry) in state::cx_scan::<Counted>(cx, &key::open_requests_in(window))? {
-            entries.push((record_of(&name)?, entry));
+    let mut indexed = Vec::new();
+    for prefix in scan_prefixes(at, cx.highest_service_time()) {
+        for (name, entry) in state::cx_scan::<Counted>(cx, &prefix)? {
+            let held = record_of(&name).ok_or_else(Fail::corrupt)?;
+            indexed.push((name, held, entry));
         }
     }
-    let counts = Counts::of(&entries, at, record);
-    let mut left_out = BTreeSet::new();
-    if judge(&counts, &sender, &left_out, false).is_none() {
+    let quick: Vec<_> = indexed.iter().map(|(_, k, e)| (*k, *e)).collect();
+    if judge(
+        &Counts::of(&quick, at, record),
+        &sender,
+        &BTreeSet::new(),
+        false,
+    )
+    .is_none()
+    {
         return Ok(true);
     }
-    // A count is reached, leaving no sender out: the blocked senders, the Allowees of the
-    // Allowances in force, and what shows the request accepted or attempted, decide.
-    for counted in counts.senders() {
-        let blocked = cx.sender_disposition(counted)?.blocked
-            || state::cx_get::<OwnBlockMark>(cx, &key::own_block(counted))?
-                .is_some_and(|mark| mark.blocked());
-        if blocked {
-            left_out.insert(*counted);
+    // A count is reached by the index: each record it names is read again, and one the app
+    // no longer holds, can't read or that no longer counts is unindexed.
+    let own = cx.identity();
+    let mut confirmed = Vec::new();
+    let mut unindexed = Vec::new();
+    for (name, held, _) in indexed {
+        let fresh = {
+            let key_of = |target: &RecordTarget| cx.record_key(target);
+            held_counted(&own, &key_of, cx.record_at(&held)?.as_ref(), &held)
+                .map_err(|_| Fail::corrupt())?
+        };
+        match fresh {
+            Some(entry) => confirmed.push((held, entry)),
+            None => unindexed.push(name),
         }
     }
-    for (name, allower) in state::cx_scan::<AllowerOf>(cx, key::ALLOWERS)? {
-        let allowance = record_of(&name)?;
+    for name in unindexed {
+        keep_local(
+            cx,
+            LocalWrite::Delete {
+                key: name.into_bytes(),
+            },
+        );
+    }
+    let counts = Counts::of(&confirmed, at, record);
+    if judge(&counts, &sender, &BTreeSet::new(), false).is_none() {
+        return Ok(true);
+    }
+    let blocked_of = |cx: &ReceiveContext<'_>, pubky: &[u8; 32]| -> Result<bool, Fail> {
+        Ok(cx.sender_disposition(pubky)?.blocked
+            || state::cx_get::<OwnBlockMark>(cx, &key::own_block(pubky))?
+                .is_some_and(|mark| mark.blocked()))
+    };
+    let mut blocked = BTreeSet::new();
+    for counted in counts.senders().chain([&sender]) {
+        if blocked_of(cx, counted)? {
+            blocked.insert(*counted);
+        }
+    }
+    let mut allowees = BTreeSet::new();
+    for (name, _) in state::cx_scan::<AllowerOf>(cx, key::ALLOWERS)? {
+        let allowance = record_of(&name).ok_or_else(Fail::corrupt)?;
+        let fresh = {
+            let key_of = |target: &RecordTarget| cx.record_key(target);
+            held_allower(
+                &own,
+                &key_of,
+                cx.record_at(&allowance)?.as_ref(),
+                &allowance,
+            )
+            .map_err(|_| Fail::corrupt())?
+        };
+        let Some(allower) = fresh else {
+            keep_local(
+                cx,
+                LocalWrite::Delete {
+                    key: name.into_bytes(),
+                },
+            );
+            continue;
+        };
         if allower.in_force_at(at)
-            && state::cx_scan::<KeptMessage>(cx, &key::allowance_ends(&allowance))?.is_empty()
-            && state::cx_get::<KeptMessage>(cx, &key::conflict(&allowance))?.is_none()
+            && !crate::allowances::stopped_in(cx, &allowance, &allower.allowee)?
+            && !blocked_of(cx, &allower.allowee)?
         {
-            left_out.insert(allower.allowee);
+            allowees.insert(allower.allowee);
         }
     }
-    let Some(reached) = judge(&counts, &sender, &left_out, left_out.contains(&sender)) else {
+    let Some(reached) = judge_confirmed(&counts, &sender, &blocked, &allowees) else {
         return Ok(true);
     };
+    // Past a count: what shows the request accepted by the user or attempted takes it,
+    // cheapest first.
     let hash = stored.hash();
-    let journal: Vec<_> = state::cx_scan::<state::StoredEntry>(cx, key::JOURNAL)?
-        .into_iter()
-        .map(|(_, entry)| entry)
-        .collect();
-    let queued: Vec<_> = state::cx_scan(cx, key::QUEUED_STOPS)?
-        .into_iter()
-        .map(|(_, q)| q)
-        .collect();
+    if seen_accepted(cx.record_seen(record)?.as_deref(), &own, &sender) {
+        return Ok(true);
+    }
     let exemptions: Vec<_> = state::cx_scan(cx, key::SEND_EXEMPTIONS)?
         .into_iter()
         .map(|(_, e)| e)
         .collect();
-    if own_state_shows(&journal, &queued, &exemptions, &sender, &hash) {
+    if confirmed_while_blocked(&exemptions, &sender, &hash) {
         return Ok(true);
     }
     let until = at.max(cx.highest_service_time().unwrap_or(at));
@@ -512,13 +673,22 @@ pub(crate) fn step_admits(
             return Ok(true);
         }
     }
+    let journal: Vec<_> = state::cx_scan::<state::StoredEntry>(cx, key::JOURNAL)?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect();
+    if journal_shows(&journal, &sender, &hash) {
+        return Ok(true);
+    }
     if state::cx_get::<bool>(cx, &key::requests_told(&sender))?.is_none() {
         let most = match reached {
-            RequestCount::AllSenders => counts.most(&left_out),
+            RequestCount::AllSenders => counts.most(&blocked.union(&allowees).copied().collect()),
             RequestCount::Sender => Vec::new(),
         };
-        let at = cx.highest_service_time().unwrap_or(at);
-        for write in left_out_writes(&sender, reached, &most, at).map_err(|_| Fail::corrupt())? {
+        let raised = cx.highest_service_time().unwrap_or(at);
+        for write in
+            left_out_writes(&sender, reached, &most, raised).map_err(|_| Fail::corrupt())?
+        {
             keep_local(cx, write);
         }
     }
@@ -537,112 +707,192 @@ pub(crate) fn step_recorded(
     Ok(())
 }
 
-/// The record key the rest of an index key names.
-fn record_of(name: &str) -> Result<[u8; 32], Fail> {
-    let rest = name.rsplit('/').next().ok_or_else(Fail::corrupt)?;
-    pubky_dispatch_core::enc::unb64_array(rest).map_err(|_| Fail::corrupt())
-}
-
 // ---------------------------------------------------------------------------------------
 // A stored entry's later write
 
+/// How a stored request's later write into its request record is judged
+/// ([`Paykit::admits_stored_request`]).
+pub(crate) enum StoredJudgement {
+    /// Recorded: the local writes to commit with the record.
+    Admitted(Vec<LocalWrite>),
+    /// Left out: the local writes to commit in its place, the notice once among them.
+    LeftOut(Vec<LocalWrite>),
+    /// Not judged yet: the lists aren't completely read. The entry stays stored, never given
+    /// up meanwhile.
+    Waits,
+    /// Not judged while the copy of the lists shows its sender blocked or flagged: the spam
+    /// rule doesn't admit it now. The entry stays stored, and is given up past its 30 days as
+    /// any write not made.
+    SenderHeld,
+}
+
 impl Paykit {
     /// [`step_admits`], for a stored request's later write into the request record
-    /// `record`, judged by the same times (Paykit spec 8.1, "When it is judged"): the local
-    /// writes to commit with the record, or `Err` with those that leave it out, the notice
-    /// once, to commit in its place.
+    /// `record`, judged by the same times (Paykit spec 8.1, "When it is judged"), once the
+    /// lists are completely read and the spam rule admits its sender, as the receive step
+    /// judges it: a sender the copy of the lists shows blocked or flagged waits, its entry
+    /// stored, as the step stores nothing of one.
     pub(crate) async fn admits_stored_request(
         &self,
         stored: &StoredMessage,
         record: &[u8; 32],
-    ) -> crate::Result<std::result::Result<Vec<LocalWrite>, Vec<LocalWrite>>> {
+    ) -> crate::Result<StoredJudgement> {
         let at = stored
             .accepted_at()
             .ok_or_else(crate::PaykitError::corrupt)?;
         let sender = stored.sender();
-        let mut entries = Vec::new();
-        for window in windows(at, self.service_time()) {
-            for (rest, entry) in self
-                .local_scan::<Counted>(&key::open_requests_in(window))
+        if crate::receive::reads_lists(self.app.cert().scopes()) {
+            if self.local_get::<u64>(key::LISTS_READ).await?.is_none() {
+                return Ok(StoredJudgement::Waits);
+            }
+            let flagged = self
+                .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
                 .await?
-            {
-                let record = pubky_dispatch_core::enc::unb64_array(&rest)
-                    .map_err(|_| crate::PaykitError::corrupt())?;
-                entries.push((record, entry));
+                .unwrap_or_default();
+            if self.denied_with(&mut None, &sender).await? || flagged.contains(&sender) {
+                return Ok(StoredJudgement::SenderHeld);
             }
         }
-        let counts = Counts::of(&entries, at, record);
-        let mut left_out = BTreeSet::new();
-        let recorded = recorded_writes(stored, record)?;
-        if judge(&counts, &sender, &left_out, false).is_none() {
-            return Ok(Ok(recorded));
+        let mut indexed = Vec::new();
+        for prefix in scan_prefixes(at, self.service_time()) {
+            for (rest, entry) in self.local_scan::<Counted>(&prefix).await? {
+                let held = record_of(&rest).ok_or_else(crate::PaykitError::corrupt)?;
+                indexed.push((format!("{prefix}{rest}"), held, entry));
+            }
+        }
+        let mut writes = recorded_writes(stored, record)?;
+        let quick: Vec<_> = indexed.iter().map(|(_, k, e)| (*k, *e)).collect();
+        if judge(
+            &Counts::of(&quick, at, record),
+            &sender,
+            &BTreeSet::new(),
+            false,
+        )
+        .is_none()
+        {
+            return Ok(StoredJudgement::Admitted(writes));
+        }
+        let own = self.identity();
+        let key_of = |target: &RecordTarget| self.app.record_key(target);
+        let mut confirmed = Vec::new();
+        let mut unindexed = Vec::new();
+        for (name, held, _) in indexed {
+            let record_held = self.app.shared_record(&held).await?;
+            match held_counted(&own, &key_of, record_held.as_ref(), &held).map_err(store_error)? {
+                Some(entry) => confirmed.push((held, entry)),
+                None => unindexed.push(LocalWrite::Delete {
+                    key: name.into_bytes(),
+                }),
+            }
+        }
+        let counts = Counts::of(&confirmed, at, record);
+        if judge(&counts, &sender, &BTreeSet::new(), false).is_none() {
+            writes.extend(unindexed);
+            return Ok(StoredJudgement::Admitted(writes));
         }
         let mut denied = None;
+        let mut blocked = BTreeSet::new();
         for counted in counts.senders() {
             if self.denied_with(&mut denied, counted).await? {
-                left_out.insert(*counted);
+                blocked.insert(*counted);
             }
         }
-        for (rest, allower) in self.local_scan::<AllowerOf>(key::ALLOWERS).await? {
-            let allowance = pubky_dispatch_core::enc::unb64_array(&rest)
-                .map_err(|_| crate::PaykitError::corrupt())?;
+        let mut allowees = BTreeSet::new();
+        for (rest, _) in self.local_scan::<AllowerOf>(key::ALLOWERS).await? {
+            let allowance = record_of(&rest).ok_or_else(crate::PaykitError::corrupt)?;
+            let held = self.app.shared_record(&allowance).await?;
+            let Some(allower) =
+                held_allower(&own, &key_of, held.as_ref(), &allowance).map_err(store_error)?
+            else {
+                unindexed.push(LocalWrite::Delete {
+                    key: key::allower_of(&allowance).into_bytes(),
+                });
+                continue;
+            };
             if allower.in_force_at(at)
-                && !self.allowance_stopped(&allowance).await?
-                && !self.conflict_kept(&allowance).await?
+                && !self.stopped_here(&allowance, &allower.allowee).await?
+                && !self.denied_with(&mut denied, &allower.allowee).await?
             {
-                left_out.insert(allower.allowee);
+                allowees.insert(allower.allowee);
             }
         }
-        let Some(reached) = judge(&counts, &sender, &left_out, left_out.contains(&sender)) else {
-            return Ok(Ok(recorded));
+        let Some(reached) = judge_confirmed(&counts, &sender, &blocked, &allowees) else {
+            writes.extend(unindexed);
+            return Ok(StoredJudgement::Admitted(writes));
         };
         let hash = stored.hash();
-        let journal: Vec<_> = self
-            .local_scan::<state::StoredEntry>(key::JOURNAL)
-            .await?
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect();
-        let queued: Vec<_> = self
-            .local_scan(key::QUEUED_STOPS)
-            .await?
-            .into_iter()
-            .map(|(_, q)| q)
-            .collect();
-        let exemptions: Vec<_> = self
-            .local_scan(key::SEND_EXEMPTIONS)
-            .await?
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
-        if own_state_shows(&journal, &queued, &exemptions, &sender, &hash) {
-            return Ok(Ok(recorded));
+        let exempt = seen_accepted(
+            self.app.record_seen(record).await?.as_deref(),
+            &own,
+            &sender,
+        ) || confirmed_while_blocked(
+            &self
+                .local_scan(key::SEND_EXEMPTIONS)
+                .await?
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect::<Vec<_>>(),
+            &sender,
+            &hash,
+        ) || self.claims_show_attempt(stored, at, &sender, &hash).await?
+            || journal_shows(
+                &self
+                    .local_scan::<state::StoredEntry>(key::JOURNAL)
+                    .await?
+                    .into_iter()
+                    .map(|(_, entry)| entry)
+                    .collect::<Vec<_>>(),
+                &sender,
+                &hash,
+            );
+        if exempt {
+            writes.extend(unindexed);
+            return Ok(StoredJudgement::Admitted(writes));
         }
-        let until = at.max(self.service_time().unwrap_or(at));
-        let blinded_payee = self.app.blind(&sender);
-        let blinded_hash = self.app.blind(&hash);
-        for obligation in obligations(stored, until, |start| {
-            paykit_lib::derive::request_obligation_blinded(&blinded_payee, &blinded_hash, start)
-        }) {
-            if claim_shows_attempt(&self.app.claim_condition(&obligation).await?) {
-                return Ok(Ok(recorded));
-            }
-        }
-        let mut writes = Vec::new();
+        let mut left_out = unindexed;
         if self
             .local_get::<bool>(&key::requests_told(&sender))
             .await?
             .is_none()
         {
             let most = match reached {
-                RequestCount::AllSenders => counts.most(&left_out),
+                RequestCount::AllSenders => {
+                    counts.most(&blocked.union(&allowees).copied().collect())
+                }
                 RequestCount::Sender => Vec::new(),
             };
-            let at = self.service_time().unwrap_or(at);
-            writes = left_out_writes(&sender, reached, &most, at)?;
+            let raised = self.service_time().unwrap_or(at);
+            left_out.extend(left_out_writes(&sender, reached, &most, raised)?);
         }
-        Ok(Err(writes))
+        Ok(StoredJudgement::LeftOut(left_out))
     }
+
+    /// Whether a claim this app has read shows an attempt on the request `stored` of
+    /// `sender`, or on one of the Billing Periods [`obligations`] names.
+    async fn claims_show_attempt(
+        &self,
+        stored: &StoredMessage,
+        at: u64,
+        sender: &[u8; 32],
+        hash: &[u8; 32],
+    ) -> crate::Result<bool> {
+        let until = at.max(self.service_time().unwrap_or(at));
+        let blinded_payee = self.app.blind(sender);
+        let blinded_hash = self.app.blind(hash);
+        for obligation in obligations(stored, until, |start| {
+            paykit_lib::derive::request_obligation_blinded(&blinded_payee, &blinded_hash, start)
+        }) {
+            if claim_shows_attempt(&self.app.claim_condition(&obligation).await?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// A record read again whose key doesn't derive: the store's state is corrupt.
+fn store_error(_: StoreFailure) -> crate::PaykitError {
+    crate::PaykitError::corrupt()
 }
 
 #[cfg(test)]
@@ -725,6 +975,23 @@ mod tests {
     }
 
     #[test]
+    fn test_open_requests_blocked_sender_never_exempt_as_an_allowee() {
+        let mut held = Vec::new();
+        for (i, sender) in [[1; 32], [2; 32], [3; 32], [4; 32]].into_iter().enumerate() {
+            held.extend(entries(sender, PER_SENDER, AT, i as u8));
+        }
+        let counts = Counts::of(&held, AT, &[0xff; 32]);
+        let allowees = BTreeSet::from([[6; 32]]);
+        // An Allowee in force is bound by its own count alone.
+        assert_eq!(judge_confirmed(&counts, &[6; 32], &none(), &allowees), None);
+        // Blocked too, it is never taken as exempt: the total binds it.
+        assert_eq!(
+            judge_confirmed(&counts, &[6; 32], &BTreeSet::from([[6; 32]]), &allowees),
+            Some(RequestCount::AllSenders)
+        );
+    }
+
+    #[test]
     fn test_open_requests_count_window_is_thirty_days_before_and_any_time_after() {
         let at = AT;
         // Exactly 30 days before: no longer counted; a millisecond later: counted.
@@ -741,10 +1008,11 @@ mod tests {
         // The record being opened never counts for itself.
         assert_eq!(Counts::of(&held, at, &held[0].0).of_sender(&[1; 32]), 1);
         // The windows read hold every time that counts, up to the service time.
-        let read = windows(at, Some(at + 3 * WINDOW_MS));
-        assert!(read.contains(&window_of(at - WINDOW_MS + 1)));
-        assert!(read.contains(&window_of(at + 3 * WINDOW_MS)));
-        assert!(!read.contains(&window_of(at - 2 * WINDOW_MS)));
+        let read = scan_prefixes(at, Some(at + WINDOW_MS));
+        assert_eq!(read.len(), 4);
+        assert!(read.contains(&key::open_requests_in(window_of(at - WINDOW_MS + 1))));
+        assert!(read.contains(&key::open_requests_in(window_of(at + WINDOW_MS))));
+        assert!(!read.contains(&key::open_requests_in(window_of(at - 2 * WINDOW_MS))));
     }
 
     fn request(party: &Party, to: &Party, accepted_at: Option<u64>) -> StoredMessage {
@@ -845,25 +1113,10 @@ mod tests {
     }
 
     #[test]
-    fn test_open_requests_own_state_shows_an_acceptance_held_or_confirmed() {
-        use crate::send_holds::{ExemptionReason, HeldKind, QueuedStop, SendExemption};
+    fn test_open_requests_confirmation_to_a_blocked_payee_exempts_its_request_only() {
+        use crate::send_holds::{ExemptionReason, SendExemption};
         let (payee, hash) = ([1; 32], [2; 32]);
-        let queued = |held, request_hash| QueuedStop {
-            msg_id: "m".into(),
-            held,
-            to: payee,
-            request_hash,
-            record: None,
-            hash: [3; 32],
-            created_at_ms: 0,
-            given_up: None,
-            told: false,
-        };
-        assert!(!own_state_shows(&[], &[], &[], &payee, &hash));
-        let accepted = [queued(HeldKind::SubscriptionAcceptance, Some(hash))];
-        assert!(own_state_shows(&[], &accepted, &[], &payee, &hash));
-        let other = [queued(HeldKind::SubscriptionAcceptance, Some([4; 32]))];
-        assert!(!own_state_shows(&[], &other, &[], &payee, &hash));
+        assert!(!confirmed_while_blocked(&[], &payee, &hash));
         let confirmed = [SendExemption {
             msg_id: "m".into(),
             reason: ExemptionReason::ConfirmedWhileBlocked {
@@ -871,7 +1124,70 @@ mod tests {
                 request_hash: hash,
             },
         }];
-        assert!(own_state_shows(&[], &[], &confirmed, &payee, &hash));
-        assert!(!own_state_shows(&[], &[], &confirmed, &[9; 32], &hash));
+        assert!(confirmed_while_blocked(&confirmed, &payee, &hash));
+        assert!(!confirmed_while_blocked(&confirmed, &[9; 32], &hash));
+        assert!(!confirmed_while_blocked(&confirmed, &payee, &[4; 32]));
+    }
+
+    #[test]
+    fn test_open_requests_journal_entry_exempts_its_request_only() {
+        let (payee, hash) = ([1; 32], [2; 32]);
+        let journal = [state::StoredEntry::of(crate::journal::tests::paying(
+            payee, hash,
+        ))];
+        assert!(journal_shows(&journal, &payee, &hash));
+        // Another request of the payee, or the same hash from another sender: no exemption.
+        assert!(!journal_shows(&journal, &payee, &[3; 32]));
+        assert!(!journal_shows(&journal, &[9; 32], &hash));
+        assert!(!journal_shows(&[], &payee, &hash));
+    }
+
+    #[test]
+    fn test_open_requests_seen_mark_exempts_the_users_acceptance_only() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        let mut record = ActivityRecord::new(ActivitySide::Payer, bob.id());
+        let asked = request(&bob, &alice, Some(AT));
+        let hash = asked.hash();
+        record.request = Some(asked);
+        let seen = |record: &ActivityRecord| record.to_json().unwrap();
+        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
+        assert!(!seen_accepted(None, &alice.id(), &bob.id()));
+        record.response = Some(alice.message(
+            &bob,
+            "paykit.payment_request_acceptance",
+            vec![hash],
+            object(serde_json::json!({ "label": null })),
+        ));
+        assert!(seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
+        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &[9; 32]));
+        // An executor's acceptance under an Allowance isn't the user's.
+        record.allowance_id =
+            Some(paykit_lib::AllowanceId::parse("0b6e4d1c-3f2a-4b5e-9c7d-1a2b3c4d5e6f").unwrap());
+        assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
+    }
+
+    #[test]
+    fn test_open_requests_far_service_time_scans_the_index_once() {
+        // Judged at its acceptance with no later service time: three windows.
+        assert_eq!(scan_prefixes(AT, None).len(), 3);
+        // A stored request judged a thousand windows later reads the whole index once.
+        let far = AT + 1000 * WINDOW_MS;
+        assert_eq!(
+            scan_prefixes(AT, Some(far)),
+            vec![key::OPEN_REQUESTS.to_owned()]
+        );
+        assert_eq!(
+            scan_prefixes(AT, Some(u64::MAX)),
+            vec![key::OPEN_REQUESTS.to_owned()]
+        );
+        // Read whole, the index counts only what counts at the request's own time.
+        let mut held = entries([1; 32], 2, AT - WINDOW_MS, 0);
+        held.extend(entries([1; 32], 3, far, 5));
+        assert_eq!(Counts::of(&held, AT, &[0xff; 32]).of_sender(&[1; 32]), 3);
     }
 }

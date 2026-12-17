@@ -317,6 +317,19 @@ impl World {
         higher
     }
 
+    /// A signer of its own, `name`, at a Dispatch of its own routed at `origin`.
+    pub fn signer(&self, name: &str, origin: &str) -> TestSigner {
+        let signer = TestSigner::at(
+            TestIdentity::new(&Seeds::default(), name),
+            origin,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.homeserver),
+            spec(),
+        );
+        self.router.add_dispatch(signer.origin(), signer.dispatch());
+        signer
+    }
+
     pub fn carol_id(&self) -> [u8; 32] {
         self.carol.identity().public()
     }
@@ -514,6 +527,9 @@ pub struct FailingRecordReads {
     corrupt_journal: std::sync::atomic::AtomicBool,
     /// While set, every listing of the held records fails.
     scans_armed: std::sync::atomic::AtomicBool,
+    /// While set, every commit that removes a stored entry of the client fails, as a crash
+    /// right before it would.
+    forgets_fail: std::sync::atomic::AtomicBool,
 }
 
 impl FailingRecordReads {
@@ -555,6 +571,12 @@ impl FailingRecordReads {
     pub fn corrupt_journal(&self, corrupt: bool) {
         self.corrupt_journal
             .store(corrupt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail every commit that removes a stored entry of the client, or stop.
+    pub fn fail_forgets(&self, fail: bool) {
+        self.forgets_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fail only the `n`th read of a held record from now on, once.
@@ -674,6 +696,15 @@ impl FailingRecordReads {
         >,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
+        let forgets = batch.writes().iter().any(|write| {
+            matches!(
+                write,
+                pubky_dispatch_client::store::Write::Delete { key, .. } if key.starts_with(b"parked/")
+            )
+        });
+        if forgets && self.forgets_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         apply(batch)
     }
 }

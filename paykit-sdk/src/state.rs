@@ -1670,6 +1670,12 @@ impl StoredEntry {
         self.0.obligation
     }
 
+    /// An entry as read from the journal.
+    #[cfg(test)]
+    pub(crate) fn of(entry: JournalEntry) -> Self {
+        Self(entry)
+    }
+
     /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
     pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
         self.0.payee == *payee && self.0.request_hash().ok().flatten() == Some(*hash)
@@ -2853,9 +2859,12 @@ pub(crate) mod key {
         format!("{FLOOR_OPENED}{}", b64(record_key))
     }
 
+    /// The index of counted request records (`open_requests.rs`).
+    pub(crate) const OPEN_REQUESTS: &str = "oc/";
+
     /// The counted request records whose request's acceptance falls in `window`.
     pub(crate) fn open_requests_in(window: u64) -> String {
-        format!("oc/{}/", num(window))
+        format!("{OPEN_REQUESTS}{}/", num(window))
     }
 
     /// The counted request record at `record_key`, in `window`.
@@ -2876,8 +2885,12 @@ pub(crate) mod key {
     }
 
     /// The notice that a request of `sender` was left out.
-    pub(crate) fn requests_not_recorded(sender: &[u8; 32]) -> String {
-        format!("{NOTICES}{}/not-recorded", b64(sender))
+    pub(crate) fn requests_not_recorded(sender: &[u8; 32], raised_at_ms: u64) -> String {
+        format!(
+            "{NOTICES}{}/not-recorded-{}",
+            b64(sender),
+            num(raised_at_ms)
+        )
     }
 
     pub(crate) fn hold_confirmed(record_key: &[u8; 32], epoch: &crate::hold::HoldEpoch) -> String {
@@ -3239,8 +3252,13 @@ pub(crate) enum StateKey {
     AllowerOf([u8; 32]),
     /// `on/<sender>`: the host was told of `sender`'s requests left out.
     RequestsTold([u8; 32]),
-    /// `nt/<sender>/not-recorded`: the notice that a request of `sender` was left out.
-    RequestsNotRecorded([u8; 32]),
+    /// `nt/<sender>/not-recorded-<raised_at_ms>`: the notice that a request of `sender` was
+    /// left out, raised at `raised_at_ms`: each its own, so acknowledging one never removes a
+    /// later one.
+    RequestsNotRecorded {
+        sender: [u8; 32],
+        raised_at_ms: u64,
+    },
     /// `nt/<counterparty>/lost-<from_ms>`: the notice that messages dropped for a block
     /// can no longer come back.
     BlockedLost {
@@ -3720,8 +3738,13 @@ impl StateKey {
                                 hash: b64_32(hash)?,
                             });
                         }
-                        if let (Some(sender), "not-recorded") = (b64_32(attempt), tag) {
-                            return Some(Self::RequestsNotRecorded(sender));
+                        if let (Some(sender), Some(at)) =
+                            (b64_32(attempt), tag.strip_prefix("not-recorded-"))
+                        {
+                            return Some(Self::RequestsNotRecorded {
+                                sender,
+                                raised_at_ms: number(at)?,
+                            });
                         }
                         if let (Some(counterparty), Some(from)) =
                             (b64_32(attempt), tag.strip_prefix("lost-"))
@@ -4831,8 +4854,11 @@ mod tests {
             (key::allower_of(&pubky), StateKey::AllowerOf(pubky)),
             (key::requests_told(&pubky), StateKey::RequestsTold(pubky)),
             (
-                key::requests_not_recorded(&pubky),
-                StateKey::RequestsNotRecorded(pubky),
+                key::requests_not_recorded(&pubky, 4),
+                StateKey::RequestsNotRecorded {
+                    sender: pubky,
+                    raised_at_ms: 4,
+                },
             ),
             (
                 key::blocked_lost(&pubky, 9),

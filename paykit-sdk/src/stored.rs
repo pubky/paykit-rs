@@ -87,6 +87,7 @@ use crate::receive::{
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{RequestRef, RequestStatus, RequestView};
 
+use crate::open_requests::StoredJudgement;
 use crate::state::{key, StateKey, Tx};
 
 /// Whether a kept message is in its record ([`Paykit::place_note`]).
@@ -1537,11 +1538,27 @@ impl Paykit {
                     && target.side.side() == paykit_lib::records::ActivitySide::Payer
                 {
                     match self.admits_stored_request(&stored, &key).await? {
-                        Ok(writes) => {
+                        StoredJudgement::Admitted(writes) => {
                             locals.extend(writes);
                         }
-                        Err(writes) => {
+                        StoredJudgement::Waits => return Ok(Placed::Waits),
+                        StoredJudgement::SenderHeld => return Ok(Placed::Not),
+                        // Left out in one commit: the notice, the mark that told, and the
+                        // stored note marked placed, so no crash leaves it to be judged
+                        // again. Its entry is forgotten after, and again at each receive
+                        // until it goes ([`Paykit::place_stored`]).
+                        StoredJudgement::LeftOut(writes) => {
                             locals.extend(writes);
+                            let sender = stored.sender();
+                            let note_key = key::stored_note(&sender, &stored.message().msg_id);
+                            for (rest, BoundNote { mut note, .. }) in
+                                self.local_scan::<BoundNote>(&note_key).await?
+                            {
+                                if rest.is_empty() {
+                                    note.placed = true;
+                                    locals.put(&note_key, &note)?;
+                                }
+                            }
                             self.local_commit(locals).await?;
                             return Ok(Placed::Done);
                         }

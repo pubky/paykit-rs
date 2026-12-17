@@ -1766,7 +1766,7 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::MessageNotice { .. }
             | StateKey::Notice { .. }
             | StateKey::BlockedLost { .. }
-            | StateKey::RequestsNotRecorded(_) => {
+            | StateKey::RequestsNotRecorded { .. } => {
                 let notice =
                     state::restored::<KeptNotice>(&key, &value, &binder).map_err(|_| unread())?;
                 // The installation's notice of a stop it told wins (`stop_notices`), and so

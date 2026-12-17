@@ -15,7 +15,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `request_count` and `most_counted` fields say which count was reached and,
   for all senders, who holds the most. New public items: `RequestCount`
   (`WalletRequestCount`), `MAX_OPEN_REQUESTS_PER_SENDER` and
-  `MAX_OPEN_REQUESTS`.
+  `MAX_OPEN_REQUESTS`. Each notice is its own, by the time it was raised, so
+  acknowledging one never removes a later one. A request is refused only once
+  the records the wallet holds confirm the count.
 - The Android AAR's native library is built for size (opt-level `s`,
   LTO, one codegen unit), so its arm64 library shrinks from 34.2 MB to 15.7 MB
   and its armeabi-v7a library from 24.1 MB to 12.1 MB.
