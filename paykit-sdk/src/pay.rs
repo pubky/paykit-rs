@@ -7706,8 +7706,16 @@ impl Paykit {
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let declaration = self.rail.declaration();
         let attempt_id = entry.attempt()?;
-        let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
-        self.note_lookup(attempt_id, answer.clone());
+        // An answer this resume already got, such as the ledger's own lookup of the attempt,
+        // is taken as it is (Paykit spec 7.2).
+        let answer = match self.resume_lookups.get(&attempt_id) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                self.note_lookup(attempt_id, answer.clone());
+                answer
+            }
+        };
         match answer? {
             Some(RailOutcome::Paid(_))
                 if entry.restored && !declaration.history_survives_restore =>

@@ -642,54 +642,90 @@ async fn test_allowance_own_lookups_release_a_compacted_failure() {
 
 #[tokio::test]
 async fn test_allowance_own_lookups_keep_a_paid_answer_when_a_later_lookup_fails() {
+    use paykit_sdk::rail::Rail;
     use paykit_sdk::Resolution;
 
-    // A paid answer is kept with its proof as soon as it comes, though a later lookup fails
-    // and leaves usage unknown; a backup carries it (Paykit spec 7.2, 8.3).
-    let store = crate::common::store();
-    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
+    // A paid answer is kept with its proof as soon as it comes, for a payment the user
+    // confirmed failed and for one still in progress, though a later lookup fails and leaves
+    // usage unknown. A backup restored into a new store carries both proofs, with a method
+    // whose history doesn't survive the restore, and the restored wallet sends them
+    // (Paykit spec 7.2, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     world.rail.set_history_payer(shop.identity());
     let mut attempts = Vec::new();
-    for amount in ["7", "2"] {
-        let attempt_id = Box::pin(open_funded_request(
-            &world, &mut payer, &mut shop, &key, amount,
-        ))
-        .await;
-        let (ledger, _) = only_ledger(&payer).await;
-        let obligation = ledger
+    for amount in ["7", "2", "3"] {
+        attempts.push(
+            Box::pin(open_funded_request(
+                &world, &mut payer, &mut shop, &key, amount,
+            ))
+            .await,
+        );
+        world.clock.advance_ms(60_001);
+    }
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation_of = |attempt| {
+        ledger
             .entries
             .iter()
-            .find(|entry| entry.attempt_id == attempt_id)
+            .find(|entry| entry.attempt_id == attempt)
             .unwrap()
-            .obligation;
+            .obligation
+    };
+    for attempt in [attempts[0], attempts[2]] {
         Box::pin(payer.resolve_attempt(
-            &obligation,
-            attempt_id,
+            &obligation_of(attempt),
+            attempt,
             Resolution::Failed,
             UserConfirmed::new(),
         ))
         .await
         .unwrap();
-        attempts.push(attempt_id);
-        world.clock.advance_ms(60_001);
     }
     world.rail.settle(&attempts[0], true);
-    world.rail.set_lookup_unavailable(&attempts[1], true);
+    world.rail.settle(&attempts[1], true);
+    world.rail.set_lookup_unavailable(&attempts[2], true);
     assert!(Box::pin(payer.reconcile_allowance(&key))
         .await
         .unwrap()
         .is_none());
-    let paid = |views: Vec<paykit_sdk::PaymentView>| {
+    let paid = |views: Vec<paykit_sdk::PaymentView>, attempt| {
         views
             .into_iter()
-            .find(|view| view.attempt_id == attempts[0])
+            .find(|view| view.attempt_id == attempt)
             .is_some_and(|view| view.paid_by_method)
     };
-    assert!(paid(payer.payments().await.unwrap()));
+    let views = payer.payments().await.unwrap();
+    assert!(paid(views.clone(), attempts[0]));
+    assert!(paid(views, attempts[1]));
     let backup = Box::pin(payer.backup()).await.unwrap();
     drop(payer);
-    let restored = Box::pin(restore_funded_wallet(&world, store, &backup)).await;
-    assert!(paid(restored.payments().await.unwrap()));
+    world.rail.set_declaration(
+        world
+            .rail
+            .declaration()
+            .with_history_survives_restore(false),
+    );
+    world.rail.set_lookup_unavailable(&attempts[2], false);
+    world.rail.settle(&attempts[2], false);
+    let mut restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    let views = restored.payments().await.unwrap();
+    assert!(paid(views.clone(), attempts[0]));
+    assert!(paid(views, attempts[1]));
+    Box::pin(restored.resume_payments()).await.unwrap();
+    let views = restored.payments().await.unwrap();
+    for attempt in [attempts[0], attempts[1]] {
+        let view = views
+            .iter()
+            .find(|view| view.attempt_id == attempt)
+            .unwrap();
+        assert_eq!(view.stage, paykit_sdk::Stage::Finished, "{view:?}");
+        assert!(view.paid.is_some(), "{view:?}");
+    }
 }
 
 #[tokio::test]

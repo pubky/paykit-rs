@@ -225,6 +225,20 @@ impl crate::Paykit {
             self.saw_paid(&attempt, obligation, source, entry.deadline)
                 .await?;
         }
+        // A payment still in progress, handed off and not restored, learns the proof now, as
+        // the resume's own lookup of it would ([`Paykit::journal_method_answer`]): a backup
+        // taken before the next resume carries it, for a method whose history doesn't
+        // survive a restore (Paykit spec 7.2).
+        if matches!(
+            entry.stage,
+            crate::journal::Stage::Paying | crate::journal::Stage::RailFailed
+        ) && !entry.restored
+            && entry.offline.is_none()
+        {
+            return self
+                .learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
+                .await;
+        }
         // A finished entry the recheck asks about learns the proof there, in this resume,
         // with its report (Paykit spec 7.2); outside a resume, or for another finished entry,
         // it learns it here ([`Self::keep_paid_answer`]), its claim showing `failed` as the
@@ -474,6 +488,27 @@ fn reconciled_usage(
                     RailOutcome::Failed | RailOutcome::Pending => return None,
                 }
             }
+        }
+    }
+    // A compacted failure the method doesn't list releases as the counting rule says, unless
+    // its claim still shows the attempt open or `unknown`, or a read can't show whether the
+    // claim is gone: that holds the ledger, as for one the method lists, unless a proof or
+    // a payment seen shows it paid (Paykit spec 8.3, Not listed).
+    for item in &ledger.failed {
+        let id = item.attempt_id;
+        if methods.contains_key(&id)
+            || proved(&id)
+            || sighted.contains(&id)
+            || undated.contains(&id)
+        {
+            continue;
+        }
+        let open_claim = claims
+            .get(&id)
+            .is_some_and(|claim| matches!(claim.state, ClaimState::Open | ClaimState::Unknown));
+        let uncertain = claims.get(&id).is_none() && unverified.get(&id) == Some(&ClaimShows::Gone);
+        if open_claim || uncertain {
+            return None;
         }
     }
     // One verdict per attempt the ledger lists, for the count and the write alike.
@@ -1111,6 +1146,27 @@ mod tests {
             100_000_000,
         );
         assert!(uncertain.is_none());
+        // The same holds when the method doesn't list the attempt: a claim still open, or
+        // a view that can't show whether it is gone, holds; a claim cleanly gone releases
+        // (Paykit spec 8.3, Not listed).
+        let not_listed = |claims: &HashMap<_, _>, unverified: &HashMap<_, _>| {
+            reconciled_usage(
+                Vec::new(),
+                &terms,
+                &ledger,
+                claims,
+                unverified,
+                &mut HashMap::new(),
+                HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                100_000_000,
+            )
+        };
+        assert!(not_listed(&open, &HashMap::new()).is_none());
+        assert!(not_listed(&HashMap::new(), &HashMap::from([(id, ClaimShows::Gone)])).is_none());
+        let gone = not_listed(&HashMap::new(), &HashMap::new()).unwrap();
+        assert_eq!(gone.counted.lifetime().as_str(), "0");
         let mut different = handoff.clone();
         different.amount.value = Decimal::new("69").unwrap();
         assert!(read(different, &claims).is_none());

@@ -632,8 +632,9 @@ this app's payment method shows that attempt paid.
 
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
-amount under the grant before calling the payment method. A refused limit or
-incomplete wallet history leaves the request unpaid. Use the request and
+amount under the grant before calling the payment method. A refused limit, or
+usage left unknown (no complete history and no own lookups it may use, or a
+lookup that fails), leaves the request unpaid. Use the request and
 receipt views to show a completed payment. The user can still choose to pay
 a request by hand with `Paykit::pay_request`.
 
