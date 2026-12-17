@@ -1015,7 +1015,8 @@ fn test_delivery_and_transport_codes_name_each_known_answer() {
 
 /// The bindings offer a host no hold of one message. A binding that adds a hold or release of
 /// one message must keep the rule in the host guide section "Messages held at restore"
-/// (Paykit spec 7.2, 8.1).
+/// (Paykit spec 7.2, 8.1). The one release they make is swap's own restore decision, which
+/// `end_swap_reconciliation` takes itself and offers the host nothing to call.
 #[test]
 fn test_bindings_expose_no_hold_of_one_message() {
     fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -1040,7 +1041,14 @@ fn test_bindings_expose_no_hold_of_one_message() {
     assert!(!files.is_empty());
     for (path, text) in files {
         for call in ["hold_message(", "release_message(", "release_restore_hold("] {
-            assert!(!text.contains(call), "{path}: the bindings call `{call}`");
+            let allowed = usize::from(
+                call == "release_restore_hold("
+                    && std::path::Path::new(&path).ends_with("src/reconcile.rs"),
+            );
+            assert!(
+                text.matches(call).count() <= allowed,
+                "{path}: the bindings call `{call}`"
+            );
         }
     }
 }

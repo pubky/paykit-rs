@@ -501,6 +501,23 @@ impl std::fmt::Debug for PaykitBackup {
 }
 
 impl PaykitBackup {
+    /// The names of the protocols the app ran when the backup was taken, in the order they
+    /// were registered: each registered protocol writes one layer (Dispatch spec 12.4). A
+    /// host registers the same protocols to restore it.
+    ///
+    /// # Errors
+    ///
+    /// The client's [`AppError::InvalidData`] if a layer doesn't read or two name one
+    /// protocol.
+    pub fn protocol_names(&self) -> Result<Vec<String>> {
+        Ok(self
+            .app
+            .layers()?
+            .into_iter()
+            .map(|layer| layer.protocol)
+            .collect())
+    }
+
     /// The backup's bytes.
     ///
     /// # Errors
