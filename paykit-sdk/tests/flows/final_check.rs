@@ -4674,3 +4674,77 @@ async fn test_final_check_public_record_expiring_after_the_pay_gate_fails_the_at
     assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
 }
 
+#[tokio::test]
+async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_refusal() {
+    // Alice reads bob's public endpoints, and her payment is planned on his record just
+    // under 10 minutes later. Her own identity.json is read again before anything is
+    // written, and that read takes 5 s: her copy of bob's record ages past its 10 minutes,
+    // and bob replaces or withdraws the endpoint meanwhile. The check before the attempt reads
+    // the record again and refuses as the planning read would have: a replaced endpoint as
+    // changed, a withdrawn one as having no destination, with nothing written (Paykit spec
+    // 8.4).
+    for replace in [true, false] {
+        let w = Arc::new(World::new());
+        let storage = crate::common::store();
+        let original = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let app_id = original.app_id();
+        drop(original);
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let expires = Some(w.clock.now_ms() + 86_400_000);
+        let endpoint = crate::public::one_endpoint;
+        crate::public::publish(&w, endpoint("btc-lightning-bolt12", "lno1first"), expires);
+        let reads = HookedReads::new(&w);
+        let mut env = w.env(&w.alice, storage);
+        env.homeserver = Arc::clone(&reads) as Arc<dyn HomeserverReader>;
+        let mut payer = Paykit::load(
+            env,
+            PaykitConfig::default(),
+            app_id,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        payer.receive(None).await.unwrap();
+        assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+        w.clock.advance_ms(10 * 60_000 - 2_000);
+        let changed = Arc::clone(&w);
+        reads.then(
+            w.alice_id(),
+            5_000,
+            Some(Box::new(move || {
+                let member = if replace {
+                    endpoint("btc-lightning-bolt12", "lno1next")
+                } else {
+                    endpoint("btc-lightning-bolt12-b", "lno1first")
+                };
+                let now = changed.clock.now_ms();
+                crate::public::publish_app_at(&changed, "shop", member, now, expires);
+            })),
+        );
+        let refused = payer
+            .pay_without_request(crate::public::public_to_bob(&w))
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(reads.steps.lock().unwrap().is_empty());
+        let refusal = refused.refusal().cloned().unwrap();
+        if replace {
+            assert_eq!(
+                refusal,
+                paykit_sdk::Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::PublicEndpointChanged
+                ),
+                "{refused:?}"
+            );
+        } else {
+            assert!(
+                matches!(refusal, paykit_sdk::Refusal::NoDestination(_)),
+                "{refused:?}"
+            );
+        }
+        assert!(w.rail.all_executions().is_empty());
+        assert!(payer.payments().await.unwrap().is_empty());
+    }
+}

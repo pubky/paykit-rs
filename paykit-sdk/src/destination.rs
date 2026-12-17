@@ -293,6 +293,12 @@ impl Paykit {
 
     /// The checks of a destination before money moves (Paykit spec 4, 7.2): the payee's
     /// `identity.json` that passed them, as the lookup found it, or the refusal.
+    /// `before_attempt` is the check before any write: a public endpoint a fresh read finds
+    /// replaced is refused as [`crate::HeldForUserReason::PublicEndpointChanged`], and one
+    /// withdrawn as [`Refusal::NoDestination`], as the read that planned the payment would
+    /// have refused them (Paykit spec 8.4). Once the attempt is recorded both are
+    /// [`Refusal::Destination`], which fails it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_destination(
         &mut self,
         payee: &[u8; 32],
@@ -301,6 +307,7 @@ impl Paykit {
         request_hash: Option<&[u8; 32]>,
         by: Initiator,
         confirmed: Option<UserConfirmed>,
+        before_attempt: bool,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
         let clocks = self.clocks();
         if let Err(why) = carries(payee, destination, carrier, request_hash, clocks) {
@@ -352,6 +359,23 @@ impl Paykit {
                 match checked {
                     Ok((checked, records)) if records.iter().any(|r|
                         record_carries(payee, destination, &r.record, None, self.clocks()).is_ok()) => identity = checked,
+                    Ok((_, records)) if before_attempt && !failures.iter().any(|failure| {
+                        failure.app_id == destination.app_id
+                            && matches!(failure.reason, PublicAppFailureReason::Expired(_))
+                    }) => {
+                        let id = destination.endpoint_id()?;
+                        let offered = records.iter().any(|usable| {
+                            usable.record.body().app_id == destination.app_id
+                                && usable.member.public_endpoints.contains_key(&id)
+                        });
+                        return Ok(Err(if offered {
+                            Refusal::HeldForUser(crate::HeldForUserReason::PublicEndpointChanged)
+                        } else {
+                            Refusal::NoDestination(
+                                "Paykit spec 8.4: the payee app no longer offers the selected public endpoint".into(),
+                            )
+                        }));
+                    }
                     // A record the read found expired keeps its reason, a device clock behind
                     // the service's time included (Paykit spec 7.2).
                     Ok(_) => return Ok(Err(Refusal::Destination(

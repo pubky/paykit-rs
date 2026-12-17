@@ -5465,6 +5465,7 @@ impl Paykit {
                 request_hash.as_ref(),
                 by,
                 unconfirmed,
+                true,
             )
         })
         .await??;
@@ -8412,6 +8413,7 @@ impl Paykit {
                     entry.request_hash()?.as_ref(),
                     by,
                     confirmed,
+                    false,
                 )
             })
             .await?
@@ -9134,6 +9136,7 @@ impl Paykit {
                 request_hash.as_ref(),
                 by,
                 unconfirmed,
+                false,
             )
             .await?;
         let doc = match checked {
