@@ -96,6 +96,10 @@ A reader of a period record reads the period details it holds against the reques
 
 A payer's read of a payee's public endpoints reports one app's failure as that app's and keeps the other apps' usable endpoints, within 256 endpoints and 4 MiB of payloads, and reports an app that doesn't fit as over the bound (Section 4).
 
+### The payload reviewed
+
+A public payment that names the payload the user reviewed pays it while the payee's record still offers it. When the record read at payment time offers another payload under that app and identifier, the payer refuses before it writes, journals or hands off anything, shows the current endpoint, and pays it only once the user chooses it again (Section 8.4).
+
 ### Quote authorization
 
 A rate-priced payment outside an Allowance pays the exact quote authorized for this request and, when there is one, its Billing Period, by user confirmation or an expressly authorized bounded host policy. A changed quote requires a fresh decision. Exercise a manual confirmation and a host policy for an automatic Billing Period (Sections 7.2 and 8.2).
