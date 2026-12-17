@@ -4679,11 +4679,12 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
     // Alice reads bob's public endpoints, and her payment is planned on his record just
     // under 10 minutes later. Her own identity.json is read again before anything is
     // written, and that read takes 5 s: her copy of bob's record ages past its 10 minutes,
-    // and bob replaces or withdraws the endpoint meanwhile. The check before the attempt reads
-    // the record again and refuses as the planning read would have: a replaced endpoint as
-    // changed, a withdrawn one as having no destination, with nothing written (Paykit spec
-    // 8.4).
-    for replace in [true, false] {
+    // and bob replaces the endpoint, moves it to another identifier or withdraws every
+    // public endpoint meanwhile. The check before the attempt reads the record again and
+    // refuses as the planning read would have: a replaced endpoint as changed, a moved or
+    // withdrawn one as having no destination, with nothing written (Paykit spec 8.4).
+    for change in ["replace", "move", "withdraw"] {
+        let replace = change == "replace";
         let w = Arc::new(World::new());
         let storage = crate::common::store();
         let original = w.wallet_on("wallet", Arc::clone(&storage)).await;
@@ -4714,10 +4715,10 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
             w.alice_id(),
             5_000,
             Some(Box::new(move || {
-                let member = if replace {
-                    endpoint("btc-lightning-bolt12", "lno1next")
-                } else {
-                    endpoint("btc-lightning-bolt12-b", "lno1first")
+                let member = match change {
+                    "replace" => endpoint("btc-lightning-bolt12", "lno1next"),
+                    "move" => endpoint("btc-lightning-bolt12-b", "lno1first"),
+                    _ => serde_json::json!({ "public_endpoints": {} }),
                 };
                 let now = changed.clock.now_ms();
                 crate::public::publish_app_at(&changed, "shop", member, now, expires);
