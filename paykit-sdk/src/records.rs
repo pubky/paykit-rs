@@ -70,8 +70,8 @@ pub(crate) struct KeptMessage {
     /// carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
-    /// The feed generation of a pooled reply or retained cancellation. Its sequence alone cannot
-    /// order entries on opposite sides of a provider loss.
+    /// The feed generation of a received message retained for ordering across provider loss.
+    /// Its sequence alone cannot order entries on opposite sides of a loss.
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     /// The selected version of the pending proposal this answer was matched against.
@@ -94,17 +94,78 @@ pub(crate) struct KeptMessage {
     pub(crate) missing_history: bool,
 }
 
-/// The order the inbox accepted a kept message in (Paykit spec 8.1): by acceptance time,
-/// then, within one millisecond, by the feed `seq` its entry was read at, the position the
-/// inbox gives each entry as it accepts it, whoever sent it (Dispatch spec 8.3), never by its
-/// `msg_id`, which its sender chooses, nor by the store that keeps it. A stored entry keeps
-/// the `seq` it was read at when the client tries it again, so a message keeps its position
-/// whichever store keeps it and however often it is taken. Pending Allowance replies and payment-request
-/// cancellations retain their complete feed position to compare across generations.
+/// A kept message's acceptance time and generation-scoped feed `seq`, used by the existing
+/// pool, receipt and retention paths (Paykit spec 8.1). Competing responses use [`RetainedAt`]
+/// instead: at equal acceptance times their order comes from the authenticated feed order of
+/// complete positions, never from `msg_id`, a storage key or a bare sequence across generations.
+/// A stored entry keeps the `seq` it was read at when the client tries it again, so a message
+/// keeps its position whichever store keeps it and however often it is taken. Messages whose
+/// response or stop selection can cross generations also retain their complete [`ReceivedAt`].
 pub(crate) type KeptOrder = (u64, u64);
 
 /// The authenticated acceptance time and original position of a received message.
 pub(crate) type ReceivedAt = (u64, pubky_dispatch_client::app::FeedPosition);
+
+/// Acceptance time and sequence retained independently of the optional full feed position.
+/// Legacy entries may lack the generation; that matters only when equal times need a tie-break.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RetainedAt {
+    order: KeptOrder,
+    position: Option<pubky_dispatch_client::app::FeedPosition>,
+}
+
+impl From<KeptOrder> for RetainedAt {
+    fn from(order: KeptOrder) -> Self {
+        Self::parts(order, None)
+    }
+}
+
+impl RetainedAt {
+    pub(crate) fn parts(
+        order: KeptOrder,
+        position: Option<pubky_dispatch_client::app::FeedPosition>,
+    ) -> Self {
+        Self { order, position }
+    }
+
+    pub(crate) fn of(received: ReceivedAt) -> Self {
+        Self::parts((received.0, received.1.seq), Some(received.1))
+    }
+
+    pub(crate) fn order(self) -> KeptOrder {
+        self.order
+    }
+
+    pub(crate) fn accepted_at(self) -> u64 {
+        self.order.0
+    }
+
+    pub(crate) fn seq(self) -> u64 {
+        self.order.1
+    }
+
+    pub(crate) fn position(self) -> Option<pubky_dispatch_client::app::FeedPosition> {
+        self.position
+    }
+}
+
+/// Compare retained messages without requiring a generation unless their acceptance times tie.
+pub(crate) fn compare_retained(
+    a: RetainedAt,
+    b: RetainedAt,
+    order: impl Fn(
+        pubky_dispatch_client::app::FeedPosition,
+        pubky_dispatch_client::app::FeedPosition,
+    ) -> Option<std::cmp::Ordering>,
+) -> Option<std::cmp::Ordering> {
+    match a.accepted_at().cmp(&b.accepted_at()) {
+        std::cmp::Ordering::Equal => match (a.position(), b.position()) {
+            (Some(a), Some(b)) => order(a, b),
+            _ => None,
+        },
+        distinct => Some(distinct),
+    }
+}
 
 /// Compare inbox acceptance times, using the verified feed order to break a tie.
 pub(crate) fn compare_received(
@@ -124,7 +185,7 @@ pub(crate) fn compare_received(
 /// The first item only when every relevant comparison proves it.
 pub(crate) fn first_received<T>(
     items: &[T],
-    compare: impl Fn(&T, &T) -> Option<std::cmp::Ordering>,
+    mut compare: impl FnMut(&T, &T) -> Option<std::cmp::Ordering>,
 ) -> Option<usize> {
     items.first()?;
     let mut first = 0;
@@ -135,7 +196,10 @@ pub(crate) fn first_received<T>(
     }
     items
         .iter()
-        .all(|other| compare(&items[first], other).is_some_and(|o| !o.is_gt()))
+        .enumerate()
+        .all(|(index, other)| {
+            index == first || compare(&items[first], other).is_some_and(|o| !o.is_gt())
+        })
         .then_some(first)
 }
 
@@ -251,11 +315,31 @@ impl KeptMessage {
         held
     }
 
+    pub(crate) fn taken_retained(stored: &StoredMessage, at: RetainedAt) -> Self {
+        match at.position() {
+            Some(position) => Self::taken_at(stored, position),
+            None => Self::taken(stored, at.seq()),
+        }
+    }
+
     pub(crate) fn position(&self) -> Option<pubky_dispatch_client::app::FeedPosition> {
         Some(pubky_dispatch_client::app::FeedPosition {
             generation: self.generation?,
             seq: self.seq?,
         })
+    }
+
+    /// The retained acceptance and sequence, with a full position when the generation was kept.
+    pub(crate) fn retained_at(&self) -> Result<RetainedAt> {
+        let order = self.order()?;
+        Ok(RetainedAt::parts(
+            order,
+            self.generation
+                .map(|generation| pubky_dispatch_client::app::FeedPosition {
+                    generation,
+                    seq: order.1,
+                }),
+        ))
     }
 
     /// The verified intake time and original feed position used to compare received messages.

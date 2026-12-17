@@ -219,7 +219,7 @@ pub(crate) fn effect(
                 .as_ref()
                 .filter(|r| crate::records::content_disputed(r))
             {
-                crate::divergent::step_keep(cx, record, stored, seq, settlement, false)?;
+                crate::divergent::step_keep(cx, record, stored, position, settlement, false)?;
                 return note_peer(cx, &sender, stored);
             }
             let held = held.and_then(activity_value);
@@ -234,7 +234,7 @@ pub(crate) fn effect(
                         &target,
                         sender,
                         stored,
-                        seq,
+                        position,
                         continuity.recovery_from,
                         settlement,
                     )?;
@@ -245,7 +245,7 @@ pub(crate) fn effect(
                         sender,
                         Role::Request,
                         stored,
-                        seq,
+                        position,
                         continuity.recovery_from,
                         settlement,
                     )?;
@@ -403,7 +403,7 @@ pub(crate) fn effect(
             }
             let held = record.is_some_and(|held| held.content.value().is_some());
             if held || admits_new_state(cx, &sender, &scopes, stored)? {
-                list_effect(cx, stored, seq, continuity)?;
+                list_effect(cx, stored, position, continuity)?;
                 note_peer(cx, &sender, stored)?;
             }
         }
@@ -1070,7 +1070,7 @@ fn place(
     counterparty: [u8; 32],
     role: Role,
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
@@ -1080,7 +1080,7 @@ fn place(
         counterparty,
         role,
         stored,
-        seq,
+        position,
         recovery_from,
         settlement,
         false,
@@ -1088,14 +1088,14 @@ fn place(
 }
 
 /// [`place`], setting `manual_only` on a record it opens when `manual_only`.
-#[allow(clippy::too_many_arguments)] // the step's context, the message and its feed `seq`
+#[allow(clippy::too_many_arguments)] // the step's context, the message and its feed position
 fn place_with(
     cx: &mut ReceiveContext<'_>,
     target: &ActivityTarget,
     counterparty: [u8; 32],
     role: Role,
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
     manual_only: bool,
@@ -1153,15 +1153,31 @@ fn place_with(
     // A payer's reply never takes the response while a different one its inbox accepted
     // earlier is still kept to write, before the record, stored, or over it while its view
     // is divergent: it is only reflected, and the earlier one is the response once written.
-    let placed = if role == Role::Response
-        && record.response.is_none()
-        && activity::replied_before(
-            &record,
-            stored,
-            (stored.accepted_at().ok_or_else(Fail::corrupt)?, seq),
-            &step_replies_kept(cx, &cx.record_key(&record_target)?, stored)?,
-        ) {
-        activity::reflect(&mut record, stored)
+    let placed = if role == Role::Response && record.response.is_none() {
+        let kept = step_replies_kept(cx, &cx.record_key(&record_target)?, stored)?;
+        let received = crate::records::RetainedAt::of((
+            stored.accepted_at().ok_or_else(Fail::corrupt)?,
+            position,
+        ));
+        match activity::replied_before(&record, stored, received, &kept, |a, b| {
+            cx.received_order(a, b)
+        }) {
+            activity::ResponsePlacement::Reflect => activity::reflect(&mut record, stored),
+            activity::ResponsePlacement::Wait => {
+                let Some(held) = held else {
+                    return hold_entry_for(
+                        cx,
+                        stored,
+                        crate::notices::GivenUpOrigin::HeldUnread,
+                        "response order unresolved",
+                    );
+                };
+                return crate::divergent::step_keep(cx, &held, stored, position, settlement, reads);
+            }
+            activity::ResponsePlacement::Place => {
+                activity::place(&mut record, role, stored.clone())
+            }
+        }
     } else {
         activity::place(&mut record, role, stored.clone())
     };
@@ -1176,8 +1192,8 @@ fn place_with(
     // messages kept over the record before it wait to be written. The view is taken either
     // way: a stop written over it leaves the record paused.
     if let Some(held) = held {
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
-            return crate::divergent::step_keep(cx, &held, stored, seq, settlement, reads);
+        if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
+            return crate::divergent::step_keep(cx, &held, stored, position, settlement, reads);
         }
     }
     cx.put_record(&target.record_target(), &record.to_json()?, Vec::new())?;
@@ -1193,19 +1209,22 @@ fn step_replies_kept(
     cx: &ReceiveContext<'_>,
     record: &[u8; 32],
     stored: &StoredMessage,
-) -> Result<Vec<(StoredMessage, crate::records::KeptOrder)>, Fail> {
+) -> Result<Vec<(StoredMessage, crate::records::RetainedAt)>, Fail> {
     let own = cx.identity();
     let sender = stored.sender();
     let mut kept = Vec::new();
     for (_, message) in state::cx_scan::<KeptMessage>(cx, &key::kept_reply(&sender, record, ""))? {
         let reply = message.stored(&own).map_err(|_| Fail::corrupt())?;
-        kept.push((reply, ordered(&message)?));
+        kept.push((reply, message.retained_at().map_err(|_| Fail::corrupt())?));
     }
     for (_, crate::stored::BoundNote { note, message }) in
         state::cx_scan(cx, &key::stored_notes_of(&sender))?
     {
         if !note.placed {
-            kept.push((message, ordered(&note.message)?));
+            kept.push((
+                message,
+                note.message.retained_at().map_err(|_| Fail::corrupt())?,
+            ));
         }
     }
     kept.extend(crate::divergent::step_responses_kept(cx, record)?);
@@ -1219,7 +1238,7 @@ fn place_manual_only(
     target: &ActivityTarget,
     counterparty: [u8; 32],
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
@@ -1229,7 +1248,7 @@ fn place_manual_only(
         counterparty,
         Role::Request,
         stored,
-        seq,
+        position,
         recovery_from,
         settlement,
         true,
@@ -1596,7 +1615,6 @@ fn period_details_effect(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let Some(request_hash) = stored.message().refs.first().copied() else {
@@ -1637,8 +1655,8 @@ fn period_details_effect(
     // write over them that adds no stop does (Paykit spec 6).
     for over in [&request_target, &target] {
         if let Some(held) = cx.record(&over.record_target())? {
-            if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
-                return crate::divergent::step_keep(cx, &held, stored, seq, settlement, true);
+            if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
+                return crate::divergent::step_keep(cx, &held, stored, position, settlement, true);
             }
         }
     }
@@ -1690,7 +1708,7 @@ fn period_details_effect(
         sender,
         Role::PeriodDetails,
         stored,
-        seq,
+        position,
         recovery_from,
         settlement,
     )
@@ -1734,7 +1752,6 @@ fn payer_reply(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<bool, Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let label = stored.body().label().cloned();
@@ -1827,7 +1844,7 @@ fn payer_reply(
                 sender,
                 role,
                 stored,
-                seq,
+                position,
                 recovery_from,
                 settlement,
             )?;
@@ -1881,7 +1898,7 @@ fn payer_reply(
                         sender,
                         role,
                         stored,
-                        seq,
+                        position,
                         recovery_from,
                         settlement,
                     )?;
@@ -1894,7 +1911,7 @@ fn payer_reply(
                         sender,
                         role,
                         stored,
-                        seq,
+                        position,
                         recovery_from,
                         settlement,
                     )?;
@@ -1962,7 +1979,6 @@ fn receipt_effect(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
 ) -> Result<(), Fail> {
-    let seq = position.seq;
     let sender = stored.sender();
     let own = cx.identity();
     let target = receipt_target(stored, &own, &attempt_id);
@@ -1998,7 +2014,7 @@ fn receipt_effect(
         .as_ref()
         .filter(|held| holds_record(Some(&held.content)))
     {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, held, stored, position, settlement)? {
             if record.is_none() && !admits_receipt_over_unread_record(cx, stored)? {
                 return Ok(());
             }
@@ -2006,7 +2022,7 @@ fn receipt_effect(
                 cx,
                 held,
                 stored,
-                seq,
+                position,
                 settlement,
                 record.is_some(),
             );
@@ -2045,7 +2061,7 @@ fn receipt_effect(
         let Some(held) = held.filter(|h| !crate::records::activity_base_changed(Some(h))) else {
             return keep_reply(cx, &target, stored, position);
         };
-        if crate::divergent::step_write_waits(cx, &held, stored, seq, settlement)? {
+        if crate::divergent::step_write_waits(cx, &held, stored, position, settlement)? {
             return keep_reply(cx, &target, stored, position);
         }
         let Some(parent) = held_bound(cx, &parent_target, settlement)? else {
@@ -2151,7 +2167,7 @@ fn receipt_effect(
                 sender,
                 Role::Receipt,
                 stored,
-                seq,
+                position,
                 recovery_from,
                 settlement,
             )?;
@@ -2807,7 +2823,7 @@ pub(crate) fn record_disappeared_without_loss(
 fn list_effect(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
-    seq: u64,
+    position: FeedPosition,
     continuity: crate::loss::Continuity,
 ) -> Result<(), Fail> {
     let payee = stored.sender();
@@ -2821,8 +2837,8 @@ fn list_effect(
     // to be written, the list is kept, and written once the user confirms (Paykit spec 6).
     let existing = cx.record(&target)?;
     if let Some(held) = &existing {
-        if crate::divergent::step_write_waits(cx, held, stored, seq, &|_, _| None)? {
-            return crate::divergent::step_keep(cx, held, stored, seq, &|_, _| None, true);
+        if crate::divergent::step_write_waits(cx, held, stored, position, &|_, _| None)? {
+            return crate::divergent::step_keep(cx, held, stored, position, &|_, _| None, true);
         }
     }
     let record_key = cx.record_key(&target)?;
@@ -3522,7 +3538,13 @@ impl Paykit {
         }
         // A newer list over a divergent record its user hasn't confirmed stays held (Paykit
         // spec 6).
-        if Box::pin(self.divergent_write_waits(&record_key, &list, None)).await? {
+        if Box::pin(self.divergent_write_waits(
+            &record_key,
+            &list,
+            None::<crate::records::KeptOrder>,
+        ))
+        .await?
+        {
             return Ok(());
         }
         let recovery_from = self.app.own_identity().body().recovery_from;
@@ -3637,26 +3659,46 @@ impl Paykit {
     /// The Allowance answers kept go by their own placement
     /// ([`Paykit::place_kept_allowance_responses`]), which no payer's wait holds.
     ///
-    /// Every kept reply is taken in the order its inbox accepted it
-    /// ([`crate::records::KeptOrder`]), so the replies of one record are placed in that
-    /// order, never in the order of their `msg_id`s.
+    /// Every kept reply is taken in inbox acceptance order. Competing responses at one
+    /// acceptance millisecond use [`crate::records::RetainedAt`] and wait if their order is
+    /// unknown; unrelated replies continue.
     pub(crate) async fn place_kept_replies(&mut self) -> crate::error::Result<()> {
         use crate::stored::{PeriodPlace, Placed};
         let own = self.identity();
-        // Every kept reply in the order its inbox accepted it (`records::KeptOrder`), never
-        // in the order of the keys, which end in a `msg_id` its sender chooses: the replies
-        // of one record are placed in that order, and those that move over a record paused
-        // as divergent are kept there in it (Paykit spec 8.1).
+        // Every kept reply is taken in inbox acceptance order, never by storage key. Competing
+        // responses use their full feed positions and wait if those are incomparable.
         let mut held = Vec::new();
         for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
-            held.push((kept.order()?, rest, kept));
-        }
-        held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (order, rest, kept) in held {
-            // Read bound to its key, as a restore reads it: a message that fails it is a
-            // corrupt store, so the receive fails rather than drop, give up or place it.
-            let reply = kept.stored(&own)?;
             let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+            let reply = kept.stored(&own)?;
+            held.push((kept.retained_at()?, kept.order()?, kept_key, reply));
+        }
+        if held
+            .iter()
+            .any(|item| crate::stored::response_past_window(&item.3, item.0, self.service_time()))
+        {
+            self.expire_unordered_responses().await?;
+            held.clear();
+            for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+                let kept_key = format!("{}{rest}", key::KEPT_REPLIES);
+                let reply = kept.stored(&own)?;
+                held.push((kept.retained_at()?, kept.order()?, kept_key, reply));
+            }
+        }
+        let (ranks, deferred) = crate::activity::response_placement(
+            &held,
+            |item| crate::activity::response_group(&item.3, item.0),
+            |item| item.0,
+            |item| item.2.clone(),
+            |a, b| self.app.received_order(a, b),
+        );
+        held.sort_by_key(|item| (item.0.accepted_at(), item.1 .1, item.2.clone()));
+        let held = crate::activity::order_response_slots(
+            held,
+            |item| crate::activity::response_group(&item.3, item.0),
+            |item| ranks.get(&item.2).copied(),
+        );
+        for (received, _, kept_key, reply) in held {
             // Kept Allowance proposals and answers are placed against their own records.
             if crate::allowances::placed_with_allowance(reply.body()) {
                 continue;
@@ -3733,6 +3775,7 @@ impl Paykit {
                 }
                 continue;
             }
+            let defer_write = deferred.contains(&kept_key);
             let disappeared = match held.as_ref() {
                 Some(h) if h.content.value().is_some() => {
                     let condition = self.app.record_condition(&record_key).await?;
@@ -3782,7 +3825,7 @@ impl Paykit {
                         .shared_record(&record_key)
                         .await?
                         .ok_or_else(crate::error::PaykitError::corrupt)?;
-                    Box::pin(self.keep_over_paused(&held, &reply, order, &kept_key)).await?;
+                    Box::pin(self.keep_over_paused(&held, &reply, received, &kept_key)).await?;
                     continue;
                 }
                 // A receipt goes into the payer's record it names, which now reads, and a
@@ -3790,8 +3833,16 @@ impl Paykit {
                 Some(_) if matches!(reply.body(), Body::PaymentReceipt(_)) || unrequested => {
                     let mut tx = Tx::default();
                     tx.delete(&kept_key);
-                    Box::pin(self.place_note(&target, role, false, reply.clone(), order, tx))
-                        .await?
+                    Box::pin(self.place_note(
+                        &target,
+                        role,
+                        false,
+                        reply.clone(),
+                        received,
+                        defer_write,
+                        tx,
+                    ))
+                    .await?
                 }
                 Some(record) => {
                     // Every message kept but a receipt and a proof without a request names its
@@ -3813,7 +3864,8 @@ impl Paykit {
                                 role,
                                 creates,
                                 reply.clone(),
-                                order,
+                                received,
+                                defer_write,
                                 tx,
                             ))
                             .await?
@@ -3837,8 +3889,16 @@ impl Paykit {
                 None => {
                     let mut tx = Tx::default();
                     tx.delete(&kept_key);
-                    Box::pin(self.place_note(&target, role, false, reply.clone(), order, tx))
-                        .await?
+                    Box::pin(self.place_note(
+                        &target,
+                        role,
+                        false,
+                        reply.clone(),
+                        received,
+                        defer_write,
+                        tx,
+                    ))
+                    .await?
                 }
             };
             if crate::stored::later_write(placed, accepted_at, self.service_time())
