@@ -248,6 +248,16 @@ async fn pay_without_request(world: &World) -> TestResult {
     assert_eq!(reviewed.payload, "lnbc1reviewed");
     assert_eq!(reviewed.payload_hash.len(), 32);
 
+    // A usable public endpoint changes nothing for a payment that didn't choose it: it still
+    // waits for the payee's list, and nothing is paid or journaled (Paykit spec 8.4).
+    refused(
+        refusal(Box::pin(payment()).await),
+        "retry_later",
+        "waiting_for_list",
+    )?;
+    assert_eq!(calls(), 0);
+    assert!(payer.payments().await?.is_empty());
+
     // The payee replaces the payload the user reviewed: the payment bound to that review is
     // refused before anything is paid or journaled (Paykit spec 8.4).
     Box::pin(publish(&mut seller, "lnbc1public")).await?;
