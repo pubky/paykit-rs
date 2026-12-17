@@ -36,17 +36,10 @@ private func checkExecutorCheckout(
         try await wallet.finishReceive()
         let result = try await wallet.payUnderAllowance(id: request, allowance: record)
         precondition(result.publicFailures.isEmpty)
-        if let account {
-            guard case let .error(.Permanent(failure)) = result.decision else {
-                preconditionFailure("expected the per-payment limit to refuse the checkout")
-            }
-            precondition(failure.code() == "not_automatic" && account.transferCount == 0)
-        } else {
-            guard case let .error(.NeedsUser(failure)) = result.decision else {
-                preconditionFailure("expected unavailable account history to hold the payment")
-            }
-            precondition(failure.code() == "allowance_execution_held")
+        guard case let .error(.Permanent(failure)) = result.decision else {
+            preconditionFailure("expected the per-payment limit to refuse the checkout")
         }
+        precondition(failure.code() == "not_automatic" && (account?.transferCount ?? 0) == 0)
         let entries = try await wallet.payments()
         precondition(!entries.contains { $0.requestHash == request.requestHash })
     } catch {
@@ -58,8 +51,10 @@ private func checkExecutorCheckout(
     precondition(ended.status == .ended)
 }
 
-/// The shared wallet lacks account-wide history. A fresh account can verify its empty ledger
-/// and refuse the same checkout at the per-payment limit (Paykit spec 8.3).
+/// The shared wallet supplies no account-wide history: never restored, it counts usage from
+/// its own method's lookups instead. A fresh account verifies its empty history. Both refuse
+/// the same checkout at the per-payment limit (Paykit spec 8.3, Own lookups outside a
+/// restore).
 func checkExecutor(fixture: CheckoutFixture, wallet: NativeWallet) async throws {
     try await checkExecutorCheckout(fixture: fixture, wallet: wallet, account: nil)
     let account = EmptyExecutorAccount()
