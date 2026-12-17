@@ -196,19 +196,35 @@ impl crate::Paykit {
 
     /// Keep the own method's paid answer for an attempt of this app's journal, with its
     /// proof, as the recheck of a failed entry keeps it (Paykit spec 7.2): the proof then
-    /// goes to the payee, and a backup carries it in the attempt's facts. An attempt the
-    /// journal no longer holds keeps the sighting the reconciliation writes.
+    /// goes to the payee, and a backup carries it in the attempt's facts. Every paid answer
+    /// also leaves a sighting of the payment, an attempt the journal no longer holds or
+    /// whose payment the pay flow still finishes included.
     async fn keep_own_paid(
         &mut self,
         attempt: AttemptId,
         obligation: [u8; 32],
         paid: crate::rail::RailPaid,
     ) -> crate::Result<()> {
-        let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
+        let entry = self.journal_entry_on(&attempt, &obligation).await?;
+        // The sighting first, for every entry: one the pay flow still owns, or one the journal
+        // no longer holds, keeps at least that (Paykit spec 7.1, No new attempt once paid).
+        // An entry with no deadline left keeps it as one without a deadline does.
+        let deadline = entry.as_ref().and_then(|entry| entry.deadline);
+        self.saw_paid(
+            &attempt,
+            obligation,
+            crate::journal::PaidSource::PaidHistory,
+            deadline,
+        )
+        .await?;
+        let Some(mut entry) = entry else {
             return Ok(());
         };
-        entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
-        let deadline = entry.deadline;
+        // Only a finished entry learns the proof here ([`Self::keep_paid_answer`]); its claim
+        // shows `failed` as the recheck reads it.
+        if entry.stage == crate::journal::Stage::Finished {
+            entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
+        }
         self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, false)
             .await
     }
@@ -429,17 +445,21 @@ fn reconciled_usage(
             // releases, and one it shows pending stays reserved in the lifetime amount, while
             // its claim shows the failure and after the claim is gone (Paykit spec 8.3,
             // `failed` releases and Pending holds a failure; Paykit wire 5.5, Counting). A
-            // claim that still shows the attempt open or `unknown` doesn't agree with the
-            // ledger's failure and holds the ledger, unless a proof or a `done` shows it paid.
+            // claim that still shows the attempt open or `unknown`, or a view that can't show
+            // whether the claim is gone, holds the ledger, unless a proof or a `done` shows it
+            // paid.
             Some(_) => {
                 let settled =
                     payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done);
                 let failed_claim =
                     claim.is_some_and(|claim| matches!(claim.state, ClaimState::Failed { .. }));
+                // Gone only when no read shows anything of it: an unverified or uncertain view
+                // is kept in `unverified`.
+                let claim_gone = claim.is_none() && !unverified.contains_key(&id);
                 match &handoff.outcome {
                     RailOutcome::Paid(_) => {}
                     RailOutcome::Failed | RailOutcome::Pending
-                        if settled || failed_claim || claim.is_none() => {}
+                        if settled || failed_claim || claim_gone => {}
                     RailOutcome::Failed | RailOutcome::Pending => return None,
                 }
             }
@@ -1064,6 +1084,20 @@ mod tests {
             },
         )]);
         assert!(read(handoff.clone(), &open).is_none());
+        // A view that can't show whether the claim is gone, kept as shown, holds.
+        let uncertain = reconciled_usage(
+            vec![handoff.clone()],
+            &terms,
+            &ledger,
+            &HashMap::new(),
+            &HashMap::from([(id, ClaimShows::Gone)]),
+            &mut HashMap::new(),
+            HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            100_000_000,
+        );
+        assert!(uncertain.is_none());
         let mut different = handoff.clone();
         different.amount.value = Decimal::new("69").unwrap();
         assert!(read(different, &claims).is_none());

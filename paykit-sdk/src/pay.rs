@@ -7962,9 +7962,18 @@ impl Paykit {
             }
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
-            // wallet-wide stop ends the call; the entries after it are asked all the same.
-            let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
-            self.note_lookup(attempt_id, answer.as_ref().ok().cloned());
+            // wallet-wide stop ends the call; the entries after it are asked all the same. An
+            // attempt this resume already asked about takes that answer, and one whose lookup
+            // failed waits for the next resume (Paykit spec 7.2).
+            let answer = match self.resume_lookups.get(&attempt_id) {
+                Some(Some(answer)) => Ok(answer),
+                Some(None) => continue,
+                None => {
+                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                    self.note_lookup(attempt_id, answer.as_ref().ok().cloned());
+                    answer
+                }
+            };
             let answer = match answer {
                 Ok(answer) => answer,
                 Err(error) => {

@@ -1153,6 +1153,18 @@ impl Paykit {
                     ClaimClass::Verified(claim) => {
                         claims.insert(entry.attempt_id, claim);
                     }
+                    // An uncertain view, or one that still lists the attempt without its
+                    // bound opening, doesn't establish that the claim is gone: it is kept as
+                    // shown, so the count doesn't take the claim as gone (Paykit spec 8.3).
+                    ClaimClass::Shown(super::ClaimShows::Gone)
+                        if read.is_some_and(|read| {
+                            read.view.rebuilt
+                                || read.view.divergent
+                                || read.view.attempt(&entry.attempt_id.to_bytes()).is_some()
+                        }) =>
+                    {
+                        unverified.insert(entry.attempt_id, super::ClaimShows::Gone);
+                    }
                     ClaimClass::Shown(super::ClaimShows::Gone) => {}
                     ClaimClass::Shown(shown) => {
                         unverified.insert(entry.attempt_id, shown);
