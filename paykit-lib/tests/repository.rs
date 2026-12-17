@@ -5,18 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Broken links, as `(file, target)`, that are fixed on the spec branch, not here.
-const LINK_EXCEPTIONS: &[(&str, &str)] = &[
-    // Library files that do not exist on this branch; spec files change on master.
-    (
-        "specs/payment-endpoint-identifier.md",
-        "../paykit-lib/src/payment_endpoint.rs",
-    ),
-    (
-        "specs/payment-endpoint-identifier.md",
-        "../paykit-lib/README.md",
-    ),
-];
+/// Broken links in specifications, as `(file, target)`: a specification changes in its own
+/// pull request, which removes its entry here.
+const LINK_EXCEPTIONS: &[(&str, &str)] = &[(
+    "specs/payment-endpoint-identifier.md",
+    "../paykit-lib/README.md",
+)];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -40,6 +40,7 @@ const FORBIDDEN_LIB_DEPENDENCIES: &[&str] = &[
     "paykit-sdk",
     "paykit-ffi",
     "paykit-solver",
+    "paykit-browser",
 ];
 
 /// Constructs that read a clock, do I/O, run async code or hold global state. Each is matched

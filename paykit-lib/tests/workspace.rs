@@ -14,6 +14,7 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("paykit-lib", "test-vectors"),
     ("paykit-sdk", "test-support"),
     ("paykit-ffi", "test-wallet"),
+    ("paykit-browser", "test-support"),
     ("pubky-dispatch", "test-util"),
     ("pubky-dispatch-core", "test-vectors"),
     ("pubky-dispatch-client", "test-support"),
@@ -24,7 +25,21 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
 const HARNESS: &str = "pubky-dispatch-harness";
 
 /// The Paykit crates this file states rules for; every member is inspected.
-const KNOWN_CRATES: &[&str] = &["paykit-lib", "paykit-sdk", "paykit-ffi", "paykit-solver"];
+const KNOWN_CRATES: &[&str] = &[
+    "paykit-lib",
+    "paykit-sdk",
+    "paykit-ffi",
+    "paykit-solver",
+    "paykit-browser",
+    BROWSER_RIG,
+];
+
+/// The browser rig's test bundle, the one member that is itself a test: it turns on test-only
+/// features, so no other member depends on it.
+const BROWSER_RIG: &str = "paykit-browser/rig/harness";
+
+/// The package name of [`BROWSER_RIG`].
+const BROWSER_RIG_PACKAGE: &str = "paykit-browser-harness";
 
 fn workspace_members() -> Vec<String> {
     let members = members(&fs::read_to_string(root().join("Cargo.toml")).expect("root manifest"));
@@ -102,7 +117,9 @@ fn test_workspace_dependencies_point_one_way() {
         "paykit-sdk builds on paykit-lib"
     );
     for name in all_dependencies(&sdk) {
-        assert_ne!(name, "paykit-ffi", "paykit-sdk never depends on paykit-ffi");
+        for bindings in ["paykit-ffi", "paykit-browser"] {
+            assert_ne!(name, bindings, "paykit-sdk never depends on {bindings}");
+        }
         // Routing is a layer above the protocol (specs/v0.2/capabilities-and-routing.md).
         assert_ne!(
             name, "paykit-solver",
@@ -164,7 +181,15 @@ fn test_workspace_production_builds_enable_no_test_feature_or_harness() {
         }
     }
     for krate in workspace_members() {
-        let problems = production_problems(&krate, &member(&krate));
+        if krate == BROWSER_RIG {
+            continue;
+        }
+        let manifest = member(&krate);
+        assert!(
+            !all_dependencies(&manifest).contains(&BROWSER_RIG_PACKAGE),
+            "{krate} depends on the browser rig's test bundle"
+        );
+        let problems = production_problems(&krate, &manifest);
         assert!(problems.is_empty(), "{krate}: {problems:?}");
     }
 }
