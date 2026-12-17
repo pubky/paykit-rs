@@ -25,7 +25,7 @@ require_file "$work/kotlin/$kotlin"
     fail "The generated Kotlin was not prepared by prepare-bindings.py"
 abis=(arm64-v8a armeabi-v7a x86_64)
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 --platform 28 -o "$work/jniLibs" \
-    build --locked --release -p paykit-ffi --lib
+    build --locked --profile release-smaller -p paykit-ffi --lib
 for abi in "${abis[@]}"; do
     require_file "$work/jniLibs/$abi/libpaykit.so"
 done

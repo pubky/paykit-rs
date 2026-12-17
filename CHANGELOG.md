@@ -7,6 +7,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The Android library is built for size (opt-level `s`, LTO, one
+  codegen unit), so its arm64 library shrinks from 34.2 MB to 18.5 MB
+  and its armeabi-v7a library from 24.1 MB to 13.2 MB.
 - The iOS XCFramework keeps its header and module map in a `PaykitFFI`
   folder again, as 0.1 did, so an app can link it beside another static
   XCFramework whose module map sits at the top, such as bitkit-core's.
