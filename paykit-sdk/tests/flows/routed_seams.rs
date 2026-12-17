@@ -2443,6 +2443,61 @@ async fn test_staged_calls_answer_resolved_after_a_resume_ended_the_wait() {
 }
 
 #[tokio::test]
+async fn test_staged_calls_answer_resolved_after_another_app_resolved_the_attempt() {
+    // Another own app resolved the waiting attempt on its claim, and this app learns it from
+    // the first staged call, or from a resume (Paykit spec 7.2).
+    for resume_first in [false, true] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.31", w.clock.now_ms())).await;
+        let mut phone = w.wallet("phone").await;
+        phone.receive(None).await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        phone
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                paykit_sdk::Resolution::Done,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        if resume_first {
+            wallet.resume_payments().await.unwrap();
+        }
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_its_own_user_resolved_the_attempt() {
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.32", w.clock.now_ms())).await;
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        wallet
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                resolution,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
 async fn test_staged_calls_answer_resolved_while_the_failed_is_still_being_written() {
     // `fail_staged_attempt` journals the failure, and the batch that writes `failed` is
     // refused, as a crash before it would leave it: the entry still writes its `failed`, and

@@ -5826,6 +5826,7 @@ impl Paykit {
                 .await
             }
             outcome => {
+                entry.end_unfunded();
                 entry.clear_staged_commit();
                 on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
                 return Ok(PayOutcome::Resolved { attempt_id });
@@ -7667,6 +7668,7 @@ impl Paykit {
                 });
                 match (claim.as_ref(), shown) {
                     (_, Some((_, outcome @ (Outcome::Done | Outcome::Failed), ..))) => {
+                        entry.end_unfunded();
                         entry.clear_staged_commit();
                         on_heap(|| self.finish_resolved(&mut entry, outcome)).await?;
                     }

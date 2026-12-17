@@ -965,6 +965,7 @@ impl Paykit {
                     && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
+                entry.end_unfunded();
                 entry.clear_staged_commit();
                 entry.stage = Stage::Finished;
                 if ask {
@@ -998,6 +999,7 @@ impl Paykit {
             }
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
+            entry.end_unfunded();
             entry.clear_staged_commit();
             entry.stage = Stage::Finished;
             batch = batch.local(self.journal_write(entry)?);
