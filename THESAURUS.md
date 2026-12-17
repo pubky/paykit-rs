@@ -14,7 +14,7 @@
 - **Definition**: The whole Paykit system/product: Paykit Protocol, Paykit Library and Paykit SDK, and the payment flows, Allowances and Private Payment Lists they carry.
 - **NOT**: Only the protocol layer, only one Rust crate, or the Pubky Dispatch it runs on.
 - **Synonyms to AVOID**: Paykit SDK when referring to the whole product
-- **Related terms**: Paykit Protocol, Paykit Library, Paykit SDK, Pubky Dispatch
+- **Related terms**: Paykit Protocol, Paykit Library, Paykit SDK, Paykit Router, Pubky Dispatch
 
 ### Paykit Protocol
 - **Definition**: The rules Paykit's apps follow on top of the Pubky Dispatch, defined in `specs/v0.2/`: Paykit's scopes and the Dispatch permissions each needs, its message kinds and bodies, its collections and their policies, the payment flows, Allowances, recurring requests and labelled selling scopes (Paykit spec, Dispatch spec 1).

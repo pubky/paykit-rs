@@ -1,7 +1,7 @@
 //! # paykit-router
 //!
-//! The Paykit Router: given the routes a wallet can pay a Payee by, it ranks them in the
-//! user's preference mode, `cheapest`, `fastest` or `most_private`, as
+//! The Paykit Router: it plans, ranks and executes the routes a wallet can pay a Payee by, ranking
+//! them in the user's preference mode, `cheapest`, `fastest` or `most_private`, as
 //! `specs/router/router-modes.md` specifies.
 //!
 //! - [`rank`] orders candidates by the facts adapters supply ([`Candidate`]); it knows no provider
