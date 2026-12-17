@@ -908,11 +908,13 @@ each once the user has seen it. Use the app-wide `App::ack_events` only after th
 other responsible protocols have handled their duties too.
 
 No app can delete an activity record or a Private Payment List in v0.2 (Paykit
-spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. The
-wallet also keeps its own copy of each receipt it verified:
-`Paykit::retained_payee_receipts` lists them for the payment history. For a
-one-time request, continue calling `receive(None)` after a restart or backup
-restore, so the next scheduled poll can report the new cursor to the service.
+spec 6, No deletes in v0.2), so the wallet never writes a deleted one back. A
+payee's wallet also keeps its own copy of each receipt it issued or verified:
+`Paykit::retained_payee_receipts` lists them for the payment history. A payer's
+wallet lists the receipts it received with `Paykit::receipts(ReceiptsOf::All)`.
+For a one-time request, continue calling `receive(None)` after a restart or
+backup restore, so the next scheduled poll can report the new cursor to the
+service.
 
 | Case | What to show or do |
 |---|---|
