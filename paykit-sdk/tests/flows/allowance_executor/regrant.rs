@@ -154,18 +154,23 @@ async fn test_allowance_regrant_after_a_provider_loss_writes_the_current_generat
 
 #[tokio::test]
 async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() {
-    // The shared post-loss hold on one-time payments answers first, before and after the
-    // regrant (Paykit spec 8.1, 8.3).
+    // After the loss a one-time request under the Allowance pays nothing: before the regrant
+    // the Allowance asks for the user's confirmation, and after it, it doesn't resume
+    // (Paykit spec 8.3).
     let (w, mut payer, mut shop, key) = Box::pin(granted_then_lost()).await;
-    let held_for_good = Refusal::NotAutomatic(
-        "Paykit spec 8.1: automatic one-time payments are held for good after a provider loss"
-            .into(),
-    );
+    let not_resumed = Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AllowanceNotResumed);
     let one_time = |w: &World| draft("1", w.clock.now_ms());
     let request = Box::pin(request_from(&mut shop, payer.identity(), one_time(&w))).await;
     Box::pin(payer.receive(None)).await.unwrap();
     let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
-    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&held_for_good));
+    let refused = paid.outcome.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::AllowanceConfirmationNeeded { .. })
+        ),
+        "{refused}"
+    );
     let hold = payer.allowance(&key).await.unwrap().hold;
     Box::pin(payer.confirm_allowance_executor(&hold, UserConfirmed::new()))
         .await
@@ -176,7 +181,7 @@ async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() 
     );
     assert!(!payer.allowance(&key).await.unwrap().confirmation_needed);
     let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
-    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&held_for_good));
+    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&not_resumed));
     assert!(w.rail.all_executions().is_empty());
 }
 

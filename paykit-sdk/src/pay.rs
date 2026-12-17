@@ -1091,22 +1091,26 @@ impl AutomaticHold {
     /// it.
     pub(crate) fn refusal(self) -> Refusal {
         match self {
-            // A floor not read yet: a later read tells it. One that doesn't read, or is gone,
-            // is no wait: the request is paid by hand, as under any hold below.
+            // A floor not read yet: a later read tells it. One that is gone is no wait: the
+            // request is paid by hand, as under any hold below.
             Self::Floor(crate::floor::SharedFloor::Unknown(crate::floor::FloorUnknown::Unread)) => {
                 Refusal::NotNow(crate::NotNowReason::ReadAgain(
                     "this request is held from automatic payment while the block floor isn't \
                      known",
                 ))
             }
-            // Held for good (Paykit wire 5.6, Divergent floor): the refusal that names it.
-            Self::Floor(crate::floor::SharedFloor::Divergent) => Refusal::FloorHeld,
+            // Rewritten at the next receive of an app holding `paykit_pay` (Paykit wire 5.6,
+            // Rewriting the floor).
+            Self::Floor(crate::floor::SharedFloor::Rewrite(_)) => {
+                Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                    "this request is held from automatic payment until the block floor is \
+                     rewritten",
+                ))
+            }
             Self::Blocked
             | Self::Floor(
                 crate::floor::SharedFloor::Known(_)
-                | crate::floor::SharedFloor::Unknown(
-                    crate::floor::FloorUnknown::Unreadable | crate::floor::FloorUnknown::Gone,
-                ),
+                | crate::floor::SharedFloor::Unknown(crate::floor::FloorUnknown::Gone),
             )
             | Self::Restore
             | Self::Paused => Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic),
@@ -1289,7 +1293,6 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::NotCurrent(_)
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
-        | Refusal::FloorHeld
         | Refusal::Usage(_)
         | Refusal::RecordHeld(_)
         | Refusal::CertificateRefused(_)
@@ -2394,9 +2397,13 @@ impl Paykit {
         if body.is_recurring() {
             return Err(Refusal::Recurring.into());
         }
-        // No automatic one-time payment under the shared post-loss hold (Paykit spec 8.1).
-        if by == Initiator::Automatic && self.shared_loss_hold().await? {
-            return Err(Refusal::NotAutomatic(crate::loss::SHARED_LOSS_HOLD.into()).into());
+        // No automatic one-time payment while the block floor needs rewriting (Paykit wire
+        // 5.6, Rewriting the floor).
+        if by == Initiator::Automatic {
+            let floor = self.shared_floor().await?;
+            if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
+                return Err(AutomaticHold::Floor(floor).refusal().into());
+            }
         }
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
@@ -9043,16 +9050,16 @@ impl Paykit {
             }));
         }
         let stored = stored.clone();
-        // The shared post-loss hold, judged at both collects by the newest own `identity.json`
-        // verified, holds every automatic handoff of a one-time request, a repeat included
-        // (Paykit spec 8.1).
-        if self.shared_loss_hold().await? {
-            return Ok(None);
-        }
         let Some(floor) = on_heap(|| self.floor_read_now()).await? else {
             return Ok(None);
         };
-        if judge && self.floor_holds_read(&stored, floor.as_ref()).await? {
+        // A floor that can't be read or needs rewriting, judged at both collects by the newest
+        // own `identity.json` verified, holds every automatic handoff of a one-time request, a
+        // repeat included (Paykit spec 8.1; Paykit wire 5.6, Final handoff authorization).
+        if self
+            .floor_holds_read(&stored, floor.as_ref(), judge)
+            .await?
+        {
             return Ok(None);
         }
         Ok(Some(SharedState {
@@ -10506,27 +10513,23 @@ mod tests {
     }
 
     #[test]
-    fn test_pay_automatic_hold_names_a_divergent_floor() {
-        assert_eq!(
-            AutomaticHold::Floor(crate::floor::SharedFloor::Divergent).refusal(),
-            Refusal::FloorHeld
-        );
-    }
-
-    #[test]
     fn test_pay_automatic_hold_waits_for_a_floor_not_known() {
         use crate::floor::{FloorUnknown, SharedFloor};
-        assert!(matches!(
-            AutomaticHold::Floor(SharedFloor::Unknown(FloorUnknown::Unread)).refusal(),
-            Refusal::NotNow(crate::NotNowReason::ReadAgain(why)) if why.contains("block floor")
-        ));
-        // A floor that doesn't read, or is gone, is no wait a read clears: paid by hand.
-        for durable in [FloorUnknown::Unreadable, FloorUnknown::Gone] {
-            assert_eq!(
-                AutomaticHold::Floor(SharedFloor::Unknown(durable)).refusal(),
-                Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic)
-            );
+        // A floor not read yet, and one that needs rewriting, are waits a receive clears.
+        for wait in [
+            SharedFloor::Unknown(FloorUnknown::Unread),
+            SharedFloor::Rewrite(Some(5)),
+        ] {
+            assert!(matches!(
+                AutomaticHold::Floor(wait).refusal(),
+                Refusal::NotNow(crate::NotNowReason::ReadAgain(why)) if why.contains("block floor")
+            ));
         }
+        // A floor that is gone is no wait a read clears: paid by hand.
+        assert_eq!(
+            AutomaticHold::Floor(SharedFloor::Unknown(FloorUnknown::Gone)).refusal(),
+            Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic)
+        );
     }
 
     #[test]

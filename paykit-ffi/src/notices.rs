@@ -50,23 +50,14 @@ pub enum WalletNoticeKind {
     SettlementCreditedElsewhere,
     /// A bounded recovery family discarded a window before a request covering it was delivered.
     DroppedMessagesLost,
-    /// The identity's block floor is held after it was seen divergent: no automatic one-time
-    /// payment goes and each request can still be paid by hand. Shown once, and again at each
-    /// reopen.
-    BlockFloorHeld,
-    /// A block floor raise the wallet owes isn't written yet, with no divergence hold: until it
-    /// is, an unblocked sender's one-time requests wait and it is asked nothing, and while a
-    /// widening's raise waits no one is asked to re-send. The wallet tries again at the next
-    /// receive, then after a wait of one minute doubling to ten, ended early when the floor
-    /// changes or becomes readable or a new raise is owed.
-    /// Shown once per load while it stands; it goes when the raise is written, or when the
-    /// divergence hold stands, which its own notice tells.
+    /// A block floor raise the wallet owes, or the floor's rewrite, isn't written yet: until it
+    /// is, an unblocked sender's one-time requests wait and it is asked nothing, while a
+    /// widening's raise waits no one is asked to re-send, and while the floor needs rewriting
+    /// no one-time request is paid automatically. The wallet tries again at the next receive,
+    /// then after a wait of one minute doubling to ten, ended early when the floor changes or
+    /// becomes readable or a new raise is owed.
+    /// Shown once per load while it stands; it goes when the write is made.
     FloorRaiseWaiting,
-    /// Automatic one-time payments for the identity, and resume repeats of one-time payments,
-    /// the user's own included, are held for good after a provider loss; each request can
-    /// still be paid by hand, and Billing Periods and payments without a request go on.
-    /// Shown once, and again after each reopen.
-    AutomaticPaymentsHeld,
     /// The record no longer shows this stop, and the request or Allowance is still open
     /// (Paykit spec 7.2).
     StopNotRecorded,
@@ -97,9 +88,7 @@ impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
             K::SettlementCreditedTwice => Self::SettlementCreditedTwice,
             K::SettlementCreditedElsewhere => Self::SettlementCreditedElsewhere,
             K::DroppedMessagesLost => Self::DroppedMessagesLost,
-            K::BlockFloorHeld => Self::BlockFloorHeld,
             K::FloorRaiseWaiting => Self::FloorRaiseWaiting,
-            K::AutomaticPaymentsHeld => Self::AutomaticPaymentsHeld,
             K::PublicEndpointChangeNotPublished => Self::PublicEndpointChangeNotPublished,
             _ => Self::Other,
         }

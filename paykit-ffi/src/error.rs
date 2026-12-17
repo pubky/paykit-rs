@@ -335,8 +335,6 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         K::IdentityUnconfirmed => (NeedsUser, "identity_unconfirmed"),
         K::ScopeMissing { .. } => (NeedsUser, "scope_missing"),
         K::NotSubscribed => (NeedsUser, "not_subscribed"),
-        // No wait lifts it, only the shared post-loss hold standing too; the user pays by hand.
-        K::FloorHeld => (NeedsUser, "floor_held"),
         // Confirmed with `confirm_allowance_executor` once the user has seen the Allowance.
         K::AllowanceConfirmationNeeded { .. } => (NeedsUser, "allowance_confirmation_needed"),
         // The user answers first, or is shown a hold on one record; every reason of this
@@ -423,7 +421,6 @@ fn held_for_user_code(reason: &crate::HeldForUserKind) -> &'static str {
         R::CancellationOrderUnknown => "cancellation_order_unknown",
         R::PublicationConflict => "publication_conflict",
         R::RecordUnreadable => "record_unreadable",
-        R::FloorRecordUnreadable => "floor_record_unreadable",
         R::AllowanceNotResumed => "allowance_not_resumed",
         R::AllowanceNotResumedAfterRestore => "allowance_not_resumed_after_restore",
         R::AllowanceExecutionHeld => "allowance_execution_held",

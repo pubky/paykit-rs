@@ -1555,8 +1555,9 @@ impl Paykit {
                 .app
                 .record_key(&crate::floor::floor_target(&self.identity()))?
         {
-            // Kept before the event is taken, held or not (Paykit wire 5.6, Divergent floor).
-            return self.keep_floor(crate::floor::FloorKept::divergent()).await;
+            // Kept before the event is taken, held or not: the floor needs rewriting (Paykit
+            // wire 5.6, Rewriting the floor).
+            return self.keep_floor_divergent().await;
         }
         let (marked, Some(view)) = self.mark_and_view(record).await? else {
             return Ok(());
@@ -1981,13 +1982,17 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
         let record = &shown.record;
-        // The floor's divergence is no record the user confirms (`crate::floor`).
+        // The floor's divergence is no record the user confirms: the floor is rewritten
+        // (`crate::floor`).
         if *record
             == self
                 .app
                 .record_key(&crate::floor::floor_target(&self.identity()))?
         {
-            return Err(Refusal::FloorHeld.into());
+            return Err(Refusal::Usage(
+                "Paykit wire 5.6: the block floor is rewritten, not confirmed".into(),
+            )
+            .into());
         }
         let (marked, view) = self.mark_and_view(record).await?;
         if marked == Marked::Clear && !view.is_some_and(|view| view.divergent) {

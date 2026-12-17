@@ -46,7 +46,7 @@
 //! | `xr/<record key>` | an approval for execution a restore carried, which counts once its verdict is clean | |
 //! | `xa/<record key>/<hold identifier>` | the user approved automatic execution of an Allowance under that hold; only the current hold's approval lets a first grant go without a new confirmation | |
 //! | `pl` | the latest provider-loss boundary followed, retained across restore (`loss.rs`, Paykit spec 7.3) | |
-//! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; the shared post-loss hold stands while it is set (`loss.rs`, Paykit spec 8.1) | |
+//! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore (`loss.rs`, Paykit spec 7.3) | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
@@ -75,8 +75,8 @@
 //! | `dl` | the deny list as the app last read it, with this app's blocks kept unanswered (`bk/`), for the views and a payment the user starts (Paykit spec 8.1) | |
 //! | `fg` | the flagged senders as the app last read them, at most `MAX_FLAGGED_COPY`; absent while not known, which holds the asks of block marks (`marks.rs`); never restored | |
 //! | `bf` | the raise of the identity's block floor this app owes: the latest of the latest times of the block marks gone for the bound or their own expiry, and of a restore's first read of the lists; written to the shared `block_floor` record before the block marks ask and with any ask, and deleted in that batch; applied as a floor meanwhile (`crate::floor`) | yes |
-//! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and whether it has seen the record divergent, the durable divergence hold; both only grow, and an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
-//! | `rr` | the block floor raises this app owes, tried and left unwritten for a cause other than the divergence hold: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
+//! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and the generation it saw it in, the newest generation it saw the record live in, and the write it held when it last saw the record divergent; an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
+//! | `rr` | the block floor raises this app owes, tried and left unwritten: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
 //! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); never restored | |
 //! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
 //! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
@@ -2395,7 +2395,7 @@ pub(crate) mod key {
     pub(crate) const MISSED_HOLD: &str = "mh";
     pub(crate) const LOSS_BOUNDARY: &str = "pl";
     /// The newest provider loss this app recorded, by the generation recovered at
-    /// (`crate::loss`, the shared post-loss hold).
+    /// (`crate::loss`).
     pub(crate) const LOSS_RECORDED: &str = "rl";
     /// A floor raise tried and left unwritten (`crate::floor::RaiseRetry`).
     pub(crate) const RAISE_RETRY: &str = "rr";
@@ -3909,19 +3909,20 @@ mod tests {
     #[test]
     fn test_floor_kept_binds_to_its_key_and_is_never_empty() {
         use crate::floor::FloorKept;
-        let kept = serde_json::json!({ "seen_ms": 70, "live_in": 2, "divergent": true });
+        let kept = serde_json::json!({
+            "seen_ms": 70, "seen_in": 2, "live_in": 2, "divergent_at": [2, 3]
+        });
         assert!(reads::<FloorKept>(key::FLOOR_KEPT, kept.clone()));
-        assert!(reads::<FloorKept>(
-            key::FLOOR_KEPT,
-            serde_json::json!({ "seen_ms": null, "live_in": null, "divergent": true })
-        ));
+        let none = serde_json::json!({
+            "seen_ms": null, "seen_in": null, "live_in": null, "divergent_at": null
+        });
+        let mut divergent = none.clone();
+        divergent["divergent_at"] = serde_json::json!([0, 0]);
+        assert!(reads::<FloorKept>(key::FLOOR_KEPT, divergent));
         assert!(!reads::<FloorKept>(key::BLOCK_FLOOR, kept.clone()));
-        assert!(!reads::<FloorKept>(
-            key::FLOOR_KEPT,
-            serde_json::json!({ "seen_ms": null, "live_in": null, "divergent": false })
-        ));
+        assert!(!reads::<FloorKept>(key::FLOOR_KEPT, none));
         // Every member is present: none missing, none unknown.
-        for member in ["seen_ms", "live_in", "divergent"] {
+        for member in ["seen_ms", "seen_in", "live_in", "divergent_at"] {
             let mut missing = kept.clone();
             missing.as_object_mut().unwrap().remove(member);
             assert!(!reads::<FloorKept>(key::FLOOR_KEPT, missing), "{member}");
@@ -4708,16 +4709,8 @@ mod tests {
             ),
             (key::FLOOR_KEPT.into(), StateKey::FloorKept),
             (
-                key::identity_notice(crate::notices::NoticeKind::BlockFloorHeld),
-                StateKey::IdentityNotice(crate::notices::NoticeKind::BlockFloorHeld),
-            ),
-            (
                 key::identity_notice(crate::notices::NoticeKind::FloorRaiseWaiting),
                 StateKey::IdentityNotice(crate::notices::NoticeKind::FloorRaiseWaiting),
-            ),
-            (
-                key::identity_notice(crate::notices::NoticeKind::AutomaticPaymentsHeld),
-                StateKey::IdentityNotice(crate::notices::NoticeKind::AutomaticPaymentsHeld),
             ),
             (
                 key::endpoint_change_notice(&[6; 32]),

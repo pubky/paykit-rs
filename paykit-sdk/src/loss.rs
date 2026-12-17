@@ -30,21 +30,15 @@
 //! An obligation the app can't place before or after the loss, such as one whose request it
 //! can't date, is in doubt.
 //!
-//! **The shared post-loss hold** (Paykit spec 8.1, Blocked counterparties; Paykit wire 5.6):
-//! apart from that doubt, once the newest own `identity.json` the app has verified carries a
-//! non-null `recovery_from`, or the app holds a recorded loss (`p/rl`, kept from the
-//! installation over an in-place restore, `p/pl`, or a loss the client follows before its
-//! step has run), no own app pays a one-time request automatically or
-//! repeats a one-time payment on a resume, the repeat of an attempt its user started included
-//! ([`Paykit::shared_loss_hold`]). A higher block floor may have existed only at the lost
-//! provider, and nothing at the replacement bounds it. `recovery_from` stays in every later
-//! `identity.json` until a later loss replaces it (Dispatch spec 4.3), so the hold holds through
-//! moves and key changes, at every own app, one that joins or is restored later included.
-//! Nothing in v0.2 lifts it: a user's statement that an obligation wasn't paid before the loss
-//! ends only that obligation's doubt for a payment by hand. A payment the user starts by hand
-//! still goes, as do Billing Periods, payments without a request, stops and receipts, and a
-//! history lookup by attempt ID, which only reads. A cooperative move or a key change in place
-//! with `recovery_from: null` and no recorded loss holds nothing.
+//! **An app added after the loss** keeps no recorded loss of its own: it takes the loss's time
+//! from the first block floor it reads that is proved in a generation after the loss, less the
+//! clock tolerance, and keeps it as the loss's boundary, in its backup too
+//! ([`Paykit::keep_loss_from_floor`]). That floor is at least the end of the residual window plus
+//! the tolerance, as the rewrite after a loss writes it (`crate::floor`), so every obligation
+//! dated before the end of the window stays in doubt, and a later raise puts no newer one in
+//! doubt. Until it reads one, every obligation is in doubt.
+//! The block floor needs rewriting after a loss (`crate::floor`), which holds every automatic
+//! one-time payment until it is rewritten.
 
 use paykit_lib::periods::PeriodRef;
 use paykit_lib::records::StoredMessage;
@@ -63,10 +57,6 @@ use crate::state::{self, key};
 mod reports;
 pub use reports::{RecoveryMembers, RecoveryReport};
 
-/// The reason of a [`crate::Refusal::NotAutomatic`] under the shared post-loss hold.
-pub(crate) const SHARED_LOSS_HOLD: &str =
-    "Paykit spec 8.1: automatic one-time payments are held for good after a provider loss";
-
 /// The reason of a [`crate::Refusal::MayBePaid`] for an obligation a provider loss leaves
 /// in doubt.
 pub(crate) const LOSS_DOUBT: &str =
@@ -84,7 +74,8 @@ pub struct LossBoundary {
     /// generation.
     pub(crate) generation: u64,
     /// When the loss was declared: the recovery record's service time, in Unix
-    /// milliseconds; 0 when the client doesn't know it yet.
+    /// milliseconds; 0 when the client doesn't know it yet. For a loss taken from the block
+    /// floor ([`Paykit::keep_loss_from_floor`]), the end of its window stands for it.
     pub(crate) declared_at_ms: u64,
     /// Until when an attempt could have been authorized at the old service: the declaration
     /// plus the residual window and the offset between the services' clocks.
@@ -179,8 +170,7 @@ pub(crate) fn loss_writes(
 /// kept before it.
 fn writes_over(kept: Option<LossBoundary>, boundary: LossBoundary) -> Result<Vec<LocalWrite>> {
     let put = || state::local_put(key::LOSS_BOUNDARY, &boundary);
-    // The recorded loss the shared post-loss hold reads (module docs), never lowered: an
-    // older loss writes nothing at all.
+    // The recorded loss, never lowered: an older loss writes nothing at all.
     let recorded = || state::local_put(key::LOSS_RECORDED, &boundary.generation);
     Ok(match kept {
         Some(kept) if kept.generation > boundary.generation => Vec::new(),
@@ -406,21 +396,40 @@ impl Paykit {
         })
     }
 
-    /// Whether the shared post-loss hold stands (module docs): the newest own `identity.json`
-    /// the app has verified carries a non-null `recovery_from`, or the app holds a recorded
-    /// loss, kept or followed, or an active unverified chain gap. Having none gives no
-    /// clearance by itself: the identity decides.
+    /// Keep the time of the provider loss at `lost`, the generation the newest own
+    /// `identity.json` names lost, from `floor_ms`, a block floor this app read proved in
+    /// `generation`, after the loss, when it keeps no recorded loss covering it, as an app added
+    /// after the loss keeps none (module docs; Paykit spec 7.3): the end of the loss's window
+    /// is that floor less the clock tolerance. It is kept once: a later raise doesn't move it.
     ///
     /// # Errors
     ///
     /// A store failure, or a kept loss that doesn't read.
-    pub(crate) async fn shared_loss_hold(&self) -> Result<bool> {
-        if self.app.own_identity().body().recovery_from.is_some()
-            || self.local_get::<u64>(key::LOSS_RECORDED).await?.is_some()
-        {
-            return Ok(true);
+    pub(crate) async fn keep_loss_from_floor(
+        &mut self,
+        lost: u64,
+        generation: u64,
+        floor_ms: u64,
+    ) -> Result<()> {
+        let covered = self
+            .real_decisive_loss()
+            .await?
+            .is_some_and(|loss| loss.boundary.generation > lost);
+        if covered {
+            return Ok(());
         }
-        Ok(!matches!(self.loss_state().await?, LossState::None))
+        let until = floor_ms.saturating_sub(CLOCK_TOLERANCE_MS);
+        let boundary = LossBoundary {
+            generation,
+            declared_at_ms: until,
+            uncertain_until_ms: until,
+        };
+        let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
+        let writes = writes_over(kept, boundary)?;
+        self.app
+            .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+            .await?;
+        Ok(())
     }
 
     /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
@@ -547,8 +556,8 @@ impl Paykit {
     /// Record the user's statement about a one-time obligation before `loss`, the provider loss its
     /// doubt named when the user was shown it (Paykit spec 7.3): its doubt after the loss
     /// ends, for it alone, so a payment of it by hand goes as any other, the claim's own doubt
-    /// still counting. It lifts no automatic payment: the shared post-loss hold stands while
-    /// the app holds that loss (module docs). The host asks only after showing the user that another own app may
+    /// still counting. It lifts no automatic payment: the obligation stays dated before the
+    /// floor rewritten after the loss (`crate::floor`). The host asks only after showing the user that another own app may
     /// have paid it at the old service: the obligation is the one a
     /// [`crate::Refusal::MayBePaid`] showed with [`crate::PaymentDoubt::before_loss`]. A
     /// payment the user makes over that doubt instead

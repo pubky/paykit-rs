@@ -809,6 +809,11 @@ pub struct Paykit {
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
+    /// Whether the floor may need rewriting, as the last view of it this app kept showed
+    /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
+    /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
+    /// floor).
+    pub(crate) floor_rewrite_due: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
@@ -902,6 +907,7 @@ impl Paykit {
             capability_snapshot: None,
             identity_told: Vec::new(),
             raise_unwritten: false,
+            floor_rewrite_due: false,
             lists_read_this_pass: false,
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
@@ -1061,9 +1067,6 @@ impl Paykit {
             paykit.capability_snapshot = snapshot;
             let _owed = Box::pin(paykit.tend_own_record()).await;
             paykit.capability_snapshot = None;
-            // The host hears at once of what holds the identity for good, as at a load; one that
-            // can't be told now is told at the first receive's end.
-            let _told = paykit.tell_identity_notices().await;
             Ok(paykit)
         })
         .await
@@ -1202,8 +1205,6 @@ impl Paykit {
         // A divergent record pauses even when a crash came before the receive's events
         // were taken: look at each held record once (`divergent.rs`).
         on_heap(|| self.sweep_divergent()).await?;
-        // The host hears again, at each load, of what holds the identity for good.
-        on_heap(|| self.tell_identity_notices()).await?;
         // A change the client held aside at this load is told before anything can sign.
         on_heap(|| self.settle_held_change_at_open()).await;
         // A crash between the restore's commit and clock clamp leaves the clamp for the
@@ -1289,7 +1290,6 @@ impl Paykit {
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
             // An app restored opens as one loaded does.
-            paykit.tell_identity_notices().await?;
             paykit.settle_held_change_at_open().await;
             Ok(paykit)
         })
@@ -1822,8 +1822,8 @@ impl Paykit {
         // a narrower one included: they are listed now, or stay unlisted for the next
         // receive or write (`Paykit::list_under_new_cert`).
         let records_unlisted = on_heap(|| self.list_under_new_cert()).await?;
-        // A `missed` item this read took waits for its read of the lists, with or without the
-        // divergence hold and whatever the app's scopes: it is made now, its records listed,
+        // A `missed` item this read took waits for its read of the lists, whether or not its
+        // raise can be written and whatever the app's scopes: it is made now, its records listed,
         // before any ask (Paykit wire 5.6, Raising).
         if on_heap(|| self.missed_widening_unread()).await? {
             on_heap(|| self.refresh_lists_when_due()).await?;
@@ -1862,8 +1862,9 @@ impl Paykit {
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
         on_heap(|| self.keep_held_floor()).await?;
-        // A loss followed in this read is told as at a load (`crate::loss`).
-        on_heap(|| self.tell_identity_notices()).await?;
+        // A floor that needs rewriting is written again, before the records opened under it
+        // are checked against it (`crate::floor`).
+        on_heap(|| self.rewrite_floor()).await?;
         if !on_heap(|| self.payer_waits(keys)).await? {
             on_heap(|| self.sweep_floor()).await?;
         }

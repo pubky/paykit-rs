@@ -644,8 +644,8 @@ impl Paykit {
                 continue;
             }
             // A fresh copy that still holds the sender spares the read for it, as does a floor
-            // raise owed that holds its ask while no read is due for that raise, such as one the
-            // divergence hold keeps from being written (`Paykit::raise_owed`).
+            // raise owed that holds its ask while no read is due for that raise, such as one
+            // waiting before its next try (`Paykit::raise_owed`).
             let held_by_fresh_copy = fresh_copy
                 && (self.denied_as_last_read(&mark.sender).await?
                     || kept_flagged
@@ -1278,8 +1278,8 @@ pub(crate) fn tell_lost_if_unasked(
     Ok(())
 }
 
-/// Whether a widening's commit with its raise applied: a raise that can't be written, for
-/// now or while the divergence hold stands, or that still conflicts after its retry, leaves
+/// Whether a widening's commit with its raise applied: a raise that can't be written now, or
+/// that still conflicts after its retry, leaves
 /// the widening owed, its marks and their asks unapplied, to be tried again at the next read
 /// of the lists (Paykit wire 5.6, Raising: a widening whose raise isn't applied isn't applied
 /// either). It never fails the read of the lists.

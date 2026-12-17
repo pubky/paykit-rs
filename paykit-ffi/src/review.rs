@@ -237,8 +237,7 @@ pub enum RefusalKind {
     /// under its Allowance: outside its terms, or its lifetime limit used up with nothing
     /// reserved that could come back, the Allowance the payment was reserved under expired before
     /// its first handoff, or it was set up before a provider loss and never granted here:
-    /// end it and set up a new one (Paykit spec 8.3); or, after a provider loss, the request
-    /// is one-time, under the shared post-loss hold (Paykit spec 8.1). The user may still pay it by hand.
+    /// end it and set up a new one (Paykit spec 8.3). The user may still pay it by hand.
     NotAutomatic,
     /// All retained period slots may have an open attempt.
     AttemptedPeriodsFull,
@@ -280,10 +279,6 @@ pub enum RefusalKind {
         /// The recovery step.
         reason: RecoveryNeededKind,
     },
-    /// The identity's block floor is held after it was seen divergent: no unblock or widening
-    /// that needs a raise goes, and retrying changes nothing until the shared post-loss hold
-    /// stands too.
-    FloorHeld,
     /// A value the protocol or the host gave breaks a rule: the text names it.
     Usage,
     /// A payment action is held by its record. If the payer's payment history was lost to
@@ -421,7 +416,6 @@ impl PaymentRefusal {
             Refusal::RecoveryNeeded(reason) => D::RecoveryNeeded {
                 reason: reason.into(),
             },
-            Refusal::FloorHeld => D::FloorHeld,
             Refusal::Usage(_) => D::Usage,
             Refusal::RecordHeld(_) => D::RecordHeld,
             Refusal::CertificateRefused(_) => D::CertificateRefused,
@@ -579,10 +573,6 @@ pub enum HeldForUserKind {
     PublicationConflict,
     /// A held record doesn't read; it is rewritten or recovered.
     RecordUnreadable,
-    /// The block floor record doesn't read and nothing in this version repairs it: an
-    /// unblock is refused, a block still takes effect, and one-time requests are paid by
-    /// hand.
-    FloorRecordUnreadable,
     /// After a provider loss this version doesn't resume automatic payments under the
     /// Allowance: the user ends it and sets up a new one.
     AllowanceNotResumed,
@@ -666,7 +656,6 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::CancellationOrderUnknown => Self::CancellationOrderUnknown,
             R::PublicationConflict(_) => Self::PublicationConflict,
             R::RecordUnreadable(_) => Self::RecordUnreadable,
-            R::FloorRecordUnreadable => Self::FloorRecordUnreadable,
             R::AllowanceNotResumed => Self::AllowanceNotResumed,
             R::AllowanceNotResumedAfterRestore => Self::AllowanceNotResumedAfterRestore,
             R::AllowanceExecutionHeld(_) => Self::AllowanceExecutionHeld,

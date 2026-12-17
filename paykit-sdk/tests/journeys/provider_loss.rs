@@ -1,10 +1,11 @@
-//! After a provider loss: every wallet of the payer's identity holds automatic one-time
-//! payments for good and tells its host, and a payment the user starts by hand still goes
-//! once (Paykit spec 8.1, Blocked counterparties; Paykit wire 5.6, Shared post-loss hold).
+//! After a provider loss: a wallet of the payer's identity rewrites the block floor past the
+//! loss's window, so a one-time request from before the loss is never paid automatically and
+//! one created after the rewritten floor is; a wallet added after the loss takes the loss's
+//! time from that floor (Paykit spec 7.3 and 8.1; Paykit wire 5.6, Rewriting the floor).
 
 use std::sync::Arc;
 
-use paykit_sdk::{AppScopes, NoticeKind, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
+use paykit_sdk::{AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, Refusal};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
@@ -16,8 +17,8 @@ use super::{checkout, finish_listing, invoice, on_both_backends, Checkout, TestR
 const RECOVERY_ORIGIN: &str = "https://payer-recovery.journey.test";
 
 #[tokio::test]
-async fn test_provider_loss_holds_automatic_one_time_payments_on_every_wallet() -> TestResult {
-    on_both_backends(held_after_loss).await
+async fn test_provider_loss_floor_rewritten_once_for_every_wallet() -> TestResult {
+    on_both_backends(rewritten_after_loss).await
 }
 
 /// Follow the declared loss: the newer `identity.json`, the reads at the new service and the
@@ -44,7 +45,7 @@ async fn follow(app: &mut Paykit) -> TestResult<u64> {
     Ok(info.loss.uncertain_until_ms)
 }
 
-async fn held_after_loss(world: &World) -> TestResult {
+async fn rewritten_after_loss(world: &World) -> TestResult {
     let Checkout {
         mut payer,
         mut wallet,
@@ -63,11 +64,13 @@ async fn held_after_loss(world: &World) -> TestResult {
 
     // A request before the loss makes the seller a counterparty the loss's steps carry to
     // the new service.
-    Box::pin(shop.send_request(
+    let before = Box::pin(shop.send_request(
         wallet.identity(),
         invoice("0.0001", "order-before-loss", "lnbc-order-before-loss")?,
     ))
-    .await?;
+    .await?
+    .request
+    .ok_or("the request was not sent")?;
     for app in [&mut wallet, &mut phone] {
         Box::pin(app.receive(None)).await?;
     }
@@ -87,40 +90,42 @@ async fn held_after_loss(world: &World) -> TestResult {
     for app in [&mut wallet, &mut phone] {
         until = until.max(Box::pin(follow(app)).await?);
     }
-    // Past the residual window, so no doubt of an obligation from before the loss holds
-    // the request: the shared hold alone does.
-    world.advance_ms(until.saturating_sub(world.now_ms()) + 2 * CLOCK_TOLERANCE_MS);
-
-    let sent = Box::pin(shop.send_request(
-        wallet.identity(),
-        invoice("0.00025", "order-after-loss", "lnbc-order-after-loss")?,
-    ))
-    .await?;
-    let request = sent.request.ok_or("the request was not sent")?;
+    // Whichever wallet read first rewrote the floor; neither pays the request from before
+    // the loss automatically.
     for app in [&mut wallet, &mut phone] {
         Box::pin(app.receive(None)).await?;
-        let refused = Box::pin(app.pay_request_automatically(&request, PayOptions::default()))
+        let refused = Box::pin(app.pay_request_automatically(&before, PayOptions::default()))
             .await
-            .outcome
-            .err()
-            .ok_or("paid automatically after the provider loss")?;
-        assert!(
-            matches!(refused.refusal(), Some(Refusal::NotAutomatic(_))),
-            "{refused}"
-        );
-        let told = Box::pin(app.notices()).await?;
-        assert_eq!(
-            told.iter()
-                .filter(|notice| notice.kind == NoticeKind::AutomaticPaymentsHeld)
-                .count(),
-            1,
-            "{told:?}"
-        );
+            .outcome;
+        let held = match &refused {
+            Ok(outcome) => matches!(outcome, PayOutcome::Pending { .. }),
+            Err(error) => matches!(
+                error.refusal(),
+                Some(Refusal::MayBePaid { .. } | Refusal::HeldForUser(_))
+            ),
+        };
+        assert!(held, "{refused:?}");
     }
     assert!(rail.all_pay_calls().is_empty());
 
-    // A wallet that joins after the loss follows no loss and holds none recorded: the newest
-    // own `identity.json` it verified, whose `recovery_from` stays set, holds it alone.
+    // Past the rewritten floor, a new request goes automatically.
+    world.advance_ms(until.saturating_sub(world.now_ms()) + 3 * CLOCK_TOLERANCE_MS);
+    let after = Box::pin(shop.send_request(
+        wallet.identity(),
+        invoice("0.00025", "order-after-loss", "lnbc-order-after-loss")?,
+    ))
+    .await?
+    .request
+    .ok_or("the request was not sent")?;
+    Box::pin(phone.receive(None)).await?;
+    let paid = Box::pin(phone.pay_request_automatically(&after, PayOptions::default()))
+        .await
+        .outcome?;
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(rail.all_pay_calls().values().sum::<u64>(), 1);
+
+    // A wallet that joins after the loss takes the loss's time from the floor: the request
+    // from before the loss is in doubt, and a later one goes automatically.
     let mut laptop = Box::pin(payer.join_unlisted(
         world,
         "laptop",
@@ -130,36 +135,35 @@ async fn held_after_loss(world: &World) -> TestResult {
         &rail,
     ))
     .await?;
-    let told = Box::pin(laptop.notices()).await?;
-    assert_eq!(
-        told.iter()
-            .filter(|notice| notice.kind == NoticeKind::AutomaticPaymentsHeld)
-            .count(),
-        1,
-        "told at the join: {told:?}"
-    );
     Box::pin(super::finish_listing(&mut laptop)).await?;
     for _ in 0..2 {
         Box::pin(laptop.receive(None)).await?;
     }
     assert!(laptop.app().own_identity().body().recovery_from.is_some());
-    assert!(Box::pin(laptop.app().recovery_info()).await?.is_none());
-    let refused = Box::pin(laptop.pay_request_automatically(&request, PayOptions::default()))
+    let doubt = Box::pin(laptop.pay_request(&before, PayOptions::default()))
         .await
         .outcome
         .err()
-        .ok_or("a wallet joined after the loss paid automatically")?;
+        .ok_or("a request from before the loss paid without a doubt")?;
     assert!(
-        matches!(refused.refusal(), Some(Refusal::NotAutomatic(_))),
-        "{refused}"
+        matches!(doubt.refusal(), Some(Refusal::MayBePaid { .. })),
+        "{doubt}"
     );
-    assert!(rail.all_pay_calls().is_empty());
-
-    // By hand, it goes once.
-    let outcome = Box::pin(wallet.pay_request(&request, PayOptions::default()))
+    let sent = Box::pin(shop.send_request(
+        wallet.identity(),
+        invoice(
+            "0.0003",
+            "order-for-the-laptop",
+            "lnbc-order-for-the-laptop",
+        )?,
+    ))
+    .await?;
+    let request = sent.request.ok_or("the request was not sent")?;
+    Box::pin(laptop.receive(None)).await?;
+    let paid = Box::pin(laptop.pay_request_automatically(&request, PayOptions::default()))
         .await
         .outcome?;
-    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
-    assert_eq!(rail.all_pay_calls().values().sum::<u64>(), 1);
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(rail.all_pay_calls().values().sum::<u64>(), 2);
     Ok(())
 }

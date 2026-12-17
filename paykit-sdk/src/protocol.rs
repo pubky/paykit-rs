@@ -804,14 +804,13 @@ pub(crate) fn restore_paykit_layer(
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
     let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
-    // An in-place restore from an earlier backup keeps the installation's divergence hold
-    // and highest floor seen, its held floor record's included (Paykit wire 5.6).
+    // An in-place restore from an earlier backup keeps the installation's divergence seen and
+    // highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
     // Keep the installation's owed unblock raises and merge any the backup carries too: the
     // later cutoff covers both, and either copy's senders stay held until the raise applies.
     let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
-    // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
-    // (Paykit spec 8.1, wire 5.6).
+    // And its recorded loss: an in-place restore keeps it (Paykit spec 7.3).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec

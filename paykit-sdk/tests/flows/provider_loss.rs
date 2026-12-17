@@ -2,8 +2,8 @@
 //! signer declares alice's generation lost at a new service, the old one stops answering,
 //! and her apps follow the loss there.
 
+mod floor_rewrite;
 mod notice;
-mod shared_hold;
 
 use std::sync::Arc;
 
@@ -373,13 +373,14 @@ async fn test_provider_loss_activity_with_another_write_at_its_version_survives_
         .unwrap_err();
     // The record is paused for the user's confirmation of what it shows (Paykit spec 6).
     assert!(
-        matches!(refused.refusal(), Some(Refusal::Divergent { records }) if records.iter().any(|r| r.record == key && r.paused && r.divergent)),
+        matches!(refused.refusal(), Some(Refusal::Divergent { records }) if records.iter().any(|r| r.record == key && r.paused)),
         "{refused:?}"
     );
     assert_eq!(executions(&w), 0);
-    // The floor's check ran over the paused record's current write, which reads: a
-    // `manual_only` mark it owed would be a stop, written over a divergent record all the
-    // same (Paykit spec 6). The record stays paused.
+    // The floor's check ran over the paused record's current write, which reads: the
+    // request is dated before the floor rewritten after the loss, so it owed a `manual_only`
+    // mark, a stop, written over the divergent record all the same (Paykit spec 6). The
+    // record stays paused.
     let _ = owed_floor;
     assert!(wallet
         .app()
@@ -1770,13 +1771,24 @@ async fn test_provider_loss_the_final_activity_read_precedes_the_payment_method_
     assert_eq!(executions(&w), 1);
 }
 
-/// Whether `outcome` is the refusal of an automatic payment under the shared post-loss hold
-/// (Paykit spec 8.1).
+/// Whether `outcome` holds an automatic payment after a provider loss: refused as in doubt
+/// (Paykit spec 7.3), or held from automatic payment by the block floor, as a request dated
+/// before the floor rewritten after the loss is (Paykit wire 5.6, Rewriting the floor), or
+/// refused while that held attempt stands, with nothing paid.
 pub(super) fn held_after_loss(outcome: &paykit_sdk::Result<PayOutcome>) -> bool {
-    matches!(
-        outcome.as_ref().err().and_then(PaykitError::refusal),
-        Some(Refusal::NotAutomatic(why)) if why.contains("provider loss")
-    )
+    match outcome {
+        Ok(PayOutcome::Pending { .. }) => true,
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.refusal(),
+            Some(
+                Refusal::MayBePaid { .. }
+                    | Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+                    | Refusal::NotNow(paykit_sdk::NotNowReason::ReadAgain(_))
+                    | Refusal::PaymentInProgress
+            )
+        ),
+    }
 }
 
 /// The doubt a payment was refused with, as [`Refusal::MayBePaid`] shows it.
@@ -1790,7 +1802,7 @@ pub(crate) fn doubt_of(paid: &paykit_sdk::Result<PayOutcome>) -> PaymentDoubt {
 }
 
 /// The provider loss `app` keeps (`p/pl`).
-async fn kept_loss(app: &Paykit) -> LossBoundary {
+pub(super) async fn kept_loss(app: &Paykit) -> LossBoundary {
     let kept: serde_json::Value = serde_json::from_slice(
         &app.app()
             .protocol_get("paykit", b"pl")
@@ -1959,8 +1971,8 @@ async fn test_provider_loss_automatic_payment_of_an_obligation_from_before_is_re
         "{resumed:?}"
     );
     assert_eq!(executions(&w), 1);
-    // An automatic payment of a request from before the loss is refused, under the shared
-    // post-loss hold, a confirmation of its doubt passing nothing.
+    // An automatic payment of a request from before the loss is held, dated before the floor
+    // rewritten after the loss, a confirmation of its doubt passing nothing.
     let refused = wallet
         .pay_request_automatically(&held, PayOptions::default())
         .await
@@ -2234,8 +2246,8 @@ async fn test_provider_loss_consent_to_one_attempt_pays_it_once_and_states_nothi
 #[tokio::test]
 async fn test_provider_loss_nothing_the_user_states_releases_an_automatic_payment() {
     // Paykit spec 7.3: whatever the user confirms or states, an obligation from before the
-    // loss is never paid automatically: the shared post-loss hold refuses it (Paykit spec
-    // 8.1). A payment the method made before the loss, its answer lost, is resolved from the
+    // loss is never paid automatically: it is dated before the block floor rewritten after
+    // the loss (Paykit wire 5.6, Rewriting the floor). A payment the method made before the loss, its answer lost, is resolved from the
     // method's history and not paid again. The user's statement that a request wasn't paid
     // before the loss lets a payment by hand of it go as any other.
     let w = World::new();
@@ -2264,7 +2276,7 @@ async fn test_provider_loss_nothing_the_user_states_releases_an_automatic_paymen
             .await
             .outcome,
     );
-    // Before any statement, the shared post-loss hold refuses an automatic payment.
+    // Before any statement, an automatic payment is held.
     let refused = wallet
         .pay_request_automatically(&request, PayOptions::default())
         .await
@@ -3295,147 +3307,6 @@ async fn test_provider_loss_reconcile_retains_journaled_orphan_without_loss() {
     journaled_orphan_report(false).await;
 }
 
-#[tokio::test]
-async fn test_provider_loss_keeps_the_floor_divergence_hold() {
-    // Paykit wire 5.6, Divergent floor: the hold survives a later provider loss.
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            "paykit.block_floor",
-            paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
-        ),
-        &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
-    );
-    wallet
-        .app_mut()
-        .put_record(
-            &target,
-            &paykit_lib::records::BlockFloorRecord::new(1)
-                .to_json()
-                .unwrap(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    let key = wallet.app().record_key(&target).unwrap();
-    w.alice
-        .dispatch()
-        .make_divergent([0x5a; 16], key, [1; 32])
-        .unwrap();
-    wallet.receive(None).await.unwrap();
-    let held = |bytes: Option<Vec<u8>>| {
-        let value: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
-        value["d"]["divergent"] == serde_json::json!(true)
-    };
-    assert!(held(
-        wallet.app().protocol_get("paykit", b"fk").await.unwrap()
-    ));
-    w.clock.advance_ms(60_000);
-    declare_loss(&w);
-    follow_loss(&mut wallet).await;
-    assert!(held(
-        wallet.app().protocol_get("paykit", b"fk").await.unwrap()
-    ));
-}
-
-/// The generation `app`'s kept floor (`fk`) shows the record live in.
-async fn floor_live_in(app: &Paykit) -> Option<u64> {
-    let bytes = app.app().protocol_get("paykit", b"fk").await.unwrap()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    value["d"]["live_in"].as_u64()
-}
-
-#[tokio::test]
-async fn test_provider_loss_floor_upload_seen_only_in_a_listing_shows_no_generation() {
-    // Paykit wire 5.6, Seen floor and permanence: after a loss the wallet uploads the floor to
-    // the new service. The phone, restored on a fresh device from a backup taken before the
-    // floor, sees that upload in its listing first. An unauthenticated copy shows a generation
-    // only from a read the current service answered then, so after the listing alone the
-    // phone's kept floor shows none, and an absence then raises no alarm from it. The highest floor seen still holds:
-    // a one-time request created past the loss's window and dated before that floor isn't
-    // paid automatically.
-    let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
-    let mut shop = w.shop().await;
-    let before = phone.backup().await.unwrap();
-    drop(phone);
-    let target = pubky_dispatch_client::app::RecordTarget::new(
-        pubky_dispatch_client::app::Collection::new(
-            "paykit.block_floor",
-            paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
-        ),
-        &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
-    );
-    let floor = w.clock.now_ms() + 7 * 24 * 3_600_000;
-    wallet
-        .app_mut()
-        .put_record(
-            &target,
-            &paykit_lib::records::BlockFloorRecord::new(floor)
-                .to_json()
-                .unwrap(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-    w.clock.advance_ms(60_000);
-    let next = declare_loss(&w);
-    let until = follow_loss(&mut wallet).await;
-    let mut phone = Box::pin(Paykit::restore(
-        w.env(&w.alice, store()),
-        PaykitConfig::default(),
-        &before,
-        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
-        w.timer(),
-    ))
-    .await
-    .unwrap();
-    // The phone's own reads of the floor fail meanwhile, so only its listing shows the upload.
-    let path = format!(
-        "/records/{}",
-        pubky_dispatch_core::enc::b64(&phone.app().record_key(&target).unwrap())
-    );
-    const FAILED_READS: usize = 40;
-    for _ in 0..FAILED_READS {
-        next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-            path: path.clone(),
-            after: 0,
-        });
-    }
-    follow_generation(&mut phone).await;
-    // Leftover failures are spent on reads that show nothing to Paykit.
-    for _ in 0..FAILED_READS {
-        if phone.app_mut().read_record(&target).await.is_ok() {
-            break;
-        }
-    }
-    let held = phone
-        .app()
-        .shared_record(&phone.app().record_key(&target).unwrap())
-        .await
-        .unwrap()
-        .expect("the upload, listed");
-    assert!(!held.authenticated);
-    assert_eq!(floor_live_in(&phone).await, None);
-    follow_loss(&mut phone).await;
-    w.clock
-        .advance_ms(until.saturating_sub(w.clock.now_ms()) + 3_600_000);
-    assert!(w.clock.now_ms() < floor);
-    let request = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
-    phone.receive(None).await.unwrap();
-    let outcome = phone
-        .pay_request_automatically(&request, PayOptions::default())
-        .await
-        .outcome;
-    assert!(
-        !matches!(outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
-        "{outcome:?}"
-    );
-    assert!(w.rail.all_pay_calls().is_empty());
-}
-
 /// Alice's wallet hands off a payment the method leaves pending, is backed up with it in
 /// flight and lost; the signer declares a provider loss, which the laptop follows, so the new
 /// service holds the request's record but no claim for the obligation, and the wallet is
@@ -4279,14 +4150,14 @@ async fn test_provider_loss_unblock_leaves_an_owed_deny_entry_out_of_the_upload(
     // remove at the new service.
     let w = World::new();
     let (mut wallet, _phone, _request) = loss_with_an_owed_deny_entry(&w).await;
-    assert_eq!(block_floor(&wallet).await, None);
+    let before = block_floor(&wallet).await;
     wallet.unblock(&w.bob_id()).await.unwrap();
     let owed = wallet.app().recovery_deny_entries().await.unwrap();
     assert!(
         owed.iter().all(|entry| entry.pubky != w.bob_id()),
         "{owed:?}"
     );
-    assert!(block_floor(&wallet).await.is_some());
+    assert!(block_floor(&wallet).await >= before && before.is_some());
 }
 
 #[tokio::test]
@@ -4301,14 +4172,14 @@ async fn test_provider_loss_unblock_with_lists_read_alone_raises_the_floor_first
         .cert()
         .has_permission(pubky_dispatch_core::scopes::Permission::ListsManage));
     assert_lists_step_owes_bob(&w, &phone).await;
-    assert_eq!(block_floor(&phone).await, None);
+    let before = block_floor(&phone).await;
     phone.unblock(&w.bob_id()).await.unwrap();
     let owed = phone.app().recovery_deny_entries().await.unwrap();
     assert!(
         owed.iter().all(|entry| entry.pubky != w.bob_id()),
         "{owed:?}"
     );
-    assert!(block_floor(&phone).await.is_some());
+    assert!(block_floor(&phone).await >= before && before.is_some());
 }
 
 #[tokio::test]
@@ -4492,7 +4363,6 @@ async fn test_provider_loss_upload_finished_in_a_receive_keeps_its_peer_blocked(
         "{refused:?}"
     );
     assert!(w.rail.all_executions().is_empty());
-    assert_eq!(block_floor(&wallet).await, None);
 }
 
 #[tokio::test]
