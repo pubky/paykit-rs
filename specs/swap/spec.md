@@ -4,14 +4,14 @@
 [pubky/paykit-rs#302](https://github.com/pubky/paykit-rs/issues/302). It builds on
 [coreyphillips/pubky-swap#142](https://github.com/coreyphillips/pubky-swap/pull/142)
 and runs on Pubky Dispatch at
-[`009bd93`](https://github.com/pubky/pubky-dispatch/tree/009bd939bc1e9a7e20a1db794373975252b520ea),
+[`836f6aa`](https://github.com/pubky/pubky-dispatch/tree/836f6aa2582ac56bc5db7908b97e4b6f958321cb),
 the revision `paykit-rs` pins. It is outside
 Paykit v0.2 conformance: `swap` is a sibling protocol of Paykit on the Dispatch, not part of Paykit.
 How a swap pays a Paykit request is Paykit's, in
 [`../v0.2/capabilities-and-routing.md`](../v0.2/capabilities-and-routing.md) Section 4.2.
 
 It cites the Pubky Dispatch spec as "Dispatch spec N" and its wire format as "Dispatch wire N", both at
-`009bd93`.
+`836f6aa`.
 
 ## Decisions
 
@@ -50,7 +50,7 @@ It cites the Pubky Dispatch spec as "Dispatch spec N" and its wire format as "Di
 - **Verifiers check the permissions.** A `swap` app's certificate holds at least `claims.read`, `claims.write` and `reply.add`; a `swap_provide` app's at least `lists.read`, `lists.manage` and `reply.add`; and exactly the union of every scope's needs when the verifier knows every scope in it (Dispatch spec 3.2, "Several protocols in one certificate").
 - **The owner needs `reply.add`** to write its reply grant for the provider before its first append, so the provider's answers are admitted (Dispatch spec 7, Reply grants). A wallet holding Paykit scopes has it anyway, so first contact is tested with a wallet holding `swap` alone.
 - **The provider's `reply.add`** registers and withdraws invite codes; **`lists.read`** shows whether an owner is admitted or denied; **`lists.manage`** prunes reply grants (Section 4).
-- **One certificate.** A wallet holds `swap` beside its Paykit scopes under one App ID. Its signer issues `swap` only once it knows this protocol's scope table (Dispatch spec 3.2, Approval). An app enrolled before that gets `swap` through a renewed certificate its signer approves, which adds the scope and its permissions (Dispatch spec 3.2, Renewal); until then it can't swap.
+- **One certificate.** A wallet holds `swap` beside its Paykit scopes under one App ID. Its signer issues `swap` only once it knows this protocol's scope table (Dispatch spec 3.2, Approval). What decides how an app gets it is whether the app registers this protocol, not when its signer learned it: the Dispatch client loads an app only with the protocols it joined or restored with, and refuses a renewed certificate holding a scope root (Dispatch wire 3.1, Scope roots) that none of them owns, keeping the old certificate. An app that registered `swap` at its join needs only a renewed certificate its signer approves, which adds the scope and its permissions (Dispatch spec 3.2, Renewal). An app that joined without it gets `swap` in two steps, in this order: it restores in place (Dispatch spec 12.4) with this protocol registered beside the ones it runs, then it takes that renewal. Every installation sharing the App ID restores so before its signer lists the renewal: one that hasn't refuses the renewal and can't update its app record, and once the renewal closes, Dispatches and recipients refuse its old certificate (Dispatch wire 3.8), until it restores. An app that read the renewal before it restored refused it, and restoring afterwards doesn't bring it back; it can't sign or update its app record meanwhile, and after the restore it needs another renewal from its signer, unless another installation of its App ID already delivered its app record under the renewed certificate. Until it holds `swap` under a certificate it took, it can't swap.
 - **No messages between own apps.** No `swap` kind is sent between own apps; own apps share state through `swap.swaps` and the claim (Dispatch spec 7, Own apps).
 
 ## 3. Discovery: the provider's app record
@@ -319,7 +319,7 @@ Paykit specifies how a swap pays a request (`capabilities-and-routing.md` Sectio
 - **Swaps funded on today's wire finish there.** The provider keeps answering the native `SwapMessage` wire over iroh for every swap created on it until the swap ends and its 30-day retention passes. Claims and refunds need only the chain.
 - **Two identities in bitkit-core.** Today bitkit-core swaps under an anonymous key derived from the wallet seed (`bitkit/pubky-swaps/identity/v1`). New swaps use the user's Pubky identity on the Dispatch; the old key stays, for listing and status only, until no swap made under it is within its provider's retention. A wallet without a Pubky identity can't make new swaps.
 - **Record before commit.** bitkit-core today writes `<swap_id>.json` only after the contract arrives, and keeps it out of the backup. It moves to writing by `quote_id` before the commit, in its own store and in `swap.swaps`.
-- **Certificate renewal.** An existing Bitkit app adds `swap` through a renewed certificate its signer approves (Section 2). Pubky Ring, as a signer, issues `swap` once it knows this protocol.
+- **Restore, then renewal.** An installed Bitkit app joined without `swap` registered, so it adds `swap` by restoring in place with this protocol registered, every installation of its App ID, then taking a renewed certificate its signer approves, in that order (Section 2). Pubky Ring, as a signer, issues `swap` once it knows this protocol.
 - **Mainnet readiness** stays a separate step: exact-out claims with change and fee bumping (Section 7.1), `taproot_boltz`, and the submarine direction. Until then swaps stay off on mainnet, as today.
 - **Retired** once no client uses them: terminal status over Homeserver DMs, the wake grant for `swap.claimable`, the Capability Descriptor under `/pub/paykit/ext/`, and the `paykit-cap/subkey/v1` delegation.
 
