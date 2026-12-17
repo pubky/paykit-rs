@@ -2689,6 +2689,9 @@ impl Paykit {
         identity: &mut Option<PeerIdentity>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Chosen> {
+        // Judged first, so a Billing Period paid to its own details refuses a list_app the
+        // request's required app rules out, as every other destination does (Paykit spec 8.1).
+        let app = selected_app(&body.destination, options)?;
         let accepted_ids = accepted_request_endpoints(body, accepted);
         let accepted = accepted_ids.as_deref();
         let endpoints = match (&body.destination, stored.body()) {
@@ -2765,7 +2768,6 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, identity.as_ref())?
                 .ok_or_else(|| unsupported("the signed endpoints"));
         }
-        let app = selected_app(&body.destination, options)?;
         on_heap(|| self.list_destination(payee, app, accepted, pricing, options, public_failures))
             .await
     }
@@ -2791,6 +2793,9 @@ impl Paykit {
         identity: &mut Option<PeerIdentity>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<()> {
+        // Judged first, so a Billing Period paid to its own details refuses a list_app the
+        // request's required app rules out, as every other destination does (Paykit spec 8.1).
+        let app = selected_app(&body.destination, options)?;
         let accepted_ids = accepted_request_endpoints(body, accepted);
         let accepted = accepted_ids.as_deref();
         let endpoints = match (&body.destination, stored.body()) {
@@ -2869,7 +2874,6 @@ impl Paykit {
                 GatheredEligibility::NonePayable => Err(unsupported("the signed endpoints")),
             };
         }
-        let app = selected_app(&body.destination, options)?;
         if let PaymentMode::Public(_) = options.mode {
             let (peer_identity, gathered) = self
                 .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
