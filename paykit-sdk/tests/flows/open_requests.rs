@@ -159,8 +159,8 @@ async fn test_open_requests_proof_ends_the_count_and_the_sender_is_told_again() 
     assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER);
     let first = told(&wallet).await;
     assert_eq!(first.len(), 1);
-    wallet.acknowledge_notice(&first[0].id).await.unwrap();
-    // The proof ends the paid request's count: the next request is recorded.
+    // The proof ends the paid request's count: the next request is recorded. The service
+    // time doesn't move, so the next notice is raised at the same time as the first.
     wallet
         .pay_request(&paid, PayOptions::default())
         .await
@@ -169,11 +169,18 @@ async fn test_open_requests_proof_ends_the_count_and_the_sender_is_told_again() 
     requests(&w, &wallet, 1, "b");
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER + 1);
-    // Having recorded one of bob's since, the wallet tells the host again.
+    // Having recorded one of bob's since, the wallet tells the host again, in a notice of
+    // its own: the first, still unacknowledged, is neither replaced nor removed with it.
     requests(&w, &wallet, 1, "c");
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER + 1);
-    assert_eq!(told(&wallet).await.len(), 1);
+    let both = told(&wallet).await;
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.iter().any(|n| n.id == first[0].id));
+    wallet.acknowledge_notice(&first[0].id).await.unwrap();
+    let left = told(&wallet).await;
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0].id, first[0].id);
 }
 
 #[tokio::test]
@@ -481,6 +488,85 @@ async fn test_open_requests_stored_request_waits_while_the_spam_rule_holds_its_s
     wallet.receive(None).await.unwrap();
     assert!(wallet.request(&request).await.is_err());
     assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_waits_while_the_flagged_copy_isnt_kept() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Bob is flagged, and the wallet's copy of the flagged senders reads as not kept, as one
+    // past its bound does: the stored request isn't judged, nor told.
+    lists.flag(&w.bob_id());
+    lists.flagged_unknown(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert!(told(&wallet).await.is_empty());
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_with_the_flagged_copy_past_its_bound_given_up() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A copy that is never kept doesn't hold the request for good: it is given up at its 30
+    // days, as any write not made, the host told.
+    lists.flagged_unknown(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(!holds_request(&wallet, &request).await);
+    assert!(wallet
+        .notices()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.kind == paykit_sdk::NoticeKind::MessageGivenUp));
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_waits_while_the_lists_arent_read() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // The copy of the lists reads as a restore leaves it, not known to be complete: the
+    // receive step would wait, and so does the stored request's later write. Outside a step
+    // Paykit judges by its own read of the lists, which no restore or provider loss keeps.
+    lists.lists_restored(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    lists.lists_restored(false);
+    wallet.receive(None).await.unwrap();
+    assert!(holds_request(&wallet, &request).await);
 }
 
 #[tokio::test]

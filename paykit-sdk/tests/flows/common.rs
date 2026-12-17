@@ -723,6 +723,7 @@ pub struct ListsStore {
     flagged_senders: std::sync::Mutex<Vec<[u8; 32]>>,
     flagged_unknown: std::sync::atomic::AtomicBool,
     unknown: std::sync::atomic::AtomicBool,
+    read_unknown: std::sync::atomic::AtomicBool,
     deny_fails: std::sync::atomic::AtomicBool,
     pub missing_list_reads: std::sync::atomic::AtomicUsize,
     pub failed_deny_reads: std::sync::atomic::AtomicUsize,
@@ -760,6 +761,14 @@ impl ListsStore {
             .store(unknown, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Show the copy of the lists as a restore leaves it, or stop: the client's never read
+    /// (`lc/lists_at`) and Paykit's read of them (`lr`) both absent, as neither is restored.
+    pub fn lists_restored(&self, restored: bool) {
+        self.lists_unknown(restored);
+        self.read_unknown
+            .store(restored, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Fail every read of a deny-list entry, or stop.
     pub fn deny_reads_fail(&self, fail: bool) {
         self.deny_fails
@@ -781,6 +790,9 @@ impl StateStore for ListsStore {
         if self.unknown.load(std::sync::atomic::Ordering::SeqCst) && key == b"lc/lists_at" {
             self.missing_list_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
+        if self.read_unknown.load(std::sync::atomic::Ordering::SeqCst) && key == b"p/paykit/lr" {
             return Ok(None);
         }
         if key == b"p/paykit/bf"

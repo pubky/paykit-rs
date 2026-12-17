@@ -31,6 +31,11 @@ pub(crate) struct ConflictEvidence {
 }
 
 impl ConflictEvidence {
+    /// The message held as evidence, read for the recipient `own`.
+    pub(crate) fn message(&self, own: &[u8; 32]) -> Result<StoredMessage> {
+        self.message.stored(own)
+    }
+
     pub(crate) fn bind(&self, record: &[u8; 32], binder: &Binder<'_>) -> Result<()> {
         let message = self.message.stored(binder.identity())?;
         self.message.received_at()?;

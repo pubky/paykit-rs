@@ -42,7 +42,7 @@ use crate::notices::KeptNotice;
 use crate::paykit::Paykit;
 use crate::protocol::{store_failure, view_failure};
 use crate::receive::{keep_local, Fail};
-use crate::state::{self, key, OwnBlockMark};
+use crate::state::{self, key, OwnBlockMark, StateKey};
 
 /// The counted requests of one sender identity at which a payer app records no more of its
 /// requests (Paykit spec 8.1).
@@ -222,6 +222,20 @@ pub(crate) fn judge(
     } else {
         None
     }
+}
+
+/// The time a new notice of `sender`'s requests not recorded is raised at, from the service
+/// time `at`: one past the latest such notice kept, if that isn't earlier, so each notice has
+/// its own key and acknowledging one never removes a later one (Paykit spec 8.1).
+fn distinct_raise(kept: impl IntoIterator<Item = String>, at: u64) -> u64 {
+    kept.into_iter()
+        .filter_map(|key| match StateKey::parse(key.as_bytes()) {
+            Some(StateKey::RequestsNotRecorded { raised_at_ms, .. }) => Some(raised_at_ms),
+            _ => None,
+        })
+        .filter(|kept| *kept >= at)
+        .max()
+        .map_or(at, |latest| latest.saturating_add(1))
 }
 
 /// What the app keeps once a request is left out and it hasn't told the host of this sender
@@ -685,7 +699,14 @@ pub(crate) fn step_admits(
             RequestCount::AllSenders => counts.most(&blocked.union(&allowees).copied().collect()),
             RequestCount::Sender => Vec::new(),
         };
-        let raised = cx.highest_service_time().unwrap_or(at);
+        let kept = state::cx_scan::<crate::notices::KeptNotice>(
+            cx,
+            &key::requests_not_recorded_of(&sender),
+        )?;
+        let raised = distinct_raise(
+            kept.into_iter().map(|(key, _)| key),
+            cx.highest_service_time().unwrap_or(at),
+        );
         for write in
             left_out_writes(&sender, reached, &most, raised).map_err(|_| Fail::corrupt())?
         {
@@ -741,16 +762,29 @@ impl Paykit {
             .accepted_at()
             .ok_or_else(crate::PaykitError::corrupt)?;
         let sender = stored.sender();
+        // The receive step's rule ([`crate::receive::hold_of`]), on what this app keeps of the
+        // lists outside a step: its read of them, which must be fresh with no deny change told
+        // since, its copy of the deny list with its own blocks, and its copy of the flagged
+        // senders. The client's own copy isn't readable outside a step.
         if crate::receive::reads_lists(self.app.cert().scopes()) {
-            if self.local_get::<u64>(key::LISTS_READ).await?.is_none() {
-                return Ok(StoredJudgement::Waits);
-            }
-            let flagged = self
-                .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
-                .await?
-                .unwrap_or_default();
-            if self.denied_with(&mut None, &sender).await? || flagged.contains(&sender) {
-                return Ok(StoredJudgement::SenderHeld);
+            let read = self.lists_read_at().await?;
+            let standing = crate::receive::Standing {
+                lists_read: read.is_some(),
+                lists_complete: read
+                    .is_some_and(|read| crate::receive::lists_read_is_fresh(read, self.now()))
+                    && self.local_get::<u64>(key::LISTS_TOLD).await?.is_none(),
+                blocked: self.denied_with(&mut None, &sender).await?,
+                flagged: self
+                    .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
+                    .await?
+                    .map(|flagged| flagged.contains(&sender)),
+            };
+            match crate::receive::hold_of(&standing) {
+                crate::receive::SenderHold::Unknown => return Ok(StoredJudgement::Waits),
+                crate::receive::SenderHold::Blocked | crate::receive::SenderHold::Flagged => {
+                    return Ok(StoredJudgement::SenderHeld)
+                }
+                crate::receive::SenderHold::Admitted => {}
             }
         }
         let mut indexed = Vec::new();
@@ -861,7 +895,14 @@ impl Paykit {
                 }
                 RequestCount::Sender => Vec::new(),
             };
-            let raised = self.service_time().unwrap_or(at);
+            let prefix = key::requests_not_recorded_of(&sender);
+            let kept = self
+                .local_scan::<crate::notices::KeptNotice>(&prefix)
+                .await?;
+            let raised = distinct_raise(
+                kept.into_iter().map(|(rest, _)| format!("{prefix}{rest}")),
+                self.service_time().unwrap_or(at),
+            );
             left_out.extend(left_out_writes(&sender, reached, &most, raised)?);
         }
         Ok(StoredJudgement::LeftOut(left_out))

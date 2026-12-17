@@ -729,26 +729,74 @@ pub(crate) fn accepted_unstopped(record: &AllowanceRecord) -> bool {
     status(record, false, false) == AllowanceStatus::Accepted
 }
 
+/// What this app keeps of the Allowance at `record`, whose counterparty is `counterparty`,
+/// that its record may not show yet, as either path reads it ([`stopped_in`],
+/// [`Paykit::stopped_here`]): whether an end (`ae/`) or a conflicting message (`cf/`) is
+/// kept as its stop, and every message it keeps that may be the counterparty's rejection: the
+/// replies kept to write (`pr/`), the conflict evidence held over the record (`ax/`), and
+/// the counterparty's stored entries not yet placed (`se/`).
+pub(crate) struct KeptStops {
+    pub(crate) stop: bool,
+    pub(crate) messages: Vec<StoredMessage>,
+}
+
+/// Whether `kept` stops the Allowance at `record`: a stop kept, or a rejection of that
+/// Allowance from `counterparty` kept anywhere, by the record key `key_of` derives (Paykit
+/// spec 8.3). The one rule both paths answer by.
+pub(crate) fn stop_kept(
+    kept: &KeptStops,
+    record: &[u8; 32],
+    counterparty: &[u8; 32],
+    key_of: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
+) -> bool {
+    kept.stop
+        || kept.messages.iter().any(|message| {
+            matches!(message.body(), Body::AllowanceRejection(_))
+                && message.sender() == *counterparty
+                && named_allowance(message.body())
+                    .and_then(|id| {
+                        key_of(&allowance_record_target(
+                            Collection::Allowances,
+                            counterparty,
+                            id,
+                        ))
+                    })
+                    .is_some_and(|key| key == *record)
+        })
+}
+
 /// [`Paykit::stopped_here`], read in a receive step through its context.
 pub(crate) fn stopped_in(
     cx: &ReceiveContext<'_>,
     record: &[u8; 32],
     counterparty: &[u8; 32],
 ) -> std::result::Result<bool, receive::Fail> {
-    if !state::cx_scan::<KeptMessage>(cx, &key::allowance_ends(record))?.is_empty()
-        || state::cx_get::<KeptMessage>(cx, &key::conflict(record))?.is_some()
-    {
-        return Ok(true);
-    }
     let own = cx.identity();
-    for (_, kept) in state::cx_scan::<KeptMessage>(cx, &key::kept_reply(counterparty, record, ""))?
+    let corrupt = |_| receive::Fail::corrupt();
+    let mut kept = KeptStops {
+        stop: !state::cx_scan::<KeptMessage>(cx, &key::allowance_ends(record))?.is_empty()
+            || state::cx_get::<KeptMessage>(cx, &key::conflict(record))?.is_some(),
+        messages: Vec::new(),
+    };
+    for (_, reply) in state::cx_scan::<KeptMessage>(cx, &key::kept_reply(counterparty, record, ""))?
     {
-        let stored = kept.stored(&own).map_err(|_| receive::Fail::corrupt())?;
-        if matches!(stored.body(), Body::AllowanceRejection(_)) {
-            return Ok(true);
+        kept.messages.push(reply.stored(&own).map_err(corrupt)?);
+    }
+    if let Some(evidence) =
+        state::cx_get::<evidence::ConflictEvidence>(cx, &key::allowance_evidence(record))?
+    {
+        kept.messages.push(evidence.message(&own).map_err(corrupt)?);
+    }
+    for (_, note) in
+        state::cx_scan::<crate::stored::BoundNote>(cx, &key::stored_notes_of(counterparty))?
+    {
+        if !note.note.placed {
+            kept.messages.push(note.message);
         }
     }
-    Ok(false)
+    Ok(stop_kept(&kept, record, counterparty, |target| {
+        cx.record_key(target).ok()
+    }))
 }
 
 /// The status the record shows, `stopped` when this app keeps the counterparty's end,
@@ -1859,17 +1907,43 @@ impl Paykit {
     }
 
     /// Whether this app keeps a stop of the Allowance at `record`, whose counterparty is
-    /// `counterparty`, that the record doesn't show yet: an end (`ae/`), a conflicting message
-    /// (`cf/`), or a rejection kept to write (`pr/`). [`stopped_in`] is the same for a
-    /// receive step.
+    /// `counterparty`, that the record may not show yet: an end (`ae/`), a conflicting message
+    /// (`cf/`), or the counterparty's rejection kept anywhere ([`KeptStops`], [`stop_kept`]).
+    /// [`stopped_in`] is the same for a receive step.
     pub(crate) async fn stopped_here(
         &self,
         record: &[u8; 32],
         counterparty: &[u8; 32],
     ) -> Result<bool> {
-        Ok(Box::pin(self.allowance_stopped(record)).await?
-            || Box::pin(self.conflict_kept(record)).await?
-            || Box::pin(self.rejection_kept(record, counterparty)).await?)
+        let own = self.identity();
+        let mut kept = KeptStops {
+            stop: Box::pin(self.allowance_stopped(record)).await?
+                || Box::pin(self.conflict_kept(record)).await?,
+            messages: Vec::new(),
+        };
+        for (_, reply) in
+            Box::pin(self.local_scan::<KeptMessage>(&key::kept_reply(counterparty, record, "")))
+                .await?
+        {
+            kept.messages.push(reply.stored(&own)?);
+        }
+        if let Some(evidence) = self
+            .local_get::<evidence::ConflictEvidence>(&key::allowance_evidence(record))
+            .await?
+        {
+            kept.messages.push(evidence.message(&own)?);
+        }
+        for (_, note) in self
+            .local_scan::<crate::stored::BoundNote>(&key::stored_notes_of(counterparty))
+            .await?
+        {
+            if !note.note.placed {
+                kept.messages.push(note.message);
+            }
+        }
+        Ok(stop_kept(&kept, record, counterparty, |target| {
+            self.app.record_key(target).ok()
+        }))
     }
 
     /// Whether this app keeps a conflicting proposal or response of the Allowance at
@@ -4199,6 +4273,84 @@ mod tests {
         let message = kept.stored(&alice.id()).unwrap();
         assert!(message.accepted_at().is_none());
         assert!(stale(&message, Some(u64::MAX)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod kept_stop_tests {
+    use super::*;
+    use crate::testkit::{object, Party};
+    use serde_json::json;
+
+    const ID: &str = "d0efffb7-191b-4709-b6c7-e343af5500b4";
+    const OTHER: &str = "6c2f1d0e-6b8e-4a52-9b8f-0f5d3a2b1c44";
+
+    fn answer(from: &Party, to: &Party, kind: &str, id: &str) -> StoredMessage {
+        from.message(
+            to,
+            kind,
+            vec![[3; 32]],
+            object(json!({ "allowance_id": id })),
+        )
+    }
+
+    /// The record key the rule derives: a fixed key per Allowance ID, as a test's own
+    /// derivation.
+    fn key_of(target: &RecordTarget) -> Option<[u8; 32]> {
+        let id = AllowanceId::parse(ID).unwrap();
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        )
+        .id();
+        (*target == allowance_record_target(Collection::Allowances, &bob, &id)).then_some([7; 32])
+    }
+
+    #[test]
+    fn test_allowances_kept_rejection_anywhere_stops_the_allowance() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_allowance"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &[
+                "paykit_request",
+                "paykit_settlements",
+                "paykit_contacts",
+                "paykit_allowance",
+            ],
+        );
+        let record = [7; 32];
+        let none = KeptStops {
+            stop: false,
+            messages: Vec::new(),
+        };
+        assert!(!stop_kept(&none, &record, &bob.id(), key_of));
+        // An end or a conflict kept as the stop stops it.
+        let stop = KeptStops {
+            stop: true,
+            messages: Vec::new(),
+        };
+        assert!(stop_kept(&stop, &record, &bob.id(), key_of));
+        // The counterparty's rejection of this Allowance, wherever it is kept.
+        let rejection = answer(&bob, &alice, "paykit.allowance_rejection", ID);
+        let kept = KeptStops {
+            stop: false,
+            messages: vec![rejection.clone()],
+        };
+        assert!(stop_kept(&kept, &record, &bob.id(), key_of));
+        // An acceptance, a rejection of another Allowance, or one from anyone else doesn't.
+        for message in [
+            answer(&bob, &alice, "paykit.allowance_acceptance", ID),
+            answer(&bob, &alice, "paykit.allowance_rejection", OTHER),
+        ] {
+            let kept = KeptStops {
+                stop: false,
+                messages: vec![message],
+            };
+            assert!(!stop_kept(&kept, &record, &bob.id(), key_of));
+        }
+        assert!(!stop_kept(&kept, &record, &alice.id(), key_of));
     }
 }
 

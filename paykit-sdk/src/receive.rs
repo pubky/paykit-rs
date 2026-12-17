@@ -527,7 +527,7 @@ pub(crate) fn admits_new_state(
 
 /// What the app's copy of the lists says of a sender of new state ([`admits_new_state`]),
 /// read only.
-enum SenderHold {
+pub(crate) enum SenderHold {
     /// The copy isn't known to be complete.
     Unknown,
     /// Neither blocked nor flagged, or the app can't read the lists.
@@ -538,6 +538,36 @@ enum SenderHold {
     Flagged,
 }
 
+/// What an app reading the lists knows of a sender's standing, for [`hold_of`].
+pub(crate) struct Standing {
+    /// The app has read the lists (`lr`).
+    pub(crate) lists_read: bool,
+    /// The copy of the lists is known to be complete now.
+    pub(crate) lists_complete: bool,
+    /// Blocked by the user's list or this app's own block mark.
+    pub(crate) blocked: bool,
+    /// Flagged by the service; `None` when the copy of the flagged senders isn't kept, as one
+    /// past [`crate::marks::MAX_FLAGGED_COPY`] isn't.
+    pub(crate) flagged: Option<bool>,
+}
+
+/// The spam rule's view of a sender (Paykit wire 4.1), the one rule the receive step and a
+/// stored entry's later write both judge by: unknown until the lists are read and their copy
+/// is complete; then blocked, flagged or admitted. A sender whose flagged state isn't kept
+/// counts as flagged, so its new state is never let through unseen, and a stored entry held
+/// so is given up at its 30 days rather than waiting for good.
+pub(crate) fn hold_of(standing: &Standing) -> SenderHold {
+    if !standing.lists_read || !standing.lists_complete {
+        SenderHold::Unknown
+    } else if standing.blocked {
+        SenderHold::Blocked
+    } else if standing.flagged != Some(false) {
+        SenderHold::Flagged
+    } else {
+        SenderHold::Admitted
+    }
+}
+
 fn sender_hold(
     cx: &mut ReceiveContext<'_>,
     sender: &[u8; 32],
@@ -546,22 +576,15 @@ fn sender_hold(
     if !reads_lists(scopes) {
         return Ok(SenderHold::Admitted);
     }
-    if state::cx_get::<u64>(cx, key::LISTS_READ)?.is_none() {
-        return Ok(SenderHold::Unknown);
-    }
     let standing = cx.sender_disposition(sender)?;
-    if standing.lists_as_of_ms.is_none() {
-        return Ok(SenderHold::Unknown);
-    }
     let own_block = state::cx_get::<OwnBlockMark>(cx, &key::own_block(sender))?
         .is_some_and(|mark| mark.blocked());
-    Ok(if own_block || standing.blocked {
-        SenderHold::Blocked
-    } else if standing.flagged {
-        SenderHold::Flagged
-    } else {
-        SenderHold::Admitted
-    })
+    Ok(hold_of(&Standing {
+        lists_read: state::cx_get::<u64>(cx, key::LISTS_READ)?.is_some(),
+        lists_complete: standing.lists_as_of_ms.is_some(),
+        blocked: own_block || standing.blocked,
+        flagged: Some(standing.flagged),
+    }))
 }
 
 /// Whether [`admits_new_state`] would let `sender`'s new state through, read only: nothing

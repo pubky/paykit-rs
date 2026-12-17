@@ -2884,6 +2884,11 @@ pub(crate) mod key {
         format!("on/{}", b64(sender))
     }
 
+    /// The prefix of the notices that requests of `sender` were left out.
+    pub(crate) fn requests_not_recorded_of(sender: &[u8; 32]) -> String {
+        format!("{NOTICES}{}/not-recorded-", b64(sender))
+    }
+
     /// The notice that a request of `sender` was left out.
     pub(crate) fn requests_not_recorded(sender: &[u8; 32], raised_at_ms: u64) -> String {
         format!(

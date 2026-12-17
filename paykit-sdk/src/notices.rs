@@ -1112,6 +1112,12 @@ pub(crate) fn bind_notice(key: &str, notice: &KeptNotice) -> Result<()> {
     if notice.telling.is_some() != at_change_key {
         return Err(PaykitError::corrupt());
     }
+    // Only a notice of requests not recorded carries a count: on any other kind it is a
+    // corrupt store, whatever else the notice holds (Paykit spec 8.1).
+    if notice.unrecorded.is_some() && !matches!(family, Some(StateKey::RequestsNotRecorded { .. }))
+    {
+        return Err(PaykitError::corrupt());
+    }
     match family {
         Some(StateKey::SettlementNotice(subject)) => {
             if notice.kind == subject.kind()
@@ -2042,6 +2048,39 @@ mod tests {
         );
         assert!(bind_notice(&key::unrecorded_stop(&to, id), &notice).is_ok());
         assert!(bind_notice(&key::message_notice(&to, id), &notice).is_err());
+    }
+
+    #[test]
+    fn test_notices_request_count_refused_on_settlement_and_stop_notices() {
+        let count = KeptNotice::requests_not_recorded(
+            [7; 32],
+            crate::RequestCount::AllSenders,
+            &[[2; 32]],
+            3,
+        )
+        .unrecorded;
+        assert!(count.is_some());
+        // A settlement notice, valid alone, refused with a count.
+        let subject = SettlementSubject::Tag([4; 32]);
+        let at = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
+        let mut settlement = KeptNotice::settlement(subject, Some([1; 32]), 3);
+        assert!(bind_notice(&at, &settlement).is_ok());
+        settlement.unrecorded = count.clone();
+        assert!(bind_notice(&at, &settlement).is_err());
+        // So is a stop not recorded.
+        let id = "123e4567-e89b-42d3-a456-426614174000";
+        let to = [1; 32];
+        let at = key::unrecorded_stop(&to, id);
+        let mut stop = KeptNotice::unrecorded_stop(
+            to,
+            id,
+            None,
+            StopSubject::Allowance { record: [2; 32] },
+            3,
+        );
+        assert!(bind_notice(&at, &stop).is_ok());
+        stop.unrecorded = count;
+        assert!(bind_notice(&at, &stop).is_err());
     }
 
     #[test]
