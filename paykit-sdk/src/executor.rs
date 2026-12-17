@@ -363,15 +363,19 @@ fn reconciled_usage(
             continue;
         };
         let claim = claims.get(&id);
-        // A proof or a `done` accounts for the payment and counts it spent; an entry's own
-        // recorded `failed` accounts for it as the failure the wallet decided, also once its
-        // claim is gone (Paykit spec 8.3, `failed` releases).
+        // A proof or a `done` accounts for the payment and counts it spent; a `failed` the
+        // ledger records, an entry's own or a compacted item, accounts for it as the failure
+        // the wallet decided, also once its claim is gone (Paykit spec 8.3, `failed`
+        // releases); and an entry without an outcome whose claim is gone spends, whatever
+        // the method shows (Paykit wire 5.5, Counting).
         let payer_proved = proved(&id);
-        let recorded_failure = entry.is_some_and(|entry| {
-            entry.outcome == Some(paykit_lib::allowances::EntryOutcome::Failed)
-        });
+        let recorded_failure = failed.is_some()
+            || entry.is_some_and(|entry| {
+                entry.outcome == Some(paykit_lib::allowances::EntryOutcome::Failed)
+            });
+        let without_outcome = entry.is_some_and(|entry| entry.outcome.is_none());
         if claim.is_some_and(|claim| *obligation != claim.obligation)
-            || (claim.is_none() && !payer_proved && !recorded_failure)
+            || (claim.is_none() && !payer_proved && !recorded_failure && !without_outcome)
             || asset != &handoff.amount.asset
             || value != &handoff.amount.value
         {
@@ -381,14 +385,12 @@ fn reconciled_usage(
         match failed {
             None => {}
             // A compacted failure the method's history shows paid counts spent, once, through
-            // the verdict below and the sighting that history leaves (Paykit spec 8.3, `failed`
-            // releases and Pending holds a failure: a paid answer counts it spent); v0.2's
-            // extra check of the payer's own proof in this case is not kept. v0.2's other
-            // check on a compacted failure is kept: the method's history showing it pending,
-            // or failed with no claim that shows the failure, holds the ledger unless a proof
-            // or a `done` shows it paid. The spec's rule for a recorded failure doesn't ask
-            // for this (Paykit spec 8.3, `failed` releases); whether to ask it of an entry too
-            // is the spec's to say.
+            // the verdict below and the sighting that history leaves; one it shows failed
+            // releases, and one it shows pending stays reserved in the lifetime amount, while
+            // its claim shows the failure and after the claim is gone (Paykit spec 8.3,
+            // `failed` releases and Pending holds a failure; Paykit wire 5.5, Counting). A
+            // claim that still shows the attempt open or `unknown` doesn't agree with the
+            // ledger's failure and holds the ledger, unless a proof or a `done` shows it paid.
             Some(_) => {
                 let settled =
                     payer_proved || claim.is_some_and(|claim| claim.state == ClaimState::Done);
@@ -396,8 +398,8 @@ fn reconciled_usage(
                     claim.is_some_and(|claim| matches!(claim.state, ClaimState::Failed { .. }));
                 match &handoff.outcome {
                     RailOutcome::Paid(_) => {}
-                    RailOutcome::Failed if settled || failed_claim => {}
-                    RailOutcome::Pending if settled => {}
+                    RailOutcome::Failed | RailOutcome::Pending
+                        if settled || failed_claim || claim.is_none() => {}
                     RailOutcome::Failed | RailOutcome::Pending => return None,
                 }
             }
@@ -664,7 +666,12 @@ mod tests {
                 (Unset, NotListed, Gone, Absent, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
-            ((Unset, HistFailed, Gone, Absent, UNSEEN), HOLD),
+            // Its claim gone, an entry without an outcome spends, whatever the method shows
+            // (Paykit wire 5.5, Counting).
+            (
+                (Unset, HistFailed, Gone, Absent, UNSEEN),
+                Some(("70", "0", Unset_)),
+            ),
             (
                 (Unset, NotListed, SignedDone, Absent, UNSEEN),
                 Some(("70", "0", Done_)),
@@ -675,7 +682,9 @@ mod tests {
                 (Unset, NotListed, ShownDone, Absent, UNSEEN),
                 Some(("70", "0", Unset_)),
             ),
-            // A compacted failure: v0.2's holds kept; a proven payment moves into the totals.
+            // A compacted failure releases on the method's failed answer, stays reserved on a
+            // pending one and spends on a paid one, with its claim showing the failure or
+            // gone (Paykit spec 8.3; wire 5.5); a proven payment moves into the totals.
             (
                 (Compacted, NotListed, Gone, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
@@ -684,9 +693,25 @@ mod tests {
                 (Compacted, HistFailed, VFailed, Absent, UNSEEN),
                 Some(("0", "0", Failed_)),
             ),
-            ((Compacted, HistFailed, Gone, Absent, UNSEEN), HOLD),
-            ((Compacted, HistPending, VFailed, Absent, UNSEEN), HOLD),
-            ((Compacted, HistPaid, Gone, Absent, UNSEEN), HOLD),
+            (
+                (Compacted, HistFailed, Gone, Absent, UNSEEN),
+                Some(("0", "0", Failed_)),
+            ),
+            (
+                (Compacted, HistPending, VFailed, Absent, UNSEEN),
+                Some(("70", "70", Failed_)),
+            ),
+            (
+                (Compacted, HistPending, Gone, Absent, UNSEEN),
+                Some(("70", "70", Failed_)),
+            ),
+            (
+                (Compacted, HistPaid, Gone, Absent, UNSEEN),
+                Some(("70", "0", Failed_)),
+            ),
+            // A claim still showing the attempt open doesn't agree with the ledger's failure.
+            ((Compacted, HistFailed, VOpen, Absent, UNSEEN), HOLD),
+            ((Compacted, HistPending, VOpen, Absent, UNSEEN), HOLD),
             // The method's history showing it paid counts it spent, with nothing to write.
             (
                 (Compacted, HistPaid, VFailed, Absent, UNSEEN),
@@ -696,8 +721,10 @@ mod tests {
                 (Compacted, HistPaid, Gone, Absent, S_HISTORY),
                 Some(("70", "0", Failed_)),
             ),
-            // A weak sighting settles nothing: v0.2's hold stands.
-            ((Compacted, HistPaid, Gone, Absent, W_SHOWN), HOLD),
+            (
+                (Compacted, HistPaid, Gone, Absent, W_SHOWN),
+                Some(("70", "0", Failed_)),
+            ),
             (
                 (Compacted, NotListed, VFailed, Dated, UNSEEN),
                 Some(("70", "0", Done_)),
@@ -855,7 +882,57 @@ mod tests {
     }
 
     #[test]
-    fn test_executor_compacted_method_failure_releases_and_requires_its_original_claim() {
+    fn test_executor_entry_without_outcome_spends_once_its_claim_is_gone() {
+        // An entry without an outcome whose claim is gone spends, whatever the method's
+        // history shows of it (Paykit wire 5.5, Counting).
+        let terms = AllowanceTerms::from_json(&serde_json::json!({
+            "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
+            "per_payment_amount":null,"active_from":null,"expires_at":null,
+            "allowed_payment_endpoint_identifiers":null
+        }))
+        .unwrap();
+        let mut ledger = Ledger::empty(
+            [7; 32],
+            AllowanceId::new("4b3fb324-091b-47da-a7ad-46b3a07d0409").unwrap(),
+            [8; 32],
+        );
+        let id = AttemptId::from_bytes([5; 16]);
+        let value = Decimal::new("70").unwrap();
+        ledger.entries.push(LedgerEntry {
+            obligation: [6; 32],
+            attempt_id: id,
+            value: value.clone(),
+            asset: terms.asset.clone(),
+            at: 1_000,
+            outcome: None,
+        });
+        for outcome in [RailOutcome::Failed, RailOutcome::Pending] {
+            let accounting = reconciled_usage(
+                vec![AllowanceHandoff {
+                    attempt_id: id,
+                    amount: PaymentAmount {
+                        asset: terms.asset.clone(),
+                        value: value.clone(),
+                    },
+                    outcome,
+                }],
+                &terms,
+                &ledger,
+                &HashMap::new(),
+                &HashMap::new(),
+                &mut HashMap::new(),
+                HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                100_000_000,
+            )
+            .unwrap();
+            assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        }
+    }
+
+    #[test]
+    fn test_executor_compacted_method_failure_releases_with_or_without_its_claim() {
         use paykit_lib::allowances::CompactedFailed;
         let terms = AllowanceTerms::from_json(&serde_json::json!({
             "asset":"btc","lifetime_amount_limit":"100","period_limits":[],
@@ -920,7 +997,18 @@ mod tests {
         let accounting = read(handoff.clone(), &by_another).unwrap();
         assert_eq!(accounting.counted.lifetime().as_str(), "0");
         assert!(accounting.unclassified.is_empty());
-        assert!(read(handoff.clone(), &HashMap::new()).is_none());
+        // Once the claim is gone the recorded failure still releases (Paykit wire 5.5,
+        // Counting).
+        let accounting = read(handoff.clone(), &HashMap::new()).unwrap();
+        assert_eq!(accounting.counted.lifetime().as_str(), "0");
+        let open = HashMap::from([(
+            id,
+            ReservationClaim {
+                obligation: [6; 32],
+                state: ClaimState::Open,
+            },
+        )]);
+        assert!(read(handoff.clone(), &open).is_none());
         let mut different = handoff.clone();
         different.amount.value = Decimal::new("69").unwrap();
         assert!(read(different, &claims).is_none());
@@ -971,11 +1059,15 @@ mod tests {
         let accounting = read_sighted(paid, &done).unwrap();
         assert_eq!(accounting.counted.lifetime().as_str(), "70");
         assert!(accounting.unclassified.is_empty());
-        // v0.2's check on a compacted failure, kept: the method's history still showing it
-        // pending holds the ledger.
+        // The method's history still showing it pending keeps the 70 reserved in the
+        // lifetime amount, with the claim showing the failure and once it is gone (Paykit
+        // spec 8.3, Pending holds a failure).
         let mut pending = handoff;
         pending.outcome = RailOutcome::Pending;
-        assert!(read(pending, &claims).is_none());
+        for claims in [&claims, &HashMap::new()] {
+            let accounting = read(pending.clone(), claims).unwrap();
+            assert_eq!(accounting.counted.lifetime().as_str(), "70");
+        }
     }
 
     #[tokio::test]
@@ -1113,11 +1205,11 @@ mod tests {
             Err(LimitKind::Lifetime)
         );
         assert!(check_limits(&terms, &counted, &Decimal::new("30").unwrap()).is_ok());
-        assert!(
-            read_usage(&rail, payer, &terms, &ledger, &HashMap::new(), 1_001)
-                .await
-                .is_none()
-        );
+        // Its claim gone, the entry without an outcome spends (Paykit wire 5.5, Counting).
+        let gone = read_usage(&rail, payer, &terms, &ledger, &HashMap::new(), 1_001)
+            .await
+            .unwrap();
+        assert_eq!(gone.counted.lifetime().as_str(), "70");
         rail.forget_history(&id);
         assert!(read_usage(&rail, payer, &terms, &ledger, &claims, 1_001)
             .await
