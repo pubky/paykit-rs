@@ -181,10 +181,10 @@ Generate into a fresh `OUT` folder whenever the generated names change: the Swif
 
 ### Android
 
-The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command.
+The Kotlin bindings require Android API 28 or later (`minSdk = 28`). Build each ABI required by the host with the Android NDK and `cargo-ndk`. For an arm64 wallet targeting API 28 and above, run the following command. It builds for size, as `build_android.sh` does: the `release-smaller` profile, and only the cdylib, since Cargo runs no LTO for a library that is also a lib.
 
 ```sh
-cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" build --locked --release -p paykit-ffi --lib
+cargo ndk -t arm64-v8a -p 28 -o "$OUT/jniLibs" rustc --locked --profile release-smaller -p paykit-ffi --lib --crate-type cdylib
 ```
 
 Add `$OUT/kotlin` to a Kotlin Android library's sources and `$OUT/jniLibs` to its main JNI library sources. Keep the library name `paykit`. The enrollment and typed-error consumer in `tests/hosts/WalletConsumer.kt` uses these same Kotlin calls on the JVM.
