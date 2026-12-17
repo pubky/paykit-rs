@@ -3,21 +3,24 @@
 use super::{
     method::Account,
     payee::{invalid, refused},
+    signer,
     wallet::{configured_shop_seller, enrolled_payer, receive, recorded_paid, run},
     TestResult,
 };
 use crate::{
     Amount, NativeWallet, PayeePublicEndpoint, PaymentDecision, PaymentOptions, PaymentOutcome,
-    PaymentResult, PublicFailureKind, WalletError, WalletHost,
+    PaymentResult, PublicFailureKind, RuntimeTimer, WalletError, WalletHost,
 };
 use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
-use paykit_sdk::PaykitConfig;
+use paykit_sdk::{AppScopes, Paykit, PaykitConfig};
 use pubky_dispatch_client::{
     app::{AppConfig, Publication},
+    store::MemoryStore,
     transport::{BoxFuture, FirstSend, Request, Response, Transport, TransportError},
 };
 use pubky_dispatch_core::enc::zbase32_encode;
-use pubky_dispatch_harness::{Backend, World};
+use pubky_dispatch_harness::{parties::Asking, Backend, World};
+use pubky_dispatch_signer::Signer;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -150,6 +153,35 @@ async fn pay_without_request(world: &World) -> TestResult {
         "amount",
     );
     invalid(
+        Box::pin(payer.pay_without_request(
+            shop_id.clone(),
+            Amount {
+                asset: String::new(),
+                value: "0.001".into(),
+            },
+            default(),
+        ))
+        .await,
+        "amount",
+    );
+    let malformed_endpoint = PaymentOptions {
+        endpoint: Some("no spaces".into()),
+        ..default()
+    };
+    invalid(
+        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), malformed_endpoint))
+            .await,
+        "endpoint identifier",
+    );
+    let malformed_app = PaymentOptions {
+        list_app: Some(vec![3; 15]),
+        ..default()
+    };
+    invalid(
+        Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), malformed_app)).await,
+        "list app",
+    );
+    invalid(
         Box::pin(payer.payee_public_endpoints(vec![7; 33], false)).await,
         "payee identity",
     );
@@ -195,8 +227,8 @@ async fn pay_without_request(world: &World) -> TestResult {
     let public_attempt = paid(Box::pin(public_payment()).await?)?;
     assert_eq!(calls(), 1);
     assert_eq!(
-        account.payload(&public_attempt).as_deref(),
-        Some("lnbc1public")
+        account.handed(&public_attempt),
+        Some(("btc".into(), "0.002".into(), "lnbc1public".into()))
     );
 
     // The payee shares its Private Payment List; a payment without a request pays it.
@@ -210,10 +242,13 @@ async fn pay_without_request(world: &World) -> TestResult {
     Box::pin(received(&payer)).await?;
     let list_attempt = paid(Box::pin(payment()).await?)?;
     assert_eq!(calls(), 2);
-    assert_eq!(account.payload(&list_attempt).as_deref(), Some("lnbc1list"));
+    assert_eq!(
+        account.handed(&list_attempt),
+        Some(("btc".into(), "0.001".into(), "lnbc1list".into()))
+    );
     let payments = payer.payments().await?;
     assert_eq!(payments.len(), 2);
-    for attempt in [&public_attempt, &list_attempt] {
+    for (attempt, value) in [(&public_attempt, "0.002"), (&list_attempt, "0.001")] {
         let entry = payments
             .iter()
             .find(|entry| &entry.attempt_id == attempt)
@@ -221,6 +256,11 @@ async fn pay_without_request(world: &World) -> TestResult {
         assert_eq!(entry.payee, shop_id);
         assert!(entry.request_hash.is_none());
         assert_eq!(entry.endpoint, IDENTIFIER);
+        assert_eq!(
+            (entry.amount.asset.as_str(), entry.amount.value.as_str()),
+            ("btc", value)
+        );
+        assert!(entry.paid_by_method);
         assert!(recorded_paid(entry));
     }
 
@@ -300,4 +340,110 @@ fn test_payer_pays_without_a_request_on_scripted() {
 #[test]
 fn test_payer_pays_without_a_request_on_service() {
     run(Backend::Service, pay_without_request);
+}
+
+/// An app of the shop, approved by the shop's `signer` as `name`, publishing its record and
+/// joined on `host`'s rail.
+async fn publishing_shop_app(
+    world: &World,
+    host: &WalletHost,
+    signer: &mut Signer,
+    name: &str,
+) -> Result<Paykit, Box<dyn std::error::Error>> {
+    let shop = world.identity("shop")?;
+    let scopes = AppScopes::new().request().build()?;
+    let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&shop, name)?, &names)?;
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    let approved = Box::pin(signer.approve(review)).await?;
+    let mut app = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        PaykitConfig::default().with_app(AppConfig {
+            publishes_record: true,
+            ..AppConfig::default()
+        }),
+        asking.join_request(shop.public(), &approved)?,
+        host.rail.clone(),
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    signer.claim_delivered(&approved.request).await?;
+    Box::pin(receive(&mut app)).await?;
+    Ok(app)
+}
+
+/// Two apps of one payee publish the same Payment Endpoint Identifier, each its own payload
+/// (Paykit spec 4). Without `list_app` the method is handed both by App ID and pays the first;
+/// with `list_app` and `endpoint` from the `PayeePublicEndpoint` the user chose, that app is
+/// paid even when its App ID sorts last.
+async fn pays_the_chosen_app(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(root.path(), world.clock().clone()));
+    let (host, payer, _, _) = Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    let mut signer = Box::pin(signer::serving(world, "shop")).await?;
+    let mut first = Box::pin(publishing_shop_app(world, &host, &mut signer, "shop-a")).await?;
+    let mut second = Box::pin(publishing_shop_app(world, &host, &mut signer, "shop-b")).await?;
+    let identifier = PaymentEndpointIdentifier::new(IDENTIFIER)?;
+    for (app, payload) in [(&mut first, "lnbc1a"), (&mut second, "lnbc1b")] {
+        let offer = PaymentEndpointPayload::new(payload)?;
+        let published = Box::pin(app.set_public_endpoint(identifier.clone(), offer)).await?;
+        assert!(matches!(published, Publication::Published));
+    }
+    Box::pin(received(&payer)).await?;
+    let shop_id: Vec<u8> = world.identity("shop")?.public().into();
+
+    let listed = Box::pin(payer.payee_public_endpoints(shop_id.clone(), false)).await?;
+    assert!(listed.failures.is_empty());
+    assert_eq!(listed.endpoints.len(), 2, "{:?}", listed.endpoints);
+    assert!(listed.endpoints.iter().all(|e| e.identifier == IDENTIFIER));
+    let lowest = listed
+        .endpoints
+        .iter()
+        .min_by(|a, b| a.app_id.cmp(&b.app_id))
+        .ok_or("no endpoint")?;
+    let chosen = listed
+        .endpoints
+        .iter()
+        .max_by(|a, b| a.app_id.cmp(&b.app_id))
+        .ok_or("no endpoint")?;
+    assert_ne!(lowest.payload, chosen.payload);
+
+    // Without `list_app`, the app whose App ID sorts first is paid.
+    let unpinned = PaymentOptions {
+        endpoint: Some(chosen.identifier.clone()),
+        public_endpoints_confirmed: true,
+        ..PaymentOptions::default()
+    };
+    let attempt =
+        paid(Box::pin(payer.pay_without_request(shop_id.clone(), btc("0.001"), unpinned)).await?)?;
+    assert_eq!(
+        account.handed(&attempt).map(|(_, _, payload)| payload),
+        Some(lowest.payload.clone())
+    );
+
+    // With `list_app` from the chosen row, that app is paid.
+    let pinned = PaymentOptions {
+        endpoint: Some(chosen.identifier.clone()),
+        list_app: Some(chosen.app_id.clone()),
+        public_endpoints_confirmed: true,
+        ..PaymentOptions::default()
+    };
+    let attempt = paid(Box::pin(payer.pay_without_request(shop_id, btc("0.002"), pinned)).await?)?;
+    assert_eq!(
+        account.handed(&attempt),
+        Some(("btc".into(), "0.002".into(), chosen.payload.clone()))
+    );
+    assert_eq!(account.count(), 2);
+    payer.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_payer_pays_the_chosen_app_of_a_shared_identifier_on_scripted() {
+    run(Backend::Scripted, pays_the_chosen_app);
+}
+
+#[test]
+fn test_payer_pays_the_chosen_app_of_a_shared_identifier_on_service() {
+    run(Backend::Service, pays_the_chosen_app);
 }

@@ -88,13 +88,13 @@ impl Account {
             ..Self::open(root, clock)
         }
     }
-    /// The payload `pay` was handed for `attempt`, if it was called for it.
-    pub fn payload(&self, attempt: &str) -> Option<String> {
+    /// The asset, amount and payload `pay` was handed for `attempt`, if it was called for it.
+    pub fn handed(&self, attempt: &str) -> Option<(String, String, String)> {
         super::storage::connect(&self.file)
             .query_row(
-                "SELECT payload FROM payments WHERE attempt = ?1",
+                "SELECT asset, amount, payload FROM payments WHERE attempt = ?1",
                 [attempt],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok()
     }
