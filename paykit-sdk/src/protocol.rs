@@ -1203,8 +1203,18 @@ pub(crate) fn restore_paykit_layer(
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
             StateKey::OpenRequest { .. } | StateKey::AllowerOf(_) => continue,
-            StateKey::RequestsTold(_) => {
+            // A stored request left out stays left out across a backup taken before its
+            // entry was forgotten: the restored client tells of the entry again, and its note
+            // is kept placed, so the entry is forgotten rather than judged again (Paykit spec
+            // 8.1, "When it is judged").
+            StateKey::LeftOut { .. } => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
+            StateKey::RequestsTold(_) => {
+                state::restored::<crate::open_requests::RequestsTold>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }

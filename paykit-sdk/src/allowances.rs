@@ -732,27 +732,36 @@ pub(crate) fn accepted_unstopped(record: &AllowanceRecord) -> bool {
 /// What this app keeps of the Allowance at `record`, whose counterparty is `counterparty`,
 /// that its record may not show yet, as either path reads it ([`stopped_in`],
 /// [`Paykit::stopped_here`]): whether an end (`ae/`) or a conflicting message (`cf/`) is
-/// kept as its stop, and every message it keeps that may be the counterparty's rejection: the
-/// replies kept to write (`pr/`), the conflict evidence held over the record (`ax/`), and
-/// the counterparty's stored entries not yet placed (`se/`).
+/// kept as its stop; whether conflict evidence is held over the record or its proposal's
+/// (`ax/`), which leaves the Allowance unresolved until it is placed; and every message it
+/// keeps that may be the counterparty's rejection or a message conflicting with the record:
+/// the replies kept to write (`pr/`), the conflict evidence's message, and the
+/// counterparty's stored entries not yet placed (`se/`).
 pub(crate) struct KeptStops {
     pub(crate) stop: bool,
+    pub(crate) unresolved: bool,
     pub(crate) messages: Vec<StoredMessage>,
 }
 
-/// Whether `kept` stops the Allowance at `record`: a stop kept, or a rejection of that
-/// Allowance from `counterparty` kept anywhere, by the record key `key_of` derives (Paykit
-/// spec 8.3). The one rule both paths answer by.
+/// Whether `kept` stops the Allowance at `record`, whose value this app holds as `held`
+/// (Paykit spec 8.1, "Requests not yet accepted"; 8.3): a stop kept; conflict evidence held,
+/// whose inputs aren't all known; or, kept anywhere, a message of that Allowance, by the
+/// record key `key_of` derives, from `counterparty` or this identity `own`, that is
+/// `counterparty`'s rejection or conflicts with `held` ([`conflicts`]). The one rule both
+/// paths answer by.
 pub(crate) fn stop_kept(
     kept: &KeptStops,
+    held: Option<&AllowanceRecord>,
+    own: &[u8; 32],
     record: &[u8; 32],
     counterparty: &[u8; 32],
     key_of: impl Fn(&RecordTarget) -> Option<[u8; 32]>,
 ) -> bool {
     kept.stop
+        || kept.unresolved
         || kept.messages.iter().any(|message| {
-            matches!(message.body(), Body::AllowanceRejection(_))
-                && message.sender() == *counterparty
+            let sender = message.sender();
+            (sender == *counterparty || sender == *own)
                 && named_allowance(message.body())
                     .and_then(|id| {
                         key_of(&allowance_record_target(
@@ -762,7 +771,20 @@ pub(crate) fn stop_kept(
                         ))
                     })
                     .is_some_and(|key| key == *record)
+                && ((matches!(message.body(), Body::AllowanceRejection(_))
+                    && sender == *counterparty)
+                    || held.is_some_and(|held| conflicts(held, message)))
         })
+}
+
+/// The Allowance record `held`, as this app holds it, read for `own`: `None` when it holds
+/// none or it doesn't read.
+fn allowance_held(
+    held: Option<&pubky_dispatch_client::app::SharedRecord>,
+    own: &[u8; 32],
+) -> Option<AllowanceRecord> {
+    held.and_then(|held| held.content.value())
+        .and_then(|value| AllowanceRecord::read(value, own).ok())
 }
 
 /// [`Paykit::stopped_here`], read in a receive step through its context.
@@ -773,9 +795,24 @@ pub(crate) fn stopped_in(
 ) -> std::result::Result<bool, receive::Fail> {
     let own = cx.identity();
     let corrupt = |_| receive::Fail::corrupt();
+    let held = allowance_held(cx.record_at(record)?.as_ref(), &own);
+    let mut unresolved =
+        state::cx_get::<evidence::ConflictEvidence>(cx, &key::allowance_evidence(record))?
+            .is_some();
+    if let Some(held) = &held {
+        let pending = cx.record_key(&allowance_record_target(
+            Collection::AllowanceProposals,
+            &held.counterparty,
+            &held.allowance_id,
+        ))?;
+        unresolved |=
+            state::cx_get::<evidence::ConflictEvidence>(cx, &key::allowance_evidence(&pending))?
+                .is_some();
+    }
     let mut kept = KeptStops {
         stop: !state::cx_scan::<KeptMessage>(cx, &key::allowance_ends(record))?.is_empty()
             || state::cx_get::<KeptMessage>(cx, &key::conflict(record))?.is_some(),
+        unresolved,
         messages: Vec::new(),
     };
     for (_, reply) in state::cx_scan::<KeptMessage>(cx, &key::kept_reply(counterparty, record, ""))?
@@ -794,9 +831,14 @@ pub(crate) fn stopped_in(
             kept.messages.push(note.message);
         }
     }
-    Ok(stop_kept(&kept, record, counterparty, |target| {
-        cx.record_key(target).ok()
-    }))
+    Ok(stop_kept(
+        &kept,
+        held.as_ref(),
+        &own,
+        record,
+        counterparty,
+        |target| cx.record_key(target).ok(),
+    ))
 }
 
 /// The status the record shows, `stopped` when this app keeps the counterparty's end,
@@ -1916,9 +1958,15 @@ impl Paykit {
         counterparty: &[u8; 32],
     ) -> Result<bool> {
         let own = self.identity();
+        let held = allowance_held(self.app.shared_record(record).await?.as_ref(), &own);
+        let unresolved = match &held {
+            Some(held) => self.unresolved_for_allowance(record, held).await?,
+            None => self.unresolved_allowance(record).await?,
+        };
         let mut kept = KeptStops {
             stop: Box::pin(self.allowance_stopped(record)).await?
                 || Box::pin(self.conflict_kept(record)).await?,
+            unresolved,
             messages: Vec::new(),
         };
         for (_, reply) in
@@ -1941,9 +1989,14 @@ impl Paykit {
                 kept.messages.push(note.message);
             }
         }
-        Ok(stop_kept(&kept, record, counterparty, |target| {
-            self.app.record_key(target).ok()
-        }))
+        Ok(stop_kept(
+            &kept,
+            held.as_ref(),
+            &own,
+            record,
+            counterparty,
+            |target| self.app.record_key(target).ok(),
+        ))
     }
 
     /// Whether this app keeps a conflicting proposal or response of the Allowance at
@@ -4321,36 +4374,147 @@ mod kept_stop_tests {
             ],
         );
         let record = [7; 32];
-        let none = KeptStops {
+        let kept = |unresolved: bool, messages: Vec<StoredMessage>| KeptStops {
             stop: false,
-            messages: Vec::new(),
+            unresolved,
+            messages,
         };
-        assert!(!stop_kept(&none, &record, &bob.id(), key_of));
+        let own = alice.id();
+        assert!(!stop_kept(
+            &kept(false, Vec::new()),
+            None,
+            &own,
+            &record,
+            &bob.id(),
+            key_of
+        ));
         // An end or a conflict kept as the stop stops it.
         let stop = KeptStops {
             stop: true,
+            unresolved: false,
             messages: Vec::new(),
         };
-        assert!(stop_kept(&stop, &record, &bob.id(), key_of));
+        assert!(stop_kept(&stop, None, &own, &record, &bob.id(), key_of));
         // The counterparty's rejection of this Allowance, wherever it is kept.
         let rejection = answer(&bob, &alice, "paykit.allowance_rejection", ID);
-        let kept = KeptStops {
-            stop: false,
-            messages: vec![rejection.clone()],
-        };
-        assert!(stop_kept(&kept, &record, &bob.id(), key_of));
+        let rejected = kept(false, vec![rejection.clone()]);
+        assert!(stop_kept(&rejected, None, &own, &record, &bob.id(), key_of));
         // An acceptance, a rejection of another Allowance, or one from anyone else doesn't.
         for message in [
             answer(&bob, &alice, "paykit.allowance_acceptance", ID),
             answer(&bob, &alice, "paykit.allowance_rejection", OTHER),
         ] {
-            let kept = KeptStops {
-                stop: false,
-                messages: vec![message],
-            };
-            assert!(!stop_kept(&kept, &record, &bob.id(), key_of));
+            let other = kept(false, vec![message]);
+            assert!(!stop_kept(&other, None, &own, &record, &bob.id(), key_of));
         }
-        assert!(!stop_kept(&kept, &record, &alice.id(), key_of));
+        assert!(!stop_kept(
+            &rejected,
+            None,
+            &own,
+            &record,
+            &alice.id(),
+            key_of
+        ));
+    }
+
+    #[test]
+    fn test_allowances_unresolved_or_conflicting_kept_message_stops_the_allowance() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_allowance"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &[
+                "paykit_request",
+                "paykit_settlements",
+                "paykit_contacts",
+                "paykit_allowance",
+            ],
+        );
+        let record = [7; 32];
+        let own = alice.id();
+        let terms = json!({
+            "asset": "btc", "per_payment_amount": null, "period_limits": [],
+            "lifetime_amount_limit": "0.10", "active_from": null, "expires_at": null,
+            "allowed_payment_endpoint_identifiers": null
+        });
+        let proposal = |amount: &str| {
+            let mut terms = terms.clone();
+            terms["lifetime_amount_limit"] = json!(amount);
+            bob.message(
+                &alice,
+                "paykit.allowance_proposal",
+                vec![],
+                object(json!({
+                    "allowance_id": ID, "proposer_role": "allowee",
+                    "allower_generation": 1, "terms": terms
+                })),
+            )
+        };
+        let original = proposal("0.10");
+        let held = AllowanceRecord {
+            counterparty: bob.id(),
+            allowance_id: AllowanceId::parse(ID).unwrap(),
+            proposal: original.clone(),
+            response: None,
+            end: None,
+            conflicted: None,
+            grant: None,
+            grants: Vec::new(),
+            ledger_handoff: None,
+            ledger_handoff_unread: None,
+            msg_ids: Vec::new(),
+            unknown: Default::default(),
+        };
+        // Conflict evidence held over the record, whatever its message, stops it.
+        let unresolved = KeptStops {
+            stop: false,
+            unresolved: true,
+            messages: Vec::new(),
+        };
+        assert!(stop_kept(
+            &unresolved,
+            Some(&held),
+            &own,
+            &record,
+            &bob.id(),
+            key_of
+        ));
+        // A kept proposal of the same Allowance with other terms conflicts with the record.
+        let other_terms = KeptStops {
+            stop: false,
+            unresolved: false,
+            messages: vec![proposal("0.20")],
+        };
+        assert!(stop_kept(
+            &other_terms,
+            Some(&held),
+            &own,
+            &record,
+            &bob.id(),
+            key_of
+        ));
+        // The record's own proposal, kept again, doesn't; nor does any without the record.
+        let same = KeptStops {
+            stop: false,
+            unresolved: false,
+            messages: vec![original],
+        };
+        assert!(!stop_kept(
+            &same,
+            Some(&held),
+            &own,
+            &record,
+            &bob.id(),
+            key_of
+        ));
+        assert!(!stop_kept(
+            &other_terms,
+            None,
+            &own,
+            &record,
+            &bob.id(),
+            key_of
+        ));
     }
 }
 

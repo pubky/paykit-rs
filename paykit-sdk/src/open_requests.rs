@@ -224,23 +224,41 @@ pub(crate) fn judge(
     }
 }
 
+/// The mark of a sender's notices of requests not recorded (`on/<sender>`): whether the host
+/// was told of its requests left out and no request of it was recorded since, and when the
+/// latest such notice was raised. The time outlives the notice's acknowledgement and the
+/// recording that lets the host be told again, so no later notice of the sender is raised at
+/// it, and each keeps its own ID (Paykit spec 8.1; the host guide's notices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RequestsTold {
+    pub(crate) told: bool,
+    pub(crate) raised_at_ms: u64,
+}
+
 /// The time a new notice of `sender`'s requests not recorded is raised at, from the service
-/// time `at`: one past the latest such notice kept, if that isn't earlier, so each notice has
-/// its own key and acknowledging one never removes a later one (Paykit spec 8.1).
-fn distinct_raise(kept: impl IntoIterator<Item = String>, at: u64) -> u64 {
+/// time `at`: one past the latest such notice kept or marked raised (`last`), if that isn't
+/// earlier, so each notice has its own key and acknowledging one never removes a later one
+/// (Paykit spec 8.1). `None` past the last time a notice can take.
+fn distinct_raise(
+    kept: impl IntoIterator<Item = String>,
+    at: u64,
+    last: Option<u64>,
+) -> Option<u64> {
     kept.into_iter()
         .filter_map(|key| match StateKey::parse(key.as_bytes()) {
             Some(StateKey::RequestsNotRecorded { raised_at_ms, .. }) => Some(raised_at_ms),
             _ => None,
         })
+        .chain(last)
         .filter(|kept| *kept >= at)
         .max()
-        .map_or(at, |latest| latest.saturating_add(1))
+        .map_or(Some(at), |latest| latest.checked_add(1))
 }
 
 /// What the app keeps once a request is left out and it hasn't told the host of this sender
 /// since it last recorded one of its requests: the notice, and the mark that it told
-/// (`on/<sender>`), which recording one of its requests clears.
+/// (`on/<sender>`) at that time, which recording one of its requests clears.
 fn left_out_writes(
     sender: &[u8; 32],
     reached: RequestCount,
@@ -250,20 +268,56 @@ fn left_out_writes(
     let notice = KeptNotice::requests_not_recorded(*sender, reached, most, at);
     Ok(vec![
         state::local_put(&key::requests_not_recorded(sender, at), &notice)?,
-        state::local_put(&key::requests_told(sender), &true)?,
+        state::local_put(
+            &key::requests_told(sender),
+            &RequestsTold {
+                told: true,
+                raised_at_ms: at,
+            },
+        )?,
     ])
 }
 
-/// The index write of the request record at `record`, which the app opens, holding `stored`:
-/// so a later request of the same read counts it, and the sender's notice may be told again.
+/// The write to the mark `told` of a sender one of whose requests is recorded, at the
+/// highest service time `service`: the host may be told again, so the mark no longer says it
+/// was told, and its time stays while a later notice could still be raised at it; once the
+/// service time is past it, no notice can be, and the mark goes.
+fn told_cleared(
+    sender: &[u8; 32],
+    told: Option<RequestsTold>,
+    service: Option<u64>,
+) -> Result<Option<LocalWrite>, crate::PaykitError> {
+    let Some(told) = told else {
+        return Ok(None);
+    };
+    if service.is_some_and(|now| now > told.raised_at_ms) {
+        return Ok(Some(LocalWrite::Delete {
+            key: key::requests_told(sender).into_bytes(),
+        }));
+    }
+    if !told.told {
+        return Ok(None);
+    }
+    Ok(Some(state::local_put(
+        &key::requests_told(sender),
+        &RequestsTold {
+            told: false,
+            raised_at_ms: told.raised_at_ms,
+        },
+    )?))
+}
+
+/// The index write of the request record at `record`, which the app opens, holding `stored`,
+/// and the write to its sender's mark `told` ([`told_cleared`]): so a later request of the
+/// same read counts it, and the sender's notice may be told again.
 fn recorded_writes(
     stored: &StoredMessage,
     record: &[u8; 32],
+    told: Option<RequestsTold>,
+    service: Option<u64>,
 ) -> Result<Vec<LocalWrite>, crate::PaykitError> {
     let sender = stored.sender();
-    let mut writes = vec![LocalWrite::Delete {
-        key: key::requests_told(&sender).into_bytes(),
-    }];
+    let mut writes: Vec<LocalWrite> = told_cleared(&sender, told, service)?.into_iter().collect();
     if let Some(at) = stored.accepted_at() {
         let entry = Counted {
             sender,
@@ -710,7 +764,8 @@ pub(crate) fn step_admits(
     if journal_shows(&journal, &sender, &hash) {
         return Ok(true);
     }
-    if state::cx_get::<bool>(cx, &key::requests_told(&sender))?.is_none() {
+    let told = state::cx_get::<RequestsTold>(cx, &key::requests_told(&sender))?;
+    if told.is_none_or(|told| !told.told) {
         let most = match reached {
             RequestCount::AllSenders => counts.most(&blocked.union(&allowees).copied().collect()),
             RequestCount::Sender => Vec::new(),
@@ -722,7 +777,9 @@ pub(crate) fn step_admits(
         let raised = distinct_raise(
             kept.into_iter().map(|(key, _)| key),
             cx.highest_service_time().unwrap_or(at),
-        );
+            told.map(|told| told.raised_at_ms),
+        )
+        .ok_or_else(Fail::corrupt)?;
         for write in
             left_out_writes(&sender, reached, &most, raised).map_err(|_| Fail::corrupt())?
         {
@@ -738,7 +795,10 @@ pub(crate) fn step_recorded(
     stored: &StoredMessage,
     record: &[u8; 32],
 ) -> Result<(), Fail> {
-    for write in recorded_writes(stored, record).map_err(|_| Fail::corrupt())? {
+    let told = state::cx_get::<RequestsTold>(cx, &key::requests_told(&stored.sender()))?;
+    for write in recorded_writes(stored, record, told, cx.highest_service_time())
+        .map_err(|_| Fail::corrupt())?
+    {
         keep_local(cx, write);
     }
     Ok(())
@@ -822,7 +882,10 @@ impl Paykit {
                 indexed.push((format!("{prefix}{rest}"), held, entry));
             }
         }
-        let mut writes = recorded_writes(stored, record)?;
+        let told = self
+            .local_get::<RequestsTold>(&key::requests_told(&sender))
+            .await?;
+        let mut writes = recorded_writes(stored, record, told, self.service_time())?;
         let quick: Vec<_> = indexed.iter().map(|(_, k, e)| (*k, *e)).collect();
         if judge(
             &Counts::of(&quick, at, record),
@@ -914,11 +977,7 @@ impl Paykit {
             return Ok(StoredJudgement::Admitted(writes));
         }
         let mut left_out = unindexed;
-        if self
-            .local_get::<bool>(&key::requests_told(&sender))
-            .await?
-            .is_none()
-        {
+        if told.is_none_or(|told| !told.told) {
             let most = match reached {
                 RequestCount::AllSenders => {
                     counts.most(&blocked.union(&allowees).copied().collect())
@@ -932,7 +991,9 @@ impl Paykit {
             let raised = distinct_raise(
                 kept.into_iter().map(|(rest, _)| format!("{prefix}{rest}")),
                 self.service_time().unwrap_or(at),
-            );
+                told.map(|told| told.raised_at_ms),
+            )
+            .ok_or_else(crate::PaykitError::corrupt)?;
             left_out.extend(left_out_writes(&sender, reached, &most, raised)?);
         }
         Ok(StoredJudgement::LeftOut(left_out))
@@ -1321,6 +1382,61 @@ mod tests {
         );
         assert!(seen_attempted(Some(&seen), &alice.id(), &[9; 32]).is_empty());
         assert!(seen_attempted(None, &alice.id(), &bob.id()).is_empty());
+    }
+
+    #[test]
+    fn test_open_requests_notice_never_raised_at_an_earlier_notices_time() {
+        let sender = [1; 32];
+        let kept = |times: &[u64]| -> Vec<String> {
+            times
+                .iter()
+                .map(|t| key::requests_not_recorded(&sender, *t))
+                .collect()
+        };
+        assert_eq!(distinct_raise(kept(&[]), 10, None), Some(10));
+        assert_eq!(distinct_raise(kept(&[10]), 10, None), Some(11));
+        assert_eq!(distinct_raise(kept(&[3]), 10, None), Some(10));
+        // A notice acknowledged leaves its time in the mark: the next isn't raised at it.
+        assert_eq!(distinct_raise(kept(&[]), 10, Some(10)), Some(11));
+        assert_eq!(distinct_raise(kept(&[11]), 10, Some(10)), Some(12));
+        assert_eq!(distinct_raise(kept(&[]), 10, Some(9)), Some(10));
+        // Past the last time a notice can take, none is raised.
+        assert_eq!(distinct_raise(kept(&[]), u64::MAX, Some(u64::MAX)), None);
+    }
+
+    #[test]
+    fn test_open_requests_recording_keeps_the_notice_time_until_service_time_passes_it() {
+        let sender = [1; 32];
+        let told = RequestsTold {
+            told: true,
+            raised_at_ms: 10,
+        };
+        assert_eq!(told_cleared(&sender, None, Some(10)).unwrap(), None);
+        let kept = told_cleared(&sender, Some(told), Some(10)).unwrap();
+        assert_eq!(
+            kept,
+            Some(
+                state::local_put(
+                    &key::requests_told(&sender),
+                    &RequestsTold {
+                        told: false,
+                        raised_at_ms: 10
+                    }
+                )
+                .unwrap()
+            )
+        );
+        let cleared = RequestsTold {
+            told: false,
+            raised_at_ms: 10,
+        };
+        assert_eq!(told_cleared(&sender, Some(cleared), None).unwrap(), None);
+        assert_eq!(
+            told_cleared(&sender, Some(told), Some(11)).unwrap(),
+            Some(LocalWrite::Delete {
+                key: key::requests_told(&sender).into_bytes()
+            })
+        );
     }
 
     #[test]

@@ -600,7 +600,8 @@ impl Paykit {
                 self.note_stored(*stored_id, &mut tx).await?
             }
             AppEvent::ReleasedDuplicate { sender, msg_id, .. } => {
-                tx.delete(&key::stored_note(sender, msg_id));
+                tx.delete(&key::stored_note(sender, msg_id))
+                    .delete(&key::left_out(sender, msg_id));
                 true
             }
             // A copy dropped while it waited for a scope key. Its sender is asked
@@ -719,6 +720,13 @@ impl Paykit {
         if self.stored_note(&note_key).await?.is_some() {
             return Ok(true);
         }
+        // A request the limit left out, told of again, as a restore does with the entry its
+        // backup carried before the entry was forgotten: its note is kept placed, so the
+        // entry is forgotten and the request never judged again (Paykit spec 8.1).
+        let left_out = self
+            .local_get::<bool>(&key::left_out(&entry.sender, &stored.message().msg_id))
+            .await?
+            .is_some();
         match self.place_of(&stored, entry.seq).await? {
             None => return Ok(false),
             // Held as a list whose record doesn't read is held at its first read, and its
@@ -764,7 +772,7 @@ impl Paykit {
             } else {
                 KeptMessage::taken(&stored, entry.seq)
             },
-            placed: false,
+            placed: left_out,
         };
         tx.put(&note_key, &note)?;
         Ok(true)
@@ -1178,7 +1186,10 @@ impl Paykit {
                     .is_ok(),
             };
             if gone {
-                self.local_delete(&note_key).await?;
+                let mut tx = Tx::default();
+                tx.delete(&note_key)
+                    .delete(&key::left_out(&note.sender, &note.msg_id));
+                self.local_commit(tx).await?;
             }
         }
         Ok(())
@@ -1550,6 +1561,7 @@ impl Paykit {
                             locals.extend(writes);
                             let sender = stored.sender();
                             let note_key = key::stored_note(&sender, &stored.message().msg_id);
+                            locals.put(&key::left_out(&sender, &stored.message().msg_id), &true)?;
                             for (rest, BoundNote { mut note, .. }) in
                                 self.local_scan::<BoundNote>(&note_key).await?
                             {

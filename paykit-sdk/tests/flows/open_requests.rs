@@ -184,6 +184,39 @@ async fn test_open_requests_proof_ends_the_count_and_the_sender_is_told_again() 
 }
 
 #[tokio::test]
+async fn test_open_requests_notice_acknowledged_leaves_the_next_its_own_id() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    let first = told(&wallet).await;
+    assert_eq!(first.len(), 1);
+    // The host acknowledges the notice; a slot frees and one of bob's requests is recorded,
+    // and the count is reached again, all at the same service time: the next notice is its
+    // own, not the first one again.
+    wallet.acknowledge_notice(&first[0].id).await.unwrap();
+    wallet
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    requests(&w, &wallet, 1, "b");
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, MAX_OPEN_REQUESTS_PER_SENDER + 1);
+    requests(&w, &wallet, 1, "c");
+    wallet.receive(None).await.unwrap();
+    let next = told(&wallet).await;
+    assert_eq!(next.len(), 1);
+    assert_ne!(next[0].id, first[0].id);
+    assert!(next[0].raised_at_ms > first[0].raised_at_ms);
+    // Acknowledging the first again removes nothing.
+    let _ = wallet.acknowledge_notice(&first[0].id).await;
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
 async fn test_open_requests_cancellation_keeps_the_count_and_updates_a_held_record() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -737,6 +770,61 @@ async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_e
     assert!(wallet.request(&request).await.is_err());
     assert_eq!(told(&wallet).await.len(), 1);
     assert!(!holds_request(&wallet, &request).await);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_left_out_stays_out_across_a_backup() {
+    let w = World::new();
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let (mut wallet, mut other, request) = stored_request(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+    )
+    .await;
+    // Left out; its entry's forget fails, and a backup is taken before the entry goes.
+    failing.fail_forgets(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(told(&wallet).await.len(), 1);
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    drop(wallet);
+    // A slot frees before the restore: the restored app, told of the entry again, doesn't
+    // judge the request again, and forgets it.
+    let paid = other.requests().await.unwrap()[0].request;
+    other
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.receive(None).await.unwrap();
+    assert!(restored
+        .app_mut()
+        .parked_entries()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!holds_request(&restored, &request).await);
+    assert!(restored.request(&request).await.is_err());
+    assert_eq!(told(&restored).await.len(), 1);
+    assert!(restored
+        .app()
+        .protocol_scan("paykit", b"lo/")
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// Whether the wallet's index holds an entry [`seed_counted`] wrote: their record keys start

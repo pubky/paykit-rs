@@ -930,6 +930,17 @@ impl Stored for crate::open_requests::Counted {
 
 impl sealed::Sealed for crate::open_requests::AllowerOf {}
 
+impl sealed::Sealed for crate::open_requests::RequestsTold {}
+
+impl Stored for crate::open_requests::RequestsTold {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::RequestsTold(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl Stored for crate::open_requests::AllowerOf {
     fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
         match family {
@@ -968,7 +979,7 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
-            | StateKey::RequestsTold(_)
+            | StateKey::LeftOut { .. }
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -2745,6 +2756,12 @@ pub(crate) mod key {
         format!("{STORED_NOTES}{}/{msg_id}", b64(sender))
     }
 
+    /// The mark that the stored request `msg_id` of `sender` was left out by the limit on
+    /// requests not yet accepted, kept until its entry is forgotten.
+    pub(crate) fn left_out(sender: &[u8; 32], msg_id: &str) -> String {
+        format!("lo/{}/{msg_id}", b64(sender))
+    }
+
     /// The batch the client keeps of the later write of `sender`'s message `msg_id`, which
     /// may still land (`stored.rs`, [`crate::stored::held_write`]).
     pub(crate) fn held_write(sender: &[u8; 32], msg_id: &str) -> String {
@@ -3291,6 +3308,12 @@ pub(crate) enum StateKey {
         sender: [u8; 32],
         msg_id: String,
     },
+    /// `lo/<sender>/<msg_id>`: a stored request left out by the limit on requests not yet
+    /// accepted, until its entry is forgotten.
+    LeftOut {
+        sender: [u8; 32],
+        msg_id: String,
+    },
     /// `hw/<sender>/<msg_id>`: the batch the client keeps of a kept message's later write.
     HeldWrite {
         sender: [u8; 32],
@@ -3704,6 +3727,13 @@ impl StateKey {
                     "se" => {
                         let (sender, id) = rest.split_once('/')?;
                         Self::StoredNote {
+                            sender: b64_32(sender)?,
+                            msg_id: msg_id(id)?,
+                        }
+                    }
+                    "lo" => {
+                        let (sender, id) = rest.split_once('/')?;
+                        Self::LeftOut {
                             sender: b64_32(sender)?,
                             msg_id: msg_id(id)?,
                         }
@@ -4875,6 +4905,13 @@ mod tests {
             (
                 key::stored_note(&pubky, id),
                 StateKey::StoredNote {
+                    sender: pubky,
+                    msg_id: id.into(),
+                },
+            ),
+            (
+                key::left_out(&pubky, id),
+                StateKey::LeftOut {
                     sender: pubky,
                     msg_id: id.into(),
                 },
