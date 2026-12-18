@@ -1304,8 +1304,8 @@ impl JournalEntry {
     /// - an acceptance is kept with its plaintext, which reads, and only when owed;
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
-    /// - at most one carrier, which reads, and read limits only beside a record; the
-    ///   attempt's proof, when kept, reads;
+    /// - at most one carrier, which reads, and read limits only beside a record, never
+    ///   looser than its own; the attempt's proof, when kept, reads;
     /// - an entry that ended its wait before the handoff no longer waits, stands at
     ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
     ///   method, no question to the method and no released acceptance;
@@ -1412,7 +1412,15 @@ impl JournalEntry {
             (Some(_), None) if self.read_limits.is_some() => return bad(),
             (Some(kept), None) => kept.check_shape()?,
             (None, Some(signed)) => {
-                AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                let record =
+                    AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                // Read limits only ever bring the kept record's own sooner (Paykit spec 4).
+                if self
+                    .read_limits
+                    .is_some_and(|limits| !limits.within(&record))
+                {
+                    return bad();
+                }
             }
             (None, None) => return bad(),
         }

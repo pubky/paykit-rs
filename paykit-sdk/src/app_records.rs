@@ -72,11 +72,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::destination::{
     current, homeserver_window, payee_copy_usable, public_read_window, Carrier, Clocks, Need,
+    ReadBind,
 };
 use crate::error::{PaykitError, Refusal, Result};
 use crate::journal::Destination;
 use crate::paykit::Paykit;
-use crate::state::key;
+use crate::state::{key, Tx};
 use paykit_lib::records::DestinationSource;
 
 /// A public endpoint of a payee app, from its app record (Paykit spec 4).
@@ -627,7 +628,8 @@ impl Paykit {
     /// The rules of discovery ([`Paykit::public_endpoints`]) and of a public
     /// payment alike: an app whose record served now fails gives its failure and no endpoints
     /// (Paykit spec 4), except a conflict, reported while an earlier record held is still
-    /// used (Dispatch spec 4.2).
+    /// used (Dispatch spec 4.2). A payment's destination check passes its entry in `bind`:
+    /// each record used tightens its read limits as it is judged ([`ReadBind`]).
     pub(crate) async fn public_records(
         &mut self,
         payee: &[u8; 32],
@@ -635,6 +637,7 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<UserConfirmed>,
         failures: &mut Vec<PublicAppFailure>,
+        mut bind: Option<&mut ReadBind<'_>>,
     ) -> Result<std::result::Result<(PeerIdentity, Vec<UsableRecord>), Refusal>> {
         // The current apps' records are read from the Homeserver beside the payee's Dispatch
         // lookup, from the copy of identity.json taken first (Paykit spec 4, 14).
@@ -711,7 +714,14 @@ impl Paykit {
             {
                 let start = failures.len();
                 let records = self
-                    .judge_public_records(payee, &identity.doc, now, fetched.records, failures)
+                    .judge_public_records(
+                        payee,
+                        &identity.doc,
+                        now,
+                        fetched.records,
+                        failures,
+                        bind.as_deref_mut(),
+                    )
                     .await?;
                 let mut observed = fetched.observed;
                 if let Some(answered) = match self.take_kept_lookup(payee).await? {
@@ -757,6 +767,7 @@ impl Paykit {
         now: u64,
         fetched: Vec<([u8; 16], AppRecordResult)>,
         failures: &mut Vec<PublicAppFailure>,
+        mut bind: Option<&mut ReadBind<'_>>,
     ) -> Result<Vec<UsableRecord>> {
         // A record's expiry is judged by both clocks (Paykit spec 7.2).
         let clocks = Clocks {
@@ -799,6 +810,7 @@ impl Paykit {
             let served_ahead = read.as_ref().is_some_and(|record| record.is_ahead(now));
             let served_at = read.as_ref().map(AppRecord::updated_at);
             let served_refused = read.is_none();
+            let mut keep = false;
             if let Some(record) = read {
                 // A record at or before one dropped from the set takes part in nothing, as a
                 // record earlier than one held: what was dropped may have withdrawn it or
@@ -815,7 +827,8 @@ impl Paykit {
                     let Some(kept) = seen.keep(&record, held, now) else {
                         // Kept before the failure is told: after a restart the records
                         // retained alone could make an earlier one look current.
-                        self.local_put(&seen_key, &seen).await?;
+                        self.keep_seen(&seen_key, Some(&seen), view.used(), bind.as_deref_mut())
+                            .await?;
                         // Report the read's bound for otherwise usable endpoints. Compare
                         // the record without retaining it or taking room from later apps.
                         let over_bound = PaykitMember::read(&record)
@@ -844,9 +857,17 @@ impl Paykit {
                         continue;
                     };
                     view = kept;
-                    self.local_put(&seen_key, &seen).await?;
+                    keep = true;
                 }
             }
+            // The record used, whatever its time, before anything judges it.
+            self.keep_seen(
+                &seen_key,
+                keep.then_some(&seen),
+                view.used(),
+                bind.as_deref_mut(),
+            )
+            .await?;
             // A record at or before a group the reader couldn't keep is never used, nor an
             // earlier one in its place, until a strictly later record is kept.
             // A later record held and usable answers for it, as for any older copy.
@@ -940,6 +961,31 @@ impl Paykit {
         Ok(usable_records)
     }
 
+    /// Commit `seen`, the records of one payee app kept for the comparison, when given,
+    /// together with the entry in `bind` when `used`, the record the reader uses for that
+    /// app, tightens its read limits and the entry is journaled: a read's records are never
+    /// kept ahead of the limits it verified (Paykit spec 4, 7.2; Dispatch spec 4.2). Nothing
+    /// is committed when neither changed.
+    async fn keep_seen(
+        &mut self,
+        seen_key: &str,
+        seen: Option<&SeenRecords>,
+        used: Option<&AppRecord>,
+        bind: Option<&mut ReadBind<'_>>,
+    ) -> Result<()> {
+        let mut tx = Tx::default();
+        if let Some(seen) = seen {
+            tx.put(seen_key, seen)?;
+        }
+        if let (Some(bind), Some(used)) = (bind, used) {
+            if bind.tighten(used) && bind.journaled {
+                bind.entry.check_bound(|input| self.app.blind(input))?;
+                tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+            }
+        }
+        self.local_commit(tx).await
+    }
+
     /// The payee's public Payment List (Paykit spec 4): the public endpoints of `payee`'s
     /// current apps that may be paid now, read from their records on the payee's Homeserver
     /// and checked as the module docs say, and each app whose endpoints couldn't be used,
@@ -974,7 +1020,7 @@ impl Paykit {
         self.refresh_own()?;
         let mut failures = Vec::new();
         let (_, records) = self
-            .public_records(payee, None, Initiator::User, confirmed, &mut failures)
+            .public_records(payee, None, Initiator::User, confirmed, &mut failures, None)
             .await??;
         let endpoints = records
             .iter()

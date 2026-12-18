@@ -64,7 +64,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
 use crate::conversion::{self, Priced, PricedPayment, RateSource};
-use crate::destination::{payee_copy_usable, Carrier, Need, ReadLimits};
+use crate::destination::{payee_copy_usable, Carrier, Need};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::journal::{
@@ -3824,20 +3824,6 @@ impl Paykit {
         JournalEntry::on_claim(self.journal_entry(attempt).await?, obligation)
     }
 
-    /// Journal `entry` when the destination check just made tightened its read limits from
-    /// `before`: done before anything else that can stop the payment, so a resume, a reopen
-    /// or a later call judges them too (Paykit spec 4, 7.2).
-    async fn journal_read_limits(
-        &mut self,
-        entry: &JournalEntry,
-        before: Option<ReadLimits>,
-    ) -> Result<()> {
-        if entry.read_limits != before {
-            self.save(entry).await?;
-        }
-        Ok(())
-    }
-
     /// Journal `entry`, checked first as [`Paykit::journal_write`] does: only a state a
     /// resume and a restore read back is persisted.
     async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
@@ -4459,6 +4445,7 @@ impl Paykit {
                 pricing_by,
                 options.unconfirmed_identity_confirmed,
                 public_failures,
+                None,
             )
         })
         .await??;
@@ -5564,21 +5551,10 @@ impl Paykit {
         // The payee's identity.json, before any write: a payment the user started whose
         // payee's Dispatch couldn't confirm it needs the user's confirmation first, and an
         // automatic one isn't made (Paykit spec 7.2 step 1, Dispatch spec 4.3).
-        let request_hash = entry.request_hash()?;
         // A record it reads again tightens the entry's read limits, journaled with the entry.
-        let identity = on_heap(|| {
-            self.check_destination(
-                &entry.payee,
-                &entry.destination,
-                &carrier,
-                request_hash.as_ref(),
-                by,
-                unconfirmed,
-                true,
-                &mut entry.read_limits,
-            )
-        })
-        .await??;
+        let identity =
+            on_heap(|| self.check_destination(&mut entry, &carrier, by, unconfirmed, true))
+                .await??;
         self.current_rate_details(&entry, &identity)??;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
@@ -8609,21 +8585,11 @@ impl Paykit {
                 || !payee_copy_usable(now, &payee, Need::DispatchCopy, by, confirmed));
         let mut payee = answered.unwrap_or(payee);
         if recheck_records {
+            // A record it reads again tightens the entry's read limits, committed with the
+            // records seen that the read keeps.
             let carrier = entry.kept_carrier(&self.identity())?;
-            let request_hash = entry.request_hash()?;
-            let before = entry.read_limits;
-            let checked = Box::pin(self.check_destination(
-                &entry.payee,
-                &entry.destination,
-                &carrier,
-                request_hash.as_ref(),
-                by,
-                confirmed,
-                false,
-                &mut entry.read_limits,
-            ))
-            .await?;
-            self.journal_read_limits(entry, before).await?;
+            let checked =
+                Box::pin(self.check_destination(entry, &carrier, by, confirmed, false)).await?;
             match checked {
                 Ok(checked) => payee = checked,
                 // A selected endpoint the record no longer carries, or one expired, refuses a
@@ -9721,22 +9687,12 @@ impl Paykit {
             })));
         }
         let request_hash = entry.request_hash()?;
-        let before = entry.read_limits;
+        // What the check reads binds this entry's payment before anything can hold or stop
+        // it, the own identity read, a refusal, a hold or a cancellation included: its read
+        // limits are committed with the records seen the read keeps (Paykit spec 4, 7.2).
         let checked = self
-            .check_destination(
-                &entry.payee,
-                &entry.destination,
-                carrier,
-                request_hash.as_ref(),
-                by,
-                unconfirmed,
-                false,
-                &mut entry.read_limits,
-            )
+            .check_destination(entry, carrier, by, unconfirmed, false)
             .await?;
-        // What the check read binds this entry's payment before anything can hold or stop it:
-        // the own identity read, a refusal, a hold or a cancellation (Paykit spec 4, 7.2).
-        self.journal_read_limits(entry, before).await?;
         let doc = match checked {
             Ok(doc) => doc,
             Err(refusal) => return Ok(Err(Held::Check(refusal))),

@@ -66,7 +66,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
 use crate::error::{Refusal, Result};
-use crate::journal::Destination;
+use crate::journal::{Destination, JournalEntry};
 use crate::paykit::Paykit;
 
 /// How long a payment waits for the payee's Dispatch to answer a lookup that is still running
@@ -300,25 +300,37 @@ impl Paykit {
     /// have refused them (Paykit spec 8.4). Once the attempt is recorded both are
     /// [`Refusal::Destination`], which fails it.
     ///
-    /// `limits` are the payment's [`ReadLimits`]: a public endpoint's record this check
-    /// reads again, still carrying the endpoint, tightens them as soon as it is read, whatever
-    /// the check then decides, and the destination is judged on them beside its carrier's
-    /// own. The caller keeps them with the payment they belong to and journals them before
-    /// anything else that can stop it.
-    #[allow(clippy::too_many_arguments)]
+    /// The destination, its carrier and its obligation are `entry`'s, judged with its
+    /// [`ReadLimits`] from the first check, before any read. A public endpoint's record this
+    /// check reads again tightens them while the read is judged, before its time is (see
+    /// [`ReadBind`]); once the attempt is recorded, they are committed with the records seen
+    /// that read keeps.
     pub(crate) async fn check_destination(
         &mut self,
-        payee: &[u8; 32],
-        destination: &Destination,
+        entry: &mut JournalEntry,
         carrier: &Carrier,
-        request_hash: Option<&[u8; 32]>,
         by: Initiator,
         confirmed: Option<UserConfirmed>,
         before_attempt: bool,
-        limits: &mut Option<ReadLimits>,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
+        let payee = &entry.payee.clone();
+        let destination = &entry.destination.clone();
+        let request_hash = entry.request_hash()?;
+        let request_hash = request_hash.as_ref();
+        let limits = entry.read_limits;
         let clocks = self.clocks();
-        if let Err(why) = carries(payee, destination, carrier, request_hash, clocks) {
+        let judged = |clocks| {
+            carries_under(
+                payee,
+                destination,
+                carrier,
+                limits,
+                request_hash,
+                None,
+                clocks,
+            )
+        };
+        if let Err(why) = judged(clocks) {
             // A record whose expiry only the service's time shows is judged below with the
             // identity's age limit too, which may show it expired on the device clock: the
             // refusal then names no clock behind (Paykit spec 4, 7.2).
@@ -326,8 +338,8 @@ impl Paykit {
                 service: None,
                 ..clocks
             };
-            let by_service_alone = matches!(carrier, Carrier::Record(_))
-                && carries(payee, destination, carrier, request_hash, device_only).is_ok();
+            let by_service_alone =
+                matches!(carrier, Carrier::Record(_)) && judged(device_only).is_ok();
             if !by_service_alone {
                 return Ok(Err(Refusal::Destination(why)));
             }
@@ -353,15 +365,21 @@ impl Paykit {
             _ => false,
         };
         match carrier {
-            Carrier::Record(_) if !reused => {
+            Carrier::Record(kept) if !reused => {
                 // A changed source or a recovered payment needs a fresh read of the selected app.
                 let mut failures = Vec::new();
+                let mut bind = ReadBind {
+                    entry: &mut *entry,
+                    kept: (**kept).clone(),
+                    journaled: !before_attempt,
+                };
                 let checked = Box::pin(self.public_records(
                     payee,
                     Some(destination.app_id),
                     by,
                     confirmed,
                     &mut failures,
+                    Some(&mut bind),
                 ))
                 .await?;
                 // Before any write, a record that verified now and changes the selected
@@ -398,17 +416,20 @@ impl Paykit {
                         .max_by_key(|r| r.record.updated_at())
                         .map(|r| r.record.clone())
                 });
-                // Its limits bind the payment from now on, beside the kept record's own: a
-                // sooner deadline it signs, or an earlier `updated_at`, binds every later
-                // check, and nothing it holds loosens what was read before.
-                if let (Carrier::Record(kept), Some(fresh)) = (carrier, &fresh) {
-                    ReadLimits::tighten(limits, kept, fresh);
-                }
                 match (checked, fresh) {
                     (Ok((checked, _)), Some(_)) => identity = checked,
-                    // A record the read found expired keeps its reason, a device clock behind
-                    // the service's time included (Paykit spec 7.2).
-                    (Ok(_), None) => return Ok(Err(Refusal::Destination(
+                    // The limits the read kept name a deadline it passed; else a record the
+                    // read found expired keeps its reason, a device clock behind the
+                    // service's time included (Paykit spec 7.2).
+                    (Ok((checked, _)), None) => return Ok(Err(self.destination_valid(
+                        payee,
+                        destination,
+                        carrier,
+                        entry.read_limits,
+                        request_hash,
+                        &checked.doc,
+                        self.now(),
+                    ).err().unwrap_or_else(|| Refusal::Destination(
                         failures
                             .into_iter()
                             .find_map(|failure| match failure.reason {
@@ -417,7 +438,7 @@ impl Paykit {
                                 _ => None,
                             })
                             .unwrap_or_else(|| "Paykit spec 7.2: the payee app no longer offers the selected public endpoint".into()),
-                    ))),
+                    )))),
                     (Err(refusal), _) => return Ok(Err(refusal)),
                 }
             }
@@ -429,7 +450,7 @@ impl Paykit {
                 payee,
                 destination,
                 carrier,
-                *limits,
+                entry.read_limits,
                 request_hash,
                 &identity.doc,
                 self.now(),
@@ -714,6 +735,7 @@ impl Paykit {
 /// The carrier carries the destination, names the obligation, and hasn't expired by either
 /// of `clocks` (Paykit spec 4, 5, 7.2). A record's age limit needs the identity's
 /// `identity.json`, and is checked with the app's standing ([`current`]).
+#[cfg(test)]
 pub(crate) fn carries(
     payee: &[u8; 32],
     destination: &Destination,
@@ -732,10 +754,12 @@ pub(crate) fn carries(
     )
 }
 
-/// [`carries`], a record judged also by the age limit of `doc`, the payee's
-/// `identity.json`, when it is known, and by a public payment's `limits`: the earliest limit
-/// passed then names the refusal, so it says the device clock is behind only when no limit
-/// has passed on the device clock.
+/// The carrier carries the destination, names the obligation, and hasn't expired by either
+/// of `clocks` (Paykit spec 4, 5, 7.2). A record is judged also by the age limit of `doc`,
+/// the payee's `identity.json`, when it is known, and by a public payment's `limits`, all
+/// together: the earliest limit passed names the refusal, so it says the device clock is
+/// behind only when no limit has passed on the device clock. A record's age limit is also
+/// checked with the app's standing ([`current`]).
 pub(crate) fn carries_under(
     payee: &[u8; 32],
     destination: &Destination,
@@ -748,10 +772,23 @@ pub(crate) fn carries_under(
     let carrier = match carrier {
         Carrier::Message(message) => message,
         Carrier::Record(record) => {
+            record_names(payee, destination, record)?;
             let max_age_s = doc.map(|doc| doc.record_max_age_ms() / 1000);
             let age_limit = max_age_s.map(|age| record.trusted_until(age));
-            record_carries(payee, destination, record, age_limit, clocks)?;
-            return limits.map_or(Ok(()), |limits| limits.check(max_age_s, clocks));
+            let [read_expiry, read_age] = limits.map_or([(None, ""); 2], |l| l.bounds(max_age_s));
+            return record_time(
+                record,
+                &[
+                    (record.expires_at(), "the record is past its expires_at"),
+                    (
+                        age_limit,
+                        "the record is past the identity's record age limit",
+                    ),
+                    read_expiry,
+                    read_age,
+                ],
+                clocks,
+            );
         }
     };
     if &carrier.sender() != payee {
@@ -868,16 +905,27 @@ fn public_change(
     }))
 }
 
-/// A public endpoint's record carries it (Paykit spec 4, Paykit wire 3.2): the payee's
-/// record of the app the destination names, whose Paykit member reads and lists the
-/// endpoint with its payload, that is before any signed deadline and whose `updated_at`
-/// isn't ahead of the payer's clock.
+/// A public endpoint's record carries it (Paykit spec 4, Paykit wire 3.2): it names it
+/// ([`record_names`]), is before any signed deadline, and its `updated_at` isn't ahead of
+/// the payer's clock.
 fn record_carries(
     payee: &[u8; 32],
     destination: &Destination,
     record: &AppRecord,
     age_limit: Option<u64>,
     clocks: Clocks,
+) -> std::result::Result<(), String> {
+    record_names(payee, destination, record)?;
+    check_record_time(record, age_limit, clocks)
+}
+
+/// A public endpoint's record names it, whatever its time (Paykit spec 4, Paykit wire
+/// 3.2): the payee's record of the app the destination names, whose Paykit member reads and
+/// lists the endpoint with its payload.
+fn record_names(
+    payee: &[u8; 32],
+    destination: &Destination,
+    record: &AppRecord,
 ) -> std::result::Result<(), String> {
     if destination.source().map_err(|e| e.to_string())? != DestinationSource::Public {
         return Err("Paykit spec 7.2: no verified message carries the destination".into());
@@ -897,7 +945,7 @@ fn record_carries(
     {
         return Err("Paykit spec 7.2: the record doesn't carry the destination".into());
     }
-    check_record_time(record, age_limit, clocks)
+    Ok(())
 }
 
 /// A record's time limits (Paykit spec 4): an `updated_at` ahead of the device clock, and,
@@ -910,35 +958,41 @@ pub(crate) fn check_record_time(
     age_limit: Option<u64>,
     clocks: Clocks,
 ) -> std::result::Result<(), String> {
-    if record.is_ahead(clocks.device) {
-        return Err("Paykit spec 4: the record's updated_at is ahead of the device clock".into());
-    }
-    past_limit(
-        "the record",
-        [
-            record.expires_at().map(|at| (at, "its expires_at")),
-            age_limit.map(|at| (at, "the identity's record age limit")),
+    record_time(
+        record,
+        &[
+            (record.expires_at(), "the record is past its expires_at"),
+            (
+                age_limit,
+                "the record is past the identity's record age limit",
+            ),
         ],
         clocks,
     )
 }
 
-/// The earliest of `limits` that either clock has passed names the refusal of `what`.
-fn past_limit(
-    what: &str,
-    limits: [Option<(u64, &str)>; 2],
+/// `record`'s `updated_at` isn't ahead of the device clock, and no limit of `limits` has
+/// passed by either clock: the earliest passed names the refusal.
+fn record_time(
+    record: &AppRecord,
+    limits: &[(Option<u64>, &str)],
     clocks: Clocks,
 ) -> std::result::Result<(), String> {
+    if record.is_ahead(clocks.device) {
+        return Err("Paykit spec 4: the record's updated_at is ahead of the device clock".into());
+    }
+    past_limit(limits, clocks)
+}
+
+/// The earliest of `limits` that either clock has passed names the refusal.
+fn past_limit(limits: &[(Option<u64>, &str)], clocks: Clocks) -> std::result::Result<(), String> {
     match limits
-        .into_iter()
-        .flatten()
+        .iter()
+        .filter_map(|(at, what)| at.map(|at| (at, *what)))
         .filter(|(at, _)| clocks.past(*at))
         .min_by_key(|(at, _)| *at)
     {
-        Some((at, limit)) => Err(format!(
-            "Paykit spec 4: {what} is past {limit}{}",
-            clocks.note(at)
-        )),
+        Some((at, what)) => Err(format!("Paykit spec 4: {what}{}", clocks.note(at))),
         None => Ok(()),
     }
 }
@@ -983,23 +1037,69 @@ impl ReadLimits {
         }
     }
 
-    /// The limits passed by either clock: the signed deadline, and, with the payee's
+    /// The limits, each named for a refusal: the signed deadline, and, with the payee's
     /// `record_max_age_s` known, the age limit.
+    fn bounds(self, record_max_age_s: Option<u64>) -> [(Option<u64>, &'static str); 2] {
+        let by_age =
+            record_max_age_s.map(|age| self.updated_at.saturating_add(age.saturating_mul(1000)));
+        [
+            (
+                self.expires_at,
+                "a record read again for the payment is past its expires_at",
+            ),
+            (
+                by_age,
+                "a record read again for the payment is past the identity's record age limit",
+            ),
+        ]
+    }
+
+    /// The limits passed by either clock.
+    #[cfg(test)]
     fn check(
         self,
         record_max_age_s: Option<u64>,
         clocks: Clocks,
     ) -> std::result::Result<(), String> {
-        let by_age =
-            record_max_age_s.map(|age| self.updated_at.saturating_add(age.saturating_mul(1000)));
-        past_limit(
-            "a record read again for the payment",
-            [
-                self.expires_at.map(|at| (at, "its expires_at")),
-                by_age.map(|at| (at, "the identity's record age limit")),
-            ],
-            clocks,
-        )
+        past_limit(&self.bounds(record_max_age_s), clocks)
+    }
+
+    /// Whether these limits are no looser than `kept`'s own, the record they were kept
+    /// for: they only ever bring its limits sooner.
+    pub(crate) fn within(self, kept: &AppRecord) -> bool {
+        self.updated_at <= kept.updated_at()
+            && kept
+                .expires_at()
+                .is_none_or(|at| self.expires_at.is_some_and(|limit| limit <= at))
+    }
+}
+
+/// A payment's journal entry while a destination check reads its public endpoint's app
+/// again (Paykit spec 4, 7.2; Dispatch spec 4.2). The record the reader uses for that app,
+/// when it names the endpoint with its payload, tightens the entry's [`ReadLimits`] as it is
+/// judged, before its time is: a deadline it signs binds the payment even when it has passed
+/// by then. An entry already `journaled` is committed in the same commit as the records seen
+/// the read keeps, or alone when it keeps none, so no later check sees the read without its
+/// limits.
+pub(crate) struct ReadBind<'a> {
+    /// The payment's entry.
+    pub(crate) entry: &'a mut JournalEntry,
+    /// The record the payment was planned on.
+    kept: AppRecord,
+    /// Whether the entry is journaled already: after the attempt is recorded.
+    pub(crate) journaled: bool,
+}
+
+impl ReadBind<'_> {
+    /// Tighten the entry's limits by `used`, the record the reader uses for the app, when it
+    /// names the endpoint: whether they changed.
+    pub(crate) fn tighten(&mut self, used: &AppRecord) -> bool {
+        if record_names(&self.entry.payee, &self.entry.destination, used).is_err() {
+            return false;
+        }
+        let before = self.entry.read_limits;
+        ReadLimits::tighten(&mut self.entry.read_limits, &self.kept, used);
+        self.entry.read_limits != before
     }
 }
 
@@ -1169,6 +1269,84 @@ mod tests {
         let open = timed_record(&bob, NOW + 120_000, None);
         ReadLimits::tighten(&mut limits, &kept, &open);
         assert_eq!(limits, Some(expected));
+    }
+
+    #[test]
+    fn test_destination_read_limits_within_the_kept_record_only() {
+        let (_, bob) = parties();
+        let kept = timed_record(&bob, NOW, Some(NOW + 3_600_000));
+        let sooner = ReadLimits {
+            expires_at: Some(NOW + 600_000),
+            updated_at: NOW - 60_000,
+        };
+        assert!(sooner.within(&kept));
+        // A later deadline, a later `updated_at`, or none where the kept record signs one,
+        // would loosen the kept record's own.
+        for looser in [
+            ReadLimits {
+                expires_at: Some(NOW + 3_600_001),
+                ..sooner
+            },
+            ReadLimits {
+                updated_at: NOW + 1,
+                ..sooner
+            },
+            ReadLimits {
+                expires_at: None,
+                ..sooner
+            },
+        ] {
+            assert!(!looser.within(&kept), "{looser:?}");
+        }
+        // A kept record that signs no deadline takes limits without one.
+        let open = timed_record(&bob, NOW, None);
+        assert!(ReadLimits {
+            expires_at: None,
+            ..sooner
+        }
+        .within(&open));
+    }
+
+    #[test]
+    fn test_destination_record_and_read_limits_judged_together() {
+        let (_, bob) = parties();
+        let dest = destination(
+            &bob,
+            "btc-bitcoin-p2wpkh",
+            "bc1q",
+            DestinationSource::Public,
+        );
+        let mut body = bob.record(&[]).body().clone();
+        body.protocols.insert(
+            "paykit".into(),
+            object(json!({ "public_endpoints": { "btc-bitcoin-p2wpkh": "bc1q" } })),
+        );
+        body.expires_at = Some(NOW + 600_000);
+        let record = Carrier::Record(Box::new(AppRecord::sign(&bob.keys, body).unwrap()));
+        let limits = ReadLimits {
+            expires_at: Some(NOW + 300_000),
+            updated_at: NOW,
+        };
+        let judge = |device: u64, service: Option<u64>| {
+            carries_under(
+                &bob.id(),
+                &dest,
+                &record,
+                Some(limits),
+                None,
+                None,
+                Clocks { device, service },
+            )
+        };
+        // The kept record is past only by the service's time, the limits by the device
+        // clock: the earlier limit names the refusal, with no clock behind.
+        let both = judge(NOW + 300_000, Some(NOW + 600_000)).unwrap_err();
+        assert!(both.contains("a record read again"), "{both}");
+        assert!(!both.contains("the device clock is behind"), "{both}");
+        // The limits alone, before the kept record's own deadline.
+        let read = judge(NOW + 300_000, None).unwrap_err();
+        assert!(read.contains("a record read again"), "{read}");
+        assert!(judge(NOW + 299_999, None).is_ok());
     }
 
     #[test]
