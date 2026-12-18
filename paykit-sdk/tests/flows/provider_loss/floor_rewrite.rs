@@ -459,13 +459,8 @@ async fn test_floor_rewrite_app_added_after_a_loss_keeps_its_window_through_a_se
     assert_eq!(floor_revision(&w, &laptop, &next), None);
     w.clock.advance_ms(60_000);
     let later = declare_second_loss(&w);
-    let second = laptop
-        .app()
-        .recovery_info()
-        .await
-        .unwrap()
-        .map(|info| info.loss.uncertain_until_ms);
-    assert!(second.is_some_and(|second| second < joined), "{second:?} {joined}");
+    let second = super::follow_generation(&mut laptop).await;
+    assert!(second < joined, "{second} {joined}");
     assert_eq!(follow_loss(&mut laptop).await, joined);
     assert_eq!(added_until(&laptop).await, joined);
     let floor = shared_floor(&laptop).await.expect("the floor, rewritten");

@@ -2507,6 +2507,83 @@ async fn test_public_waiting_payment_without_a_request_held_on_an_unreadable_rec
     // nothing is paid and the attempt keeps waiting (Paykit spec 7.2 step 1).
     use paykit_lib::derive::natural_key;
     use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_without_request_staged(
+            public_to_bob(&w)
+                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let collection = paykit_lib::collections::Collection::PayerActivity;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.policy(None)),
+        &natural_key::payer_payment_record(&w.alice_id(), &attempt_id),
+    );
+    let mut phone = w.wallet("phone").await;
+    let op = phone
+        .app_mut()
+        .record_op(&target, Some(crate::outcome_record::INVALID), Vec::new())
+        .await
+        .unwrap();
+    phone
+        .app_mut()
+        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
+        .await
+        .unwrap();
+    let held = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(held.refusal(), Some(Refusal::NotNow(_))),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(
+        wallet.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::Attempted
+    );
+}
+
+#[tokio::test]
+async fn test_public_waiting_payment_closed_at_resume_once_its_endpoint_record_expires() {
+    // The public endpoint record a waiting payment pays expires: the resume writes the
+    // attempt failed, as funding would, judging the record kept with it by both clocks with
+    // no read (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + DAY_MS));
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_without_request_staged(
+            public_to_bob(&w)
+                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.clock.advance_ms(DAY_MS + 1);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
 
 #[tokio::test]
 async fn test_public_payment_bound_to_the_reviewed_payload() {
@@ -2752,52 +2829,6 @@ async fn test_public_expected_payload_needs_list_app_and_endpoint() {
     let mut shop = w.shop().await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
     publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_without_request_staged(
-            public_to_bob(&w)
-                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
-            |_staged| async { paykit_sdk::CommitOutcome::Pending },
-        )
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
-    let collection = paykit_lib::collections::Collection::PayerActivity;
-    let target = RecordTarget::new(
-        DispatchCollection::new(collection.name(), collection.policy(None)),
-        &natural_key::payer_payment_record(&w.alice_id(), &attempt_id),
-    );
-    let mut phone = w.wallet("phone").await;
-    let op = phone
-        .app_mut()
-        .record_op(&target, Some(crate::outcome_record::INVALID), Vec::new())
-        .await
-        .unwrap();
-    phone
-        .app_mut()
-        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
-        .await
-        .unwrap();
-    let held = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
-    assert!(
-        matches!(held.refusal(), Some(Refusal::NotNow(_))),
-        "{held:?}"
-    );
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
-    assert_eq!(
-        wallet.payments().await.unwrap()[0].stage,
-        paykit_sdk::Stage::Attempted
-    );
-}
-
-#[tokio::test]
-async fn test_public_waiting_payment_closed_at_resume_once_its_endpoint_record_expires() {
-    // The public endpoint record a waiting payment pays expires: the resume writes the
-    // attempt failed, as funding would, judging the record kept with it by both clocks with
-    // no read (Paykit spec 7.2).
-
     let reviewed = wallet
         .public_endpoints(&w.bob_id(), None)
         .await
@@ -2870,29 +2901,6 @@ async fn test_public_expected_payload_not_paid_under_another_identifier_with_the
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
     shop.app_mut().invite(&w.alice_id()).await.unwrap();
-    publish(&w, tip_jar(), Some(w.clock.now_ms() + DAY_MS));
-    let PayOutcome::Pending { attempt_id, .. } = wallet
-        .pay_without_request_staged(
-            public_to_bob(&w)
-                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
-            |_staged| async { paykit_sdk::CommitOutcome::Pending },
-        )
-        .await
-        .outcome
-        .unwrap()
-    else {
-        panic!("pending");
-    };
-    w.clock.advance_ms(DAY_MS + 1);
-    let resumed = wallet.resume_payments().await.unwrap();
-    assert!(
-        resumed
-            .iter()
-            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
-        "{resumed:?}"
-    );
-    assert_eq!(w.rail.executions(&attempt_id), 0);
-
     let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
     let now = w.clock.now_ms();
     let both = json!({
