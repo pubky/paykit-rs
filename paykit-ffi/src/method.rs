@@ -512,11 +512,18 @@ impl Rail for HostRail {
     /// The late answer of the host's own `pay` for this attempt, kept for this wallet's app until
     /// the journal records it, is the method's answer to that handoff, not its history: it
     /// finishes the attempt even after a restore in this process (Paykit spec 7.2). One kept
-    /// for another app, or one whose `pay` runs again, is not given here.
+    /// for another app, or one whose `pay` runs again, is not given here. While the host's
+    /// `pay` runs, its own answer is `Pending`.
     fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
         let _ = maker;
+        let attempt = id.to_text();
+        // The host's `pay` still running is the handoff's own answer: pending, which its late
+        // answer ends.
+        if self.flights.in_flight(&attempt) {
+            return Some(RailOutcome::Pending);
+        }
         let app = crate::wallet::current_app()?;
-        self.flights.own_late(&id.to_text(), &app)?.into_rail().ok()
+        self.flights.own_late(&attempt, &app)?.into_rail().ok()
     }
 
     fn allowance_history(

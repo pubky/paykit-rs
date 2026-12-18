@@ -2139,6 +2139,9 @@ pub(crate) enum Verdict {
 /// | none, a history that vouches, retained | `NotMade` | `Doubt` |
 /// | none, otherwise | `NoWord` | `Doubt` |
 ///
+/// `running_seen` is raised only by the method's history ([`Paykit::verdict_on`]): its own
+/// `Pending` is its call still running, and that call's later own `Failed` ends it.
+///
 /// `restored` is the history's view of the attempt, not the entry's: every caller with a
 /// journal entry passes [`JournalEntry::restored_for_history`], which is `false` for an entry
 /// a reconcile rebuilt for an attempt no restore left in doubt
@@ -8326,7 +8329,10 @@ impl Paykit {
     /// (or its error) is ever kept between uses, never the verdict: each use judges it with
     /// its own time, which decides the history's silence ([`judge`]). The doubt kept beside the
     /// attempt is read ([`AttemptFacts::running_seen`]), and a verdict of `Running` or `Doubt`
-    /// keeps it, so every reader, with a journal entry or without one, meets it later.
+    /// on an answer from the method's history keeps it, so every reader, with a journal entry
+    /// or without one, meets it later. The method's own answer to the handoff
+    /// ([`crate::Rail::handoff_answer`]) raises no doubt: a `Pending` of its own is its call
+    /// still running, which the same call's later answer ends.
     ///
     /// # Errors
     ///
@@ -8340,6 +8346,9 @@ impl Paykit {
         now_ms: u64,
     ) -> Result<Verdict> {
         let answer = answer?;
+        // Only the history raises the doubt: the method's own answer is the call's, and a
+        // later own answer of that call ends it.
+        let from_history = !answer.own;
         let declaration = self.rail.declaration();
         let held = self.attempt_facts(&attempt_id).await?;
         let running_seen = held.as_ref().is_some_and(|facts| facts.running_seen);
@@ -8351,7 +8360,7 @@ impl Paykit {
             journaled_at_ms,
             now_ms,
         );
-        if matches!(verdict, Verdict::Running | Verdict::Doubt) && !running_seen {
+        if matches!(verdict, Verdict::Running | Verdict::Doubt) && from_history && !running_seen {
             self.keep_running_seen(&attempt_id, held).await?;
         }
         Ok(verdict)

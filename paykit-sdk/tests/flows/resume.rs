@@ -2083,6 +2083,44 @@ async fn test_resume_own_failed_answer_after_running_history_passes_stays_open()
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// The method's own answer was `Pending`, its call still running, and is now `Failed`, with a
+/// history that doesn't list the handoff: the call's own final answer ends it, so the attempt
+/// is written failed; only a history that showed it running would have left a doubt (Paykit
+/// spec 7.2).
+#[tokio::test]
+async fn test_resume_own_pending_then_own_failed_answer_fails_the_attempt() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    w.rail.forget_history(&attempt_id);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 /// An idempotent method with a history showed the payment running, then no longer lists it
 /// while both its retentions are still open: the payment may have been made, so it is never
 /// handed to the method again (Paykit spec 7.2, No second execution).
