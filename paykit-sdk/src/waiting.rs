@@ -196,25 +196,6 @@ pub(crate) struct MethodAnswers {
     /// By settlement: who it stands for ([`Standing`]), cleared whenever this app opens a
     /// record.
     standing: std::collections::BTreeMap<Vec<u8>, Standing>,
-    /// This app's copy of the `payee_activity` records, bound ([`Paykit::payee_rows`]),
-    /// cleared with the standing.
-    rows: Option<Vec<PayeeRow>>,
-}
-
-/// One readable `payee_activity` record, as the standing of a settlement reads it
-/// ([`Paykit::settlement_standing`]).
-#[derive(Clone)]
-pub(crate) struct PayeeRow {
-    key: [u8; 32],
-    counterparty: [u8; 32],
-    /// With a receipt: the record's occurrence tag, and the settlement the method names for
-    /// its proof.
-    credit: Option<(
-        [u8; paykit_lib::derive::OCCURRENCE_TAG_LEN],
-        Option<Vec<u8>>,
-    )>,
-    /// For a proof without a request: its endpoint and the record's natural key.
-    unrequested: Option<(PaymentEndpointIdentifier, Vec<u8>)>,
 }
 
 /// Where a handle keeps the method's answers during a receive ([`MethodAnswers`]).
@@ -458,44 +439,18 @@ impl Paykit {
 
     /// Who `settlement` stands for ([`Standing`]), read from shared state: its mark, from
     /// this app's copy of the bucket and the marks it has seen (Paykit wire 5.7), and this
-    /// app's copy of the `payee_activity` records ([`Paykit::payee_rows`]). A record with a
-    /// receipt credits the settlement when the mark's occurrence tag is the record's, or,
-    /// marked or not, when the method names the settlement for the record's proof, as for a
-    /// credit the user confirmed without a mark. A record of the settlement opened without a
-    /// request is found by the key its own proof's endpoint and the settlement give. Kept for
-    /// the rest of a receive's pass, until this app opens a record.
+    /// app's copy of the `payee_activity` records. A record with a receipt credits the
+    /// settlement when the mark's occurrence tag is the record's, or, marked or not, when the
+    /// method names the settlement for the record's proof, as for a credit the user confirmed
+    /// without a mark. A record of the settlement opened without a request is found by the
+    /// key its own proof's endpoint and the settlement give. Kept for the rest of a receive's
+    /// pass, until this app opens a record. A record that doesn't read or bind says nothing.
     pub(crate) async fn settlement_standing(&self, settlement: &[u8]) -> Result<Standing> {
         if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
             return Ok(known);
         }
         let mark = self.known_settlement_mark(settlement).await?;
         let mut standing = Standing::default();
-        for row in self.payee_rows().await? {
-            if let Some((occurrence, named)) = &row.credit {
-                if mark.as_ref().is_some_and(|m| m.occurrence == *occurrence)
-                    || named.as_deref() == Some(settlement)
-                {
-                    standing.credited = Some((row.key, row.counterparty));
-                }
-            }
-            if let Some((endpoint, natural_key)) = &row.unrequested {
-                if *natural_key == natural_key::payee_payment_record(endpoint, settlement) {
-                    standing.open.push((row.key, row.counterparty));
-                }
-            }
-        }
-        self.with_answers(|a| a.standing.insert(settlement.to_vec(), standing.clone()));
-        Ok(standing)
-    }
-
-    /// This app's copy of the `payee_activity` records, read and bound once per receive's
-    /// pass, whatever the number of settlements judged in it ([`PayeeRow`]). A record that
-    /// doesn't read or bind says nothing.
-    async fn payee_rows(&self) -> Result<Vec<PayeeRow>> {
-        if let Some(Some(rows)) = self.with_answers(|a| a.rows.clone()) {
-            return Ok(rows);
-        }
-        let mut rows = Vec::new();
         for held in self
             .app
             .records_of(paykit_lib::collections::Collection::PayeeActivity.name())
@@ -520,39 +475,40 @@ impl Paykit {
                 Body::PaymentProof(proof) => Some((stored, proof)),
                 _ => None,
             });
-            let credit = bound.receipt.as_ref().map(|_| {
-                let occurrence =
-                    paykit_lib::derive::occurrence_tag(self.app.naming_key(), &target.natural_key);
-                let named = proof.and_then(|(stored, proof)| {
+            if bound.receipt.is_some()
+                && (mark.as_ref().is_some_and(|m| {
+                    m.occurrence
+                        == paykit_lib::derive::occurrence_tag(
+                            self.app.naming_key(),
+                            &target.natural_key,
+                        )
+                }) || proof.is_some_and(|(stored, proof)| {
                     self.settlement_named(stored, &proof.payment_endpoint_identifier, &proof.proof)
-                });
-                (occurrence, named)
-            });
-            let unrequested = proof
-                .filter(|(stored, _)| stored.message().refs.is_empty())
-                .map(|(_, proof)| {
-                    (
-                        proof.payment_endpoint_identifier.clone(),
-                        target.natural_key.clone(),
-                    )
-                });
-            rows.push(PayeeRow {
-                key: held.key,
-                counterparty: bound.counterparty,
-                credit,
-                unrequested,
-            });
+                        .as_deref()
+                        == Some(settlement)
+                }))
+            {
+                standing.credited = Some((held.key, bound.counterparty));
+            }
+            if let Some((stored, proof)) = proof {
+                if stored.message().refs.is_empty()
+                    && target.natural_key
+                        == natural_key::payee_payment_record(
+                            &proof.payment_endpoint_identifier,
+                            settlement,
+                        )
+                {
+                    standing.open.push((held.key, bound.counterparty));
+                }
+            }
         }
-        self.with_answers(|a| a.rows = Some(rows.clone()));
-        Ok(rows)
+        self.with_answers(|a| a.standing.insert(settlement.to_vec(), standing.clone()));
+        Ok(standing)
     }
 
     /// Forget every settlement's standing kept for this receive: this app opened a record.
     fn standing_changed(&self) {
-        self.with_answers(|a| {
-            a.standing.clear();
-            a.rows = None;
-        });
+        self.with_answers(|a| a.standing.clear());
     }
 
     /// Whether `one`'s settlement is credited already to another sender, for good: the record
