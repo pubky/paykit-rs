@@ -355,6 +355,10 @@ impl Paykit {
             .filter(|e| e.open())
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
+        let held_entries: HashSet<[u8; 16]> = journal
+            .iter()
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
         let restored_uncertain: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
@@ -401,10 +405,15 @@ impl Paykit {
             let mut doubtful = Vec::new();
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
+                let id = AttemptId::from_bytes(attempt.attempt_id);
                 if !open {
+                    // The claim shows the own attempt ended: the doubt a running payment
+                    // left, kept with no entry, guards nothing more (Paykit spec 7.2).
+                    if attempt.owner == me && !held_entries.contains(&attempt.attempt_id) {
+                        self.drop_ended_doubt(&id).await?;
+                    }
                     continue;
                 }
-                let id = AttemptId::from_bytes(attempt.attempt_id);
                 if journaled.contains(&attempt.attempt_id) {
                     if !history_vouches(&declaration, true)
                         && restored_uncertain.contains(&attempt.attempt_id)
@@ -432,8 +441,7 @@ impl Paykit {
                     // skip a history that shows it paid since.
                     // Judged as the claim shows the attempt, with no journaling time: the
                     // history's silence decides nothing here, as past its retention.
-                    let now = self.now();
-                    let verdict = self.verdict(id, me, restored, None, now).await?;
+                    let verdict = self.verdict(id, me, restored, None).await?;
                     match verdict {
                         Verdict::Paid(RailPaid {
                             proof, paid_at_ms, ..
@@ -566,6 +574,21 @@ impl Paykit {
         }
         report.resolved = self.payment_outcomes().await?;
         Ok(report)
+    }
+
+    /// Delete the facts of `attempt`, which no journal entry holds, where they hold nothing
+    /// but the doubt a running payment left ([`crate::journal::AttemptFacts::running_seen`]): a claim read
+    /// just showed the attempt ended, `done` or `failed`, so no `failed` can go over it from
+    /// the history's silence any more. These facts are never pruned by age, so this read is
+    /// how they go (Paykit spec 7.2; Dispatch spec 6.3).
+    async fn drop_ended_doubt(&mut self, attempt: &AttemptId) -> Result<()> {
+        let held = self.attempt_facts(attempt).await?;
+        if !held.is_some_and(|facts| facts.running_seen && facts.only_doubt()) {
+            return Ok(());
+        }
+        let mut tx = crate::state::Tx::default();
+        tx.delete(&key::attempt_facts(attempt));
+        self.local_commit(tx).await
     }
 
     /// The journal entry of an own attempt on `obligation` the journal doesn't hold, rebuilt
@@ -752,6 +775,7 @@ impl Paykit {
             // that judgement says.
             restored: true,
             history_vouched: !restored,
+            handoff_time_unknown: true,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
             carrier: None,

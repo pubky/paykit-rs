@@ -99,6 +99,8 @@ struct Inner {
     proof_checks: Vec<ProofCheck>,
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
+    /// Run when the next history lookup is made, before it answers.
+    during_next_lookup: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// An in-memory payment rail shared by payers and payees. Tests only.
@@ -149,6 +151,12 @@ impl FakeRail {
 
     fn now(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_ms())
+    }
+
+    /// Run `then` while the next history lookup is made, before it answers: a test moves the
+    /// clock there, as time passes while a real method answers.
+    pub fn during_next_lookup(&self, then: impl FnOnce() + Send + 'static) {
+        self.lock().during_next_lookup = Some(Box::new(then));
     }
 
     /// The makers the SDK named, in order, each time it asked for the history of `key`
@@ -703,6 +711,10 @@ impl Rail for FakeRail {
         &self,
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        let during = self.lock().during_next_lookup.take();
+        if let Some(during) = during {
+            during();
+        }
         let mut inner = self.lock();
         inner.lookups.push(idempotency_key);
         if inner.refused_lookups.contains(&idempotency_key) {
