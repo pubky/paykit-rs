@@ -737,6 +737,107 @@ async fn test_allowance_own_lookups_keep_a_paid_answer_when_a_later_lookup_fails
 }
 
 #[tokio::test]
+async fn test_allowance_failure_confirmed_over_a_payment_the_ledger_read_sees_made() {
+    use paykit_sdk::rail::Rail;
+    use paykit_sdk::Resolution;
+
+    // Another installation of the app writes the ledger, so confirming a failure reads the
+    // ledger again through the executor's own lookups. A lookup there that shows the payment
+    // made refuses the confirmation, writes no failure, and journals the proof, which a
+    // backup restored into a new store carries (Paykit spec 7.2, "Failed means definitively
+    // not paid"; 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    // The other installation, a restored copy, takes up the Allowance with the complete
+    // history; this one keeps to its own lookups.
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(payer.identity());
+    let mut other = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    Box::pin(other.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    let hold = other.allowance(&key).await.unwrap().hold;
+    Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+        .await
+        .unwrap();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(other.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(other.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(pending, paykit_sdk::PayOutcome::Pending { .. }),
+        "{pending:?}"
+    );
+    world.rail.set_history_payer(shop.identity());
+    world.rail.settle(&attempt, true);
+    let refused = Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await;
+    assert_eq!(
+        refused
+            .as_ref()
+            .err()
+            .and_then(paykit_sdk::PaykitError::refusal),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    let (ledger, _) = only_ledger(&payer).await;
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|entry| entry.attempt_id == attempt && entry.outcome.is_none()),
+        "{ledger:?}"
+    );
+    let paid = |views: Vec<paykit_sdk::PaymentView>| {
+        views
+            .into_iter()
+            .find(|view| view.attempt_id == attempt)
+            .is_some_and(|view| view.paid_by_method)
+    };
+    assert!(paid(payer.payments().await.unwrap()));
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_declaration(
+        world
+            .rail
+            .declaration()
+            .with_history_survives_restore(false),
+    );
+    let restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    assert!(paid(restored.payments().await.unwrap()));
+}
+
+#[tokio::test]
 async fn test_allowance_resume_asks_each_failed_attempt_once() {
     use paykit_sdk::rail::Behaviour;
 
