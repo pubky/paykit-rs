@@ -922,6 +922,44 @@ impl Paykit {
     /// lists are completely read and the spam rule admits its sender, as the receive step
     /// judges it: a sender the copy of the lists shows blocked or flagged, or whose standing
     /// it doesn't know, waits, its entry stored, as the step stores nothing of one.
+    /// The receive step's rule ([`crate::receive::hold_of`]) for `sender`, outside a step,
+    /// on what this app keeps of the lists, where the client's own copy isn't readable: its
+    /// read of them, which no restore keeps and a provider loss voids, as the client's copy
+    /// then isn't known complete either; whether its copy is behind them
+    /// ([`Paykit::lists_copy_behind`]); its copy of the deny list with its own marks
+    /// ([`Paykit::spam_blocked`]); and its copy of the flagged senders. Admitted at an app
+    /// that doesn't read the lists. A stored request and an opening by a proof are judged by
+    /// it alike (Paykit spec 8.1, "When it is judged"; 8.4; Paykit wire 4.1).
+    pub(crate) async fn lists_hold_of(
+        &self,
+        sender: &[u8; 32],
+    ) -> crate::Result<crate::receive::SenderHold> {
+        if !crate::receive::reads_lists(self.app.cert().scopes()) {
+            return Ok(crate::receive::SenderHold::Admitted);
+        }
+        let read = self.lists_read_at().await?.is_some();
+        let standing = crate::receive::Standing {
+            lists_read: read,
+            lists_complete: read && !self.lists_copy_behind().await?,
+            blocked: self.spam_blocked(&mut None, sender).await?,
+            flagged: self
+                .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
+                .await?
+                .map(|flagged| flagged.contains(sender)),
+        };
+        Ok(crate::receive::hold_of(&standing))
+    }
+
+    /// Whether this app's copy of the lists is behind them: a deny change the client told
+    /// awaits a read (`lt`), or the flagged senders' copy isn't the read's the deny list's is
+    /// (`lf`), as a deny list gap told since, or a read that may have left one untold, leaves
+    /// it. Nothing is judged on such a copy by the spam rule: the lists are read again first
+    /// ([`Paykit::read_lists_if_behind`]) (Paykit wire 4.1).
+    pub(crate) async fn lists_copy_behind(&self) -> crate::Result<bool> {
+        Ok(self.local_get::<u64>(key::LISTS_TOLD).await?.is_some()
+            || self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some())
+    }
+
     pub(crate) async fn admits_stored_request(
         &self,
         stored: &StoredMessage,
@@ -931,34 +969,11 @@ impl Paykit {
             .accepted_at()
             .ok_or_else(crate::PaykitError::corrupt)?;
         let sender = stored.sender();
-        // The receive step's rule ([`crate::receive::hold_of`]), on what this app keeps of the
-        // lists outside a step, where the client's own copy isn't readable: its read of them,
-        // which no restore keeps and a provider loss voids, as the client's copy then isn't
-        // known complete either, and which a deny change the client told since overtakes
-        // until the lists are read again, as this app's copy doesn't show the change; its
-        // copy of the deny list with its own marks ([`Paykit::spam_blocked`]); and its copy
-        // of the flagged senders.
-        if crate::receive::reads_lists(self.app.cert().scopes()) {
-            let read = self.lists_read_at().await?.is_some();
-            let told = self.local_get::<u64>(key::LISTS_TOLD).await?.is_some();
-            // The flagged senders' copy is from the read the deny list's is, and no gap was
-            // told since (`lf`): the copy is one read's, complete (Paykit wire 4.1).
-            let behind = self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some();
-            let standing = crate::receive::Standing {
-                lists_read: read,
-                lists_complete: read && !told && !behind,
-                blocked: self.spam_blocked(&mut None, &sender).await?,
-                flagged: self
-                    .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
-                    .await?
-                    .map(|flagged| flagged.contains(&sender)),
-            };
-            match crate::receive::hold_of(&standing) {
-                crate::receive::SenderHold::Unknown
-                | crate::receive::SenderHold::Blocked
-                | crate::receive::SenderHold::Flagged => return Ok(StoredJudgement::SenderHeld),
-                crate::receive::SenderHold::Admitted => {}
-            }
+        match self.lists_hold_of(&sender).await? {
+            crate::receive::SenderHold::Unknown
+            | crate::receive::SenderHold::Blocked
+            | crate::receive::SenderHold::Flagged => return Ok(StoredJudgement::SenderHeld),
+            crate::receive::SenderHold::Admitted => {}
         }
         // A one-time request of a sender whose unblock's floor raise this app owes waits
         // until the raise applies, as the receive step holds it ([`crate::receive`]'s check

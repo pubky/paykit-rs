@@ -3405,27 +3405,56 @@ fn opens_record_in_step(
     )
 }
 
-/// The rule for the pass that opens waiting proofs before a receive reads the feed, which
-/// the upkeep there before it already keeps by its own handling: a stop the read itself
-/// reports is left to the read, which meets it and reports it as it does without the pass,
-/// and the pass is tried again at the next receive. That is a refusal of a
-/// stopped, removed or erased app, a recovery notice or an open restore question
-/// (`client_stopped_in_report`), and a certificate the Dispatch answers expired or not
-/// current, whose renewal the read takes (Dispatch spec 12.4). Anything else the upkeep
-/// meets is the receive's answer, as before the read.
+/// The rule for the pass that opens waiting proofs before a receive reads the feed: nothing
+/// it meets keeps the read from running, but what would stop the read itself, an alarm or
+/// a failed store, which the receive's answer is. Anything else is left to the read, which
+/// meets the same Dispatch and follows it, a recovery, a move or an erasure included, as it
+/// does without the pass (Dispatch spec 12.4 to 12.7): the opening waits for the next pass,
+/// its proof kept, neither dropped nor marked, and a batch the client keeps goes again with
+/// the read.
 pub(crate) fn before_read(result: crate::error::Result<()>) -> crate::error::Result<()> {
-    use pubky_dispatch_core::http::ErrorCode;
     match result {
-        Err(error)
-            if crate::paykit::client_stopped_in_report(&error)
-                || matches!(
-                    error.code(),
-                    Some(ErrorCode::CertExpired | ErrorCode::NotCurrent)
-                ) =>
-        {
-            Ok(())
+        Err(error) if stops_the_read(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` would stop the read too: an alarm or a store failure, also one met by a
+/// call whose batch the client keeps ([`AppError::unkept`]).
+fn stops_the_read(error: &crate::PaykitError) -> bool {
+    use crate::PaykitError;
+    match error {
+        PaykitError::Client(error) | PaykitError::PublicEndpointChangePending(error) => {
+            client_stops_the_read(error)
         }
-        other => other,
+        PaykitError::SettlementNoticeUnavailable {
+            submission,
+            storage,
+            ..
+        } => client_stops_the_read(submission) || stops_the_read(storage),
+        PaykitError::Lib(_)
+        | PaykitError::Rail(_)
+        | PaykitError::Homeserver(_)
+        | PaykitError::Refused(_)
+        | PaykitError::Conflict(_) => false,
+    }
+}
+
+fn client_stops_the_read(error: &AppError) -> bool {
+    match error.unkept() {
+        AppError::Alarm(_) | AppError::Store(_) => true,
+        AppError::ExpiredUnsent
+        | AppError::Dispatch(_)
+        | AppError::Transport(_)
+        | AppError::PushRelay(_)
+        | AppError::Protocol(_)
+        | AppError::InvalidData(_)
+        | AppError::Refused(_)
+        | AppError::NotAnsweringAsAccount { .. }
+        | AppError::Kept { .. }
+        | AppError::Ahead { .. } => false,
+        // A kind the client adds later is left to the read, which meets it as its own.
+        _ => false,
     }
 }
 

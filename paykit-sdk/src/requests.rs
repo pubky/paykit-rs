@@ -45,8 +45,7 @@ use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::rail::ProofCheck;
 use crate::receipts::{
-    displayed_receipt, receipt_binding, received_receipt, ReceiptBinding, ReceiptDetails,
-    ReceivedReceipt,
+    displayed_receipt, received_receipt, ReceiptBinding, ReceiptDetails, ReceivedReceipt,
 };
 use crate::receive::KEPT_MESSAGE_MS;
 use crate::records::{compare_received, conflict, first_received, KeptMessage, ReceivedAt};
@@ -1108,6 +1107,13 @@ impl Paykit {
                     }
                     Err(_) => return Ok(None),
                 };
+                // The first selection stands for the whole confirmation: a retry after a
+                // conflict that would select another sender credits no one, never switching
+                // who this call credits; the next call judges anew (Paykit spec 8.4, "Who
+                // paid").
+                if opened_for.is_some_and(|payer| payer != one.stored.sender()) {
+                    return Ok(None);
+                }
                 *opened_for = Some(one.stored.sender());
                 let mut bound = activity::empty(ActivitySide::Payee, one.stored.sender());
                 activity::place(&mut bound, Role::Proof, one.stored.clone());
@@ -1542,8 +1548,7 @@ impl Paykit {
                 continue;
             };
             if self.credits_settlement(&other, settlement) {
-                let parent = self.payee_request_record(&target, &other).await?;
-                match receipt_binding(&other, parent.as_ref()) {
+                match self.verified_credit(&target, &other).await? {
                     ReceiptBinding::Verified => return Ok(OtherCredit::Credited),
                     ReceiptBinding::MissingRequest => cant_tell = true,
                     ReceiptBinding::Invalid => {}

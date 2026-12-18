@@ -729,7 +729,7 @@ fn account_gone(events: &[AppEvent]) -> bool {
 /// Whether `error` is a client stop refusal that an early-stopped read's report already
 /// tells the host, so the expiry pass leaves the report to return instead of masking it
 /// (Paykit spec 7.2, 9). Store failures and alarms are never swallowed.
-pub(crate) fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
+fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
     use pubky_dispatch_client::app::Refusal as ClientRefusal;
     matches!(
         error,
@@ -1639,7 +1639,14 @@ impl Paykit {
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
         self.sync_continuity();
+        // A read may keep a proof: only this receive's own pass after it, if it gets there,
+        // says again that none waits. Forgotten before the read starts, so a receive dropped
+        // during it leaves no answer it may have overtaken.
+        self.proofs_waiting = None;
         let received = Box::pin(self.app.receive(wait)).await;
+        // The read imports the records other own apps wrote, and sends again the batches the
+        // client keeps: a credit may have changed (Paykit spec 8.4).
+        self.standing_changed();
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received
@@ -1650,9 +1657,6 @@ impl Paykit {
         }
         // A read can take another device's record or a renewal into the own record.
         self.note_own_record_write(&received);
-        // A read may have kept a proof: only this receive's own pass after it, if it gets
-        // there, says again that none waits. A proof is kept only by a read.
-        self.proofs_waiting = None;
         let report = match received {
             Ok(report) => report,
             // The erasure's wait: the Dispatch answers as for an account it doesn't host, and

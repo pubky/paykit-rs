@@ -265,7 +265,9 @@ impl Paykit {
     /// [`Paykit::confirm_payment`] on the proof's `record`.
     ///
     /// The call asks the payment method about each proof, as a receive does. It writes
-    /// nothing.
+    /// nothing shared, and keeps no proof, pick or note: locally it only drops the markers
+    /// of a proof's later write whose batch the client no longer keeps
+    /// ([`Paykit::opening_kept`]).
     ///
     /// # Errors
     ///
@@ -439,12 +441,13 @@ impl Paykit {
 
     /// Who `settlement` stands for ([`Standing`]), read from shared state: its mark, from
     /// this app's copy of the bucket and the marks it has seen (Paykit wire 5.7), and this
-    /// app's copy of the `payee_activity` records. A record with a receipt credits the
-    /// settlement when the mark's occurrence tag is the record's, or, marked or not, when the
-    /// method names the settlement for the record's proof, as for a credit the user confirmed
-    /// without a mark. A record of the settlement opened without a request is found by the
-    /// key its own proof's endpoint and the settlement give. Kept for the rest of a receive's
-    /// pass, until this app opens a record. A record that doesn't read or bind says nothing.
+    /// app's copy of the `payee_activity` records. A record with a verified receipt
+    /// ([`Paykit::verified_credit`]) credits the settlement when the mark's occurrence tag is
+    /// the record's, or, marked or not, when the method names the settlement for the record's
+    /// proof, as for a credit the user confirmed without a mark. A record of the settlement
+    /// opened without a request is found by the key its own proof's endpoint and the
+    /// settlement give. Kept for the rest of the receive, until a writer forgets it
+    /// ([`Paykit::standing_changed`]). A record that doesn't read or bind says nothing.
     pub(crate) async fn settlement_standing(&self, settlement: &[u8]) -> Result<Standing> {
         if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
             return Ok(known);
@@ -475,19 +478,22 @@ impl Paykit {
                 Body::PaymentProof(proof) => Some((stored, proof)),
                 _ => None,
             });
-            if bound.receipt.is_some()
-                && (mark.as_ref().is_some_and(|m| {
-                    m.occurrence
-                        == paykit_lib::derive::occurrence_tag(
-                            self.app.naming_key(),
-                            &target.natural_key,
-                        )
-                }) || proof.is_some_and(|(stored, proof)| {
-                    self.settlement_named(stored, &proof.payment_endpoint_identifier, &proof.proof)
-                        .as_deref()
-                        == Some(settlement)
-                }))
-            {
+            // A receipt credits only once it verifies, as for any credit of the settlement
+            // ([`Paykit::verified_credit`]): one that binds but doesn't verify credits no one.
+            if matches!(
+                self.verified_credit(&target, &bound).await?,
+                crate::receipts::ReceiptBinding::Verified
+            ) && (mark.as_ref().is_some_and(|m| {
+                m.occurrence
+                    == paykit_lib::derive::occurrence_tag(
+                        self.app.naming_key(),
+                        &target.natural_key,
+                    )
+            }) || proof.is_some_and(|(stored, proof)| {
+                self.settlement_named(stored, &proof.payment_endpoint_identifier, &proof.proof)
+                    .as_deref()
+                    == Some(settlement)
+            })) {
                 standing.credited = Some((held.key, bound.counterparty));
             }
             if let Some((stored, proof)) = proof {
@@ -506,8 +512,13 @@ impl Paykit {
         Ok(standing)
     }
 
-    /// Forget every settlement's standing kept for this receive: this app opened a record.
-    fn standing_changed(&self) {
+    /// Forget every settlement's standing kept for this receive: a `payee_activity` record,
+    /// so a credit, may have changed. Called by the writers, never by a reader: a batch this
+    /// app submits ([`Paykit::submit`], which every write of a payee record goes through,
+    /// openings, placements, kept replies and credits alike), answered or not, as a refused
+    /// write is followed by a read of the record; and the receive's read, which imports the
+    /// records other own apps wrote and sends again the batches the client keeps.
+    pub(crate) fn standing_changed(&self) {
         self.with_answers(|a| a.standing.clear());
     }
 
@@ -662,17 +673,11 @@ impl Paykit {
         if self.sends_held(sender).await? {
             return Ok(true);
         }
-        if !crate::receive::reads_lists(&self.scopes()) {
-            return Ok(false);
-        }
-        // A copy behind the lists (`lf`) shows no sender's standing ([`Paykit::read_lists_if_behind`]).
-        if self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some() {
-            return Ok(true);
-        }
-        Ok(match self.local_get::<Vec<[u8; 32]>>(key::FLAGGED).await? {
-            Some(flagged) => flagged.contains(sender),
-            None => true,
-        })
+        // The spam rule, as for a stored request ([`Paykit::lists_hold_of`]).
+        Ok(!matches!(
+            self.lists_hold_of(sender).await?,
+            crate::receive::SenderHold::Admitted
+        ))
     }
 
     /// Why `one` waits, or that it may open its record now, judged anew (Paykit spec 8.4).
@@ -766,8 +771,6 @@ impl Paykit {
     /// in the same pass. A stored entry's proof is opened by its own placement
     /// (`stored.rs`), through [`Paykit::may_open`].
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
-        // The read between two passes may have opened records.
-        self.standing_changed();
         let waiting = self.waiting().await?;
         // A proof isn't judged on a copy of the lists behind them: one read comes first.
         self.read_lists_if_behind(!waiting.is_empty()).await?;
@@ -895,7 +898,6 @@ impl Paykit {
         let mut tx = Tx::default();
         tx.delete(kept_key);
         self.end_pick(&mut tx, &one.record, &one.stored).await?;
-        self.standing_changed();
         Box::pin(self.place_note(
             &one.target,
             Role::Proof,

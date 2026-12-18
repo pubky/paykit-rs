@@ -98,6 +98,7 @@ struct Inner {
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
     stated_payers: BTreeMap<AttemptId, [u8; 32]>,
+    stated_once: BTreeMap<AttemptId, [u8; 32]>,
     states_no_payer: bool,
 }
 
@@ -128,6 +129,12 @@ impl FakeRail {
     /// answers only once its declaration says it states who paid.
     pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_payers.insert(*key, payer);
+    }
+
+    /// State that `payer` paid the payment of `key` for one answer naming `payer` only, then
+    /// state as if never told ([`FakeRail::state_payer`]).
+    pub fn state_payer_once(&self, key: &AttemptId, payer: [u8; 32]) {
+        self.lock().stated_once.insert(*key, payer);
     }
 
     /// Whether the rail states no sender as who paid, for a payment no
@@ -848,10 +855,17 @@ impl Rail for FakeRail {
     ) -> BoxFuture<'_, Result<bool, RailError>> {
         // A payment with no stated payer was made by whoever sends its proof, unless the
         // rail was told it states no one ([`FakeRail::state_no_payer`]).
-        let inner = self.lock();
-        let stated = match inner.stated_payers.get(&check.attempt_id) {
-            Some(payer) => *payer == sender,
-            None => !inner.states_no_payer,
+        let mut inner = self.lock();
+        let stated = if let Some(once) = inner.stated_once.get(&check.attempt_id).copied() {
+            if once == sender {
+                inner.stated_once.remove(&check.attempt_id);
+            }
+            once == sender
+        } else {
+            match inner.stated_payers.get(&check.attempt_id) {
+                Some(payer) => *payer == sender,
+                None => !inner.states_no_payer,
+            }
         };
         drop(inner);
         Box::pin(async move { Ok(stated) })

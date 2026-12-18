@@ -1226,11 +1226,10 @@ impl Paykit {
     }
 
     /// Read the lists once when `waiting`, an item this app judges by the spam rule on its
-    /// copy of them is waiting, and that copy is behind the lists (`lf`): a stored request,
-    /// or a proof of a payment without a request, stored or kept. A deny list gap told since
-    /// the read the copy of the flagged senders is from, or a read the copy didn't take,
-    /// leaves it behind, and nothing is judged on it: the deny list, the flagged senders and
-    /// the read's time then come from one read. Lists too large for one commit
+    /// copy of them is waiting, and that copy is behind the lists
+    /// ([`Paykit::lists_copy_behind`]): a stored request, or a proof of a payment without a
+    /// request, stored or kept. Nothing is judged on such a copy: the deny list, the flagged
+    /// senders and the read's time then come from one read. Lists too large for one commit
     /// (`receive::lists_not_kept`), a read that fails, in this operation or before in it, or
     /// a receive whose read stopped early, leave the item waiting for the next receive, given
     /// up at its days (Paykit spec 8.1, "When it is judged"; 8.4; Paykit wire 4.1).
@@ -1240,7 +1239,7 @@ impl Paykit {
     /// A store failure or an alarm.
     pub(crate) async fn read_lists_if_behind(&mut self, waiting: bool) -> Result<()> {
         if !waiting
-            || self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_none()
+            || !self.lists_copy_behind().await?
             || self.protocol.delivery.has_failed()
             || self.read_stopped
         {
