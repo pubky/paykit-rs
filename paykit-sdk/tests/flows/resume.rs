@@ -952,8 +952,25 @@ async fn assert_entry_less_doubtful(
     assert!(restored.payments().await.unwrap().is_empty());
     let key = format!("j/{}", attempt_id.to_text());
     assert!(crate::local_state::held(restored, &key).await.is_none());
+    // Nothing of the attempt is kept but, where the method showed it running or paid on a
+    // record that can't vouch for it, that doubt.
     let facts = format!("jf/{}", attempt_id.to_text());
-    assert!(crate::local_state::held(restored, &facts).await.is_none());
+    if crate::local_state::held(restored, &facts).await.is_some() {
+        let held = crate::local_state::held_json(restored, &facts).await;
+        let mut members: Vec<&str> = held["d"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, value)| !value.is_null() && **value != serde_json::json!(false))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            ["attempt_id", "running_seen", "running_seen_at_ms"],
+            "{held}"
+        );
+    }
     let named = format!(
         "ps/{}",
         pubky_dispatch_core::enc::b64(&report.doubtful[0].obligation)
@@ -1452,6 +1469,15 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_ope
     let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+    // The doubt is kept with no entry, and goes once no claim can list the attempt.
+    let facts = format!("jf/{}", attempt_id.to_text());
+    assert!(crate::local_state::held(&restored, &facts).await.is_some());
+    w.clock
+        .advance_ms(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS + 1);
+    let _ = restored.receive(None).await;
+    let resumed = restored.resume_payments().await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+    assert!(crate::local_state::held(&restored, &facts).await.is_none());
 }
 
 /// An attempt that ended its wait before the handoff, written `failed` by the host, was never

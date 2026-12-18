@@ -408,6 +408,12 @@ pub(crate) struct JournalEntry {
     pub(crate) ended_unfunded: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
+    /// A reconcile rebuilt this entry, which stays `restored` (never handed off again), for an
+    /// attempt no restore left in doubt: the method's history vouches for it as for an entry
+    /// not restored ([`JournalEntry::restored_for_history`]). Only with `restored`; a restore
+    /// clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) history_vouched: bool,
     /// Device time when journaled: the earliest a handoff could start.
     pub(crate) journaled_at_ms: u64,
     /// The verified message carrying the destination, for the destination check before a
@@ -591,6 +597,8 @@ impl PaidSeen {
 /// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
 /// at that attempt's key. It also keeps where the payment was first seen made, which an
 /// attempt this installation didn't journal can hold too, and which outlives the entry.
+/// Facts holding only a running payment's doubt, of an attempt no entry holds, go
+/// [`MAX_CLAIM_AGE_MS`] after it was kept ([`AttemptFacts::running_seen_at_ms`]).
 /// Deleted with its entry; holding a strong sighting, once the entry is gone, the
 /// Allowance ledger no longer lists the attempt and no record of its obligation seen paid
 /// names it (Paykit spec 7.1, 7.2, 8.3).
@@ -598,6 +606,7 @@ impl PaidSeen {
 /// [`Paykit::learn`]: crate::Paykit
 /// [`Paykit::saw_paid`]: crate::Paykit
 /// [`Paykit::ledger_dropped`]: crate::Paykit
+/// [`MAX_CLAIM_AGE_MS`]: pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttemptFacts {
@@ -640,6 +649,14 @@ pub(crate) struct AttemptFacts {
     /// the doubt already stood over (Paykit spec 7.2, 7.3). Never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) running_seen: bool,
+    /// When this installation first kept `running_seen`, on its clock. Facts that hold nothing
+    /// else, of an attempt no journal entry holds, go once the claim that could list the
+    /// attempt can no longer exist, [`MAX_CLAIM_AGE_MS`] after it (`Paykit::prune_journal`).
+    /// Never changed once set.
+    ///
+    /// [`MAX_CLAIM_AGE_MS`]: pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) running_seen_at_ms: Option<u64>,
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -659,6 +676,18 @@ impl AttemptFacts {
             attempt_id: attempt.to_text(),
             ..Self::default()
         }
+    }
+
+    /// Whether these facts hold nothing but the doubt a running payment left
+    /// ([`AttemptFacts::running_seen`]).
+    pub(crate) fn only_doubt(&self) -> bool {
+        self.proof.is_none()
+            && self.proof_msg_id.is_none()
+            && !self.method_failed
+            && !self.failed_on_claim
+            && !self.ask_again
+            && self.paid_seen.is_none()
+            && !self.ledger_dropped
     }
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
@@ -694,6 +723,8 @@ impl AttemptFacts {
             }
             && (!self.ledger_dropped || next.ledger_dropped)
             && (!self.running_seen || next.running_seen)
+            && (self.running_seen_at_ms.is_none()
+                || next.running_seen_at_ms == self.running_seen_at_ms)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
@@ -740,6 +771,10 @@ impl AttemptFacts {
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
             running_seen: self.running_seen || other.running_seen,
+            running_seen_at_ms: match (self.running_seen_at_ms, other.running_seen_at_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
         })
     }
 
@@ -751,6 +786,7 @@ impl AttemptFacts {
             || (self.proof_msg_id.is_some() && self.proof.is_none())
             || (self.failed_on_claim && self.proof.is_none())
             || (self.ask_again && self.proof.is_some())
+            || (self.running_seen_at_ms.is_some() && !self.running_seen)
         {
             return Err(PaykitError::corrupt());
         }
@@ -1007,7 +1043,8 @@ impl JournalEntry {
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
     ///   waiting payment;
     /// - the member rules ([`members_hold`]);
-    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again.
+    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
+    /// - `history_vouched` only on a restored entry.
     pub(crate) fn state_holds(&self) -> bool {
         let acceptance = self.acceptance_msg_id.is_some() == self.acceptance_plaintext.is_some()
             && (self.acceptance_msg_id.is_none() || self.acceptance_owed)
@@ -1048,6 +1085,7 @@ impl JournalEntry {
             && staged
             && members_hold(&self.members())
             && bound
+            && (!self.history_vouched || self.restored)
     }
 
     /// Whether [`JournalEntry::ended_unfunded`] holds with the rest of the entry, as its
@@ -1057,6 +1095,14 @@ impl JournalEntry {
     /// no question to the method and no released acceptance. Anything else would let a
     /// staged call read a handed-off attempt unfunded, or fund one marked ended (Paykit spec
     /// 7.2, "Waiting before the handoff").
+    /// Whether a restore left this entry's handoff in doubt for the method's history (Paykit
+    /// spec 7.2; Dispatch spec 12.4): a restored entry, unless a reconcile rebuilt it for an
+    /// attempt no restore left in doubt ([`JournalEntry::history_vouched`]). The verdict on the
+    /// method's answer judges by this; everything else by `restored`.
+    pub(crate) fn restored_for_history(&self) -> bool {
+        self.restored && !self.history_vouched
+    }
+
     pub(crate) fn ended_unfunded_holds(&self) -> bool {
         !self.ended_unfunded
             || !self.commit_pending
@@ -1793,6 +1839,7 @@ mod tests {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            history_vouched: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,
@@ -2663,6 +2710,27 @@ mod tests {
         assert!(none.grows_to(&seen));
         assert!(!seen.grows_to(&none));
         assert!(seen.grows_to(&seen));
+        // Its time, once kept, never changes, and is held only with the doubt.
+        let at = |ms| AttemptFacts {
+            running_seen_at_ms: Some(ms),
+            ..seen.clone()
+        };
+        assert!(seen.grows_to(&at(5)));
+        assert!(!at(5).grows_to(&at(6)));
+        assert!(!at(5).grows_to(&seen));
+        at(5).check().unwrap();
+        assert!(AttemptFacts {
+            running_seen_at_ms: Some(5),
+            ..none.clone()
+        }
+        .check()
+        .is_err());
+        // Merged, the earlier time stands.
+        assert_eq!(at(5).merged(at(3)).unwrap().running_seen_at_ms, Some(3));
+        assert_eq!(
+            seen.clone().merged(at(3)).unwrap().running_seen_at_ms,
+            Some(3)
+        );
     }
 
     /// An in-place restore keeps the doubt where either copy holds it.
@@ -2697,5 +2765,22 @@ mod tests {
         let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(read, seen);
         read.check().unwrap();
+    }
+
+    /// A rebuilt entry vouched for by the method's history stays restored for everything but
+    /// the verdict, and only a restored entry holds the mark.
+    #[test]
+    fn test_journal_history_vouched_only_on_a_restored_entry() {
+        let mut entry = an_entry(Stage::Finished);
+        entry.restored = true;
+        let restored_holds = entry.state_holds();
+        assert!(entry.restored_for_history());
+        entry.history_vouched = true;
+        assert!(!entry.restored_for_history());
+        assert!(entry.restored);
+        assert_eq!(entry.state_holds(), restored_holds);
+        entry.restored = false;
+        assert!(!entry.state_holds());
+        assert!(!entry.restored_for_history());
     }
 }

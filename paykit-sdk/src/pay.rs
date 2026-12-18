@@ -2883,6 +2883,7 @@ impl Paykit {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            history_vouched: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -3407,6 +3408,7 @@ impl Paykit {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            history_vouched: false,
             restored: false,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -4355,7 +4357,7 @@ impl Paykit {
             }
             let restored = !other_app
                 && match entry.as_ref() {
-                    Some(entry) => entry.restored,
+                    Some(entry) => entry.restored_for_history(),
                     None => self
                         .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
                         .await?
@@ -7343,7 +7345,7 @@ impl Paykit {
             .verdict(
                 attempt,
                 self.app_id(),
-                entry.restored,
+                entry.restored_for_history(),
                 Some(entry.journaled_at_ms),
                 self.now(),
             )
@@ -8223,7 +8225,7 @@ impl Paykit {
             .verdict(
                 entry.attempt()?,
                 self.app_id(),
-                entry.restored,
+                entry.restored_for_history(),
                 Some(entry.journaled_at_ms),
                 self.now(),
             )
@@ -8323,6 +8325,7 @@ impl Paykit {
         }
         let next = AttemptFacts {
             running_seen: true,
+            running_seen_at_ms: Some(self.now()),
             ..held.clone()
         };
         next.check()?;
@@ -8465,7 +8468,30 @@ impl Paykit {
                 named.extend(record.attempt_ids()?);
             }
         }
-        for (entry, facts) in self.journal_with_facts().await? {
+        let journal = self.journal_with_facts().await?;
+        let journaled: std::collections::HashSet<AttemptId> = journal
+            .iter()
+            .filter_map(|(entry, _)| entry.attempt().ok())
+            .collect();
+        // Facts that hold only the doubt a running payment left, of an attempt no journal
+        // entry holds and no `ps/` record names, go once no claim can list the attempt any
+        // more: `MAX_CLAIM_AGE_MS` after the doubt was first kept.
+        for (rest, stored) in self
+            .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
+            .await?
+        {
+            let facts = stored.facts();
+            let attempt =
+                AttemptId::parse(&facts.attempt_id).map_err(|_| PaykitError::corrupt())?;
+            let gone = facts.only_doubt()
+                && facts.running_seen_at_ms.is_some_and(|at| {
+                    bound_passed(at.saturating_add(MAX_CLAIM_AGE_MS), service, now)
+                });
+            if gone && !journaled.contains(&attempt) && !named.contains(&attempt) {
+                tx.delete(&format!("{}{rest}", key::ATTEMPT_FACTS));
+            }
+        }
+        for (entry, facts) in journal {
             let attempt = entry.attempt()?;
             // A user's `done` that no claim settled: with a deadline, the request is refused
             // past it; without one, nothing else stops a second payment.
@@ -8563,7 +8589,7 @@ impl Paykit {
                     entry.journaled_at_ms,
                     self.now(),
                 )
-                && history_vouches(&declaration, entry.restored);
+                && history_vouches(&declaration, entry.restored_for_history());
             if !kept {
                 // The recheck's own flag, which only it clears; the method's word stays.
                 entry.failed_by_method = false;
@@ -8583,7 +8609,7 @@ impl Paykit {
                 .verdict(
                     attempt_id,
                     self.app_id(),
-                    entry.restored,
+                    entry.restored_for_history(),
                     Some(entry.journaled_at_ms),
                     self.now(),
                 )
@@ -8665,7 +8691,7 @@ impl Paykit {
             .verdict(
                 attempt_id,
                 self.app_id(),
-                entry.restored,
+                entry.restored_for_history(),
                 Some(entry.journaled_at_ms),
                 self.now(),
             )

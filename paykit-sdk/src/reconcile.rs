@@ -364,7 +364,11 @@ impl Paykit {
         // entry's own mark, never the restore hold, which stays after the restore it was made for.
         let entry_restored: HashMap<[u8; 16], bool> = journal
             .iter()
-            .filter_map(|e| e.attempt().ok().map(|id| (id.to_bytes(), e.restored)))
+            .filter_map(|e| {
+                e.attempt()
+                    .ok()
+                    .map(|id| (id.to_bytes(), e.restored_for_history()))
+            })
             .collect();
         // Attempts that ended their wait before the handoff: never handed to the method, so
         // it is never asked about them; the resume writes their `failed`.
@@ -572,8 +576,9 @@ impl Paykit {
     /// not marked used by this attempt at the version held, a later Billing Period of a
     /// request with `per_period_endpoints` paid to its period details' destination, or a
     /// payment without a request has no record of the amount its proof states. The entry is
-    /// `restored` as the reconcile judged the attempt, so its later reads apply the same rule
-    /// the verdict that rebuilt it did ([`Paykit::verdict`]).
+    /// restored, so it is never handed off again, and vouched for by the method's history as
+    /// the reconcile judged the attempt (`restored`, [`JournalEntry::history_vouched`]), so its
+    /// later verdicts apply the rule the one that rebuilt it did ([`Paykit::verdict`]).
     async fn rebuilt_entry(
         &mut self,
         obligation: &Obligation,
@@ -743,7 +748,10 @@ impl Paykit {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
-            restored,
+            // Never handed off again, whatever the reconcile judged; the history vouches as
+            // that judgement says.
+            restored: true,
+            history_vouched: !restored,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
             carrier: None,

@@ -1923,6 +1923,7 @@ pub(crate) fn restore_paykit_layer(
             }
         }
         entry.restored = true;
+        entry.history_vouched = false;
         entry.never_dispatched = false;
         // What the restore writes holds as the journal's writers leave an entry, the
         // method's word laid over it included: a state the journal refuses is never written.
@@ -1992,6 +1993,7 @@ pub(crate) fn restore_paykit_layer(
         }
         journaled.insert(attempt);
         entry.restored = true;
+        entry.history_vouched = false;
         entry.never_dispatched = false;
         entry.check().map_err(|_| {
             format!(
