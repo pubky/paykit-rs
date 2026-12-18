@@ -952,6 +952,198 @@ async fn test_certificate_restored_lost_acceptance_not_signed_again_without_pay(
     assert_eq!(w.rail.executions(&attempt_id), 1);
 }
 
+/// A restored open request payment under a certificate whose scopes no longer include paying.
+async fn reduced_scope_restored_open_attempt_with_history(
+    history_survives_restore: bool,
+) -> (World, Paykit, paykit_lib::AttemptId) {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(history_survives_restore),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.app().cert().hash(), reduced.hash());
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    (w, restored, attempt_id)
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_ignores_failed_history_that_does_not_survive_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(false).await;
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, attempt_id);
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_uses_failed_history_that_survives_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(true).await;
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].attempt_id, attempt_id);
+    assert_eq!(
+        payments[0].stage,
+        paykit_sdk::Stage::RailFailed,
+        "{payments:?}"
+    );
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_ignores_paid_history_that_does_not_survive_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(false).await;
+    w.rail.settle(&attempt_id, true);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert!(!payments[0].paid_by_method, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_reduced_scope_restored_open_attempt_uses_pending_history_that_does_not_survive_restore(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(false).await;
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert!(!payments[0].paid_by_method, "{payments:?}");
+    assert!(payments[0].restored, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// Without `paykit_pay`, the method's own `Failed` for a restored handoff whose history
+/// showed it running, then no longer lists it: nothing is journaled failed, so no app holding
+/// `paykit_pay` later writes `failed` on the open claim from it (Paykit spec 7.2).
+#[tokio::test]
+async fn test_certificate_reduced_scope_kept_failed_answer_after_running_history_passes_journals_nothing(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(true).await;
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    w.rail.forget_history(&attempt_id);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
 #[tokio::test]
 async fn test_certificate_acceptance_kept_under_an_expired_certificate_backs_up() {
     // Paid under the first certificate; renewed (still `paykit_pay`); the clock passes the first
@@ -3992,4 +4184,255 @@ async fn test_certificate_renewed_without_pay_raises_no_floor_alarm_after_a_rest
         restored.receive(None).await.unwrap();
     }
     assert!(restored.app().alarm().is_none());
+}
+
+/// The outcome `attempt` shows on the claim of `obligation`.
+async fn attempt_shows(
+    wallet: &mut Paykit,
+    obligation: &[u8; 32],
+    attempt: paykit_lib::AttemptId,
+) -> pubky_dispatch_core::claims::Outcome {
+    wallet
+        .app_mut()
+        .read_claim(obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt.to_bytes())
+        .unwrap()
+        .outcome
+}
+
+/// A payment left running, backed up, then marked `unknown` by its user and the app renewed
+/// to `paykit_contacts`. Restored under that scope, the resume asks the method about the entry
+/// without writing; the method's own answer is `Failed`, while its history shows the payment
+/// paid (`history_paid`) or still running. Renewed to `paykit_pay` again, the resume writes
+/// no `failed` over the `unknown`: paid history goes the paid way, running history holds
+/// (Paykit spec 7.1, 7.2, 7.3).
+async fn restored_unknown_held_without_pay(history_paid: bool) {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let orphan_after_s = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .attempt(&attempt_id.to_bytes())
+        .unwrap()
+        .orphan_after;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    if history_paid {
+        w.rail.settle(&attempt_id, true);
+    }
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.app().cert().hash(), reduced.hash());
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    restored.resume_payments().await.unwrap();
+    let regranted = renew(&w, me, &AppScopes::new().pay().build().unwrap(), 2_000);
+    let _ = restored.receive(None).await;
+    list(&w, me, &reduced, &regranted);
+    crate::common::finish_listing(&mut restored).await;
+    assert_eq!(restored.app().cert().hash(), regranted.hash());
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, paykit_sdk::PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let shown = attempt_shows(&mut restored, &obligation, attempt_id).await;
+    let expected = if history_paid {
+        pubky_dispatch_core::claims::Outcome::Done
+    } else {
+        pubky_dispatch_core::claims::Outcome::Unknown
+    };
+    assert_eq!(shown, expected);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_certificate_restored_unknown_held_without_pay_kept_failed_paid_history_is_done() {
+    restored_unknown_held_without_pay(true).await;
+}
+
+#[tokio::test]
+async fn test_certificate_restored_unknown_held_without_pay_kept_failed_pending_history_holds() {
+    restored_unknown_held_without_pay(false).await;
+}
+
+/// Restored under `paykit_contacts`, a payment whose method keeps the `Pending` its `pay`
+/// gave, while its history, which survives the restore, shows it made since: the lookup
+/// without `paykit_pay` reads the history and journals the proof (Paykit spec 7.2).
+#[tokio::test]
+async fn test_certificate_restored_kept_pending_answer_reads_paid_history_without_pay() {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("in flight");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let first = wallet.app().cert().clone();
+    let reduced = renew(&w, me, &AppScopes::new().contacts().build().unwrap(), 1_000);
+    let _ = wallet.receive(None).await;
+    list(&w, me, &first, &reduced);
+    wallet.receive(None).await.unwrap();
+    drop(wallet);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    w.rail.settle(&attempt_id, true);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.receive(None).await.unwrap();
+    let registrations = restored.app().restore_question().to_vec();
+    if !registrations.is_empty() {
+        restored
+            .confirm_restored_registrations(
+                &registrations,
+                pubky_dispatch_client::app::UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+    }
+    let resumed = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            resumed.as_slice(),
+            [paykit_sdk::PayOutcome::PaidOutcomeUnwritten { attempt_id: paid, .. }] if *paid == attempt_id
+        ),
+        "{resumed:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert!(payments[0].paid_by_method, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+/// Without `paykit_pay`, a restored handoff whose history's retention ends while the method
+/// looks it up: the empty history is judged when it answers, past the retention, so nothing
+/// is journaled failed (Paykit spec 7.2).
+#[tokio::test]
+async fn test_certificate_reduced_scope_retention_ending_during_the_lookup_journals_nothing() {
+    const RETENTION_MS: u64 = 24 * crate::common::HOUR_MS;
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(true).await;
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_history_survives_restore(true),
+    );
+    w.rail.forget_history(&attempt_id);
+    // Journaled before now: at now plus the retention, the retention has ended.
+    let ended = w.clock.now_ms() + RETENTION_MS;
+    let clock = Arc::clone(&w.clock);
+    w.rail.during_next_lookup(move || clock.set_ms(ended));
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, paykit_sdk::PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }

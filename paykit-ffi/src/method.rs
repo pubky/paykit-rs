@@ -494,19 +494,37 @@ impl Rail for HostRail {
     fn payment(&self, id: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         Box::pin(async move {
             let attempt = id.to_text();
-            // In flight at the host: pending, and the host is not asked while its `pay` runs.
+            // In flight at the host: the host is not asked while its `pay` runs, and nothing
+            // is answered in its history's name. The running `pay` is the handoff's own
+            // answer, given by `handoff_answer`.
             if self.flights.in_flight(&attempt) {
-                return Ok(Some(RailOutcome::Pending));
+                return Ok(None);
             }
-            // The method's own late answer, kept until the journal records it.
-            if let Some(outcome) = self.flights.late(&attempt) {
-                return outcome.into_rail().map(Some);
-            }
+            // The host's lookup answers, never the late answer of its own `pay`: that one is
+            // the method's answer to the handoff, given only by `handoff_answer`, and is no
+            // word of its history (Paykit spec 7.2).
             bounded(self.lookup_limit, self.method.payment(attempt))
                 .await?
                 .map(MethodOutcome::into_rail)
                 .transpose()
         })
+    }
+
+    /// The late answer of the host's own `pay` for this attempt, kept for this wallet's app until
+    /// the journal records it, is the method's answer to that handoff, not its history: it
+    /// finishes the attempt even after a restore in this process (Paykit spec 7.2). One kept
+    /// for another app, or one whose `pay` runs again, is not given here. While the host's
+    /// `pay` runs, its own answer is `Pending`.
+    fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        let _ = maker;
+        let attempt = id.to_text();
+        // The host's `pay` still running is the handoff's own answer: pending, which its late
+        // answer ends.
+        if self.flights.in_flight(&attempt) {
+            return Some(RailOutcome::Pending);
+        }
+        let app = crate::wallet::current_app()?;
+        self.flights.own_late(&attempt, &app)?.into_rail().ok()
     }
 
     fn allowance_history(

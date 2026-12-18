@@ -70,6 +70,7 @@ struct Inner {
     history_payer: Option<[u8; 32]>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    handoff_answers: BTreeMap<AttemptId, RailOutcome>,
     /// Lookups of an attempt still answered as before, after which it reads pending.
     lookups_before_pending: BTreeMap<AttemptId, usize>,
     /// Attempts not handed off yet that the account inventory lists pending, for their
@@ -82,6 +83,7 @@ struct Inner {
     idempotent: bool,
     forgotten: Vec<AttemptId>,
     lookups_failing: u64,
+    scripted_lookups: VecDeque<Option<RailOutcome>>,
     unavailable_lookups: Vec<AttemptId>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
@@ -97,6 +99,8 @@ struct Inner {
     proof_checks: Vec<ProofCheck>,
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
+    /// Run when the next history lookup is made, before it answers.
+    during_next_lookup: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// An in-memory payment rail shared by payers and payees. Tests only.
@@ -147,6 +151,12 @@ impl FakeRail {
 
     fn now(&self) -> Option<u64> {
         self.clock.as_ref().map(|c| c.now_ms())
+    }
+
+    /// Run `then` while the next history lookup is made, before it answers: a test moves the
+    /// clock there, as time passes while a real method answers.
+    pub fn during_next_lookup(&self, then: impl FnOnce() + Send + 'static) {
+        self.lock().during_next_lookup = Some(Box::new(then));
     }
 
     /// The makers the SDK named, in order, each time it asked for the history of `key`
@@ -229,6 +239,19 @@ impl FakeRail {
     /// Resume reporting this payment's actual outcome in the account inventory.
     pub fn refresh_history_outcome(&self, key: &AttemptId) {
         self.lock().held_history_outcomes.remove(key);
+    }
+
+    /// Keep `outcome` as the method's own answer to the handoff of `key`, as a binding keeps
+    /// the late answer of a `pay` call: [`Rail::handoff_answer`] gives it, and a lookup of the
+    /// history still reads the history.
+    pub fn keep_handoff_answer(&self, key: &AttemptId, outcome: RailOutcome) {
+        self.lock().handoff_answers.insert(*key, outcome);
+    }
+
+    /// Lose the method's own answer to the handoff of `key`, as a restart of a binding that
+    /// keeps it in memory does: [`Rail::handoff_answer`] gives nothing for it from then on.
+    pub fn forget_handoff_answer(&self, key: &AttemptId) {
+        self.lock().handoff_answers.remove(key);
     }
 
     /// Queue what the next new payment does.
@@ -376,6 +399,18 @@ impl FakeRail {
     /// history would. The payment itself stands.
     pub fn forget_history(&self, key: &AttemptId) {
         self.lock().forgotten.push(*key);
+    }
+
+    /// Show `key`'s payment in the history again, after [`FakeRail::forget_history`], as a
+    /// history that was silent for a while.
+    pub fn remember_history(&self, key: &AttemptId) {
+        self.lock().forgotten.retain(|k| k != key);
+    }
+
+    /// The next lookups of a payment's outcome, in the method's history, answer `answers` in
+    /// turn, as a history read at a moment it showed those; later ones read the history again.
+    pub fn next_lookups_answer(&self, answers: Vec<Option<RailOutcome>>) {
+        self.lock().scripted_lookups = answers.into();
     }
 
     /// The next `n` lookups of a payment's outcome fail as the method's history being
@@ -676,6 +711,10 @@ impl Rail for FakeRail {
         &self,
         idempotency_key: AttemptId,
     ) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        let during = self.lock().during_next_lookup.take();
+        if let Some(during) = during {
+            during();
+        }
         let mut inner = self.lock();
         inner.lookups.push(idempotency_key);
         if inner.refused_lookups.contains(&idempotency_key) {
@@ -697,6 +736,10 @@ impl Rail for FakeRail {
                     "the method's history can't be read now".into(),
                 ))
             });
+        }
+        if let Some(answer) = inner.scripted_lookups.pop_front() {
+            drop(inner);
+            return Box::pin(async move { Ok(answer) });
         }
         let keeps_history = inner.declaration.is_none_or(|d| d.history);
         let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
@@ -728,6 +771,14 @@ impl Rail for FakeRail {
         };
         drop(inner);
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        let mut inner = self.lock();
+        let own = inner.handoff_answers.get(&idempotency_key).cloned()?;
+        inner.lookups.push(idempotency_key);
+        inner.makers.push((idempotency_key, maker));
+        Some(own)
     }
 
     fn allowance_history(

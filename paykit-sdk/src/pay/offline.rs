@@ -178,27 +178,23 @@ impl Paykit {
         entry: &mut JournalEntry,
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
-        // Silence on the claim or in a device-local wallet is no evidence of nonpayment.
-        let declaration = self.rail.declaration();
-        match self.rail.payment_by(attempt_id, self.app_id()).await? {
-            Some(RailOutcome::Paid(_))
-                if entry.restored && !declaration.history_survives_restore =>
-            {
-                Ok(PayOutcome::Uncertain { attempt_id })
-            }
-            Some(outcome) => self.take_outcome(entry, outcome, None).await,
-            None if declaration.history
-                && (!entry.restored || declaration.history_survives_restore)
-                && retained(
-                    declaration.history_retention_ms,
-                    entry.journaled_at_ms,
-                    self.now(),
-                ) =>
-            {
-                self.take_outcome(entry, RailOutcome::Failed, None).await
-            }
-            None => Ok(PayOutcome::Uncertain { attempt_id }),
-        }
+        // Silence on the claim or in a device-local wallet is no evidence of nonpayment: only
+        // the method's verdict decides (Paykit spec 7.2; Dispatch spec 12.4).
+        let verdict = self
+            .verdict(
+                attempt_id,
+                self.app_id(),
+                entry.restored_for_history(),
+                entry.handoff_journaled_at(),
+            )
+            .await?;
+        let outcome = match verdict {
+            Verdict::Paid(paid) => RailOutcome::Paid(paid),
+            Verdict::Running => RailOutcome::Pending,
+            Verdict::NotMade => RailOutcome::Failed,
+            Verdict::Doubt | Verdict::NoWord => return Ok(PayOutcome::Uncertain { attempt_id }),
+        };
+        self.take_outcome(entry, outcome, None).await
     }
 
     pub(super) async fn record_offline_attempt(

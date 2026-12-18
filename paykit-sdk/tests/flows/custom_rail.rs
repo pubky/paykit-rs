@@ -169,6 +169,12 @@ impl Rail for LedgerRail {
         })
     }
 
+    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        self.fake
+            .handoff_answer(idempotency_key, maker)
+            .map(|o| self.outcome(idempotency_key, o))
+    }
+
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         let mut check = check;
         check.proof = self.to_fake(&check.proof);
