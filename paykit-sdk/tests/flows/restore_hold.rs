@@ -1851,3 +1851,94 @@ async fn test_restore_hold_staged_calls_refuse_a_restored_attempt_that_ended_unf
     assert!(usage(&failed), "{failed:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 0);
 }
+
+#[tokio::test]
+async fn test_restore_hold_restored_wait_stays_on_history_after_a_refused_resolution() {
+    // A staged wait is backed up, then funded on the original wallet while the method keeps
+    // the payment pending. The backup is restored, and the user's resolution of the
+    // restored attempt is refused by the service. The restored entry came from the backup,
+    // so it never ends unfunded: the resume asks the method, and once the payment settles
+    // the claim is done, not failed (Paykit spec 7.2, "Starting to pay").
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let PayOutcome::Pending { attempt_id, .. } = wallet
+            .pay_request_staged(
+                &request,
+                PayOptions::default().with_orphan_after_s(2 * 86_400),
+                |_staged| async { paykit_sdk::CommitOutcome::Pending },
+            )
+            .await
+            .outcome
+            .unwrap()
+        else {
+            panic!("pending");
+        };
+        let obligation = wallet.payments().await.unwrap().remove(0).obligation;
+        let backup = wallet.backup().await.unwrap();
+        let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+        w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+        assert!(
+            matches!(funded, PayOutcome::Pending { .. }),
+            "{resolution:?}: {funded:?}"
+        );
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+        drop(wallet);
+        let mut app = restored_read_first(&w, &backup, store()).await;
+        // Neither staged call takes the restored wait, which may have been funded: both are
+        // turned away, and nothing is paid again.
+        let turned_away = |error: &paykit_sdk::PaykitError| {
+            matches!(
+                error.refusal(),
+                Some(Refusal::Usage(_) | Refusal::RecoveryNeeded(_))
+            )
+        };
+        let funded = app.fund_staged_attempt(attempt_id).await.unwrap_err();
+        assert!(turned_away(&funded), "{resolution:?}: {funded:?}");
+        let failed = app
+            .fail_staged_attempt(attempt_id, "again".into())
+            .await
+            .unwrap_err();
+        assert!(turned_away(&failed), "{resolution:?}: {failed:?}");
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+        // The service refuses the batch, as it does an `unknown` before the orphan time.
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+        let refused = app
+            .resolve_attempt(&obligation, attempt_id, resolution, UserConfirmed::new())
+            .await;
+        assert!(refused.is_err(), "{resolution:?}: {refused:?}");
+        let asked = w.rail.lookups_asked(&attempt_id);
+        let _ = app.resume_payments().await;
+        assert!(
+            w.rail.lookups_asked(&attempt_id) > asked,
+            "{resolution:?}: the resume asks the method"
+        );
+        assert_ne!(
+            app.request(&request).await.unwrap().status,
+            RequestStatus::Paid,
+            "{resolution:?}"
+        );
+        w.rail.settle(&attempt_id, true);
+        let _ = app.resume_payments().await;
+        assert_eq!(
+            app.request(&request).await.unwrap().status,
+            RequestStatus::Paid,
+            "{resolution:?}"
+        );
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+    }
+}

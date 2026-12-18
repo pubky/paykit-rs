@@ -816,6 +816,7 @@ impl JournalEntry {
         if facts.proof.is_some() || facts.method_failed {
             self.never_dispatched = false;
             self.failed_before_call = false;
+            self.ended_unfunded = false;
         }
         self.ask_method = !facts.method_failed
             && facts.ask_again
@@ -978,6 +979,26 @@ impl JournalEntry {
         self.staged_blocked_confirmed = false;
         self.staged_unconfirmed_identity = None;
         self.staged_doubt_confirmed = Vec::new();
+    }
+
+    /// Whether [`JournalEntry::ended_unfunded`] holds with the rest of the entry, as its
+    /// writers leave it. An attempt that ended its wait before the handoff was never handed
+    /// off: it no longer waits (`commit_pending`), stands ended (`RailFailed`, `Finished` or
+    /// `Abandoned`), and holds nothing a handoff leaves: no proof, no failure by the method,
+    /// no question to the method and no released acceptance. Anything else would let a
+    /// staged call read a handed-off attempt unfunded, or fund one marked ended (Paykit spec
+    /// 7.2, "Waiting before the handoff").
+    pub(crate) fn ended_unfunded_holds(&self) -> bool {
+        !self.ended_unfunded
+            || !self.commit_pending
+                && matches!(
+                    self.stage,
+                    Stage::RailFailed | Stage::Finished | Stage::Abandoned
+                )
+                && !self.ask_method
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && self.rail_proof.is_none()
     }
 
     /// Mark an entry that still waits before its handoff as ended there
@@ -1219,6 +1240,9 @@ impl JournalEntry {
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
     /// - at most one carrier, which reads; the attempt's proof, when kept, reads;
+    /// - an entry that ended its wait before the handoff no longer waits, stands at
+    ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
+    ///   method, no question to the method and no released acceptance;
     /// - a kept request only in a payment of a request, and it reads; an outcome held for
     ///   its record, and a payment made after `failed` was written, only once paid by the
     ///   method.
@@ -1306,6 +1330,9 @@ impl JournalEntry {
                 || self.failed_before_call
                 || self.rail_proof.is_some())
         {
+            return bad();
+        }
+        if !self.ended_unfunded_holds() {
             return bad();
         }
         self.staged_identity_confirmed()?;
@@ -1771,6 +1798,101 @@ mod tests {
             user_resolved: None,
             billing_period: None,
         }
+    }
+
+    /// A named change to an entry.
+    type Change = (&'static str, fn(&mut JournalEntry));
+
+    /// An entry that ended its wait before the handoff, as `end_wait_unfunded` leaves it.
+    fn ended_unfunded() -> JournalEntry {
+        let mut entry = an_entry(Stage::RailFailed);
+        entry.ended_unfunded = true;
+        entry.failed_before_call = true;
+        entry
+    }
+
+    #[test]
+    fn test_journal_ended_unfunded_holds_only_as_its_writers_leave_it() {
+        // Each refused combination on its own (Paykit spec 7.2, "Waiting before the
+        // handoff").
+        let refused: [Change; 10] = [
+            ("still waiting", |e| {
+                e.stage = Stage::Attempted;
+                e.failed_before_call = false;
+                e.commit_pending = true;
+            }),
+            ("waiting flag at an end", |e| e.commit_pending = true),
+            ("recorded", |e| e.stage = Stage::Recorded),
+            ("attempted", |e| e.stage = Stage::Attempted),
+            ("paying", |e| e.stage = Stage::Paying),
+            ("paid by the method", |e| e.stage = Stage::RailPaid),
+            ("acceptance owed", |e| e.stage = Stage::AcceptanceOwed),
+            ("asks the method", |e| {
+                e.stage = Stage::Finished;
+                e.failed_before_call = false;
+                e.ask_method = true;
+            }),
+            ("acceptance released", |e| e.acceptance_released = true),
+            ("failed by the method", |e| {
+                e.failed_before_call = false;
+                e.failed_by_method = true;
+            }),
+        ];
+        for (case, change) in refused {
+            let mut entry = ended_unfunded();
+            change(&mut entry);
+            assert!(!entry.ended_unfunded_holds(), "{case}");
+            entry.ended_unfunded = false;
+            assert!(entry.ended_unfunded_holds(), "{case}");
+        }
+        let mut proof = ended_unfunded();
+        proof.stage = Stage::Finished;
+        proof.rail_proof = Some(Map::new());
+        assert!(!proof.ended_unfunded_holds());
+        // Each legal combination.
+        let legal: [Change; 6] = [
+            ("written failed", |_| {}),
+            ("reported", |e| e.stage = Stage::Finished),
+            ("abandoned", |e| {
+                e.stage = Stage::Abandoned;
+                e.failed_before_call = false;
+            }),
+            ("found ended on its claim", |e| {
+                e.stage = Stage::Finished;
+                e.failed_before_call = false;
+            }),
+            ("resolved by the user", |e| {
+                e.stage = Stage::Finished;
+                e.user_resolved = Some(UserResolution::Failed);
+            }),
+            ("restored from a backup taken after", |e| {
+                e.stage = Stage::Finished;
+                e.restored = true;
+            }),
+        ];
+        for (case, change) in legal {
+            let mut entry = ended_unfunded();
+            change(&mut entry);
+            assert!(entry.ended_unfunded_holds(), "{case}");
+        }
+    }
+
+    #[test]
+    fn test_journal_facts_of_a_call_clear_ended_unfunded() {
+        // The method's word that the attempt reached it outweighs the mark that it ended
+        // before its call: the entry read holds the method's word (Paykit spec 7.2).
+        let attempt = ended_unfunded().attempt().unwrap();
+        let mut facts = AttemptFacts::of(&attempt);
+        facts.method_failed = true;
+        let entry = ended_unfunded().with_facts(Some(&facts)).unwrap();
+        assert!(!entry.ended_unfunded);
+        assert!(entry.ended_unfunded_holds());
+        assert!(
+            ended_unfunded()
+                .with_facts(Some(&AttemptFacts::of(&attempt)))
+                .unwrap()
+                .ended_unfunded
+        );
     }
 
     #[test]

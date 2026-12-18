@@ -469,7 +469,9 @@ attempts only after these checks, and an executor reads the account inventory
 and checks the Allowance's limits again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
 doubt for an automatic one (by a lookup or by the account inventory), or a limit
-whose room can come back leaves the attempt waiting, while a limit no outcome
+whose room can come back leaves the attempt waiting. The waiting attempt itself
+in the account inventory, as a host that records its own funding before calling
+`fund_staged_attempt` (a swap) lists it, holds nothing. A limit no outcome
 frees, or a destination past its expiry, writes it `failed`. A user's payment
 goes on over only the doubt the user confirmed when it was staged
 (`PayOptions::with_may_be_paid_confirmed`); a doubt found since writes it

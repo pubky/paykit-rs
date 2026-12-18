@@ -8523,3 +8523,62 @@ async fn test_allowance_executor_pays_another_obligation_beside_a_pending_one() 
         "{paid:?}"
     );
 }
+
+#[tokio::test]
+async fn test_allowance_executor_wait_holds_an_earlier_pending_beside_its_own_funding_record() {
+    // The account inventory lists the waiting retry itself pending, from the host's own
+    // funding record, and the earlier attempt pending too, though its lookup answers failed:
+    // the retry's own listing is set aside, the earlier attempt's still holds it (Paykit
+    // spec 7.1, 8.3).
+    for ends in [WaitEnds::Proceed, WaitEnds::Fund] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        let (request, attempt) =
+            Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+        let rail = std::sync::Arc::clone(&world.rail);
+        let staged = Box::pin(payer.pay_under_allowance_staged(
+            &request,
+            &key,
+            |_ctx| async {
+                paykit_sdk::ExecutorDecision::Allow(
+                    paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                )
+            },
+            move |staged: paykit_sdk::StagedAttempt| {
+                assert!(rail.hold_lookup_outcome(&attempt));
+                rail.report_history_pending(&attempt);
+                rail.report_history_funding(&staged.attempt_id, staged.amount.clone());
+                async move {
+                    match ends {
+                        WaitEnds::Proceed => paykit_sdk::CommitOutcome::Proceed,
+                        WaitEnds::Fund => paykit_sdk::CommitOutcome::Pending,
+                    }
+                }
+            },
+        ))
+        .await
+        .outcome;
+        let Ok(paykit_sdk::PayOutcome::Pending {
+            attempt_id: retry, ..
+        }) = staged
+        else {
+            panic!("{staged:?}");
+        };
+        let result = match ends {
+            WaitEnds::Proceed => staged,
+            WaitEnds::Fund => Box::pin(payer.fund_staged_attempt(retry)).await,
+        };
+        assert!(
+            matches!(result, Ok(paykit_sdk::PayOutcome::Pending { .. })),
+            "{result:?}"
+        );
+        assert_eq!(world.rail.pay_calls(&retry), 0);
+        let waiting = payer
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == retry)
+            .unwrap();
+        assert!(waiting.commit_pending);
+    }
+}

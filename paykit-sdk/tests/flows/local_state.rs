@@ -2339,3 +2339,103 @@ async fn test_local_state_list_kept_over_a_paused_record_stops_every_request_it_
         [(Some(seller.app_id()), None)]
     );
 }
+
+#[tokio::test]
+async fn test_local_state_ended_unfunded_beside_a_handoff_is_corrupt() {
+    // A payment handed off and left pending at the method, then resolved by the user: its
+    // entry finished, its acceptance released, the method still to be asked. An entry also
+    // marked ended before its handoff would answer a staged call that nothing was funded: a
+    // corrupt store, and neither staged call answers from it. The entry as written reads, and
+    // a staged call refuses it as not waiting (Paykit spec 7.2, "Waiting before the handoff").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("the payment is in flight");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let key = journal(&attempt_id);
+    let mut entry = held_json(&wallet, &key).await;
+    assert_eq!(entry["d"]["stage"], json!("finished"), "{entry}");
+    assert_eq!(entry["d"]["acceptance_released"], json!(true), "{entry}");
+    entry["d"]["ended_unfunded"] = json!(true);
+    put(&mut wallet, &key, &entry).await;
+    let read = wallet.payments().await.unwrap_err();
+    assert!(corrupt(&read), "{read:?}");
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(corrupt(&funded), "{funded:?}");
+    let failed = wallet
+        .fail_staged_attempt(attempt_id, "again".into())
+        .await
+        .unwrap_err();
+    assert!(corrupt(&failed), "{failed:?}");
+    entry["d"]["ended_unfunded"] = json!(false);
+    put(&mut wallet, &key, &entry).await;
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(funded.refusal(), Some(paykit_sdk::Refusal::Usage(_))),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_local_state_ended_unfunded_on_a_waiting_entry_is_corrupt() {
+    // A staged payment still waiting before its handoff, also marked ended there: a corrupt
+    // store, which is neither funded nor answered resolved. The entry as written reads, and
+    // is funded once (Paykit spec 7.2, "Waiting before the handoff").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let key = journal(&attempt_id);
+    let mut entry = held_json(&wallet, &key).await;
+    assert_eq!(entry["d"]["commit_pending"], json!(true), "{entry}");
+    entry["d"]["ended_unfunded"] = json!(true);
+    put(&mut wallet, &key, &entry).await;
+    let read = wallet.payments().await.unwrap_err();
+    assert!(corrupt(&read), "{read:?}");
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(corrupt(&funded), "{funded:?}");
+    let failed = wallet
+        .fail_staged_attempt(attempt_id, "again".into())
+        .await
+        .unwrap_err();
+    assert!(corrupt(&failed), "{failed:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    entry["d"]["ended_unfunded"] = json!(false);
+    put(&mut wallet, &key, &entry).await;
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
