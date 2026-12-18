@@ -70,6 +70,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   can't vouch for it after a restore, only its history's own `Failed` does.
   That doubt is kept beside the attempt, journaled or not, and an idempotent
   method is never asked to repeat a payment under it (Paykit spec 7.2, 7.3).
+- In the bindings, a late answer of the host's `pay` kept for an attempt no
+  longer answers for that attempt once it is handed off again: the new call's
+  own answer comes back or is kept in its place (Paykit spec 7.2).
 
 - A payment checks its request's payment deadline, by device clock and the
   highest verified service time, right before every handoff, a repeat
