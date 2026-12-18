@@ -338,7 +338,7 @@ impl WalletHost {
                 // Neither set loads: the first refusal says why.
                 .map_err(|error| if is_usage(&error) { refused } else { error })?;
                 if app.app().reconcile_mode() {
-                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
+                    crate::reconcile::withdraw_swap_commits(&mut app, false).await?;
                 }
                 Ok(app)
             }

@@ -1,0 +1,663 @@
+//! Swap messages and records for a wallet that runs the `swap` protocol
+//! (`specs/swap/spec.md`): send a commit or a request with its hold, read what the receive
+//! step kept for it, and write the swap's `swap.swaps` record. The host builds the commit and
+//! the record's members, checks contracts against the lockup it derives, and drives claims
+//! and refunds; these calls sign, record, queue and keep.
+
+use crate::{NativeWallet, WalletError};
+use paykit_sdk::Paykit;
+use pubky_dispatch_client::app::{
+    server_time_in, AppError, KeptReason, LocalWrite, OpBatch, OutgoingMessage, RecordContent,
+    RecordRead, RecordTarget, Refusal, SharedRecord,
+};
+use pubky_dispatch_client::error::ClientError;
+use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
+use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::message::Sender;
+use serde_json::{Map, Value};
+use swap_protocol::client::{self, Held, HeldKind, Received, Role};
+use swap_protocol::collection;
+use swap_protocol::frame::FrameDoc;
+use swap_protocol::kinds::{self, Chained, Commit, Kind, Quote};
+use swap_protocol::record::{merge, merge_change, KeptMessage, SetOnceConflict, SwapRecord};
+use swap_protocol::PROTOCOL;
+
+/// How many times a record write rebuilds on a newer version before it gives up.
+const WRITE_ROUNDS: usize = 8;
+
+/// A swap message these bindings queued.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapSent {
+    /// The message hash in lowercase hex, as answers name it in `refs[0]` and the hold
+    /// keys it.
+    pub hash: String,
+    /// The message's `msg_id`.
+    pub msg_id: String,
+}
+
+/// What a held commit or request is.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapHeldKind {
+    /// A `swap.commit`.
+    Commit,
+    /// A `swap.status_request`.
+    StatusRequest,
+    /// A `swap.list_request`.
+    ListRequest,
+}
+
+/// The slot an answer fills: at most one of each per held commit or request.
+#[derive(uniffi::Enum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapRole {
+    /// The commit's first contract, alone or in a status. Kept only at the app that wrote
+    /// the commit.
+    Contract,
+    /// The commit's status with the latest acceptance time.
+    Status,
+    /// A submarine commit's first status carrying a preimage of its `payment_hash`.
+    Preimage,
+    /// The commit's first refusal.
+    Refusal,
+    /// A request's first answer.
+    Answer,
+}
+
+/// A kept answer.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapAnswer {
+    /// The slot it fills.
+    pub role: SwapRole,
+    /// Its kind's wire name.
+    pub kind: String,
+    /// The message as the swap's record keeps it: `{"app_id", "sig", "msg", "cert",
+    /// "accepted_at"}` JSON (`specs/swap/spec.md` Section 6, "Kept messages").
+    pub kept: String,
+    /// When the inbox accepted it, service time in Unix milliseconds.
+    pub accepted_at_ms: u64,
+}
+
+/// A commit or request the wallet holds, with the answers kept for it.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapHeld {
+    /// The commit's or request's hash in lowercase hex.
+    pub hash: String,
+    /// What it is.
+    pub kind: SwapHeldKind,
+    /// The provider it went to, as a Pubky ID.
+    pub provider: String,
+    /// Another own app wrote the commit: its contract is that app's to record.
+    pub other_app: bool,
+    /// The answers kept for it, each slot once.
+    pub answers: Vec<SwapAnswer>,
+}
+
+/// A `swap.swaps` record as the wallet holds it.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct SwapRecordRead {
+    /// The provider, as a Pubky ID.
+    pub provider: String,
+    /// The quote.
+    pub quote_id: String,
+    /// The record's JSON.
+    pub json: String,
+    /// The current write is by a removed app and nothing dates it (Dispatch spec 12.2 step
+    /// 3): no automatic step relies on it.
+    pub doubtful: bool,
+    /// The Dispatch's current write is one the app didn't take or refused: `json` is the
+    /// write it trusts, and the next write builds on the current one (Dispatch spec 8.2).
+    pub not_taken: bool,
+    /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
+    /// step 3): its missing members prove nothing.
+    pub divergent: bool,
+}
+
+/// How a record write ended.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum SwapWrite {
+    /// The write committed; the record now holds `json`.
+    Written {
+        /// The record as written.
+        json: String,
+    },
+    /// The write's time fence closed: the Dispatch refused it with no newer record, so the
+    /// deadline it guarded has passed by the Dispatch's clock (`specs/swap/spec.md` Section
+    /// 6). Fund nothing on it.
+    FenceClosed,
+    /// The write would change a member set once: stop acting on the swap and tell the user.
+    Conflict {
+        /// The member.
+        member: String,
+    },
+}
+
+#[uniffi::export]
+impl NativeWallet {
+    /// Commit to a quote (`specs/swap/spec.md` Sections 6 and 9.1). `body` is the
+    /// `swap.commit` body as JSON, and `record` the swap's `swap.swaps` record without its
+    /// commit, its `quote` the quote frame without `invite`. The bindings sign the commit,
+    /// keep it in the record with `accepted_at` null, write the record, and only once that
+    /// write committed queue the same signed message, holding it in the same store commit so
+    /// its answers are kept. `invite_code` is the provider's code on first contact.
+    ///
+    /// Refused as invalid input for a body or record that doesn't fit the quote; with
+    /// `NotNow` while the wallet reconciles (`specs/swap/spec.md` Section 9.3) or when a
+    /// record for the quote exists already, since only one commit goes to a quote.
+    pub async fn swap_commit(
+        &self,
+        provider: String,
+        body: String,
+        record: String,
+        invite_code: Option<String>,
+    ) -> Result<SwapSent, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                // Reload what a failed commit may have left stale before reading the mode.
+                app.app_mut().pending_duty_events().await?;
+                runs_swap(app)?;
+                if app.app().reconcile_mode() {
+                    return Err(not_now("a wallet that reconciles commits to no new swap"));
+                }
+                app.read_first_after_restore().await?;
+                let provider = other_identity(app, &provider)?;
+                let body: Map<String, Value> =
+                    serde_json::from_str(&body).map_err(|_| WalletError::invalid("body"))?;
+                kinds::check_body(Kind::Commit, &body, 0)
+                    .map_err(|_| WalletError::invalid("body"))?;
+                let commit: Commit = serde_json::from_value(Value::Object(body.clone()))
+                    .map_err(|_| WalletError::invalid("body"))?;
+                commit.check().map_err(|_| WalletError::invalid("body"))?;
+                let mut record = parse_record(&record)?;
+                if record.commit.is_some()
+                    || record.contract.is_some()
+                    || record.compacted.is_some()
+                    || pubky_key(&record.provider).ok() != Some(provider)
+                    || record.quote_id != commit.quote_id
+                    || record.owner_ref != commit.owner_ref
+                    || commit.dir() != Some(record.dir)
+                {
+                    return Err(WalletError::invalid("record"));
+                }
+                let quote = record
+                    .quote
+                    .as_deref()
+                    .and_then(quote_of)
+                    .ok_or_else(|| WalletError::invalid("record"))?;
+                let target = target(&provider, &record.quote_id)?;
+                let mut message = OutgoingMessage::new(provider, "swap.commit", body);
+                message.refs = vec![quote.hash];
+                if let Some(code) = &invite_code {
+                    pubky_dispatch_core::ident::invite_code_hash(code)
+                        .map_err(|_| WalletError::invalid("invite_code"))?;
+                }
+                message.invite_code = invite_code;
+                let signed = app.app().sign_message(message)?;
+                let chained = Chained::<Commit>::parse(signed.plaintext().json())
+                    .map_err(|_| WalletError::invalid("body"))?;
+                kinds::check_commit(&chained, &quote).map_err(|_| WalletError::invalid("body"))?;
+                record.commit = Some(own_kept(app, signed.plaintext())?);
+                // One commit per quote: any record for it, one this app can't open included,
+                // means one was made already.
+                if app
+                    .app_mut()
+                    .read_record(&target)
+                    .await?
+                    .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
+                {
+                    return Err(not_now("a record for this quote exists"));
+                }
+                let value =
+                    serde_json::to_vec(&record).map_err(|_| WalletError::invalid("record"))?;
+                let hold = client::hold(&chained.hash, &Held::commit(&chained.body, &provider))
+                    .map_err(|_| WalletError::invalid("body"))?;
+                // The record, the hold and the commit go in one batch: the commit is queued
+                // only once the record holds it (Section 6, "Written before sending").
+                let write = app
+                    .app_mut()
+                    .record_op(&target, Some(&value), Vec::new())
+                    .await?;
+                let msg_id = signed.msg_id().to_owned();
+                app.app_mut()
+                    .submit_batch(
+                        OpBatch::for_protocol(PROTOCOL)
+                            .entry(write)
+                            .local(hold)
+                            .queue(signed),
+                    )
+                    .await?;
+                Ok(SwapSent {
+                    hash: hex(&chained.hash),
+                    msg_id,
+                })
+            })
+        })
+        .await
+    }
+
+    /// Ask `provider` for the state of the swap of `quote_id` (`swap.status_request`,
+    /// `specs/swap/spec.md` Section 9.1), holding the request so its answer is kept.
+    pub async fn swap_request_status(
+        &self,
+        provider: String,
+        quote_id: String,
+    ) -> Result<SwapSent, WalletError> {
+        let mut body = Map::new();
+        body.insert("quote_id".into(), Value::String(quote_id));
+        self.swap_request(provider, "swap.status_request", body, Held::status_request)
+            .await
+    }
+
+    /// Ask `provider` for a page of the swaps it holds for this identity (`swap.list_request`,
+    /// `specs/swap/spec.md` Section 9.3), from after the swap `after`, at most `limit` of
+    /// them, holding the request so its answer is kept.
+    pub async fn swap_request_list(
+        &self,
+        provider: String,
+        after: Option<String>,
+        limit: Option<u64>,
+    ) -> Result<SwapSent, WalletError> {
+        let mut body = Map::new();
+        if let Some(after) = after {
+            body.insert("after".into(), Value::String(after));
+        }
+        if let Some(limit) = limit {
+            body.insert("limit".into(), Value::from(limit));
+        }
+        self.swap_request(provider, "swap.list_request", body, Held::list_request)
+            .await
+    }
+
+    /// The commits and requests the wallet holds, each with the answers the receive step kept
+    /// for it (`specs/swap/spec.md` Section 6, "What the owner keeps from its inbox"). A slot
+    /// the host has taken is left out.
+    pub async fn swap_held(&self) -> Result<Vec<SwapHeld>, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                runs_swap(app)?;
+                let swap = app.app();
+                let mut out = Vec::new();
+                for (key, value) in swap.protocol_scan(PROTOCOL, client::HELD_PREFIX).await? {
+                    let Some(hash) = key
+                        .get(client::HELD_PREFIX.len()..)
+                        .and_then(|h| std::str::from_utf8(h).ok())
+                        .and_then(unhex)
+                    else {
+                        continue;
+                    };
+                    let Ok(held) = serde_json::from_slice::<Held>(&value) else {
+                        continue;
+                    };
+                    let prefix = client::answer_prefix(&hash);
+                    let mut answers = Vec::new();
+                    for (key, value) in swap.protocol_scan(PROTOCOL, &prefix).await? {
+                        let role = key.get(prefix.len()..).and_then(role_of);
+                        let received = serde_json::from_slice::<Received>(&value).ok();
+                        if let (Some(role), Some(received)) = (role, received) {
+                            answers.push(SwapAnswer {
+                                role,
+                                kind: received.kind,
+                                kept: serde_json::to_string(&received.kept)
+                                    .map_err(|_| WalletError::invalid("kept"))?,
+                                accepted_at_ms: received.accepted_at_ms,
+                            });
+                        }
+                    }
+                    out.push(SwapHeld {
+                        hash: hex(&hash),
+                        kind: match held.kind {
+                            HeldKind::Commit => SwapHeldKind::Commit,
+                            HeldKind::StatusRequest => SwapHeldKind::StatusRequest,
+                            HeldKind::ListRequest => SwapHeldKind::ListRequest,
+                        },
+                        provider: unb64(&held.provider)
+                            .ok()
+                            .and_then(|key| <[u8; 32]>::try_from(key).ok())
+                            .map(|p| pubky_dispatch_core::enc::pubky_id(&p))
+                            .unwrap_or(held.provider),
+                        other_app: held.other_app,
+                        answers,
+                    });
+                }
+                Ok(out)
+            })
+        })
+        .await
+    }
+
+    /// Empty the slot `role` of the held `hash`, once the host has written its answer into
+    /// the swap's record or no longer needs it. The latest status is replaced in its slot
+    /// as newer ones arrive, so it is emptied only by [`Self::swap_release`].
+    pub async fn swap_take(&self, hash: String, role: SwapRole) -> Result<(), WalletError> {
+        let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
+        let role = match role {
+            SwapRole::Contract => Role::Contract,
+            SwapRole::Status => return Err(WalletError::invalid("role")),
+            SwapRole::Preimage => Role::Preimage,
+            SwapRole::Refusal => Role::Refusal,
+            SwapRole::Answer => Role::Answer,
+        };
+        self.swap_local(vec![client::take(&hash, role)]).await
+    }
+
+    /// Forget the held commit or request `hash` and every answer kept for it: later answers
+    /// to it are consumed with no effect.
+    pub async fn swap_release(&self, hash: String) -> Result<(), WalletError> {
+        let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
+        self.swap_local(client::release(&hash).to_vec()).await
+    }
+
+    /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
+    /// A record it can't open or parse yet is left out; [`Self::swap_read_record`] refuses it
+    /// with `NotNow`.
+    pub async fn swap_records(&self) -> Result<Vec<SwapRecordRead>, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                runs_swap(app)?;
+                let records = app.app().records_of(collection::SWAPS).await?;
+                Ok(records.iter().filter_map(record_read).collect())
+            })
+        })
+        .await
+    }
+
+    /// Read the record of the swap of `quote_id` with `provider` from the Dispatch: `None`
+    /// when it holds none.
+    pub async fn swap_read_record(
+        &self,
+        provider: String,
+        quote_id: String,
+    ) -> Result<Option<SwapRecordRead>, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                runs_swap(app)?;
+                let provider =
+                    pubky_key(&provider).map_err(|_| WalletError::invalid("provider"))?;
+                let target = target(&provider, &quote_id)?;
+                match app.app_mut().read_record_fresh(&target).await? {
+                    RecordRead::Fresh(held) => {
+                        stored_record(&held)?;
+                        Ok(record_read(&held))
+                    }
+                    RecordRead::Kept {
+                        reason: KeptReason::NotFound,
+                        ..
+                    } => Ok(None),
+                    _ => Err(not_now("the Dispatch gave no current read")),
+                }
+            })
+        })
+        .await
+    }
+
+    /// Write `mine`, the swap's record with the host's change, built on the version `read`
+    /// it read (`None` when it built `mine` fresh). The bindings read the record from the
+    /// Dispatch first and write on that version, merging `mine` into a newer one with the
+    /// swap rules (`specs/swap/spec.md` Section 6, "Several devices"), where a status
+    /// `mine` only carries over from `read` is no new status. On `409 conflict` they merge
+    /// into what the Dispatch holds and write again.
+    ///
+    /// `fence_end_ms`, a service time in Unix milliseconds, makes the write a fenced one
+    /// (`server_time_in` ending there, Dispatch wire 6.3): the contract's write ends at the
+    /// quote's `valid_until`, the first funding write at the funding deadline.
+    pub async fn swap_write_record(
+        &self,
+        read: Option<String>,
+        mine: String,
+        fence_end_ms: Option<u64>,
+    ) -> Result<SwapWrite, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                runs_swap(app)?;
+                app.read_first_after_restore().await?;
+                let mut read = read.as_deref().map(parse_record).transpose()?;
+                let mut mine = parse_record(&mine)?;
+                let provider =
+                    pubky_key(&mine.provider).map_err(|_| WalletError::invalid("record"))?;
+                let target = target(&provider, &mine.quote_id)?;
+                for _ in 0..WRITE_ROUNDS {
+                    let held = app.app_mut().read_record(&target).await?;
+                    // A newer write the app hasn't taken yet is never written over unseen
+                    // (Dispatch spec 8.2): the write waits until it is taken or replaced.
+                    if held.as_ref().is_some_and(|held| held.not_taken) {
+                        return Err(not_now("a newer write waits to be taken"));
+                    }
+                    let stored = held.as_ref().map(stored_record).transpose()?.flatten();
+                    if stored != read {
+                        if let Some(stored) = &stored {
+                            mine = match merged(read.as_ref(), stored, &mine) {
+                                Ok(merged) => merged,
+                                Err(SetOnceConflict(member)) => {
+                                    return Ok(SwapWrite::Conflict {
+                                        member: member.into(),
+                                    })
+                                }
+                            };
+                        }
+                        read = stored.clone();
+                    }
+                    let value =
+                        serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
+                    let conditions = fence_end_ms
+                        .map(|end| vec![server_time_in(None, Some(end))])
+                        .unwrap_or_default();
+                    match app.app_mut().put_record(&target, &value, conditions).await {
+                        Ok(_) => {
+                            return Ok(SwapWrite::Written {
+                                json: String::from_utf8(value)
+                                    .map_err(|_| WalletError::invalid("record"))?,
+                            })
+                        }
+                        // The fence's condition failed: the service's time is past its end
+                        // (Dispatch wire 6.3).
+                        Err(error) if fence_closed(&error) => return Ok(SwapWrite::FenceClosed),
+                        Err(error) if is_conflict(&error) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Err(not_now("the record kept changing"))
+            })
+        })
+        .await
+    }
+}
+
+impl NativeWallet {
+    /// Sign a request of `kind` with `body` to `provider`, and queue it held by `held`.
+    async fn swap_request(
+        &self,
+        provider: String,
+        kind: &'static str,
+        body: Map<String, Value>,
+        held: fn(&[u8; 32]) -> Held,
+    ) -> Result<SwapSent, WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
+                runs_swap(app)?;
+                app.read_first_after_restore().await?;
+                let provider = other_identity(app, &provider)?;
+                let parsed = Kind::parse(kind).ok_or_else(|| WalletError::invalid(kind))?;
+                // Checked before signing, so a bad input is the caller's; again with its size.
+                kinds::check_body(parsed, &body, 0).map_err(|_| WalletError::invalid("body"))?;
+                let signed =
+                    app.app()
+                        .sign_message(OutgoingMessage::new(provider, kind, body.clone()))?;
+                // A request the provider would drop is never queued (Section 5).
+                kinds::check_body(parsed, &body, signed.plaintext().json().len())
+                    .map_err(|_| WalletError::invalid("body"))?;
+                let hash = signed.hash();
+                let hold = client::hold(&hash, &held(&provider))
+                    .map_err(|_| WalletError::invalid(kind))?;
+                let msg_id = app
+                    .app_mut()
+                    .queue_signed_with(PROTOCOL, signed, &[hold])
+                    .await?;
+                Ok(SwapSent {
+                    hash: hex(&hash),
+                    msg_id,
+                })
+            })
+        })
+        .await
+    }
+
+    /// Commit `writes` to the swap protocol's local state.
+    async fn swap_local(&self, writes: Vec<LocalWrite>) -> Result<(), WalletError> {
+        self.with_wallet(move |app| {
+            Box::pin(async move {
+                runs_swap(app)?;
+                app.app_mut().protocol_commit(PROTOCOL, &writes).await?;
+                Ok(())
+            })
+        })
+        .await
+    }
+}
+
+/// Refuse a wallet that doesn't run `swap`.
+fn runs_swap(app: &Paykit) -> Result<(), WalletError> {
+    if !app.app().protocols().contains(PROTOCOL) {
+        return Err(WalletError::invalid("swap"));
+    }
+    // An app swaps only under a certificate holding `swap` (Section 2).
+    if !app.app().cert().holds_scope("swap") {
+        return Err(not_now("the certificate doesn't hold swap yet"));
+    }
+    Ok(())
+}
+
+/// The provider a swap message goes to: another identity (Section 2: no messages between
+/// own apps).
+fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError> {
+    let provider = pubky_key(provider).map_err(|_| WalletError::invalid("provider"))?;
+    if provider == app.app().identity() {
+        return Err(WalletError::invalid("provider"));
+    }
+    Ok(provider)
+}
+
+fn not_now(reason: &str) -> WalletError {
+    AppError::Refused(Refusal::NotNow(reason.into())).into()
+}
+
+/// A `409 conflict` for a failed `server_time_in` condition, whose `current` names the
+/// service's time (Dispatch wire 6.3, 7.6).
+fn fence_closed(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Dispatch(ClientError::Dispatch { code: ErrorCode::Conflict, current, .. })
+            if current.get("server_time").is_some()
+    )
+}
+
+fn is_conflict(error: &AppError) -> bool {
+    paykit_sdk::PaykitError::from(error.clone()).code() == Some(ErrorCode::Conflict)
+}
+
+fn parse_record(json: &str) -> Result<SwapRecord, WalletError> {
+    serde_json::from_str(json).map_err(|_| WalletError::invalid("record"))
+}
+
+/// The record's target for the swap of `quote_id` with `provider`.
+fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget, WalletError> {
+    let quote = kinds::uuid_bytes(quote_id).ok_or_else(|| WalletError::invalid("quote_id"))?;
+    Ok(RecordTarget::new(
+        collection::collection(),
+        &collection::natural_key(provider, &quote),
+    ))
+}
+
+/// The quote message a record's `quote` frame carries.
+fn quote_of(frame: &str) -> Option<Chained<Quote>> {
+    let doc: FrameDoc = serde_json::from_slice(&unb64(frame).ok()?).ok()?;
+    // The record keeps the frame without its bearer invite code (Section 6, "Kept messages").
+    if doc.v != 1 || doc.kind != "swap.frame" || doc.invite.is_some() {
+        return None;
+    }
+    Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()
+}
+
+/// The app's own message, kept as the swap's record keeps it before it is sent.
+fn own_kept(
+    app: &Paykit,
+    plaintext: &pubky_dispatch_core::message::MessagePlaintext,
+) -> Result<KeptMessage, WalletError> {
+    let swap = app.app();
+    let cert = serde_json::to_value(swap.cert().signed())
+        .map_err(|_| WalletError::invalid("certificate"))?;
+    Ok(KeptMessage {
+        app_id: Sender {
+            identity: swap.identity(),
+            app_id: swap.app_id(),
+        }
+        .app_id_text(),
+        sig: b64(&plaintext.signature()),
+        msg: b64(plaintext.json()),
+        cert,
+        accepted_at: None,
+    })
+}
+
+/// `mine` merged into `stored`, built on `read` when it was.
+fn merged(
+    read: Option<&SwapRecord>,
+    stored: &SwapRecord,
+    mine: &SwapRecord,
+) -> Result<SwapRecord, SetOnceConflict> {
+    match read {
+        Some(read) => merge_change(read, stored, mine),
+        None => merge(stored, mine),
+    }
+}
+
+/// The swap's record as the Dispatch holds it, `None` once deleted. A record this app can't
+/// open or parse is never written over: the write waits.
+fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletError> {
+    match &record.content {
+        RecordContent::Value(json) => serde_json::from_slice(json)
+            .map(Some)
+            .map_err(|_| not_now("the stored record doesn't parse")),
+        RecordContent::Deleted => Ok(None),
+        RecordContent::Unreadable(_) => Err(not_now("the record doesn't open yet")),
+    }
+}
+
+fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
+    let RecordContent::Value(json) = &record.content else {
+        return None;
+    };
+    let parsed: SwapRecord = serde_json::from_slice(json).ok()?;
+    Some(SwapRecordRead {
+        provider: parsed.provider,
+        quote_id: parsed.quote_id,
+        json: String::from_utf8(json.clone()).ok()?,
+        doubtful: record.doubtful,
+        not_taken: record.not_taken || record.flagged,
+        divergent: record.divergent,
+    })
+}
+
+fn role_of(name: &[u8]) -> Option<SwapRole> {
+    Some(match name {
+        b"contract" => SwapRole::Contract,
+        b"status" => SwapRole::Status,
+        b"preimage" => SwapRole::Preimage,
+        b"refusal" => SwapRole::Refusal,
+        b"answer" => SwapRole::Answer,
+        _ => return None,
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
