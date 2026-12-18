@@ -72,9 +72,10 @@ impl NativeWallet {
     /// payment time offers another payload there, the payment is refused as `NeedsUser` with
     /// `public_endpoint_changed` before an attempt, an activity record or a journal entry is
     /// made, nothing paid; the newer signed record is kept, so an older copy isn't taken as
-    /// current after a restart. If the app withdrew the endpoint, perhaps to publish another
-    /// under a new identifier, it is refused as `NotSent` with `no_destination`. A
-    /// replacement found by a check after the attempt is recorded comes as `NotSent` with
+    /// current after a restart. If the app withdrew the endpoint before the attempt is
+    /// recorded, perhaps to publish another under a new identifier, it is refused as `NotSent`
+    /// with `no_destination`. A replacement or a withdrawal found by a check after the
+    /// attempt is recorded comes as `NotSent` with
     /// `attempt_failed`, its `attempted_failure()` `destination`: the attempt is written
     /// failed and nothing is handed off. On each of these, the host reads
     /// `payee_public_endpoints` again and asks the user again.
