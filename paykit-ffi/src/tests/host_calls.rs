@@ -269,6 +269,8 @@ fn test_reentrant_call_from_a_host_callback_is_refused() {
 struct Scripted {
     lookup: std::sync::Mutex<Option<MethodOutcome>>,
     lookups: std::sync::atomic::AtomicUsize,
+    /// The lookup fails, as a host whose history can't be read now.
+    failing: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -297,6 +299,11 @@ impl PaymentMethod for Scripted {
     async fn payment(&self, _: String) -> Result<Option<MethodOutcome>, MethodError> {
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MethodError::Unknown {
+                reason: "history unreadable".into(),
+            });
+        }
         Ok(self.lookup.lock().unwrap().clone())
     }
     async fn allowance_history(
@@ -367,6 +374,26 @@ async fn test_host_calls_kept_failed_answer_leaves_the_lookup_to_the_host() {
     assert!(matches!(
         within(rail.payment(attempt)).await,
         Ok(Some(paykit_sdk::RailOutcome::Paid(_)))
+    ));
+    assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A host lookup that fails is no answer, with a kept `Failed` or without: the bindings return
+/// the failure, never the kept answer, nothing and no failure in its place, so the payment
+/// stays open (Paykit spec 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_failing_lookup_is_no_answer_beside_a_kept_failure() {
+    let attempt = AttemptId::from_bytes([15; 16]);
+    let (host, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
+    host.failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        within(rail.payment_by(attempt, WALLET)).await,
+        Err(paykit_sdk::RailError::Unavailable(_))
+    ));
+    assert!(matches!(
+        within(rail.payment(attempt)).await,
+        Err(paykit_sdk::RailError::Unavailable(_))
     ));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
