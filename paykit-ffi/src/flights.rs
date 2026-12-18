@@ -148,6 +148,7 @@ impl Flights {
     }
 
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
+    #[cfg(test)]
     pub(crate) fn late(&self, attempt: &str) -> Option<MethodOutcome> {
         self.state()
             .late
