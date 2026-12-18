@@ -266,7 +266,7 @@ fn window_writes(
     let boundary = boundary.over(kept.as_ref());
     let mut writes = writes_over(kept, recorded, boundary)?;
     if let Some(after) = bound_kept(floor, &boundary) {
-        writes.push(state::local_put(key::FLOOR_KEPT, &after)?);
+        writes.push(after.write()?);
     }
     Ok(writes)
 }
@@ -439,6 +439,12 @@ pub(crate) struct Continuity {
     pub(crate) recovery_from: Option<u64>,
     /// Whether the Dispatch client currently holds any alarm (including rollback).
     pub(crate) alarm: bool,
+    /// The version of the block floor's current write when the client refused it as a lower
+    /// floor, as the app last kept its view of the floor (`Paykit::keep_floor_view`; Paykit
+    /// wire 5.6, Seen floor and permanence). The step can't read the client's refused writes;
+    /// a write refused since doesn't match the version, so the step takes it as a write that
+    /// needs rewriting, which holds a request rather than letting one through.
+    pub(crate) floor_refused_lower: Option<pubky_dispatch_core::ops::RecordVersion>,
 }
 
 /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`

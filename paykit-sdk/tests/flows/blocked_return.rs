@@ -6871,3 +6871,121 @@ async fn test_blocked_return_rewrite_for_one_raise_carries_every_raise_owed() {
         "{floor:?} below {owed}"
     );
 }
+
+#[tokio::test]
+async fn test_blocked_return_divergence_ended_by_an_unopened_write_keeps_the_store_open() {
+    // Paykit wire 5.6, Rewriting the floor: a divergence the wallet kept before it held any
+    // floor record ends at a strictly later write, here one sealed under a key the wallet
+    // doesn't hold. Nothing is left kept of the floor then, and the wallet's state still
+    // reads: it receives again, backs up and reopens.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+    let divergence = serde_json::json!({ "v": 3, "d": {
+        "seen_ms": null, "seen_in": null, "loss_bound_ms": null, "live_in": null,
+        "divergent_at": [0, 0]
+    } });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"fk".to_vec(),
+                value: serde_json::to_vec(&divergence).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    floor_unwritable(&w);
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let _ = wallet.receive(None).await;
+    let again = wallet.receive(None).await;
+    assert!(
+        !matches!(
+            again,
+            Err(paykit_sdk::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::Store(_)
+            ))
+        ),
+        "{again:?}"
+    );
+    wallet.backup().await.unwrap();
+    let app_id = wallet.app().app_id();
+    drop(wallet);
+    let mut wallet = w
+        .load_on_clock(&w.alice, storage, app_id, Arc::clone(&w.clock))
+        .await;
+    let reopened = wallet.receive(None).await;
+    assert!(
+        !matches!(
+            reopened,
+            Err(paykit_sdk::PaykitError::Client(
+                pubky_dispatch_client::app::AppError::Store(_)
+            ))
+        ),
+        "{reopened:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_lower_write_with_no_loss_writes_no_rewrite() {
+    // Paykit wire 5.6, Seen floor and permanence and Rewriting the floor: another app writes
+    // a lower floor with no provider loss. The wallet refuses it and keeps the higher floor;
+    // a refused lower floor stays ignored, so its receive writes nothing over it.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let high = w.clock.now_ms() + 60 * MINUTE_MS;
+    let mut phone = payer_app(&w, "phone").await;
+    for floor in [high, 1] {
+        phone
+            .app_mut()
+            .put_record(
+                &floor_record(&w),
+                &paykit_lib::records::BlockFloorRecord::new(floor)
+                    .to_json()
+                    .unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(shared_floor(&wallet).await, Some(high));
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&phone).await, Some(1));
+}
+
+#[tokio::test]
+async fn test_blocked_return_standalone_rewrite_left_unwritten_waits() {
+    // Paykit wire 5.6, Rewriting the floor and Raising: a rewrite left unwritten, with no
+    // raise owed and the lists read recently, follows the raise's retry wait: each receive's
+    // try counts once, so the second try waits a minute, and a receive before then tries
+    // nothing.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    floor_unwritable(&w);
+    let mut tries = Vec::new();
+    for _ in 0..3 {
+        let _ = wallet.receive(None).await;
+        tries.push(raise_retry(&wallet).await.map(|(tries, _)| tries));
+    }
+    assert_eq!(tries, vec![Some(1), Some(2), Some(2)]);
+}

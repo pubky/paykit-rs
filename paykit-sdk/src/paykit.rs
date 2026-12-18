@@ -820,6 +820,10 @@ pub struct Paykit {
     /// Whether the read of the lists in progress already left a raise unwritten: one read
     /// counts one try, however many raises it leaves unwritten ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_tried_in_read: bool,
+    /// The version of the floor's current write when the client refused it as a lower floor,
+    /// as this app last kept its view of the floor ([`Paykit::keep_floor_view`]), for the
+    /// receive step's floor checks ([`crate::loss::Continuity::floor_refused_lower`]).
+    pub(crate) floor_lower_refused_at: Option<pubky_dispatch_core::ops::RecordVersion>,
     /// The latest device time this handle's retry check saw since its last unwritten try, so
     /// a clock put back, part of the way included, ends a wait ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_clock_seen: std::sync::atomic::AtomicU64,
@@ -910,6 +914,7 @@ impl Paykit {
             floor_rewrite_due: false,
             lists_read_this_pass: false,
             raise_tried_in_read: false,
+            floor_lower_refused_at: None,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1451,6 +1456,7 @@ impl Paykit {
         self.protocol.set_continuity(crate::loss::Continuity {
             recovery_from: self.app.own_identity().body().recovery_from,
             alarm: self.app.alarm().is_some(),
+            floor_refused_lower: self.floor_lower_refused_at,
         });
     }
 
@@ -1532,6 +1538,9 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
+        // Each receive counts its own try of a raise or a rewrite left unwritten, whether or
+        // not it reads the lists ([`crate::floor::RaiseRetry`]).
+        self.raise_tried_in_read = false;
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         on_heap(|| self.after_read(read)).await
     }
@@ -1968,6 +1977,7 @@ impl Paykit {
     pub async fn flush(&mut self) -> Result<()> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
+        self.raise_tried_in_read = false;
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;

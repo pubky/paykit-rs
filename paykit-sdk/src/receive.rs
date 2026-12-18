@@ -238,7 +238,7 @@ pub(crate) fn effect(
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
                 if held.is_none()
                     && one_time
-                    && came_back_from_block(cx, &sender, stored, continuity.recovery_from)?
+                    && came_back_from_block(cx, &sender, stored, continuity)?
                 {
                     place_manual_only(
                         cx,
@@ -716,16 +716,18 @@ fn mark_blocked(
 /// Whether `stored`, a request from `sender`, may have come back after a block (`marks.rs`):
 /// its signed `created_at` is earlier than its sender's block mark's latest time, or the
 /// block floor, the identity's or the raise this app owes, plus the clock tolerance, or the
-/// floor can't be read or needs rewriting, with `lost`, the generation the newest own
-/// `identity.json` names lost, and the loss bound kept (`crate::floor`). Such a request is paid only by hand: it is never paid
+/// floor can't be read or needs rewriting, with `continuity`'s `recovery_from`, the generation
+/// the newest own `identity.json` names lost, its refused lower floor write, and the loss
+/// bound kept (`crate::floor`). Such a request is paid only by hand: it is never paid
 /// automatically, by this app or another own app's executor (`manual_only`, Paykit wire 5.3;
 /// Paykit spec 8.1, "Blocked counterparties").
 fn came_back_from_block(
     cx: &ReceiveContext<'_>,
     sender: &[u8; 32],
     stored: &StoredMessage,
-    lost: Option<u64>,
+    continuity: crate::loss::Continuity,
 ) -> Result<bool, Fail> {
+    let (lost, refused_lower) = (continuity.recovery_from, continuity.floor_refused_lower);
     let mark = state::cx_get::<crate::marks::DropMark>(cx, &MarkFamily::Blocked.key(sender))?;
     let owed = crate::floor::owed_raises_at(cx)?.to_ms();
     let target = crate::floor::floor_target(&cx.identity());
@@ -744,7 +746,20 @@ fn came_back_from_block(
     } else {
         kept.loss_bound_ms
     };
-    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, lost, bound);
+    // The record as the service holds it now ([`crate::floor::FloorView`]): the condition
+    // the client gives tells an absence since, and the refused lower write read before the
+    // step one this write still is.
+    let view = match held.as_ref() {
+        Some(record) if record.flagged || !kept.absence_unlawful(lost) => {
+            crate::floor::FloorView::of(
+                held.as_ref(),
+                &cx.record_condition(&cx.record_key(&target)?)?,
+                refused_lower,
+            )
+        }
+        _ => crate::floor::FloorView::from(held.as_ref()),
+    };
+    let shared = crate::floor::shared_floor_of(view, seen.as_deref(), kept, lost, bound);
     Ok(came_back_by(
         stored,
         mark.map(|mark| mark.latest_ms),

@@ -1557,3 +1557,74 @@ async fn test_floor_rewrite_added_app_window_from_the_joins_answer() {
     let kept = kept_loss(&laptop).await;
     assert!(kept.declared_at_ms() <= joined, "{kept:?} after {joined}");
 }
+
+#[tokio::test]
+async fn test_floor_rewrite_high_floor_absent_after_a_loss_is_rewritten() {
+    // Paykit wire 5.6, Seen floor and permanence and Rewriting the floor: the wallet saw a
+    // floor ahead of its loss bound, and the replacement service holds no record of it while
+    // the wallet's evidence upload waits. The loss covers the absence, which raises no alarm,
+    // and nothing is paid automatically meanwhile; once the wallet follows the loss the
+    // service holds a floor no lower than the one it saw, and a request dated after that
+    // floor goes automatically.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let before = request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    wallet
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&wallet).await, Some(high));
+    let key = wallet.app().record_key(&floor_record(&w)).unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    for _ in 0..4 {
+        next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/recovery/upload".into(),
+            after: 0,
+        });
+    }
+    wallet.app_mut().refresh_identity().await.unwrap();
+    for _ in 0..2 {
+        let _ = wallet.receive(None).await;
+    }
+    assert!(next.record(&key).is_none());
+    let held = wallet
+        .pay_request_automatically(&before, PayOptions::default())
+        .await
+        .outcome;
+    assert!(!matches!(held, Ok(PayOutcome::Paid { .. })), "{held:?}");
+    assert!(wallet.app().alarm().is_none());
+    for _ in 0..4 {
+        let _ = wallet.receive(None).await;
+    }
+    follow_loss(&mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    assert!(
+        next.record(&key).is_some(),
+        "the floor is not at the replacement"
+    );
+    let reader = joined_after_loss(&w, &next, "reader").await;
+    let floor = shared_floor(&reader).await;
+    assert!(
+        floor.is_some_and(|floor| floor >= high),
+        "{floor:?} below {high}"
+    );
+    past_the_floor(&w, floor.unwrap_or(high));
+    let later = request_from(&mut shop, w.alice_id(), draft("7", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request_automatically(&later, PayOptions::default())
+        .await
+        .outcome;
+    assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+}

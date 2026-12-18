@@ -64,6 +64,11 @@ use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
 use crate::state::{self, key, StateKey};
 
+/// The reason this app's client keeps for a later `block_floor` write it refused because it
+/// lowers the floor (Paykit wire 5.6, Seen floor and permanence): a lower floor the app
+/// ignores, told apart from a write refused by any other rule.
+pub(crate) const LOWER_FLOOR: &str = "Paykit wire 5.6: a later write lowers the block floor";
+
 /// The kinds this SDK handles (Paykit wire 4.3): the one-time request flow, recurring
 /// requests' acceptance and period details, payments without a request, Private Payment Lists,
 /// re-sends, and the Allowance messages with `executor_notice`. A publisher answers
@@ -2119,12 +2124,11 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the pending unblocks cannot be written")?,
         );
     }
-    if !floor_kept.is_empty() {
-        writes.push(
-            state::local_put(key::FLOOR_KEPT, &floor_kept)
-                .map_err(|_| "the block floor hold cannot be written")?,
-        );
-    }
+    writes.push(
+        floor_kept
+            .write()
+            .map_err(|_| "the block floor hold cannot be written")?,
+    );
     for (key, notice) in delivery_notices {
         let value = state::encode(&notice).map_err(|_| "a delivery notice cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
@@ -3279,8 +3283,12 @@ impl PaykitProtocol {
                 let Ok(later) = BlockFloorRecord::read(value) else {
                     return Some("Paykit wire 5.6: a block_floor record that doesn't read".into());
                 };
-                // Wire 5.6: the floor only rises.
-                held.check_later_write(&later).err().map(|e| e.to_string())
+                // Wire 5.6: the floor only rises. Every lower floor is refused with the same
+                // reason, which the floor's checks match to tell a lower write, ignored, from
+                // a write refused by any other rule (`crate::floor::FloorView`).
+                held.check_later_write(&later)
+                    .err()
+                    .map(|_| LOWER_FLOOR.to_owned())
             }
             Collection::Allowances => {
                 let held = AllowanceRecord::read(seen, &own.identity).ok()?;
