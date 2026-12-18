@@ -619,6 +619,8 @@ pub struct FailingRecordReads {
     forgets_fail: std::sync::atomic::AtomicBool,
     /// The next listing of local keys under this prefix fails, once.
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
+    /// A read of this key fails once, after the given number of reads of it pass.
+    failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
 }
 
 impl FailingRecordReads {
@@ -673,6 +675,11 @@ impl FailingRecordReads {
         *self.failing_scan.lock().unwrap() = Some(prefix.to_vec());
     }
 
+    /// Fail one read of the local key `key`, held or not, after `skip` reads of it pass.
+    pub fn fail_get_after(&self, key: &[u8], skip: u32) {
+        *self.failing_get.lock().unwrap() = Some((key.to_vec(), skip));
+    }
+
     /// Fail only the `n`th read of a held record from now on, once.
     pub fn fail_nth(&self, n: u64) {
         self.countdown.store(n, std::sync::atomic::Ordering::SeqCst);
@@ -685,6 +692,18 @@ impl StateStore for FailingRecordReads {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        {
+            let mut failing = self.failing_get.lock().unwrap();
+            if let Some((armed, skip)) = failing.as_mut() {
+                if armed.as_slice() == key {
+                    if *skip == 0 {
+                        *failing = None;
+                        return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+                    }
+                    *skip -= 1;
+                }
+            }
+        }
         let mut limited = self.limited_key.lock().unwrap();
         let once = limited.as_deref().map(str::as_bytes) == Some(key);
         let capped = self

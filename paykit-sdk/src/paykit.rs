@@ -1625,22 +1625,24 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
-        // Taken from the read itself, before any later step of this receive can finish the
-        // client's listing (`Paykit::list_records`) and with it the only mark of what the read
-        // skipped (`Paykit::mark_lists_behind_if_untold`).
-        Box::pin(self.mark_lists_behind_if_untold(&report)).await?;
-        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
-        if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
-            self.own_record_read_owed = false;
-        }
         // Keep a durable Paykit-side mark for any obligation whose claim was just observed
         // SETTLED in the feed or claim reread so a later recreated FREE claim cannot erase it
-        // (Paykit spec 7.2, Kept proofs).
+        // (Paykit spec 7.2, Kept proofs). First after the read: the client tells a claim's
+        // change once, in this report, and keeps its view settled, so a step that fails before
+        // this would lose the mark for good.
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
                 self.keep_settled_mark(claim_key).await?;
             }
         }
+        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
+        if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
+            self.own_record_read_owed = false;
+        }
+        // Taken from the read itself, before any later step of this receive can finish the
+        // client's listing (`Paykit::list_records`) and with it the only mark of what the read
+        // skipped (`Paykit::mark_lists_behind_if_untold`). Neither step above lists.
+        Box::pin(self.mark_lists_behind_if_untold(&report)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
         // A successful call can stop while keys or a listing wait, before any page.
@@ -1710,6 +1712,11 @@ impl Paykit {
     /// read: a listing this app finishes later in the receive settles the owed listing and
     /// leaves the gap untold until the next read. A read that returned an error gives no
     /// report, and no stored request is judged on it.
+    ///
+    /// Written under a certificate Paykit refuses too, as a deny list gap the client tells
+    /// marks the copy whatever the certificate (`deny_list_gap`): the mark only makes a
+    /// stored request wait for a read of the lists, which itself waits for a certificate
+    /// Paykit takes, and keeping it makes sure the copy isn't trusted once one comes.
     async fn mark_lists_behind_if_untold(&mut self, report: &ReceiveReport) -> Result<()> {
         if crate::receive::reads_lists(self.app.cert().scopes())
             && (report.stopped || self.app.listing_owed().await?)

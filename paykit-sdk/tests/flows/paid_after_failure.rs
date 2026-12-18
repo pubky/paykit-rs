@@ -4,8 +4,11 @@
 
 use paykit_lib::AttemptId;
 use paykit_sdk::rail::Behaviour;
+use std::sync::Arc;
+
 use paykit_sdk::{
-    PayOptions, PayOutcome, Paykit, RailDeclaration, Refusal, RequestRef, Resolution,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RailDeclaration, Refusal, RequestRef,
+    Resolution,
 };
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
@@ -829,6 +832,47 @@ async fn test_settled_mark_kept_from_the_answer_to_the_users_done() {
         .await
         .unwrap();
     assert!(holds(&wallet, &mark).await);
+}
+
+#[tokio::test]
+async fn test_settled_mark_kept_when_the_lists_check_after_the_read_fails() {
+    // The read that brings a claim's SETTLED view tells it once (`ClaimChanged`): the claim
+    // view it keeps is settled from then on. Whichever read of the owed listing fails, the
+    // client's in the read or this app's right after it, the mark is kept by the time a
+    // receive succeeds, never lost with the read's report (Paykit spec 7.2, Kept proofs).
+    let mut failed = 0;
+    for skip in 0..12 {
+        let w = World::new();
+        let failing = Arc::new(crate::common::FailingRecordReads::default());
+        let mut wallet = w
+            .join_with(
+                &w.alice,
+                "wallet",
+                AppScopes::new().pay().contacts().build().unwrap(),
+                PaykitConfig::default(),
+                Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+            )
+            .await;
+        wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let outcome = wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap();
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+        let obligation = wallet.payments().await.unwrap()[0].obligation;
+        let mark = format!("so/{}", b64(&obligation));
+        failing.fail_get_after(b"list_due", skip);
+        if wallet.receive(None).await.is_err() {
+            failed += 1;
+            wallet.receive(None).await.unwrap();
+        }
+        assert!(holds(&wallet, &mark).await, "skip {skip}");
+    }
+    assert!(failed > 0);
 }
 
 #[tokio::test]
