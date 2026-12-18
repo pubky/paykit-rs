@@ -134,6 +134,19 @@ impl Flights {
             .is_some_and(|running| Instant::now() < running.stale_at)
     }
 
+    /// Set whether this attempt's running `pay` still counts as in flight, so a test decides
+    /// which side of the in-flight window a lookup falls on instead of the wall clock.
+    #[cfg(test)]
+    pub(crate) fn set_in_flight(&self, attempt: &str, in_flight: bool) {
+        if let Some(running) = self.state().running.get_mut(attempt) {
+            running.stale_at = if in_flight {
+                Instant::now() + Duration::from_secs(600)
+            } else {
+                Instant::now()
+            };
+        }
+    }
+
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
     pub(crate) fn late(&self, attempt: &str) -> Option<MethodOutcome> {
         self.state()
