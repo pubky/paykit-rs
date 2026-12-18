@@ -907,6 +907,11 @@ impl Paykit {
         if resolution == Resolution::Done && basis == Basis::Owner {
             if let Some(owed) = entry.as_mut().filter(|e| e.may_have_handed_off()) {
                 if owed.owes_acceptance()? {
+                    // A restored wait may have been handed off, so it reads as one that may
+                    // have been: its staged flags no staged call can use are settled before
+                    // the acceptance is journaled released, and the method's history still
+                    // decides it (Paykit spec 7.2, "Starting to pay").
+                    owed.clear_staged_commit();
                     self.release_acceptance(owed, None).await?;
                 }
             }

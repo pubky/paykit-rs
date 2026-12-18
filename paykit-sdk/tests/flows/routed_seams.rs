@@ -3028,3 +3028,60 @@ async fn test_handoff_window_floor_kept_ends_the_automatic_wait_over_an_unreadab
         assert!(w.rail.all_executions().is_empty(), "{resume}");
     }
 }
+
+#[tokio::test]
+async fn test_handoff_window_floor_kept_ends_the_automatic_wait_while_the_record_cant_be_read() {
+    // As above, but the request's record can't be reached when the wait ends: a read that
+    // fails can't lift the floor kept past the request, so the wait still ends, on a resume
+    // or when funded, and the Allowance's reservation is freed (Paykit spec 7.2; wire 5.6).
+    for resume in [true, false] {
+        let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+        let (request, attempt_id) =
+            waiting_under_allowance(&mut payer, &mut shop, &key, draft("64", w.clock.now_ms()))
+                .await;
+        let mut contacts = Box::pin(w.join(
+            &w.alice,
+            "contacts",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        ))
+        .await;
+        contacts.app_mut().invite(&w.bob_id()).await.unwrap();
+        contacts.app_mut().deny(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        contacts.receive(None).await.unwrap();
+        w.clock.advance_ms(11 * 60_000);
+        contacts.unblock(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        payer.receive(None).await.unwrap();
+        let record = payer
+            .app()
+            .record_key(&crate::outcome_record::payer_record(&request))
+            .unwrap();
+        for _ in 0..4 {
+            w.alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: format!("records/{}", pubky_dispatch_core::enc::b64(&record)),
+                    after: 0,
+                });
+        }
+        if resume {
+            let resumed = payer.resume_payments().await.unwrap();
+            assert!(
+                matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+                "{resumed:?}"
+            );
+        } else {
+            let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+            assert!(
+                attempt_failed_for(
+                    &refused,
+                    &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+                ),
+                "{refused:?}"
+            );
+        }
+        assert!(w.rail.all_executions().is_empty(), "{resume}");
+    }
+}

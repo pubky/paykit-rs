@@ -763,8 +763,12 @@ impl JournalEntry {
     /// that failure only where no proof answers it and the entry can hold it: never over one
     /// abandoned before its attempt reached the claim, which stays abandoned, nothing paid.
     /// A payment the method's word says reached the method is never one that ended before
-    /// its call. Whatever the copy, the entry read holds the journal's member rules
-    /// ([`members_hold`]).
+    /// its call. An entry that ended its wait unfunded ([`JournalEntry::ended_unfunded`])
+    /// was handed off by no copy, since only the journal that ended it could have funded it
+    /// and a restored copy never funds a wait: facts that only ask the method again, such as
+    /// a restored copy's, leave that end standing and ask nothing, while the method's proof
+    /// or failure clears it. Whatever the entry and the facts, the entry read holds the
+    /// journal's state rules ([`JournalEntry::state_holds`]).
     ///
     /// Returns a corrupt store if `facts` is malformed, names another attempt, or disagrees
     /// with a proof or payment time already present on the entry; compatible missing metadata
@@ -823,7 +827,8 @@ impl JournalEntry {
             && self.stage == Stage::Finished
             && self.rail_proof.is_none()
             && !self.failed_before_call
-            && !self.never_dispatched;
+            && !self.never_dispatched
+            && !self.ended_unfunded;
         if self.stage != Stage::Attempted {
             self.clear_staged_commit();
         }
@@ -979,6 +984,61 @@ impl JournalEntry {
         self.staged_blocked_confirmed = false;
         self.staged_unconfirmed_identity = None;
         self.staged_doubt_confirmed = Vec::new();
+    }
+
+    /// Whether the entry's stage and flags hold together as the journal's writers leave
+    /// them: the part of [`JournalEntry::check`] that a read's overlay of the method's word
+    /// ([`JournalEntry::with_facts`]) can change, so it is checked on its own as well.
+    ///
+    /// - an acceptance's message and plaintext go together, only when owed; a released one
+    ///   has its message; a withdrawn one is released and restored;
+    /// - a payment time or a proof message only with the proof; `AcceptanceOwed` only when
+    ///   owed;
+    /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
+    ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
+    ///   waiting payment;
+    /// - the member rules ([`members_hold`]);
+    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again.
+    pub(crate) fn state_holds(&self) -> bool {
+        let acceptance = self.acceptance_msg_id.is_some() == self.acceptance_plaintext.is_some()
+            && (self.acceptance_msg_id.is_none() || self.acceptance_owed)
+            && (!self.acceptance_released || self.acceptance_msg_id.is_some())
+            && (!self.acceptance_withdrawn || self.acceptance_released && self.restored);
+        let paid_members = self.paid_at_ms.is_some() || self.proof_msg_id.is_some();
+        let never_dispatched = !self.never_dispatched
+            || self.allowance.is_some()
+                && !self.restored
+                && matches!(self.stage, Stage::Finished | Stage::Abandoned)
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && !self.ask_method
+                && self.rail_proof.is_none();
+        let waiting = !self.commit_pending
+            || self.stage == Stage::Attempted
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && !self.failed_before_call
+                && self.rail_proof.is_none();
+        let staged = !(self.staged_blocked_confirmed
+            || self.staged_unconfirmed_identity.is_some()
+            || !self.staged_doubt_confirmed.is_empty())
+            || self.commit_pending && self.user_started;
+        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
+        let bound = self.transfer_bound.is_some()
+            || self.restored
+                && matches!(
+                    self.stage,
+                    Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
+                );
+        acceptance
+            && !(paid_members && self.rail_proof.is_none())
+            && (self.stage != Stage::AcceptanceOwed || self.acceptance_owed)
+            && never_dispatched
+            && waiting
+            && self.ended_unfunded_holds()
+            && staged
+            && members_hold(&self.members())
+            && bound
     }
 
     /// Whether [`JournalEntry::ended_unfunded`] holds with the rest of the entry, as its
@@ -1293,13 +1353,6 @@ impl JournalEntry {
             }
             _ => return bad(),
         }
-        if self.acceptance_msg_id.is_some() != self.acceptance_plaintext.is_some()
-            || (self.acceptance_msg_id.is_some() && !self.acceptance_owed)
-            || (self.acceptance_released && self.acceptance_msg_id.is_none())
-            || (self.acceptance_withdrawn && !(self.acceptance_released && self.restored))
-        {
-            return bad();
-        }
         if let Some(bytes) = &self.acceptance_plaintext {
             MessagePlaintext::decode(bytes).map_err(|_| PaykitError::corrupt())?;
         }
@@ -1308,40 +1361,8 @@ impl JournalEntry {
         if self.acceptance_cert.is_some() != self.acceptance_plaintext.is_some() {
             return bad();
         }
-        let paid_members = self.paid_at_ms.is_some() || self.proof_msg_id.is_some();
-        if paid_members && self.rail_proof.is_none() {
-            return bad();
-        }
-        if self.never_dispatched
-            && (self.allowance.is_none()
-                || self.restored
-                || !matches!(self.stage, Stage::Finished | Stage::Abandoned)
-                || self.acceptance_released
-                || self.failed_by_method
-                || self.ask_method
-                || self.rail_proof.is_some())
-        {
-            return bad();
-        }
-        if self.commit_pending
-            && (self.stage != Stage::Attempted
-                || self.acceptance_released
-                || self.failed_by_method
-                || self.failed_before_call
-                || self.rail_proof.is_some())
-        {
-            return bad();
-        }
-        if !self.ended_unfunded_holds() {
-            return bad();
-        }
         self.staged_identity_confirmed()?;
-        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity.is_some())
-            && (!self.commit_pending || !self.user_started)
-        {
-            return bad();
-        }
-        if !members_hold(&self.members()) {
+        if !self.state_holds() {
             return bad();
         }
         // A payment of a request keeps the request, and only such a payment does.
@@ -1349,16 +1370,6 @@ impl JournalEntry {
             (Some(kept), Some(_)) => kept.check_shape()?,
             (None, None) => {}
             _ => return bad(),
-        }
-        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
-        if self.transfer_bound.is_none()
-            && (!self.restored
-                || !matches!(
-                    self.stage,
-                    Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
-                ))
-        {
-            return bad();
         }
         // The call amount is the amount asked, but for a payment of a request: one priced by
         // a rate, planned with a transfer bound, to an endpoint of the paid asset that the
@@ -1389,12 +1400,6 @@ impl JournalEntry {
             {
                 return bad();
             }
-        }
-        // Owed: an acceptance to queue or to place, beside the proof ([`members_hold`]). One queued and not yet
-        // placed is released and still owed here, as `finish_owed_acceptance` saves it
-        // between the queueing and the record's batch.
-        if self.stage == Stage::AcceptanceOwed && !self.acceptance_owed {
-            return bad();
         }
         match (&self.carrier, &self.carrier_record) {
             (Some(_), Some(_)) => return bad(),
@@ -2237,6 +2242,25 @@ mod tests {
                         continue;
                     }
                     entry.step = Some(4);
+                    entry.transfer_bound = Some(TransferBound::Asked {});
+                    if entry.never_dispatched {
+                        entry.allowance = Some(
+                            serde_json::from_value(serde_json::json!({
+                                "id": "a",
+                                "generation": 1,
+                                "seq": 1,
+                                "item_hash": pubky_dispatch_core::enc::b64(&[4; 32]),
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    // The same copy marked ended before its handoff, on every stage and
+                    // member set that mark is legal beside.
+                    let mut ended = entry.clone();
+                    ended.ended_unfunded = true;
+                    if ended.ended_unfunded_holds() {
+                        entries.push(ended);
+                    }
                     entries.push(entry);
                 }
             }
@@ -2267,10 +2291,30 @@ mod tests {
             entries.len(),
             records.len()
         );
-        assert!(entries.iter().any(|e| e.never_dispatched));
+        assert!(entries
+            .iter()
+            .any(|e| e.never_dispatched && e.state_holds()));
+        for stage in [Stage::RailFailed, Stage::Finished, Stage::Abandoned] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.ended_unfunded && e.stage == stage && e.state_holds()),
+                "{stage:?}"
+            );
+        }
+        assert!(entries
+            .iter()
+            .any(|e| e.ended_unfunded && e.restored && e.state_holds()));
+        assert!(entries.iter().filter(|e| e.state_holds()).count() > 100);
         for entry in &entries {
             for facts in &records {
                 let read = entry.clone().with_facts(Some(facts)).unwrap();
+                // A copy the journal's state rules accept reads as one they accept, whatever
+                // the facts: the overlay never makes the store refuse its own journal.
+                assert!(
+                    !entry.state_holds() || read.state_holds(),
+                    "{entry:?} under {facts:?}: {read:?}"
+                );
                 assert!(
                     members_hold(&read.members()),
                     "{:?} under {facts:?}: {:?}",

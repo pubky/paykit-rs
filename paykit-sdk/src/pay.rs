@@ -8015,6 +8015,8 @@ impl Paykit {
         updated.paid_at_ms = paid_at_ms;
         updated.failed_by_method = false;
         updated.ask_method = false;
+        // The method's word that it was paid: never an attempt that ended before its call.
+        updated.ended_unfunded = false;
         updated.stage = Stage::RailPaid;
         // The claim's failure the caller read goes with the proof, so a copy of the entry
         // from before it, which a kept batch may write back, still has it.
@@ -8048,6 +8050,8 @@ impl Paykit {
             entry.stage = Stage::RailFailed;
         }
         entry.ask_method = false;
+        // The method's word that the attempt reached it, as the facts read back say.
+        entry.ended_unfunded = false;
         self.learn(entry, |facts| {
             facts.method_failed = true;
             facts.ask_again = ask_again && facts.proof.is_none();
@@ -8870,9 +8874,16 @@ impl Paykit {
                     Err(error) => return Err(error),
                 }
             } else {
-                match on_heap(|| self.fresh_request(target)).await? {
-                    Fresh::Held(record) => Some(*record),
-                    Fresh::Missing | Fresh::Unreadable => None,
+                match on_heap(|| self.fresh_request(target)).await {
+                    Ok(Fresh::Held(record)) => Some(*record),
+                    Ok(Fresh::Missing | Fresh::Unreadable) => None,
+                    // A read that fails can't lift the floor kept past the request: only a
+                    // wallet-wide stop is returned (Paykit spec 7.2).
+                    Err(error) if floor_holds && request.as_ref() == Some(&target.natural_key) => {
+                        unless_stop(error)?;
+                        return held_from_automatic();
+                    }
+                    Err(error) => return Err(error),
                 }
             };
             let Some(record) = read else {
