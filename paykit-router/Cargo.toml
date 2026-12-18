@@ -1,6 +1,6 @@
 [package]
-name = "paykit-solver"
-description = "Paykit v0.2 route solver: ranks the routes a wallet can pay a Payee by in its cheapest, fastest and most private modes"
+name = "paykit-router"
+description = "Paykit v0.2 router: plans, ranks and executes the routes a wallet can pay a Payee by in its cheapest, fastest and most private modes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

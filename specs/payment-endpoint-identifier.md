@@ -17,8 +17,8 @@ name an unambiguous way for a payee to receive value. It defines:
 2. A versioned normative identifier facts table (Section 7) binding each
    listed identifier to its canonical asset, smallest unit, and network (where
    the identifier names one), together with an informative list of settling
-   proof profiles, so independent wallets and route solvers agree on what an
-   identifier means for automatic route solving.
+   proof profiles, so independent wallets and routers agree on what an
+   identifier means for automatic routing.
 
 The intent is to give implementers and downstream bindings (Swift, Kotlin) a
 single, consistent vocabulary to exchange, so that a payer and payee who
@@ -39,11 +39,11 @@ interoperability and required by Paykit v0.2 for requests with conversion terms
 (Paykit wire 1.4).
 
 Section 7 publishes the **normative identifier facts table** (`table_version`)
-for `asset`, `unit`, and `network` per identifier. Route solvers choosing among
-candidate routes automatically (such as `paykit-solver`) MUST treat Section 7's
+for `asset`, `unit`, and `network` per identifier. Routers choosing among
+candidate routes automatically (such as `paykit-router`) MUST treat Section 7's
 `asset`, `unit`, and `network` columns as normative: an identifier that is
 absent from the table, or whose entry was added in a table version newer than
-the reader supports, is ineligible for automatic route solving. This table does
+the reader supports, is ineligible for automatic routing. This table does
 not alter Paykit v0.2 Allowances (Paykit spec 8.3, Paykit wire 4.15), which may
 use any `terms.asset` and `allowed_payment_endpoint_identifiers` supported by
 the wallet's payment method; user-initiated payments by hand likewise work for
@@ -175,7 +175,7 @@ gbp-fps-sortcode
 
 ## 7. Normative Identifier Facts Table
 
-For automatic route solving and amount rounding to agree across independent
+For automatic routing and amount rounding to agree across independent
 wallets, payer and payee MUST agree on three normative facts for each listed
 Payment Endpoint Identifier: its `asset`, its smallest `unit`, and its
 `network` (where the identifier names one). In Paykit v0.2, `paykit-sdk`
@@ -199,15 +199,15 @@ and `paykit-features/1` are specified under `specs/v0.2/`.
   appended to an existing row when `table_version` increments (or, if a later
   table version adds direct profiles, each profile MUST carry its own
   `added_in` version). Adding new identifiers increments `table_version` by 1.
-- **Automatic-routing eligibility (route solvers):** a route solver supporting
-  table version `V` (such as `paykit-solver`) MUST treat an identifier as
+- **Automatic-routing eligibility (routers):** a router supporting
+  table version `V` (such as `paykit-router`) MUST treat an identifier as
   eligible for automatic route selection only if the identifier appears in the
-  table with `added_in <= V`. This rule scopes automatic route solvers only and
+  table with `added_in <= V`. This rule scopes automatic routers only and
   does not restrict Paykit spec 8.3 Allowances (Paykit wire 4.15), which remain
   governed by their `terms.asset` and `allowed_payment_endpoint_identifiers`.
 - **Missing or newer entries:** an identifier that is missing from the table, or
   whose entry has `added_in > V`, MUST be treated as ineligible for automatic
-  route solving. A user-initiated payment by hand to that identifier still works
+  routing. A user-initiated payment by hand to that identifier still works
   if the host's payment method supports it.
 
 ### 7.2 Column Definitions
