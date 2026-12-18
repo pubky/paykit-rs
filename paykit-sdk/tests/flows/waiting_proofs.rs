@@ -2527,3 +2527,105 @@ async fn test_waiting_proofs_unmarked_credit_stands_for_good() {
     assert_eq!(sales.len(), 1, "{sales:?}");
     assert_eq!(sales[0].payer, w.alice_id());
 }
+
+/// Bob's contacts shop with its copy of the lists marked behind them (`lf`), as a receive
+/// that stopped early or a deny list gap leaves it, and alice's proof sent to it, the method
+/// naming no payer.
+async fn proof_over_a_copy_behind(w: &World) -> Paykit {
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = contacts_shop(w).await;
+    shop.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"lf".to_vec(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": 3, "d": true })).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    paid(w, &mut wallet, &mut shop).await;
+    shop
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_copy_behind_the_lists_read_once_before_judging() {
+    // The lists read once, the copy is no longer behind, and alice's proof waits for a pick.
+    let w = World::new();
+    let mut shop = proof_over_a_copy_behind(&w).await;
+    shop.receive(None).await.unwrap();
+    assert!(crate::stored::kept(&shop, "lf").await.is_empty());
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(
+        matches!(waiting[0].wait, ProofWait::PayerToPick { .. }),
+        "{waiting:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_copy_behind_unreadable_lists_holds_the_proof() {
+    // The receive's read of the lists fails: the copy stays behind, no second read is made
+    // in it, and alice's proof is held, kept and never opened, until a read succeeds.
+    let w = World::new();
+    let mut shop = proof_over_a_copy_behind(&w).await;
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/allow".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Unavailable,
+            current: serde_json::Value::Null,
+        });
+    let _ = shop.receive(None).await;
+    assert_eq!(crate::stored::kept(&shop, "lf").await.len(), 1);
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].wait, ProofWait::SenderHeld, "{waiting:?}");
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    w.clock.advance_ms(paykit_sdk::LISTS_REFRESH_MS);
+    shop.receive(None).await.unwrap();
+    assert!(matches!(
+        shop.waiting_proofs().await.unwrap()[0].wait,
+        ProofWait::PayerToPick { .. }
+    ));
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_no_pass_before_a_read_under_a_recovery_notice() {
+    // A recovery notice that stays is kept, and the user then picks alice. The receive
+    // returns the client's report before its upkeep, and the pass before its read is
+    // skipped under the notice: nothing opens.
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let alice = shop.waiting_proofs().await.unwrap().remove(0);
+    let generation = shop.app().own_identity().generation();
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/feed".into(),
+            code: pubky_dispatch_core::http::ErrorCode::RecoveryRequired,
+            current: serde_json::json!({
+                "generation": generation,
+                "reason": "behind",
+                "permanent": true,
+            }),
+        });
+    let _ = shop.receive(None).await;
+    assert!(shop.app().recovery_required().is_some());
+    shop.pick_payer(
+        &alice.record,
+        &alice.sender,
+        &alice.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    let _ = shop.receive(None).await;
+    assert!(shop.app().recovery_required().is_some());
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+}

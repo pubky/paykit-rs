@@ -709,6 +709,10 @@ impl Paykit {
         if !crate::receive::reads_lists(&self.scopes()) {
             return Ok(false);
         }
+        // A copy behind the lists (`lf`) shows no sender's standing ([`Paykit::read_lists_if_behind`]).
+        if self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some() {
+            return Ok(true);
+        }
         Ok(match self.local_get::<Vec<[u8; 32]>>(key::FLAGGED).await? {
             Some(flagged) => flagged.contains(sender),
             None => true,
@@ -809,6 +813,8 @@ impl Paykit {
         // The read between two passes may have opened records.
         self.standing_changed();
         let waiting = self.waiting().await?;
+        // A proof isn't judged on a copy of the lists behind them: one read comes first.
+        self.read_lists_if_behind(!waiting.is_empty()).await?;
         self.proofs_waiting = Some(!waiting.is_empty());
         self.clear_stale_picks(&waiting).await?;
         let all = waiting;

@@ -1110,27 +1110,15 @@ impl Paykit {
             notes.push((note.message.order()?, note_key, note, message));
         }
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        // A deny list gap told since the read the copy of the flagged senders is from leaves
-        // that copy behind the lists (`lf`), and a stored request isn't judged by the spam
-        // rule on it: with one waiting, the lists are read once now, so the deny list, the
-        // flagged senders and the read's time come from one read. Lists too large for one
-        // commit (`receive::lists_not_kept`), or a read that fails, leave the request
-        // waiting, given up at its days (Paykit spec 8.1, "When it is judged"; Paykit wire
-        // 4.1).
-        if notes.iter().any(|(_, _, note, stored)| {
-            !note.placed && matches!(stored.body(), Body::PaymentRequest(_))
-        }) && self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some()
-            && !self.protocol.delivery.has_failed()
-        {
-            match Box::pin(self.read_lists_now()).await {
-                Err(PaykitError::Client(error))
-                    if matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
-                {
-                    return Err(error.into());
+        let judged_on_lists = notes.iter().any(|(_, _, note, stored)| {
+            !note.placed
+                && match stored.body() {
+                    Body::PaymentRequest(_) => true,
+                    Body::PaymentProof(_) => stored.message().refs.is_empty(),
+                    _ => false,
                 }
-                _ => {}
-            }
-        }
+        });
+        self.read_lists_if_behind(judged_on_lists).await?;
         for (order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
@@ -1235,6 +1223,36 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Read the lists once when `waiting`, an item this app judges by the spam rule on its
+    /// copy of them is waiting, and that copy is behind the lists (`lf`): a stored request,
+    /// or a proof of a payment without a request, stored or kept. A deny list gap told since
+    /// the read the copy of the flagged senders is from, or a read the copy didn't take,
+    /// leaves it behind, and nothing is judged on it: the deny list, the flagged senders and
+    /// the read's time then come from one read. Lists too large for one commit
+    /// (`receive::lists_not_kept`), or a read that fails, in this operation or before in it,
+    /// leave the item waiting, given up at its days (Paykit spec 8.1, "When it is judged";
+    /// 8.4; Paykit wire 4.1).
+    ///
+    /// # Errors
+    ///
+    /// A store failure or an alarm.
+    pub(crate) async fn read_lists_if_behind(&mut self, waiting: bool) -> Result<()> {
+        if !waiting
+            || self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_none()
+            || self.protocol.delivery.has_failed()
+        {
+            return Ok(());
+        }
+        match Box::pin(self.read_lists_now()).await {
+            Err(PaykitError::Client(error))
+                if matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
+            {
+                Err(error.into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Drop the left-out marks (`lo/`) that no stored entry stands behind: neither a note nor

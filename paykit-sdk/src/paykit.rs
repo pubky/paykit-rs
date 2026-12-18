@@ -729,7 +729,7 @@ fn account_gone(events: &[AppEvent]) -> bool {
 /// Whether `error` is a client stop refusal that an early-stopped read's report already
 /// tells the host, so the expiry pass leaves the report to return instead of masking it
 /// (Paykit spec 7.2, 9). Store failures and alarms are never swallowed.
-fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
+pub(crate) fn client_stopped_in_report(error: &crate::PaykitError) -> bool {
     use pubky_dispatch_client::app::Refusal as ClientRefusal;
     matches!(
         error,
@@ -1603,18 +1603,16 @@ impl Paykit {
         // the copy held (`crate::own_record`, Dispatch spec 4.2, Paykit spec 4).
         let accepts_deferred = self.certificate_refused().is_none()
             && ((for_record_edit && self.own_record_read_owed) || self.first_read_pending());
-        // Each piece of upkeep below goes through `crate::receive::before_read`, so the read
-        // still runs whatever the upkeep meets.
         if self.certificate_refused().is_none() && !accepts_deferred {
-            crate::receive::before_read(on_heap(|| self.align_accepts()).await)?;
+            on_heap(|| self.align_accepts()).await?;
         }
         // An app holding `paykit_contacts` reads the flagged senders again first, at most every 10
         // minutes, for the spam rule (Paykit wire 4.1).
-        crate::receive::before_read(on_heap(|| self.refresh_lists_when_due()).await)?;
+        on_heap(|| self.refresh_lists_when_due()).await?;
         // This app's blocks that may not reach the Dispatch otherwise are written again: one
         // whose batch the client neither keeps nor applied, a restored one among them.
         if self.certificate_refused().is_none() && !first_read {
-            crate::receive::before_read(on_heap(|| self.send_own_blocks_again()).await)?;
+            on_heap(|| self.send_own_blocks_again()).await?;
         }
         // The proofs of payments without a request are judged before the read as well as
         // after it: each that can open its record opens now, so none that could is held under

@@ -3404,17 +3404,23 @@ fn opens_record_in_step(
     )
 }
 
-/// The one rule for a piece of upkeep a receive runs before it reads the feed, so the read
-/// still runs whatever the upkeep meets: an alarm or a failing local store, which stop the
-/// wallet here as they would in the read, and any Paykit error are returned; any other
-/// failure of the Dispatch client (a refusal of a stopped, removed or erased app, a
-/// recovery notice, an expired certificate whose renewal waits in the feed, a Dispatch that
-/// doesn't answer) is left to the read, which meets it and reports it as it does without the
-/// upkeep (Dispatch spec 12.4), and the upkeep is tried again at the next receive.
+/// The rule for the pass that opens waiting proofs before a receive reads the feed, which
+/// the upkeep there before it already keeps by its own handling: a stop the read itself
+/// reports is left to the read, which meets it and reports it as it does without the pass,
+/// and the pass is tried again at the next receive. That is a refusal of a
+/// stopped, removed or erased app, a recovery notice or an open restore question
+/// (`client_stopped_in_report`), and a certificate the Dispatch answers expired or not
+/// current, whose renewal the read takes (Dispatch spec 12.4). Anything else the upkeep
+/// meets is the receive's answer, as before the read.
 pub(crate) fn before_read(result: crate::error::Result<()>) -> crate::error::Result<()> {
+    use pubky_dispatch_core::http::ErrorCode;
     match result {
-        Err(crate::error::PaykitError::Client(error))
-            if !matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
+        Err(error)
+            if crate::paykit::client_stopped_in_report(&error)
+                || matches!(
+                    error.code(),
+                    Some(ErrorCode::CertExpired | ErrorCode::NotCurrent)
+                ) =>
         {
             Ok(())
         }
