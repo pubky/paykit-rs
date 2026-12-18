@@ -76,11 +76,25 @@ async fn joined_after_loss_on(
     name: &str,
     storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
 ) -> Paykit {
-    let request = w.approve(
-        &w.alice,
+    joined_after_loss_as(
+        w,
+        next,
         name,
-        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
-    );
+        storage,
+        paykit_sdk::AppScopes::new().pay().build().unwrap(),
+    )
+    .await
+}
+
+/// [`joined_after_loss_on`], with `scopes`.
+async fn joined_after_loss_as(
+    w: &World,
+    next: &ScriptedDispatch,
+    name: &str,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+    scopes: paykit_sdk::RequestedScopes,
+) -> Paykit {
+    let request = w.approve(&w.alice, name, &scopes);
     next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
         .unwrap();
     let mut app = Paykit::join(
@@ -660,4 +674,671 @@ async fn test_floor_rewrite_app_added_after_a_loss_keeps_its_window_through_a_se
     let floor = shared_floor(&laptop).await.expect("the floor, rewritten");
     assert!(floor >= joined + CLOCK_TOLERANCE_MS, "{floor} {joined}");
     assert!(floor_revision(&w, &laptop, &later).is_some());
+}
+
+/// Which of alice's apps pays a request dated inside a provider loss's window.
+#[derive(Clone, Copy, Debug)]
+enum Payer {
+    /// The wallet that followed the loss, and rewrote the floor over the request.
+    Followed,
+    /// A laptop added after the wallet rewrote the floor; the request is dated after that
+    /// floor, inside the laptop's own window.
+    AddedAfterTheRewrite,
+    /// A laptop added before any app rewrote the floor; the request is dated inside its
+    /// window.
+    AddedWithNoRewrite,
+}
+
+const PAYERS: [Payer; 3] = [
+    Payer::Followed,
+    Payer::AddedAfterTheRewrite,
+    Payer::AddedWithNoRewrite,
+];
+
+/// The payer app `payer` names, holding `paykit_pay` and `paykit_allowance_execute`; bob's
+/// shop, which sends requests and takes Allowances; and bob's request, dated inside the loss's
+/// window as the payer keeps it.
+async fn request_in_the_window(
+    w: &World,
+    payer: Payer,
+) -> (Paykit, Paykit, paykit_sdk::RequestRef) {
+    // The payment method's history, which an Allowance reads.
+    w.rail.set_history_payer(w.alice_id());
+    let scopes = || {
+        paykit_sdk::AppScopes::new()
+            .pay()
+            .allowance_execute()
+            .build()
+            .unwrap()
+    };
+    let mut wallet = w
+        .join_with(&w.alice, "wallet", scopes(), Default::default(), store())
+        .await;
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            paykit_sdk::AppScopes::new()
+                .allowance()
+                .request()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    wallet.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    if let Payer::Followed = payer {
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        w.clock.advance_ms(60_000);
+        declare_loss(w);
+        follow_loss(&mut wallet).await;
+        wallet.app_mut().invite(&shop.identity()).await.unwrap();
+        shop.app_mut()
+            .identity_of(&w.alice_id(), true)
+            .await
+            .unwrap();
+        return (wallet, shop, request);
+    }
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(w);
+    if let Payer::AddedAfterTheRewrite = payer {
+        follow_loss(&mut wallet).await;
+        let floor = shared_floor(&wallet).await.unwrap();
+        past_the_floor(w, floor);
+    }
+    drop(wallet);
+    let mut laptop = joined_after_loss_as(w, &next, "laptop", store(), scopes()).await;
+    laptop.app_mut().invite(&shop.identity()).await.unwrap();
+    shop.app_mut()
+        .identity_of(&w.alice_id(), true)
+        .await
+        .unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    laptop.receive(None).await.unwrap();
+    assert!(w.clock.now_ms() < added_until(&laptop).await, "{payer:?}");
+    (laptop, shop, request)
+}
+
+/// An Allowance `payer` proposes to `shop`, which accepts it, and `payer` executes.
+async fn allowance(payer: &mut Paykit, shop: &mut Paykit) -> [u8; 32] {
+    let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+        "per_payment_amount": null, "active_from": null, "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let proposal =
+        Box::pin(payer.propose_executable_allowance(shop.identity(), terms, UserConfirmed::new()))
+            .await
+            .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let offer = shop
+        .allowances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|offer| offer.allowance_id == proposal.allowance_id)
+        .unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    Box::pin(payer.receive(None)).await.unwrap();
+    Box::pin(payer.resume_allowance_executor(&proposal.record))
+        .await
+        .unwrap();
+    proposal.record
+}
+
+/// The time past which `payer` holds no request in doubt for the loss and its floor holds
+/// none: the end of its window, or the floor it reads, whichever is later.
+async fn past_the_loss(w: &World, payer: &Paykit) {
+    let until = added_until(payer).await;
+    past_the_floor(w, shared_floor(payer).await.unwrap_or(0).max(until));
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_statement_lifts_no_automatic_payment_in_the_window() {
+    // Paykit spec 7.3, Consent to one attempt: nothing a user states releases an automatic
+    // payment. A request dated inside a loss's window is in doubt; the user's statement that
+    // it wasn't paid before the loss lets a payment by hand go, never an automatic one or one
+    // under an Allowance, at the wallet that followed the loss and at an app added after it,
+    // whether or not the floor was rewritten. A request dated past the window and the floor
+    // goes under the Allowance.
+    let mut failures = Vec::new();
+    for payer in PAYERS {
+        let w = World::new();
+        let (mut app, mut shop, request) = request_in_the_window(&w, payer).await;
+        let key = allowance(&mut app, &mut shop).await;
+        let doubt = doubt_of(
+            &app.pay_request(&request, PayOptions::default())
+                .await
+                .outcome,
+        );
+        app.confirm_not_paid_before_loss(
+            &doubt.obligation,
+            &doubt.before_loss.unwrap(),
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+        let automatic = app
+            .pay_request_automatically(&request, PayOptions::default())
+            .await
+            .outcome;
+        if !held(&automatic) {
+            failures.push(format!("{payer:?}: automatic {automatic:?}"));
+        }
+        let under = Box::pin(app.pay_under_allowance(&request, &key))
+            .await
+            .outcome;
+        if !held(&under) {
+            failures.push(format!("{payer:?}: under the Allowance {under:?}"));
+        }
+        if executions(&w) != 0 {
+            failures.push(format!("{payer:?}: {} executions", executions(&w)));
+            continue;
+        }
+        let by_hand = app
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome;
+        if !matches!(by_hand, Ok(PayOutcome::Paid { .. })) {
+            failures.push(format!("{payer:?}: by hand {by_hand:?}"));
+        }
+        past_the_loss(&w, &app).await;
+        let later = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+        app.receive(None).await.unwrap();
+        let later = Box::pin(app.pay_under_allowance(&later, &key))
+            .await
+            .outcome;
+        if !matches!(later, Ok(PayOutcome::Paid { .. })) {
+            failures.push(format!("{payer:?}: later under the Allowance {later:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_consent_releases_no_repeat_in_the_window() {
+    // Paykit spec 7.3, Consent to one attempt: nothing a user consents to releases a repeat.
+    // The user pays a request dated inside a loss's window over its doubt; the rail doesn't
+    // answer, and has no history to show. A resume doesn't repeat the attempt, at the wallet
+    // that followed the loss and at an app added after it.
+    let mut failures = Vec::new();
+    for payer in PAYERS {
+        let w = World::new();
+        w.rail.set_declaration(
+            paykit_sdk::RailDeclaration::new(
+                paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+                paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+            )
+            .with_idempotent(true),
+        );
+        let (mut app, _shop, request) = request_in_the_window(&w, payer).await;
+        let doubt = doubt_of(
+            &app.pay_request(&request, PayOptions::default())
+                .await
+                .outcome,
+        );
+        w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let outcome = app
+            .pay_request(
+                &request,
+                PayOptions::default().with_may_be_paid_confirmed(doubt),
+            )
+            .await
+            .outcome;
+        let Ok(PayOutcome::Pending { attempt_id, .. }) = outcome else {
+            failures.push(format!("{payer:?}: by hand {outcome:?}"));
+            continue;
+        };
+        w.clock.advance_ms(60_000);
+        app.resume_payments().await.unwrap();
+        app.receive(None).await.unwrap();
+        app.resume_payments().await.unwrap();
+        let calls = w.rail.pay_calls(&attempt_id);
+        if calls != 1 {
+            failures.push(format!("{payer:?}: {calls} rail calls"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The recorded loss `app` keeps (`rl`), as stored.
+async fn recorded(app: &Paykit) -> Option<Vec<u8>> {
+    app.app().protocol_get("paykit", b"rl").await.unwrap()
+}
+
+/// The provider loss window `app` keeps (`pl`), as stored.
+async fn window(app: &Paykit) -> Option<Vec<u8>> {
+    app.app().protocol_get("paykit", b"pl").await.unwrap()
+}
+
+/// `app`'s request from bob, dated before the floor `app` reads, isn't paid automatically.
+async fn floor_holds_a_new_request(w: &World, app: &mut Paykit, shop: &mut Paykit, amount: &str) {
+    let floor = shared_floor(app).await.unwrap();
+    assert!(w.clock.now_ms() + CLOCK_TOLERANCE_MS < floor);
+    shop.app_mut()
+        .identity_of(&w.alice_id(), true)
+        .await
+        .unwrap();
+    let request = request_from(shop, w.alice_id(), draft(amount, w.clock.now_ms())).await;
+    crate::common::finish_listing(app).await;
+    app.receive(None).await.unwrap();
+    let before = executions(w);
+    let outcome = app
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(held(&outcome), "{outcome:?}");
+    assert_eq!(executions(w), before);
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_in_place_restore_keeps_the_recorded_loss_and_its_window() {
+    // Paykit spec 7.3: the recorded loss and the window an app keeps never move earlier,
+    // after a restore too. An in-place restore from a backup taken before the loss keeps the
+    // installation's; one from a backup taken after the first of two losses keeps the
+    // second's, the later window. A fresh device restored from the earlier backup has none
+    // until it follows the loss again.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let before = wallet.backup().await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let first = wallet.backup().await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_second_loss(&w);
+    follow_loss(&mut wallet).await;
+    let (kept, kept_window) = (recorded(&wallet).await, window(&wallet).await);
+    assert!(kept.is_some() && kept_window.is_some());
+    drop(wallet);
+    for backup in [&before, &first] {
+        let restored = Box::pin(Paykit::restore(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(recorded(&restored).await, kept);
+        assert_eq!(window(&restored).await, kept_window);
+    }
+    let fresh = Box::pin(Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &before,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recorded(&fresh).await, None);
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_recorded_loss_kept_through_a_key_change_and_a_second_loss() {
+    // Paykit spec 7.3, 8.1: a key change in place after a loss keeps the recorded loss and
+    // its window, and the floor rewritten for it; a second loss raises them and rewrites the
+    // floor again, which holds a request dated before it.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let (kept, kept_window) = (recorded(&wallet).await, window(&wallet).await);
+    let floor = shared_floor(&wallet).await.unwrap();
+    let changed = next.change_key_into([75; 32]);
+    w.router
+        .add_dispatch(pubky_dispatch_client::testing::DISPATCH_ORIGIN, &changed);
+    let current = w
+        .alice
+        .sign_next(|body| {
+            body.generation += 1;
+            body.inbox = Inbox::new(
+                pubky_dispatch_client::testing::DISPATCH_ORIGIN,
+                changed.service_key(),
+            );
+        })
+        .unwrap();
+    assert!(current.body().recovery_from.unwrap() < current.generation() - 1);
+    changed.deliver_identity(&current).unwrap();
+    wallet.app_mut().refresh_identity().await.unwrap();
+    wallet.app_mut().follow_provider().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(recorded(&wallet).await, kept);
+    assert_eq!(window(&wallet).await, kept_window);
+    assert!(shared_floor(&wallet).await.unwrap() >= floor);
+    floor_holds_a_new_request(&w, &mut wallet, &mut shop, "1").await;
+    w.clock.advance_ms(60_000);
+    declare_second_loss(&w);
+    follow_loss(&mut wallet).await;
+    assert!(
+        kept_loss(&wallet).await.uncertain_until_ms() > {
+            let first: serde_json::Value = serde_json::from_slice(&kept_window.unwrap()).unwrap();
+            first["d"]["uncertain_until_ms"].as_u64().unwrap()
+        }
+    );
+    floor_holds_a_new_request(&w, &mut wallet, &mut shop, "2").await;
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_recorded_loss_kept_across_a_scope_change() {
+    // Paykit spec 7.3; Paykit wire 5.6, Raising: the recorded loss and its window stay
+    // through a renewal to other scopes, as does the floor rewritten for the loss.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let me = wallet.app_id();
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let before = recorded(&wallet).await;
+    let kept_window = window(&wallet).await;
+    let floor = shared_floor(&wallet).await.unwrap();
+    assert!(before.is_some());
+    let first = wallet.app().cert().clone();
+    let scopes = paykit_sdk::AppScopes::new()
+        .pay()
+        .request()
+        .build()
+        .unwrap();
+    let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
+    let wider = pubky_dispatch_client::testing::issue_cert(
+        w.alice.identity().key(),
+        &w.alice.identity().app_keys("wallet"),
+        &pubky_dispatch_client::testing::AppSpec::new(&names).with_permissions(&scopes.permissions),
+        w.clock.now_ms() + 1_000,
+    )
+    .unwrap();
+    next.signer_op(pubky_dispatch_core::ops::OpKind::CertPut {
+        target_app_id: me,
+        cert: wider.signed().clone(),
+    })
+    .unwrap();
+    // The signer stores a bundle with the scope keys the renewed certificate needs.
+    let epoch = next.identity_doc().unwrap().data_epoch();
+    for part in pubky_dispatch_core::records::seal_bundle_parts(
+        w.alice.identity().key(),
+        &wider,
+        1,
+        epoch,
+        &|scope| crate::common::spec().has_keys(scope),
+    )
+    .unwrap()
+    {
+        next.signer_op(pubky_dispatch_core::ops::OpKind::KeyBundlePut(
+            pubky_dispatch_core::ops::KeyBundlePut {
+                target_app_id: me,
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            },
+        ))
+        .unwrap();
+    }
+    let _ = wallet.receive(None).await;
+    let doc = w
+        .alice
+        .sign_next(|body| {
+            body.apps.retain(|listed| listed.app_id != me);
+            body.apps.push(pubky_dispatch_core::records::ListedApp {
+                app_id: me,
+                cert: wider.hash(),
+            });
+            body.renewed
+                .push(pubky_dispatch_core::records::RenewedCert {
+                    app_id: me,
+                    cert: first.hash(),
+                    until: None,
+                });
+        })
+        .unwrap();
+    next.deliver_identity(&doc).unwrap();
+    for _ in 0..3 {
+        let _ = wallet.receive(None).await;
+    }
+    assert_eq!(wallet.app().cert().hash(), wider.hash());
+    assert_eq!(recorded(&wallet).await, before);
+    assert_eq!(window(&wallet).await, kept_window);
+    assert!(shared_floor(&wallet).await.unwrap() >= floor);
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_carries_the_highest_of_the_floor_seen_and_the_raise_owed() {
+    // Paykit wire 5.6, Rewriting the floor: the rewrite writes the highest of the floor the
+    // app has seen, any raise it owes and the service time of its latest read plus the
+    // tolerance. The wallet saw a floor an hour ahead and owes a raise two hours ahead, then
+    // the record stops reading; its receive writes the raise's time, the highest.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut other = w
+        .join(
+            &w.alice,
+            "other",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    let seen = w.clock.now_ms() + 3_600_000;
+    let owed = w.clock.now_ms() + 2 * 3_600_000;
+    other
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(seen)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&wallet).await, Some(seen));
+    other
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    let pending = serde_json::json!({ "v": 3, "d": {
+        "to_ms": owed,
+        "senders": [w.bob_id()]
+    } });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"bf".to_vec(),
+                value: serde_json::to_vec(&pending).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", b"bf")
+        .await
+        .unwrap()
+        .is_none());
+    other.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&other).await, Some(owed));
+}
+
+/// What `outcome` is: `ok`, or the error.
+fn told<T>(outcome: &paykit_sdk::Result<T>) -> String {
+    match outcome {
+        Ok(_) => "ok".into(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+/// Alice's wallet on `storage`, which has seen the floor another own app wrote, and the
+/// value an earlier build kept of that floor (`fk`), with its divergence flag.
+async fn wallet_with_a_floor_seen(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> (Paykit, serde_json::Value) {
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    let mut other = w
+        .join(
+            &w.alice,
+            "other",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    other
+        .app_mut()
+        .put_record(
+            &floor_record(w),
+            &paykit_lib::records::BlockFloorRecord::new(w.clock.now_ms())
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(
+        &wallet
+            .app()
+            .protocol_get("paykit", b"fk")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let earlier = serde_json::json!({ "v": kept["v"], "d": {
+        "seen_ms": kept["d"]["seen_ms"],
+        "live_in": kept["d"]["live_in"],
+        "divergent": false,
+    } });
+    (wallet, earlier)
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_state_of_an_earlier_build_refused() {
+    // State an earlier build kept and this one doesn't write isn't read: the floor kept with
+    // its divergence flag (`fk`), and the notice of the floor's hold, are refused as the
+    // app's own state not reading, never taken for something else. The floor kept is read by
+    // every receive, a load and a backup, so each is refused, and an in-place restore over it
+    // too; a restore on a fresh device is the way on. The notice is read only by the
+    // notices and a backup; an in-place restore from a backup replaces it.
+    let mut seen = Vec::new();
+    for name in ["fk", "notice"] {
+        let w = World::new();
+        let storage = store();
+        let (mut wallet, earlier) = wallet_with_a_floor_seen(&w, Arc::clone(&storage)).await;
+        let (key, value) = if name == "fk" {
+            (b"fk".to_vec(), earlier)
+        } else {
+            (
+                b"nt/floor_held".to_vec(),
+                serde_json::json!({ "v": earlier["v"], "d": {
+                    "kind": "block_floor_held", "attempt_id": null, "msg_id": null,
+                    "counterparty": null, "request_hash": null,
+                    "raised_at_ms": w.clock.now_ms(), "acknowledged": false,
+                } }),
+            )
+        };
+        let clean = wallet.backup().await.unwrap();
+        wallet
+            .app_mut()
+            .protocol_commit(
+                "paykit",
+                &[pubky_dispatch_client::app::LocalWrite::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&value).unwrap(),
+                }],
+            )
+            .await
+            .unwrap();
+        seen.push(format!(
+            "{name} receive: {}",
+            told(&wallet.receive(None).await)
+        ));
+        seen.push(format!("{name} notices: {}", told(&wallet.notices().await)));
+        let backup = wallet.backup().await;
+        seen.push(format!("{name} backup: {}", told(&backup)));
+        let app_id = wallet.app_id();
+        drop(wallet);
+        let loaded = Box::pin(Paykit::load(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            app_id,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await;
+        seen.push(format!("{name} load: {}", told(&loaded)));
+        if let Ok(mut loaded) = loaded {
+            seen.push(format!(
+                "{name} loaded receive: {}",
+                told(&loaded.receive(None).await)
+            ));
+        }
+        if let Ok(backup) = backup {
+            let restored = Box::pin(Paykit::restore(
+                w.env(&w.alice, store()),
+                PaykitConfig::default(),
+                &backup,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            ))
+            .await;
+            seen.push(format!("{name} restore: {}", told(&restored)));
+        }
+        let in_place = Box::pin(Paykit::restore(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            &clean,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await;
+        seen.push(format!(
+            "{name} in-place restore over it: {}",
+            told(&in_place)
+        ));
+    }
+    let corrupt = "Client(Store(Corrupt))";
+    assert_eq!(
+        seen,
+        [
+            format!("fk receive: {corrupt}"),
+            "fk notices: ok".into(),
+            format!("fk backup: {corrupt}"),
+            format!("fk load: {corrupt}"),
+            "fk in-place restore over it: Client(InvalidData(\"the backup layer of `paykit`: \
+             invalid retained block floor hold\"))"
+                .into(),
+            "notice receive: ok".into(),
+            format!("notice notices: {corrupt}"),
+            "notice backup: Client(InvalidData(\"the backup layer of `paykit`: Paykit's local \
+             state in the backup holds a key the SDK doesn't write\"))"
+                .into(),
+            "notice load: ok".into(),
+            "notice loaded receive: ok".into(),
+            "notice in-place restore over it: ok".into(),
+        ]
+    );
 }

@@ -6554,3 +6554,166 @@ async fn verdict(app: &Paykit) -> serde_json::Value {
         .unwrap();
     serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["d"]["verdict"].clone()
 }
+
+/// Another own app's phone writes a floor that reads, the wallet reads it, and then the
+/// wallet can no longer write the floor, the identity's data epoch moving past the keys it
+/// holds.
+async fn floor_read_then_unwritable(w: &World, wallet: &mut Paykit) {
+    let mut phone = payer_app(w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    floor_unwritable(w);
+    wallet.receive(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_blocked_return_owed_raise_takes_a_cancellation_from_the_unblocked_payee() {
+    // Paykit spec 8.1; Paykit wire 5.6, Raising: another app unblocks carol while the
+    // wallet can't write the floor, so the raise is owed. Her new requests wait for it, but
+    // her cancellation of a request she sent before the block is a stop, and goes.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let mut carol_shop = w
+        .join(
+            &w.carol,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let request = request_from(&mut carol_shop, w.alice_id(), draft("3", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet.block(&w.carol_id()).await.unwrap();
+    floor_read_then_unwritable(&w, &mut wallet).await;
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.carol_id()).await.unwrap();
+    w.clock.advance_ms(11 * MINUTE_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(unblock_raise_owed(&wallet).await);
+    let sale = carol_shop.payee_activity().await.unwrap()[0].record;
+    carol_shop.cancel_sent_request(&sale, None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(unblock_raise_owed(&wallet).await);
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Cancelled
+    );
+    assert!(w.rail.all_pay_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_blocked_return_allowance_accepted_while_a_raise_is_owed_pays_nothing_old() {
+    // Paykit wire 5.6, Raising; spec 8.1: bob's one-time request is open before the block.
+    // Another app unblocks him while the wallet's raise meets conflicts, so it is owed, and
+    // he accepts the wallet's Allowance meanwhile. The acceptance is taken under its own rules, but the
+    // request, dated before the raise owed, stays paid only by hand: nothing pays it.
+    let w = World::new();
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            AppScopes::new()
+                .allowance_execute()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    let mut shop = w
+        .join(
+            &w.bob,
+            "shop",
+            AppScopes::new().allowance().request().build().unwrap(),
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    Box::pin(
+        wallet.propose_executable_allowance(
+            w.bob_id(),
+            paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+                "asset": "btc", "lifetime_amount_limit": "100", "period_limits": [],
+                "per_payment_amount": null, "active_from": null, "expires_at": null,
+                "allowed_payment_endpoint_identifiers": null
+            }))
+            .unwrap(),
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    Box::pin(shop.receive(None)).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!wallet.request(&request).await.unwrap().manual_only);
+    wallet.block(&w.bob_id()).await.unwrap();
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.bob_id()).await.unwrap();
+    // The receive's batches meet `409 conflict`, the raise's retry included: the raise is
+    // owed, and the next try waits.
+    w.clock.advance_ms(11 * MINUTE_MS);
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
+    wallet.receive(None).await.unwrap();
+    assert!(unblock_raise_owed(&wallet).await);
+    let offer = shop.allowances().await.unwrap().pop().unwrap();
+    Box::pin(shop.accept_allowance(&offer.record))
+        .await
+        .unwrap();
+    w.clock.advance_ms(1_000);
+    wallet.receive(None).await.unwrap();
+    let allowance = wallet.allowances().await.unwrap()[0].clone();
+    assert_eq!(allowance.status, paykit_sdk::AllowanceStatus::Accepted);
+    assert!(wallet.request(&request).await.unwrap().manual_only);
+    let outcome = wallet
+        .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        !matches!(outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{outcome:?}"
+    );
+    let under = Box::pin(wallet.pay_under_allowance(&request, &allowance.record))
+        .await
+        .outcome;
+    assert!(
+        !matches!(under, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{under:?}"
+    );
+    assert!(w.rail.all_pay_calls().is_empty());
+}

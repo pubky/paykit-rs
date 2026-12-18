@@ -515,6 +515,27 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// The provider loss window the installation an in-place restore replaces keeps (`pl`), if
+/// any. A fresh destination has none.
+fn previous_loss_boundary(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<Option<crate::LossBoundary>, String> {
+    let mut kept = None;
+    for (k, value) in restoring
+        .previous_local_scan(key::LOSS_BOUNDARY.as_bytes())
+        .map_err(|_| "the installation's provider loss cannot be read")?
+    {
+        if k == key::LOSS_BOUNDARY.as_bytes() {
+            kept = Some(
+                state::restored::<crate::LossBoundary>(&k, &value, binder)
+                    .map_err(|_| "invalid provider loss boundary")?,
+            );
+        }
+    }
+    Ok(kept)
+}
+
 /// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
 /// A fresh destination has none.
 fn previous_pending_unblocks(
@@ -812,6 +833,11 @@ pub(crate) fn restore_paykit_layer(
     let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
     // And its recorded loss: an in-place restore keeps it (Paykit spec 7.3).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
+    // And its loss window, which never moves earlier (Paykit spec 7.3): the backup's merged
+    // over it below, and the backup's statements kept only for the loss that window is of.
+    let previous_loss = previous_loss_boundary(restoring, &binder)?;
+    let mut backup_loss = None;
+    let mut statements = Vec::new();
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec
     // 8.1, 9).
@@ -1254,9 +1280,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::LossBoundary => {
-                state::restored::<crate::LossBoundary>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                backup_loss = Some(
+                    state::restored::<crate::LossBoundary>(&key, &value, &binder)
+                        .map_err(|_| unread())?,
+                );
                 continue;
             }
             StateKey::LossRecorded => {
@@ -1266,7 +1293,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::NotPaidBeforeLoss(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                statements.push(LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::SettledObligation(_) => {
@@ -2069,6 +2096,16 @@ pub(crate) fn restore_paykit_layer(
                     .map_err(|_| "a payment's method facts cannot be written")?,
             );
         }
+    }
+    if let Some(loss) = crate::loss::restored_loss(previous_loss, backup_loss) {
+        // The user's statements are of the backup's loss: none count for a newer one.
+        if backup_loss.is_some_and(|backup| backup.generation == loss.generation) {
+            writes.extend(statements);
+        }
+        writes.push(
+            state::local_put(key::LOSS_BOUNDARY, &loss)
+                .map_err(|_| "the provider loss boundary cannot be written")?,
+        );
     }
     if let Some(recorded) = loss_recorded {
         writes.push(

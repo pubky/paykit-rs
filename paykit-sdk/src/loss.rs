@@ -284,6 +284,22 @@ fn writes_over(kept: Option<LossBoundary>, boundary: LossBoundary) -> Result<Vec
     })
 }
 
+/// The loss window an in-place restore keeps (Paykit spec 7.3): of the installation's,
+/// `previous`, and the backup's, the newer loss, its window the later of the two, so it never
+/// moves earlier. A fresh destination has no `previous`.
+pub(crate) fn restored_loss(
+    previous: Option<LossBoundary>,
+    backup: Option<LossBoundary>,
+) -> Option<LossBoundary> {
+    match (previous, backup) {
+        (Some(previous), Some(backup)) if previous.generation > backup.generation => {
+            Some(previous.over(Some(&backup)))
+        }
+        (Some(previous), Some(backup)) => Some(backup.over(Some(&previous))),
+        (previous, backup) => previous.or(backup),
+    }
+}
+
 /// The loss that decides the doubt: the boundary kept, or the client's view of a newer loss
 /// it follows; and whether the user's statements count, which they do for the kept one only.
 pub(crate) struct Decisive {
@@ -565,12 +581,19 @@ impl Paykit {
     /// hasn't stated a one-time request wasn't paid before it. An unresolved Billing Period
     /// remains held even after user confirmation. `request` is `None` for one the app holds
     /// no copy of, which it can't place.
+    ///
+    /// The statement counts only for `by` the user: an automatic payment, and a resume's
+    /// repeat, the repeat of an attempt the user started included, are judged without it,
+    /// since nothing a user states or consents to releases an automatic payment or a repeat
+    /// (Paykit spec 7.3, Consent to one attempt).
     pub(crate) async fn loss_doubt(
         &self,
         obligation: &[u8; 32],
         request: Option<&StoredMessage>,
         period: Option<PeriodRef>,
+        by: pubky_dispatch_client::app::Initiator,
     ) -> Result<LossDoubt> {
+        let statements = by == pubky_dispatch_client::app::Initiator::User;
         match self.loss_state().await? {
             LossState::None => Ok(LossDoubt::None),
             LossState::Unverified { real, .. } => Ok(LossDoubt::Unverified {
@@ -580,7 +603,8 @@ impl Paykit {
                 if !loss.boundary.uncertain(request) {
                     return Ok(LossDoubt::None);
                 }
-                if period.is_none()
+                if statements
+                    && period.is_none()
                     && loss.statements_count
                     && self
                         .local_get::<bool>(&key::not_paid_before_loss(obligation))
@@ -594,7 +618,8 @@ impl Paykit {
         }
     }
 
-    /// Whether a provider loss leaves `obligation` in doubt ([`Paykit::loss_doubt`]).
+    /// Whether a provider loss leaves `obligation` in doubt for the user
+    /// ([`Paykit::loss_doubt`]): the request's status, which shows what the user may pay.
     pub(crate) async fn in_doubt_after_loss(
         &self,
         obligation: &[u8; 32],
@@ -602,7 +627,12 @@ impl Paykit {
         period: Option<PeriodRef>,
     ) -> Result<bool> {
         Ok(self
-            .loss_doubt(obligation, request, period)
+            .loss_doubt(
+                obligation,
+                request,
+                period,
+                pubky_dispatch_client::app::Initiator::User,
+            )
             .await?
             .is_doubtful())
     }
@@ -655,8 +685,8 @@ impl Paykit {
     /// Record the user's statement about a one-time obligation before `loss`, the provider loss its
     /// doubt named when the user was shown it (Paykit spec 7.3): its doubt after the loss
     /// ends, for it alone, so a payment of it by hand goes as any other, the claim's own doubt
-    /// still counting. It lifts no automatic payment: the obligation stays dated before the
-    /// floor rewritten after the loss (`crate::floor`). The host asks only after showing the user that another own app may
+    /// still counting. It lifts no automatic payment and no repeat of one: those are judged
+    /// without it ([`Paykit::loss_doubt`]). The host asks only after showing the user that another own app may
     /// have paid it at the old service: the obligation is the one a
     /// [`crate::Refusal::MayBePaid`] showed with [`crate::PaymentDoubt::before_loss`]. A
     /// payment the user makes over that doubt instead
@@ -704,6 +734,42 @@ mod tests {
 
     const DECLARED: u64 = NOW + 1_000_000;
     const UNTIL: u64 = DECLARED + 70_000;
+
+    #[test]
+    fn test_loss_restored_window_never_moves_earlier() {
+        let first = boundary();
+        let second = LossBoundary {
+            generation: 3,
+            declared_at_ms: DECLARED + 5_000,
+            uncertain_until_ms: UNTIL + 5_000,
+        };
+        let longer = LossBoundary {
+            uncertain_until_ms: UNTIL + 9_000,
+            ..first
+        };
+        // The installation's newer loss stands over an older backup's, and the reverse.
+        assert_eq!(restored_loss(Some(second), Some(first)), Some(second));
+        assert_eq!(restored_loss(Some(first), Some(second)), Some(second));
+        // The same loss keeps the later window, whichever holds it.
+        assert_eq!(restored_loss(Some(longer), Some(first)), Some(longer));
+        assert_eq!(restored_loss(Some(first), Some(longer)), Some(longer));
+        // An older loss's longer window still raises a newer one's.
+        let raised = restored_loss(
+            Some(LossBoundary {
+                uncertain_until_ms: UNTIL + 99_000,
+                ..first
+            }),
+            Some(second),
+        )
+        .unwrap();
+        assert_eq!(
+            (raised.generation, raised.uncertain_until_ms),
+            (3, UNTIL + 99_000)
+        );
+        assert_eq!(restored_loss(None, Some(first)), Some(first));
+        assert_eq!(restored_loss(Some(first), None), Some(first));
+        assert_eq!(restored_loss(None, None), None);
+    }
 
     fn boundary() -> LossBoundary {
         LossBoundary {

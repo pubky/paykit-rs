@@ -2315,8 +2315,8 @@ impl Paykit {
     /// [`Refusal::AllowanceEnded`] (ended, or its terms expired), [`Refusal::AllowanceConflicted`],
     /// [`Refusal::Rejected`], [`Refusal::Usage`] (this app isn't its executor, or the request
     /// is another counterparty's) and [`Refusal::NotAutomatic`] (outside its terms, its
-    /// lifetime limit used up with nothing reserved that could come back, set up before a provider
-    /// loss and never granted here, or a one-time request after a provider loss) stop
+    /// lifetime limit used up with nothing reserved that could come back, or set up before a
+    /// provider loss and never granted here) stop
     /// automatic payment for good; [`Refusal::ScopeMissing`] stops it
     /// until the signer renews this app's certificate with the scope;
     /// [`Refusal::AllowanceConfirmationNeeded`] waits for the
@@ -4036,7 +4036,10 @@ impl Paykit {
         let (pending_at_method, other_app_failed) =
             self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
-        let loss_doubt = self.loss_doubt(obligation, Some(request), period).await?;
+        // An automatic payment is judged without the user's statement (Paykit spec 7.3).
+        let loss_doubt = self
+            .loss_doubt(obligation, Some(request), period, by)
+            .await?;
         if period.is_some() && loss_doubt.is_doubtful() {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.3, 8.2: the Billing Period may have been paid early before the provider loss".into(),
@@ -8388,6 +8391,24 @@ impl Paykit {
         Ok(Some(PayOutcome::Uncertain { attempt_id }))
     }
 
+    /// Whether a provider loss leaves `entry`'s one-time request in doubt for an automatic
+    /// payment ([`Paykit::loss_doubt`], the user's statement not counting; Paykit spec 7.3).
+    /// A Billing Period's doubt is [`Paykit::period_recovery_held`]; a payment without a
+    /// request has none.
+    async fn automatic_loss_held(&self, entry: &JournalEntry) -> Result<bool> {
+        if entry.period()?.is_some() {
+            return Ok(false);
+        }
+        let Some(request) = entry.request.as_ref() else {
+            return Ok(false);
+        };
+        let stored = request.stored(&self.identity())?;
+        Ok(self
+            .loss_doubt(&entry.obligation, Some(&stored), None, Initiator::Automatic)
+            .await?
+            .is_doubtful())
+    }
+
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer
     /// be paid (Paykit spec 8.1): this app keeps a stop for it, or the request record the
     /// Dispatch holds, read again, shows it cancelled or rejected, or isn't there (a `404`
@@ -9277,6 +9298,13 @@ impl Paykit {
                 return Ok(stop);
             }
             if on_heap(|| self.period_recovery_held(entry)).await? {
+                return Ok(FinalCheck::Hold);
+            }
+            // A one-time request a provider loss leaves in doubt goes only by hand: an
+            // automatic handoff and a resume's repeat, the repeat of an attempt the user
+            // started over that doubt included, are held, whatever the user stated (Paykit
+            // spec 7.3, Consent to one attempt).
+            if by == Initiator::Automatic && self.automatic_loss_held(entry).await? {
                 return Ok(FinalCheck::Hold);
             }
             // Whether the Dispatch's answer confirms the document checked, and whether it learned
