@@ -3078,29 +3078,28 @@ pub(crate) fn make_room_for_reply(
     for (key, kept) in existing {
         let (reply, _) = kept_with_time(cx, &kept)?;
         let from = reply.sender();
-        // A proof of a payment without a request whose batch opening its record the client
-        // keeps counts no more in the bounds and is never dropped for them (Paykit spec 8.4,
-        // "Opened once verified").
-        if opening_kept_in_step(cx, &reply)? {
+        let Some(crate::state::StateKey::KeptReply { record, .. }) =
+            crate::state::StateKey::parse(key.as_bytes())
+        else {
+            return Err(Fail::corrupt());
+        };
+        // The proof of a payment without a request that opens its record counts no more in
+        // the bounds and is never dropped for them (Paykit spec 8.4, "Opened once
+        // verified").
+        if opens_record_in_step(cx, &record, &reply)? {
             continue;
         }
         *counts.entry(from).or_default() += 1;
-        if crate::allowances::is_allowance_response(reply.body()) {
-            let Some(crate::state::StateKey::KeptReply { record, .. }) =
-                crate::state::StateKey::parse(key.as_bytes())
-            else {
-                return Err(Fail::corrupt());
-            };
-            if kept.pending_source.is_some()
+        if crate::allowances::is_allowance_response(reply.body())
+            && (kept.pending_source.is_some()
                 || cx.record_at(&record)?.is_some()
-                || crate::allowances::holds_pending_answer(cx, &reply)?
-            {
-                let group = groups.entry(record).or_default();
-                if group.is_empty() {
-                    *counts.entry(from).or_default() -= 1;
-                }
-                group.push(members.len());
+                || crate::allowances::holds_pending_answer(cx, &reply)?)
+        {
+            let group = groups.entry(record).or_default();
+            if group.is_empty() {
+                *counts.entry(from).or_default() -= 1;
             }
+            group.push(members.len());
         }
         members.push(Member {
             key,
@@ -3116,9 +3115,6 @@ pub(crate) fn make_room_for_reply(
         };
         group.push(members.len());
     }
-    let Some(donor) = overflow_sender(&counts, &sender, 1) else {
-        return Ok(());
-    };
     let arriving = members.len();
     members.push(Member {
         key: String::new(),
@@ -3131,67 +3127,131 @@ pub(crate) fn make_room_for_reply(
             cx.received_order(x, y)
         })
     };
-    let mut exempt = BTreeSet::new();
-    let mut uncertain = BTreeSet::<usize>::new();
-    for group in groups.values().filter(|g| members[g[0]].sender == donor) {
-        if let Some(first) = crate::records::first_received(group, compare) {
-            exempt.insert(group[first]);
-        } else {
-            uncertain.extend(group.iter().copied());
+    // As many go as bring the pool, the incoming reply in it, within both bounds: more than
+    // one when it stood over them, as after an exemption ended (Paykit spec 8.1, "Replies
+    // before their record": no committed pool above either bound).
+    let mut dropped = Vec::new();
+    let mut incoming_dropped = false;
+    loop {
+        // The incoming reply's own bounds first; then another sender left over its bound, as
+        // by an exemption that ended, comes back within it too, as far as that can go now.
+        let (donor, other) = match overflow_sender(&counts, &sender, usize::from(!incoming_dropped))
+        {
+            Some(donor) => (donor, false),
+            None => match counts
+                .iter()
+                .find(|(_, count)| **count > MAX_KEPT_REPLIES_PER_SENDER)
+            {
+                Some((from, _)) => (*from, true),
+                None => break,
+            },
+        };
+        let mut exempt = BTreeSet::new();
+        let mut uncertain = BTreeSet::<usize>::new();
+        for group in groups.values().filter(|g| members[g[0]].sender == donor) {
+            let live: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|i| !dropped.iter().any(|(d, _)| d == i))
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            if let Some(first) = crate::records::first_received(&live, compare) {
+                exempt.insert(live[first]);
+            } else {
+                uncertain.extend(live.iter().copied());
+            }
         }
+        let candidates: Vec<_> = (0..members.len())
+            .filter(|i| {
+                members[*i].sender == donor
+                    && !exempt.contains(i)
+                    && !dropped.iter().any(|(d, _)| d == i)
+                    && !(incoming_dropped && *i == arriving)
+            })
+            .collect();
+        let first = crate::records::first_received(&candidates, compare);
+        let index = match first {
+            Some(first) if !uncertain.contains(&candidates[first]) => candidates[first],
+            // Another sender's excess that can't be told apart now waits for a later
+            // admission; it never holds up this one.
+            _ if other => break,
+            _ => return Err(Fail::AwaitAdmission),
+        };
+        // The incoming reply counts in `overflow_sender`'s `additional` while it is to be
+        // kept, never in `counts`.
+        if index == arriving {
+            incoming_dropped = true;
+            continue;
+        }
+        if let Some(count) = counts.get_mut(&donor) {
+            *count = count.saturating_sub(1);
+        }
+        dropped.push((index, other));
     }
-    let candidates: Vec<_> = (0..members.len())
-        .filter(|i| members[*i].sender == donor && !exempt.contains(i))
-        .collect();
-    let index = candidates
-        [crate::records::first_received(&candidates, compare).ok_or(Fail::AwaitAdmission)?];
-    if uncertain.contains(&index) {
-        return Err(Fail::AwaitAdmission);
+    let mut marks = Vec::with_capacity(dropped.len() + 1);
+    for (index, other) in dropped {
+        let gone = &members[index];
+        match cx.forget_processed(gone.sender, &gone.msg_id) {
+            Ok(_) => {}
+            // Another sender's excess whose earlier effect is still owed stays for now.
+            Err(AppError::Refused(ClientRefusal::NotNow(_))) if other => continue,
+            // Its earlier effect is still owed. Keep both the pair and the reply
+            // while the incoming entry waits for admission.
+            Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Err(Fail::AwaitAdmission),
+            // Past the step's bound on local writes: the context marks the step, and the
+            // client stores the entry as too large, applying none of it (`keep_local`).
+            Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
+            Err(error) => return Err(error.into()),
+        }
+        keep_local(
+            cx,
+            LocalWrite::Delete {
+                key: gone.key.as_bytes().to_vec(),
+            },
+        );
+        marks.push((gone.sender, (gone.at.0, gone.at.0)));
     }
-    let dropped = &members[index];
-    let from = dropped.sender;
-    let at = dropped.at.0;
-    if index == arriving {
-        mark_dropped(cx, [(from, (at, at))])?;
+    if incoming_dropped {
+        let at = members[arriving].at.0;
+        marks.push((sender, (at, at)));
+        mark_dropped(cx, marks)?;
         return Err(Fail::Consume);
     }
-    match cx.forget_processed(from, &dropped.msg_id) {
-        Ok(_) => {}
-        // Its earlier effect is still owed. Keep both the pair and the reply
-        // while the incoming entry waits for admission.
-        Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Err(Fail::AwaitAdmission),
-        // Past the step's bound on local writes: the context marks the step, and the
-        // client stores the entry as too large, applying none of it (`keep_local`).
-        Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
-        Err(error) => return Err(error.into()),
-    }
-    let kept_key = &dropped.key;
-    keep_local(
-        cx,
-        LocalWrite::Delete {
-            key: kept_key.as_bytes().to_vec(),
-        },
-    );
-    mark_dropped(cx, [(from, (at, at))])
+    mark_dropped(cx, marks)
 }
 
-/// Whether `reply` is a proof of a payment without a request that a batch the client keeps
-/// opens its record with: its own later write (`hw/`), or a receipt's that names exactly this
-/// proof (`ob/`, [`crate::waiting::OpeningBatch`]). Only that proof is outside the bounds;
-/// the record's other proofs count (Paykit spec 8.4, "Opened once verified"). The step can't
-/// ask the client about the batch, so a marker that names one waiting counts as kept.
-fn opening_kept_in_step(cx: &mut ReceiveContext<'_>, reply: &StoredMessage) -> Result<bool, Fail> {
+/// Whether `reply`, kept for `record`, is the proof of a payment without a request that
+/// opens that record, while the app holds nothing there: the proof a batch the client keeps
+/// opens it with, its own later write (`hw/`) or a receipt's naming it (`ob/`,
+/// [`crate::waiting::OpeningBatch`]), or else the proof the user picked to open it
+/// (`wp/`, [`crate::waiting::PayerPick`]), which opens it at the next pass. Only that
+/// proof is outside the bounds; the record's other proofs count, and so does a later write
+/// to a record already open, which updates it (Paykit spec 8.1, "Replies before their
+/// record"; 8.4, "Opened once verified"). The step can't ask the client about the batch,
+/// so a marker that names one waiting counts as kept.
+fn opens_record_in_step(
+    cx: &mut ReceiveContext<'_>,
+    record: &[u8; 32],
+    reply: &StoredMessage,
+) -> Result<bool, Fail> {
     if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
         return Ok(false);
     }
+    if holds_activity(cx.record_at(record)?.as_ref()) {
+        return Ok(false);
+    }
     let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+    if state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
+        || state::cx_get::<crate::waiting::OpeningBatch>(cx, &key::opening_batch(&sender, msg_id))?
+            .is_some()
+    {
+        return Ok(true);
+    }
     Ok(
-        state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
-            || state::cx_get::<crate::waiting::OpeningBatch>(
-                cx,
-                &key::opening_batch(&sender, msg_id),
-            )?
-            .is_some(),
+        state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(record))?
+            .is_some_and(|pick| pick.sender == sender && pick.msg_id == *msg_id),
     )
 }
 
@@ -3675,6 +3735,9 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // A proof of a payment without a request given up below may leave its record waiting
+        // for nothing: its pick and the notice asking for one go then (Paykit spec 8.4).
+        let mut gave_up_proof = false;
         for (order, rest, kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
@@ -3752,6 +3815,7 @@ impl Paykit {
                         .await?
                 {
                     let end = if unrequested {
+                        gave_up_proof = true;
                         crate::stored::KeptEnd::GivenUp(crate::notices::GivenUpOrigin::KeptReply)
                     } else {
                         crate::stored::KeptEnd::Retired
@@ -3874,6 +3938,10 @@ impl Paykit {
             {
                 self.give_up(&kept_key, &reply).await?;
             }
+        }
+        if gave_up_proof {
+            let waiting = self.waiting().await?;
+            self.clear_stale_picks(&waiting).await?;
         }
         Ok(())
     }

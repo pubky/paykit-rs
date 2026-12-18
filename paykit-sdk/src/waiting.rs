@@ -200,6 +200,16 @@ pub(crate) fn unrequested_target(
     Some((target, settled))
 }
 
+/// The local key of the notice that `record` waits for the user's pick
+/// ([`crate::SettlementSubject::PickNeeded`]).
+fn pick_needed(record: &[u8; 32]) -> String {
+    format!(
+        "{}{}",
+        key::SETTLEMENT_NOTICES,
+        crate::SettlementSubject::PickNeeded { record: *record }.path()
+    )
+}
+
 impl Paykit {
     /// Every proof of a payment without a request this app keeps for a record it holds
     /// nothing at, in the order its inbox accepted them (Paykit spec 8.4), with why each
@@ -575,35 +585,8 @@ impl Paykit {
     /// proofs kept for it in the same pass. A stored entry's proof is opened by its own
     /// placement (`stored.rs`), through [`Paykit::may_open`].
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
-        // A pick goes with the write that opens its record; one left over a record opened
-        // otherwise, such as by a stored entry's proof or another own app, goes here, as
-        // does one whose proofs all went, given up or dropped.
         let waiting = self.waiting().await?;
-        for (rest, _) in self.local_scan::<PayerPick>(key::PAYER_PICKS).await? {
-            let at = format!("{}{rest}", key::PAYER_PICKS);
-            let Some(StateKey::PayerPick(record)) = StateKey::parse(at.as_bytes()) else {
-                return Err(PaykitError::corrupt());
-            };
-            if !waiting.iter().any(|w| w.record == record) {
-                self.local_delete(&at).await?;
-            }
-        }
-        // So does the notice that a record waits for a pick, once it no longer waits.
-        let notices = format!("{}pick/", key::SETTLEMENT_NOTICES);
-        for (rest, _) in self
-            .local_scan::<crate::notices::KeptNotice>(&notices)
-            .await?
-        {
-            let at = format!("{notices}{rest}");
-            let Some(StateKey::SettlementNotice(crate::SettlementSubject::PickNeeded { record })) =
-                StateKey::parse(at.as_bytes())
-            else {
-                return Err(PaykitError::corrupt());
-            };
-            if !waiting.iter().any(|w| w.record == record) {
-                self.local_delete(&at).await?;
-            }
-        }
+        self.clear_stale_picks(&waiting).await?;
         let all = waiting;
         // One record of a settlement opens per pass: the others are judged against it at the
         // next.
@@ -636,7 +619,11 @@ impl Paykit {
                 ProofWait::OpeningPending => {
                     decided.insert(one.settlement.clone());
                 }
-                ProofWait::PaidByOther => self.end_pick_of(one).await?,
+                // Another sender paid: nothing is left to pick for this record.
+                ProofWait::PaidByOther => {
+                    self.end_pick_of(one).await?;
+                    self.local_delete(&pick_needed(&one.record)).await?;
+                }
                 ProofWait::PayerToPick { .. } => {
                     self.raise_settlement_notice(
                         crate::SettlementSubject::PickNeeded { record: one.record },
@@ -645,6 +632,38 @@ impl Paykit {
                     .await?;
                 }
                 ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear the picks and pick notices of records no proof in `waiting` waits for any more:
+    /// opened otherwise, such as by a stored entry's proof or another own app, or whose
+    /// proofs all went, given up or dropped (Paykit spec 8.4, "Who paid").
+    pub(crate) async fn clear_stale_picks(&mut self, waiting: &[Waiting]) -> Result<()> {
+        for (rest, _) in self.local_scan::<PayerPick>(key::PAYER_PICKS).await? {
+            let at = format!("{}{rest}", key::PAYER_PICKS);
+            let Some(StateKey::PayerPick(record)) = StateKey::parse(at.as_bytes()) else {
+                return Err(PaykitError::corrupt());
+            };
+            if !waiting.iter().any(|w| w.record == record) {
+                self.local_delete(&at).await?;
+            }
+        }
+        // The notice that a record waits for a pick goes once it no longer waits.
+        let notices = format!("{}pick/", key::SETTLEMENT_NOTICES);
+        for (rest, _) in self
+            .local_scan::<crate::notices::KeptNotice>(&notices)
+            .await?
+        {
+            let at = format!("{notices}{rest}");
+            let Some(StateKey::SettlementNotice(crate::SettlementSubject::PickNeeded { record })) =
+                StateKey::parse(at.as_bytes())
+            else {
+                return Err(PaykitError::corrupt());
+            };
+            if !waiting.iter().any(|w| w.record == record) {
+                self.local_delete(&at).await?;
             }
         }
         Ok(())
@@ -737,6 +756,8 @@ impl Paykit {
             );
         }
         for at_record in records {
+            // Nothing is left to pick for any record of the settlement once one opens.
+            tx.delete(&pick_needed(&at_record));
             let at = key::payer_pick(&at_record);
             tx.delete(&at);
             let Some(pick) = self.local_get::<PayerPick>(&at).await? else {
