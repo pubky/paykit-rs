@@ -16,6 +16,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   for good, also after an earlier resume. `ResumeUnavailable::GrantChanged`
   covers any later write of the Allowance record in this release (Paykit
   spec 8.3, Resuming on confirmation; Ends reach the executor).
+- An Allowance resume binds what the user saw: the confirmation is refused
+  with the new offer whenever the figures, or the period they are for,
+  differ; it is taken only while the terms are active, by the same rule as
+  every automatic payment; and it needs the own `identity.json` confirmed by
+  a read in the same call (`Refusal::IdentityUnavailable` otherwise, to retry).
+  What a confirmation counted spent stays spent on every later read, also one
+  with a complete history after a later restore; a `totals.failed` item it
+  counted needs no claim read; and the confirmed totals stand for compactions
+  this installation holds no receipt for. A payment method without lasting
+  history gives no own lookups, so no resume is offered for it:
+  `ResumeUnavailable::NoLastingLookups` (Paykit spec 8.3, Resuming on
+  confirmation; Own lookups outside a restore).
 - An Allowance resumes after a phone restore on one confirmation by the
   user (Paykit spec 8.3, Resuming on confirmation). Without a complete
   payment history from the wallet, a restored executor now refuses with
