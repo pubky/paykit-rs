@@ -295,16 +295,29 @@ const SENT_ON_SEND: &str = "each send has the Dispatch client authenticate every
                             several times over, as it queues the request and flushes the \
                             outbox";
 
-/// Why a receive reads every processed message.
-const PROCT_ON_RECEIVE: &str = "the feed read prunes the processed message pairs by scanning \
-                                them (`proct/`)";
-
 /// Why a receive reads every processed message and message it sent.
 const PROCT_AND_SENT_ON_RECEIVE: &str = "the feed read scans every processed message pair \
                                          (`proct/`), as on the records axis, and its flush of \
                                          the outbox has the Dispatch client authenticate every \
                                          message copy it keeps from the last 30 days (`sent/`, \
                                          its `retained_copies`)";
+
+/// Why a receive of a request reads the index of requests not yet accepted as well.
+const PROCT_AND_COUNTED_ON_RECEIVE: &str = "the feed read prunes the processed message pairs by \
+                                           scanning them (`proct/`), and the request is judged \
+                                           by the limit on requests not yet accepted, which \
+                                           reads the index of the counted requests of the last \
+                                           30 days (`p/paykit/oc/`, Paykit spec 8.1), at most \
+                                           128 a sender";
+
+/// Why a receive of a request reads every processed message, message it sent and counted
+/// request.
+const PROCT_SENT_AND_COUNTED_ON_RECEIVE: &str =
+    "the feed read scans every processed message pair (`proct/`), as on the records axis, its \
+     flush of the outbox has the Dispatch client authenticate every message copy it keeps \
+     from the last 30 days (`sent/`, its `retained_copies`), and the request is judged by the \
+     limit on requests not yet accepted, which reads the index of the counted requests of \
+     the last 30 days (`p/paykit/oc/`, Paykit spec 8.1), at most 128 a sender";
 
 /// Every known growth, on the scripted backend.
 pub const GROWTH_GAPS: &[GrowthGap] = &[
@@ -329,25 +342,25 @@ pub const GROWTH_GAPS: &[GrowthGap] = &[
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Records,
-        store_calls: [211, 211],
-        entries: [40, 54],
-        families: &["proct/"],
-        reason: PROCT_ON_RECEIVE,
+        store_calls: [220, 220],
+        entries: [42, 70],
+        families: &["p/paykit/oc/", "proct/"],
+        reason: PROCT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Messages,
-        store_calls: [211, 211],
-        entries: [46, 102],
-        families: &["proct/", "sent/"],
-        reason: PROCT_AND_SENT_ON_RECEIVE,
+        store_calls: [220, 220],
+        entries: [48, 118],
+        families: &["p/paykit/oc/", "proct/", "sent/"],
+        reason: PROCT_SENT_AND_COUNTED_ON_RECEIVE,
         tracking: None,
     },
     GrowthGap {
         action: "receive_warm",
         axis: Axis::Journal,
-        store_calls: [211, 211],
+        store_calls: [220, 220],
         entries: [52, 150],
         families: &["proct/", "sent/"],
         reason: PROCT_AND_SENT_ON_RECEIVE,

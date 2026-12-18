@@ -7,6 +7,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A payer app records at most 128 requests not yet accepted from one sender,
+  and 512 from all senders together, in 30 days (Paykit spec 8.1, "Requests
+  not yet accepted"). A request past either count is not recorded, and the
+  host is told once per sender with the new `NoticeKind::RequestsNotRecorded`
+  (`WalletNoticeKind::RequestsNotRecorded` in the bindings), whose new
+  `request_count` and `most_counted` fields say which count was reached and,
+  for all senders, who holds the most. New public items: `RequestCount`
+  (`WalletRequestCount`), `MAX_OPEN_REQUESTS_PER_SENDER` and
+  `MAX_OPEN_REQUESTS`. Each notice is its own, by the time it was raised, so
+  acknowledging one never removes a later one. A request is refused only once
+  the records the wallet holds confirm the count.
 - The route solver is now the Paykit Router: the `paykit-solver` crate is
   `paykit-router` (`paykit_router`, with `RouterError` for `SolverError`), and
   its spec moved to `specs/router/router-modes.md`. Routing is unchanged.

@@ -65,8 +65,36 @@ pub enum WalletNoticeKind {
     /// restart or a restore (Paykit spec 4): withdraw again the endpoints it names to withdraw;
     /// ask the user before making its offers and payload changes again.
     PublicEndpointChangeNotPublished,
+    /// A request of `counterparty` wasn't recorded: the wallet holds as many requests not yet
+    /// accepted as the limit allows, of that sender or of all senders together, as
+    /// `request_count` says (Paykit spec 8.1). Nothing of it was kept. Told once per sender,
+    /// and again only after the wallet recorded a request of that sender since. For the count
+    /// of all senders, `most_counted` names the senders holding the most: the user can block
+    /// one that floods.
+    RequestsNotRecorded,
     /// A native case that this binding does not recognize.
     Other,
+}
+
+/// Which count a request left out reached (Paykit spec 8.1).
+#[derive(uniffi::Enum)]
+pub enum WalletRequestCount {
+    /// The sender's own: 128 requests not yet accepted.
+    Sender,
+    /// That of all senders together: 512.
+    AllSenders,
+    /// A native case that this binding does not recognize.
+    Other,
+}
+
+impl From<paykit_sdk::RequestCount> for WalletRequestCount {
+    fn from(count: paykit_sdk::RequestCount) -> Self {
+        match count {
+            paykit_sdk::RequestCount::Sender => Self::Sender,
+            paykit_sdk::RequestCount::AllSenders => Self::AllSenders,
+            _ => Self::Other,
+        }
+    }
 }
 impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
     fn from(k: paykit_sdk::NoticeKind) -> Self {
@@ -90,6 +118,7 @@ impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
             K::DroppedMessagesLost => Self::DroppedMessagesLost,
             K::FloorRaiseWaiting => Self::FloorRaiseWaiting,
             K::PublicEndpointChangeNotPublished => Self::PublicEndpointChangeNotPublished,
+            K::RequestsNotRecorded => Self::RequestsNotRecorded,
             _ => Self::Other,
         }
     }
@@ -273,6 +302,12 @@ pub struct WalletNotice {
     /// For `NoticeKind::StopNotRecorded`: the request or Allowance to stop again, always given
     /// for that kind and never for another.
     pub stop: Option<StopSubject>,
+    /// For `RequestsNotRecorded`: the count the request reached, always given for that kind
+    /// and never for another.
+    pub request_count: Option<WalletRequestCount>,
+    /// For `RequestsNotRecorded` at `AllSenders`: the senders holding the most counted
+    /// requests, most first, at most 8; empty otherwise.
+    pub most_counted: Vec<Vec<u8>>,
 }
 #[uniffi::export]
 impl NativeWallet {
@@ -321,6 +356,8 @@ impl NativeWallet {
                             .map(|id| id.as_str().to_owned())
                             .collect(),
                         stop: n.stop.map(Into::into),
+                        request_count: n.request_count.map(Into::into),
+                        most_counted: n.most_counted.iter().map(|s| s.to_vec()).collect(),
                     })
                     .collect())
             })
