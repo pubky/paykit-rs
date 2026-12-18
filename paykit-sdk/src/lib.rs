@@ -70,6 +70,7 @@ mod journal;
 mod loss;
 mod marks;
 mod notices;
+mod open_requests;
 mod outbound;
 mod outcomes;
 pub mod own_record;
@@ -115,6 +116,7 @@ pub use journal::{PaymentView, Stage};
 pub use loss::{LossBoundary, RecoveryMembers, RecoveryReport};
 pub use marks::MAX_DROPPED_MARKS;
 pub use notices::{Notice, NoticeKind, SettlementSubject, StopSubject};
+pub use open_requests::{RequestCount, MAX_OPEN_REQUESTS, MAX_OPEN_REQUESTS_PER_SENDER};
 pub use own_record::MAX_OWN_PUBLIC_ENDPOINTS;
 pub use pay::{
     BlockedPayment, CommitOutcome, ExecutionMode, ExecutorContext, ExecutorDecision,

@@ -78,6 +78,9 @@
 //! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and whether it has seen the record divergent, the durable divergence hold; both only grow, and an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
 //! | `rr` | the block floor raises this app owes, tried and left unwritten for a cause other than the divergence hold: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
 //! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); never restored | |
+//! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
+//! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
+//! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
 //! | `bk/<pubky>` | this app's block or unblock of `pubky` not yet shown by the list (`OwnBlockMark`): a block from before the Dispatch is asked, an unblock only with the batch the client keeps; a block counts until a read of the list shows it, and is written again at a receive while the client neither keeps nor applied its batch, a restored one too, since the kept batch stays with the device that kept it; an unblock counts for payments and held sends only while the client still keeps its batch, never for the spam rule, and isn't restored (Paykit spec 8.1) | |
 //! | `ra/<sender>` | signed recovery requests for dropped replies, their first-delivery outcomes and any unresolved original missing from a restore | |
 //! | `pd/<sender>` | a mark of a sender's replies dropped for the bounds on kept replies: the earliest and the latest acceptance among them, and when it was last asked to send them again (`marks.rs`); at most `MAX_DROPPED_MARKS` in each family of marks (`pd/`, `ud/`, `kw/`, `bd/`), and a restore refuses a backup holding more | |
@@ -210,6 +213,12 @@ impl Tx {
         self.writes.push(LocalWrite::Delete {
             key: key.as_bytes().to_vec(),
         });
+        self
+    }
+
+    /// Add `writes`, built already.
+    pub(crate) fn extend(&mut self, writes: Vec<LocalWrite>) -> &mut Self {
+        self.writes.extend(writes);
         self
     }
 
@@ -926,6 +935,44 @@ impl Stored for OwnBlockMark {
     }
 }
 
+impl sealed::Sealed for crate::open_requests::Counted {}
+
+/// A counted request record, in the window its acceptance time falls in.
+impl Stored for crate::open_requests::Counted {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::OpenRequest { window, .. }
+                if *window == crate::open_requests::window_of(self.accepted_at_ms) =>
+            {
+                Ok(())
+            }
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for crate::open_requests::AllowerOf {}
+
+impl sealed::Sealed for crate::open_requests::RequestsTold {}
+
+impl Stored for crate::open_requests::RequestsTold {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::RequestsTold(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
+impl Stored for crate::open_requests::AllowerOf {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::AllowerOf(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for crate::restore_held::HeldPass {}
 
 impl Stored for crate::restore_held::HeldPass {
@@ -955,6 +1002,9 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
+            | StateKey::LeftOut { .. }
+            | StateKey::FlaggedBehind
+            | StateKey::PeriodRecorded { .. }
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -1654,6 +1704,17 @@ impl StoredEntry {
     /// The claim the entry pays.
     pub(crate) fn obligation(&self) -> [u8; 32] {
         self.0.obligation
+    }
+
+    /// An entry as read from the journal.
+    #[cfg(test)]
+    pub(crate) fn of(entry: JournalEntry) -> Self {
+        Self(entry)
+    }
+
+    /// Whether the entry pays the request `hash` of `payee`, or one of its Billing Periods.
+    pub(crate) fn names_request(&self, payee: &[u8; 32], hash: &[u8; 32]) -> bool {
+        self.0.payee == *payee && self.0.request_hash().ok().flatten() == Some(*hash)
     }
 
     /// Whether the entry came back from a backup.
@@ -2449,6 +2510,8 @@ pub(crate) mod key {
     pub(crate) const SERVICE_TIME: &str = "sv";
     /// `lt`: a deny change or gap the client told, not followed by a read of the lists.
     pub(crate) const LISTS_TOLD: &str = "lt";
+    /// `lf`: a deny list gap told since the read the flagged senders' copy (`fg`) is from.
+    pub(crate) const FLAGGED_BEHIND: &str = "lf";
     pub(crate) const HELD_LISTS: &str = "lh/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";
     pub(crate) const MISSED_UNLISTED: &str = "ml";
@@ -2720,6 +2783,15 @@ pub(crate) mod key {
         format!("{STORED_NOTES}{}/{msg_id}", b64(sender))
     }
 
+    /// The marks of stored requests left out (`stored.rs`).
+    pub(crate) const LEFT_OUT: &str = "lo/";
+
+    /// The mark that the stored request `msg_id` of `sender` was left out by the limit on
+    /// requests not yet accepted, kept until its entry is forgotten.
+    pub(crate) fn left_out(sender: &[u8; 32], msg_id: &str) -> String {
+        format!("{LEFT_OUT}{}/{msg_id}", b64(sender))
+    }
+
     /// The batch the client keeps of the later write of `sender`'s message `msg_id`, which
     /// may still land (`stored.rs`, [`crate::stored::held_write`]).
     pub(crate) fn held_write(sender: &[u8; 32], msg_id: &str) -> String {
@@ -2832,6 +2904,59 @@ pub(crate) mod key {
 
     pub(crate) fn floor_opened(record_key: &[u8; 32]) -> String {
         format!("{FLOOR_OPENED}{}", b64(record_key))
+    }
+
+    /// The index of counted request records (`open_requests.rs`).
+    pub(crate) const OPEN_REQUESTS: &str = "oc/";
+
+    /// The counted request records whose request's acceptance falls in `window`.
+    pub(crate) fn open_requests_in(window: u64) -> String {
+        format!("{OPEN_REQUESTS}{}/", num(window))
+    }
+
+    /// The counted request record at `record_key`, in `window`.
+    pub(crate) fn open_request(window: u64, record_key: &[u8; 32]) -> String {
+        format!("{}{}", open_requests_in(window), b64(record_key))
+    }
+
+    /// The held payer Billing Period records of the request at `record_key`.
+    pub(crate) fn periods_recorded(record_key: &[u8; 32]) -> String {
+        format!("pb/{}/", b64(record_key))
+    }
+
+    /// The held payer Billing Period record of the request at `record_key` for the period
+    /// starting at `start` (seconds).
+    pub(crate) fn period_recorded(record_key: &[u8; 32], start: u64) -> String {
+        format!("{}{}", periods_recorded(record_key), num(start))
+    }
+
+    pub(crate) const ALLOWERS: &str = "oa/";
+
+    /// The Allowance at `record_key` under which the user is the Allower.
+    pub(crate) fn allower_of(record_key: &[u8; 32]) -> String {
+        format!("{ALLOWERS}{}", b64(record_key))
+    }
+
+    /// The marks of the senders' notices of requests not recorded (`open_requests.rs`).
+    pub(crate) const REQUESTS_TOLD: &str = "on/";
+
+    /// The mark that the host was told of `sender`'s requests left out.
+    pub(crate) fn requests_told(sender: &[u8; 32]) -> String {
+        format!("{REQUESTS_TOLD}{}", b64(sender))
+    }
+
+    /// The prefix of the notices that requests of `sender` were left out.
+    pub(crate) fn requests_not_recorded_of(sender: &[u8; 32]) -> String {
+        format!("{NOTICES}{}/not-recorded-", b64(sender))
+    }
+
+    /// The notice that a request of `sender` was left out.
+    pub(crate) fn requests_not_recorded(sender: &[u8; 32], raised_at_ms: u64) -> String {
+        format!(
+            "{NOTICES}{}/not-recorded-{}",
+            b64(sender),
+            num(raised_at_ms)
+        )
     }
 
     pub(crate) fn hold_confirmed(record_key: &[u8; 32], epoch: &crate::hold::HoldEpoch) -> String {
@@ -3115,6 +3240,8 @@ pub(crate) enum StateKey {
     ServiceTime,
     /// `lt`: a deny change or gap told and not followed by a read of the lists.
     ListsTold,
+    /// `lf`: a deny list gap told since the read the copy of the flagged senders is from.
+    FlaggedBehind,
     /// `lh/<record key>`: a list held over a record that didn't read.
     HeldList([u8; 32]),
     /// `side/<msg_id>`: the side of a message the app sent.
@@ -3203,6 +3330,28 @@ pub(crate) enum StateKey {
     /// `fo/<record key>`: a request record a read opened without `manual_only`, to check
     /// against the block floor once the read is done.
     FloorOpened([u8; 32]),
+    /// `oc/<window>/<record key>`: a request record that counts, in its window.
+    OpenRequest {
+        window: u64,
+        record: [u8; 32],
+    },
+    /// `oa/<record key>`: an Allowance under which the user is the Allower.
+    AllowerOf([u8; 32]),
+    /// `pb/<request record key>/<start>`: a held payer Billing Period record of the request
+    /// at that record key, for the period starting at `start` (seconds).
+    PeriodRecorded {
+        record: [u8; 32],
+        start: u64,
+    },
+    /// `on/<sender>`: the host was told of `sender`'s requests left out.
+    RequestsTold([u8; 32]),
+    /// `nt/<sender>/not-recorded-<raised_at_ms>`: the notice that a request of `sender` was
+    /// left out, raised at `raised_at_ms`: each its own, so acknowledging one never removes a
+    /// later one.
+    RequestsNotRecorded {
+        sender: [u8; 32],
+        raised_at_ms: u64,
+    },
     /// `nt/<counterparty>/lost-<from_ms>`: the notice that messages dropped for a block
     /// can no longer come back.
     BlockedLost {
@@ -3227,6 +3376,12 @@ pub(crate) enum StateKey {
     },
     /// `se/<sender>/<msg_id>`: a stored entry's message to write later.
     StoredNote {
+        sender: [u8; 32],
+        msg_id: String,
+    },
+    /// `lo/<sender>/<msg_id>`: a stored request left out by the limit on requests not yet
+    /// accepted, until its entry is forgotten.
+    LeftOut {
         sender: [u8; 32],
         msg_id: String,
     },
@@ -3373,6 +3528,7 @@ impl StateKey {
             "lu" => Self::ListsReadUnder,
             "sv" => Self::ServiceTime,
             "lt" => Self::ListsTold,
+            "lf" => Self::FlaggedBehind,
             "dl" => Self::Denied,
             "fg" => Self::Flagged,
             "fk" => Self::FloorKept,
@@ -3496,6 +3652,22 @@ impl StateKey {
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
+                    "oc" => {
+                        let (window, record) = rest.split_once('/')?;
+                        Self::OpenRequest {
+                            window: number(window)?,
+                            record: b64_32(record)?,
+                        }
+                    }
+                    "oa" => Self::AllowerOf(b64_32(rest)?),
+                    "pb" => {
+                        let (record, start) = rest.split_once('/')?;
+                        Self::PeriodRecorded {
+                            record: b64_32(record)?,
+                            start: number(start)?,
+                        }
+                    }
+                    "on" => Self::RequestsTold(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
                     "side" => Self::Side(msg_id(rest)?),
                     "ex" => Self::SendExemption(msg_id(rest)?),
@@ -3646,6 +3818,13 @@ impl StateKey {
                             msg_id: msg_id(id)?,
                         }
                     }
+                    "lo" => {
+                        let (sender, id) = rest.split_once('/')?;
+                        Self::LeftOut {
+                            sender: b64_32(sender)?,
+                            msg_id: msg_id(id)?,
+                        }
+                    }
                     "hw" => {
                         let (sender, id) = rest.split_once('/')?;
                         Self::HeldWrite {
@@ -3679,6 +3858,14 @@ impl StateKey {
                                 to: b64_32(to)?,
                                 msg_id: msg_id(id)?,
                                 hash: b64_32(hash)?,
+                            });
+                        }
+                        if let (Some(sender), Some(at)) =
+                            (b64_32(attempt), tag.strip_prefix("not-recorded-"))
+                        {
+                            return Some(Self::RequestsNotRecorded {
+                                sender,
+                                raised_at_ms: number(at)?,
                             });
                         }
                         if let (Some(counterparty), Some(from)) =
@@ -4658,6 +4845,7 @@ mod tests {
             (key::LISTS_READ_UNDER.into(), StateKey::ListsReadUnder),
             (key::SERVICE_TIME.into(), StateKey::ServiceTime),
             (key::LISTS_TOLD.into(), StateKey::ListsTold),
+            (key::FLAGGED_BEHIND.into(), StateKey::FlaggedBehind),
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
             (key::payer_pick(&pubky), StateKey::PayerPick(pubky)),
@@ -4788,6 +4976,29 @@ mod tests {
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
             (key::floor_opened(&pubky), StateKey::FloorOpened(pubky)),
             (
+                key::open_request(3, &pubky),
+                StateKey::OpenRequest {
+                    window: 3,
+                    record: pubky,
+                },
+            ),
+            (key::allower_of(&pubky), StateKey::AllowerOf(pubky)),
+            (
+                key::period_recorded(&pubky, 6),
+                StateKey::PeriodRecorded {
+                    record: pubky,
+                    start: 6,
+                },
+            ),
+            (key::requests_told(&pubky), StateKey::RequestsTold(pubky)),
+            (
+                key::requests_not_recorded(&pubky, 4),
+                StateKey::RequestsNotRecorded {
+                    sender: pubky,
+                    raised_at_ms: 4,
+                },
+            ),
+            (
                 key::blocked_lost(&pubky, 9),
                 StateKey::BlockedLost {
                     counterparty: pubky,
@@ -4797,6 +5008,13 @@ mod tests {
             (
                 key::stored_note(&pubky, id),
                 StateKey::StoredNote {
+                    sender: pubky,
+                    msg_id: id.into(),
+                },
+            ),
+            (
+                key::left_out(&pubky, id),
+                StateKey::LeftOut {
                     sender: pubky,
                     msg_id: id.into(),
                 },

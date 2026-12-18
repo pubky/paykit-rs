@@ -87,6 +87,7 @@ use crate::receive::{
 use crate::records::{list_target, KeptMessage};
 use crate::requests::{RequestRef, RequestStatus, RequestView};
 
+use crate::open_requests::StoredJudgement;
 use crate::state::{key, StateKey, Tx};
 
 /// Whether a kept message is in its record ([`Paykit::place_note`]).
@@ -609,7 +610,8 @@ impl Paykit {
                 self.note_stored(*stored_id, &mut tx).await?
             }
             AppEvent::ReleasedDuplicate { sender, msg_id, .. } => {
-                tx.delete(&key::stored_note(sender, msg_id));
+                tx.delete(&key::stored_note(sender, msg_id))
+                    .delete(&key::left_out(sender, msg_id));
                 true
             }
             // A copy dropped while it waited for a scope key. Its sender is asked
@@ -728,6 +730,13 @@ impl Paykit {
         if self.stored_note(&note_key).await?.is_some() {
             return Ok(true);
         }
+        // A request the limit left out, told of again, as a restore does with the entry its
+        // backup carried before the entry was forgotten: its note is kept placed, so the
+        // entry is forgotten and the request never judged again (Paykit spec 8.1).
+        let left_out = self
+            .local_get::<bool>(&key::left_out(&entry.sender, &stored.message().msg_id))
+            .await?
+            .is_some();
         match self.place_of(&stored, entry.seq).await? {
             None => return Ok(false),
             // Held as a list whose record doesn't read is held at its first read, and its
@@ -773,7 +782,7 @@ impl Paykit {
             } else {
                 KeptMessage::taken(&stored, entry.seq)
             },
-            placed: false,
+            placed: left_out,
         };
         tx.put(&note_key, &note)?;
         Ok(true)
@@ -1101,6 +1110,27 @@ impl Paykit {
             notes.push((note.message.order()?, note_key, note, message));
         }
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // A deny list gap told since the read the copy of the flagged senders is from leaves
+        // that copy behind the lists (`lf`), and a stored request isn't judged by the spam
+        // rule on it: with one waiting, the lists are read once now, so the deny list, the
+        // flagged senders and the read's time come from one read. Lists too large for one
+        // commit (`receive::lists_not_kept`), or a read that fails, leave the request
+        // waiting, given up at its days (Paykit spec 8.1, "When it is judged"; Paykit wire
+        // 4.1).
+        if notes.iter().any(|(_, _, note, stored)| {
+            !note.placed && matches!(stored.body(), Body::PaymentRequest(_))
+        }) && self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some()
+            && !self.protocol.delivery.has_failed()
+        {
+            match Box::pin(self.read_lists_now()).await {
+                Err(PaykitError::Client(error))
+                    if matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
+                {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
         for (order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
@@ -1198,10 +1228,44 @@ impl Paykit {
                     .is_ok(),
             };
             if gone {
-                self.local_delete(&note_key).await?;
+                let mut tx = Tx::default();
+                tx.delete(&note_key)
+                    .delete(&key::left_out(&note.sender, &note.msg_id));
+                self.local_commit(tx).await?;
             }
         }
         Ok(())
+    }
+
+    /// Drop the left-out marks (`lo/`) that no stored entry stands behind: neither a note nor
+    /// a parked entry the client holds for the same message. A backup taken after an entry
+    /// was forgotten and before its note and mark went carries the mark alone, which nothing
+    /// else removes. A mark whose entry the client still holds stays, so that entry is still
+    /// forgotten rather than judged again (Paykit spec 8.1, "When it is judged"). Run once
+    /// the restored entries are reconciled ([`Paykit::end_reconcile`]).
+    pub(crate) async fn drop_unbacked_left_out(&mut self) -> Result<()> {
+        let marks = self.local_scan::<bool>(key::LEFT_OUT).await?;
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let own = self.identity();
+        let mut held = std::collections::BTreeSet::new();
+        for summary in self.app.parked_entries().await? {
+            if let Some(entry) = self.app.parked_entry(summary.stored_id).await? {
+                if let Some(stored) = parked_message(&entry, &own) {
+                    held.insert(key::left_out(&entry.sender, &stored.message().msg_id));
+                }
+            }
+        }
+        let mut tx = Tx::default();
+        for (rest, _) in marks {
+            let mark = format!("{}{rest}", key::LEFT_OUT);
+            let note = format!("{}{rest}", key::STORED_NOTES);
+            if !held.contains(&mark) && self.stored_note(&note).await?.is_none() {
+                tx.delete(&mark);
+            }
+        }
+        self.local_commit(tx).await
     }
 
     /// Tell the host, in `tx`, that the message `msg_id` from `sender`, whose entry the client
@@ -1669,7 +1733,7 @@ impl Paykit {
         creates: bool,
         stored: StoredMessage,
         order: crate::records::KeptOrder,
-        locals: Tx,
+        mut locals: Tx,
     ) -> Result<Placed> {
         // A batch of this write the client still keeps may land: nothing more is written, and
         // nothing is given up, until it applies or the client drops it.
@@ -1737,6 +1801,39 @@ impl Paykit {
                 // `receive::place`).
                 if content.is_some() && self.app.record_seen(&key).await?.is_some() {
                     return Ok(Placed::Done);
+                }
+                // A request that would open its payer's record is judged by the limit on
+                // requests not yet accepted, at its own times, once any kept batch of it is
+                // settled (above); one left out is no longer stored (Paykit spec 8.1).
+                if role == Role::Request
+                    && target.side.side() == paykit_lib::records::ActivitySide::Payer
+                {
+                    match self.admits_stored_request(&stored, &key).await? {
+                        StoredJudgement::Admitted(writes) => {
+                            locals.extend(writes);
+                        }
+                        StoredJudgement::SenderHeld => return Ok(Placed::Not),
+                        // Left out in one commit: the notice, the mark that told, and the
+                        // stored note marked placed, so no crash leaves it to be judged
+                        // again. Its entry is forgotten after, and again at each receive
+                        // until it goes ([`Paykit::place_stored`]).
+                        StoredJudgement::LeftOut(writes) => {
+                            locals.extend(writes);
+                            let sender = stored.sender();
+                            let note_key = key::stored_note(&sender, &stored.message().msg_id);
+                            locals.put(&key::left_out(&sender, &stored.message().msg_id), &true)?;
+                            for (rest, BoundNote { mut note, .. }) in
+                                self.local_scan::<BoundNote>(&note_key).await?
+                            {
+                                if rest.is_empty() {
+                                    note.placed = true;
+                                    locals.put(&note_key, &note)?;
+                                }
+                            }
+                            self.local_commit(locals).await?;
+                            return Ok(Placed::Done);
+                        }
+                    }
                 }
             }
             // A value sealed under a key the app doesn't hold yet: the message waits for it,
