@@ -399,6 +399,38 @@ async fn test_floor_rewrite_request_past_the_bound_pays_automatically() {
     assert_eq!(executions(&w), 1);
 }
 
+#[tokio::test]
+async fn test_floor_rewrite_waits_for_the_declaration_time_then_writes() {
+    // Paykit wire 5.6, Rewriting the floor: while the follow of a loss stops before its
+    // declaration time is known, the loss bound is unknown and nothing is written; the next
+    // receive ends the step, and the rewrite then goes, at no less than the declaration plus
+    // 120 s and five tolerances.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    wallet.app_mut().refresh_identity().await.unwrap();
+    assert!(wallet.receive(None).await.is_err());
+    let info = wallet.app().recovery_info().await.unwrap().unwrap();
+    assert!(!info.steps_done, "{info:?}");
+    assert_eq!(info.loss.declared_at_ms, 0);
+    assert_eq!(floor_revision(&w, &wallet, &next), None);
+    follow_loss(&mut wallet).await;
+    let declared = kept_loss(&wallet).await.declared_at_ms();
+    assert_ne!(declared, 0);
+    assert!(floor_revision(&w, &wallet, &next).is_some());
+    let floor = shared_floor(&wallet).await.expect("the floor, rewritten");
+    assert!(
+        floor >= declared + 120_000 + 5 * CLOCK_TOLERANCE_MS,
+        "{floor} {declared}"
+    );
+}
+
 /// A transport over [`crate::common::ReadHook`] that counts the `409 conflict` answers to
 /// operation batches.
 struct Conflicts {
