@@ -266,8 +266,7 @@ impl Paykit {
     ///
     /// The call asks the payment method about each proof, as a receive does. It writes
     /// nothing shared, and keeps no proof, pick or note: locally it only drops the markers
-    /// of a proof's later write whose batch the client no longer keeps
-    /// ([`Paykit::opening_kept`]).
+    /// of a proof's later write whose batch the client no longer keeps.
     ///
     /// # Errors
     ///
