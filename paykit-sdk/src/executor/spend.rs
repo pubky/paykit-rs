@@ -576,6 +576,22 @@ impl AllowanceReservation {
         Ok(())
     }
 
+    /// Whether this read's account inventory shows an attempt of `obligation` other than
+    /// `own`, one the ledger lists, still pending at the payment method: its money may still
+    /// move, whatever a lookup of it answered, so no other attempt of the obligation is
+    /// handed off automatically meanwhile (Paykit spec 7.1, No automatic payment of
+    /// doubtful claims; 8.3, Pending holds a failure).
+    pub(crate) fn other_attempt_pending(
+        &self,
+        obligation: &[u8; 32],
+        own: &paykit_lib::AttemptId,
+    ) -> bool {
+        let pending = &self.checked.pending_at_method;
+        super::restore::ledger_attempts(&self.checked.ledger)
+            .into_iter()
+            .any(|(id, of)| &of == obligation && &id != own && pending.contains(&id))
+    }
+
     /// Check the limits again for the attempt `attempt`, reserved in this read's ledger,
     /// as its reservation was checked ([`check_spend_limits`]): against the usage without
     /// its own entry, so it counts once. Usage that can't hold the entry reserved, or a
@@ -1011,7 +1027,8 @@ impl Paykit {
         }
         // A first handoff that ends a wait reads the account inventory as the attempt's
         // opening did, through the same reservation: an earlier attempt of the obligation it
-        // shows paid ends the wait, and an inventory that can't be read holds it (Paykit spec
+        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
+        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
         // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
         let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
             Ok(Some(checked)) => checked,
@@ -1029,6 +1046,9 @@ impl Paykit {
                 crate::pay::unless_stop(error)?;
                 return Ok(true);
             }
+        }
+        if reservation.other_attempt_pending(&entry.obligation, &entry.attempt()?) {
+            return Ok(true);
         }
         match reservation.limits_hold_own(&entry.attempt()?) {
             Ok(()) => Ok(false),

@@ -798,6 +798,8 @@ pub(crate) struct Plan {
     pub(crate) unconfirmed: Option<UserConfirmed>,
     /// The blocked payment the user confirmed, checked against the selected payment.
     pub(crate) blocked_confirmed: Option<BlockedPayment>,
+    /// The earlier attempts whose doubt the user confirmed ([`doubt_confirmed`]).
+    pub(crate) doubt_confirmed: Vec<AttemptId>,
     /// The restore or `missed` hold the user's confirmation ends, in the attempt's batch: a
     /// call refused before it keeps the hold.
     pub(crate) end_hold: Option<crate::hold::HoldEnd>,
@@ -1933,7 +1935,23 @@ impl Answered {
 /// A waiting attempt's staged marks, as [`Paykit::handoff`] restores them when it writes the
 /// entry back to `Attempted`: `commit_pending`, the blocked payee's confirmation, and the payee
 /// version the user's confirmation over an unconfirmed lookup was given for.
-type StagedFlags = (bool, bool, Option<String>);
+type StagedFlags = (bool, bool, Option<String>, Vec<String>);
+
+/// The earlier attempts of a payment whose doubt the user confirmed, `confirmed`: those the
+/// payment method still reports pending and other own apps' failures, the doubts a waiting
+/// attempt's renewed view can find again (Paykit spec 7.1).
+pub(crate) fn doubt_confirmed(confirmed: Option<&PaymentDoubt>) -> Vec<AttemptId> {
+    confirmed
+        .map(|doubt| {
+            doubt
+                .pending_at_method
+                .iter()
+                .chain(&doubt.other_app_failed)
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Which handoff [`Paykit::final_payment_check`] judges.
 #[derive(Clone, Copy, Debug)]
@@ -2671,6 +2689,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
             restored: false,
             journaled_at_ms: self.now(),
@@ -2707,6 +2726,7 @@ impl Paykit {
             by,
             unconfirmed: options.unconfirmed_identity_confirmed,
             blocked_confirmed: options.blocked_confirmed,
+            doubt_confirmed: doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
             end_hold,
             conditions: Vec::new(),
             record_writes: Vec::new(),
@@ -3189,6 +3209,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
             restored: false,
             journaled_at_ms: self.now(),
@@ -3231,6 +3252,7 @@ impl Paykit {
                     by: Initiator::User,
                     unconfirmed: options.unconfirmed_identity_confirmed,
                     blocked_confirmed: options.blocked_confirmed,
+                    doubt_confirmed: doubt_confirmed(options.may_be_paid_confirmed.as_ref()),
                     end_hold: None,
                     conditions: Vec::new(),
                     record_writes: Vec::new(),
@@ -3798,6 +3820,17 @@ impl Paykit {
         entry.check_bound(|input| self.app.blind(input))?;
         self.local_put(&key::journal(&entry.attempt()?), entry)
             .await
+    }
+
+    /// End `entry`, still waiting before its handoff, there: journaled ended with no call to
+    /// the payment method, its staged confirmations dropped, before any batch writes its
+    /// `failed`. A `failed` batch kept for a later submit then never sits beside an entry a
+    /// staged call could still fund, and both staged calls answer it resolved (Paykit spec
+    /// 7.2, "Waiting before the handoff").
+    async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        entry.end_unfunded();
+        entry.failed_before_call = true;
+        self.set_stage(entry, Stage::RailFailed).await
     }
 
     pub(crate) async fn set_stage(&mut self, entry: &mut JournalEntry, stage: Stage) -> Result<()> {
@@ -5460,6 +5493,7 @@ impl Paykit {
             by,
             unconfirmed,
             blocked_confirmed,
+            doubt_confirmed,
             end_hold,
             conditions: plan_conditions,
             record_writes,
@@ -5756,6 +5790,10 @@ impl Paykit {
             entry.staged_blocked_confirmed = blocked_confirmed;
             entry.staged_unconfirmed_identity =
                 confirmed_for.map(|hash| pubky_dispatch_core::enc::b64(&hash));
+            entry.staged_doubt_confirmed = doubt_confirmed
+                .into_iter()
+                .map(AttemptId::to_text)
+                .collect();
             self.save(&entry).await?;
             let staged = StagedAttempt {
                 attempt_id,
@@ -5771,12 +5809,7 @@ impl Paykit {
             return match commit(staged).await {
                 CommitOutcome::Pending => Ok(PayOutcome::Pending { attempt_id }),
                 CommitOutcome::Refused(why) => {
-                    // Ended before its handoff: the staged calls answer it resolved
-                    // (Paykit spec 7.2, "Waiting before the handoff").
-                    entry.end_unfunded();
-                    entry.clear_staged_commit();
-                    entry.failed_before_call = true;
-                    self.set_stage(&mut entry, Stage::RailFailed).await?;
+                    self.end_wait_unfunded(&mut entry).await?;
                     self.report(&mut entry).await.map(|outcome| match outcome {
                         PayOutcome::Failed { attempt_id, .. } => PayOutcome::Failed {
                             attempt_id,
@@ -6005,9 +6038,7 @@ impl Paykit {
         match self.attempt_state(&entry).await? {
             Some((step, Outcome::Open | Outcome::Unknown)) => {
                 entry.step = Some(step);
-                entry.clear_staged_commit();
-                entry.failed_before_call = true;
-                self.set_stage(&mut entry, Stage::RailFailed).await?;
+                self.end_wait_unfunded(&mut entry).await?;
                 self.report(&mut entry).await.map(|outcome| match outcome {
                     PayOutcome::Failed { attempt_id, .. } => {
                         PayOutcome::Failed { attempt_id, reason }
@@ -6422,6 +6453,7 @@ impl Paykit {
                         entry.commit_pending,
                         entry.staged_blocked_confirmed,
                         entry.staged_unconfirmed_identity.clone(),
+                        entry.staged_doubt_confirmed.clone(),
                     );
                     if matches!(kind, Handoff::First { .. }) {
                         self.set_stage(&mut entry, Stage::Paying).await?;
@@ -6602,6 +6634,7 @@ impl Paykit {
         entry.commit_pending = staged_flags.0;
         entry.staged_blocked_confirmed = staged_flags.1;
         entry.staged_unconfirmed_identity = staged_flags.2;
+        entry.staged_doubt_confirmed = staged_flags.3;
         self.set_stage(&mut entry, Stage::Attempted).await?;
         if staged_flags.0 {
             return Err(error);
@@ -6660,6 +6693,7 @@ impl Paykit {
         entry.commit_pending = staged_flags.0;
         entry.staged_blocked_confirmed = staged_flags.1;
         entry.staged_unconfirmed_identity = staged_flags.2;
+        entry.staged_doubt_confirmed = staged_flags.3;
         self.set_stage(entry, Stage::Attempted).await?;
         Ok(match stopped {
             FinalCheck::Refused(refusal) => Some(refusal),
@@ -6817,6 +6851,11 @@ impl Paykit {
     ) -> Result<Written> {
         if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
             return Ok(Written::PaidSeen);
+        }
+        // Every way out of a wait before the handoff that writes `failed` comes here: the
+        // wait ends in the journal before the batch is built (Paykit spec 7.2).
+        if !paid && entry.stage == Stage::Attempted && entry.commit_pending {
+            self.end_wait_unfunded(entry).await?;
         }
         if paid && !self.payment_base_changed(entry).await? {
             // A payment made waits for the user's confirmation of a paused payer record,
@@ -8847,9 +8886,10 @@ impl Paykit {
     /// What the payment method answers of `entry`'s obligation when its wait ends, asked
     /// after every stop that needs no answer from it ([`Paykit::wait_ended`]): an earlier
     /// attempt's payment found made ends the wait as paid; one still pending at the method or
-    /// another own app's failure holds an automatic payment, which is never made over a doubt
-    /// (Paykit spec 7.1, No new attempt once paid). A lookup that fails holds the attempt and
-    /// decides nothing. An executor's account inventory is read at its handoff.
+    /// another own app's failure holds an automatic payment, which is never made over a doubt,
+    /// and ends a user's payment unless the user confirmed that doubt when the attempt was
+    /// opened (Paykit spec 7.1, No new attempt once paid). A lookup that fails holds the
+    /// attempt and decides nothing. An executor's account inventory is read at its handoff.
     async fn method_answers_wait(
         &mut self,
         entry: &JournalEntry,
@@ -8873,16 +8913,31 @@ impl Paykit {
                 }
             }
         };
-        let doubt = match self.pending_at_method(&entry.obligation, Some(view)).await {
-            Ok((pending, other_apps)) => !pending.is_empty() || !other_apps.is_empty(),
+        let doubtful = match self.pending_at_method(&entry.obligation, Some(view)).await {
+            Ok((pending, other_apps)) => [pending, other_apps].concat(),
             Err(error) => return answer(Err(error)),
         };
-        Ok((doubt && !entry.user_started).then(|| {
-            WaitStop::Held(Refusal::MayBePaid {
+        if doubtful.is_empty() {
+            return Ok(None);
+        }
+        if !entry.user_started {
+            return Ok(Some(WaitStop::Held(Refusal::MayBePaid {
                 reason: "Paykit spec 7.1: an earlier attempt's payment remains doubtful".into(),
                 doubt: None,
-            })
-        }))
+            })));
+        }
+        // The user pays over only the doubt confirmed when the attempt was opened. One found
+        // since ends the unsubmitted attempt, so the user's next payment shows it for
+        // confirmation (Paykit spec 7.1, 7.2 step 1).
+        let confirmed = &entry.staged_doubt_confirmed;
+        Ok(doubtful
+            .iter()
+            .any(|attempt| !confirmed.contains(&attempt.to_text()))
+            .then_some(WaitStop::Ended(Refusal::HeldForUser(
+                crate::HeldForUserReason::AttemptCheck(
+                    "Paykit spec 7.1: an earlier attempt's payment became doubtful while the payment waited",
+                ),
+            ))))
     }
 
     /// Whether `entry`'s obligation is known paid without reading the claim: the user said

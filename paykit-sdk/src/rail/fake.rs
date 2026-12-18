@@ -188,6 +188,14 @@ impl FakeRail {
             .insert(*key, RailOutcome::Pending);
     }
 
+    /// Report `key` as still pending in the account inventory from now on, as a method whose
+    /// lookup of the payment answers otherwise ([`FakeRail::hold_lookup_outcome`]).
+    pub fn report_history_pending(&self, key: &AttemptId) {
+        self.lock()
+            .held_history_outcomes
+            .insert(*key, RailOutcome::Pending);
+    }
+
     /// Keep reporting the current outcome in the account inventory while the
     /// payment and its individual proof can complete. Returns whether it was known.
     pub fn hold_history_outcome(&self, key: &AttemptId) -> bool {
