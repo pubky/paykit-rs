@@ -815,9 +815,19 @@ pub struct ListsStore {
     pub missing_list_reads: std::sync::atomic::AtomicUsize,
     pub failed_deny_reads: std::sync::atomic::AtomicUsize,
     pending_unblocks_unreadable: std::sync::atomic::AtomicBool,
+    flagged_from_next_copy: std::sync::Mutex<Vec<[u8; 32]>>,
 }
 
 impl ListsStore {
+    /// Show `pubky` flagged in the client's copy of the lists at once, and in Paykit's copy
+    /// of the flagged senders (`fg`) only from the next time Paykit writes it, as a sender
+    /// flagged since Paykit's last read of the lists.
+    pub fn flag_from_next_copy(&self, pubky: &[u8; 32]) {
+        let key = format!("lc/flag/{}", pubky_dispatch_core::enc::pubky_id(pubky));
+        self.flagged.lock().unwrap().push(key.into_bytes());
+        self.flagged_from_next_copy.lock().unwrap().push(*pubky);
+    }
+
     /// Show `pubky` among the flagged senders of the last `GET /allow`.
     pub fn flag(&self, pubky: &[u8; 32]) {
         let key = format!("lc/flag/{}", pubky_dispatch_core::enc::pubky_id(pubky));
@@ -978,7 +988,15 @@ impl ListsStore {
         >,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
-        apply(batch)
+        let copies_flagged = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"p/paykit/fg")
+        });
+        let outcome = apply(batch)?;
+        if copies_flagged {
+            let from_now = std::mem::take(&mut *self.flagged_from_next_copy.lock().unwrap());
+            self.flagged_senders.lock().unwrap().extend(from_now);
+        }
+        Ok(outcome)
     }
 }
 

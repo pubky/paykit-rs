@@ -280,12 +280,15 @@ fn recorded_writes(
 /// The obligations whose claims show an attempt on the request `stored`: its own for a
 /// one-time request; for a recurring one, those of its first [`PERIODS_READ`] Billing
 /// Periods, of the latest [`PERIODS_READ`] up to `until`, and of the [`PERIODS_READ`] after
-/// it, which may be attempted early (Paykit spec 8.2). The client lists no claims, so a
+/// it, which may be attempted early (Paykit spec 8.2), and those of the periods starting at
+/// `attempted` (seconds), the starts the request record this app saw lists as attempted, as
+/// a payer's reconciliation reads them (Paykit spec 7.3). The client lists no claims, so a
 /// claim of a period outside these isn't read: such a request is then judged on its other
 /// evidence.
 fn obligations(
     stored: &StoredMessage,
     until: u64,
+    attempted: &[u64],
     obligation: impl Fn(u64) -> [u8; 32],
 ) -> Vec<[u8; 32]> {
     let Body::PaymentRequest(request) = stored.body() else {
@@ -310,12 +313,23 @@ fn obligations(
         last.saturating_sub(PERIODS_READ - 1).max(first.index)..=last.saturating_add(PERIODS_READ),
     );
     let end = recurrence.last().ok().flatten().map(|period| period.index);
-    indexes
+    let mut starts: BTreeSet<u64> = indexes
         .into_iter()
         .filter(|k| end.is_none_or(|end| *k <= end))
         .filter_map(|k| recurrence.rule().period(k).ok())
-        .map(|period| obligation(period.starts_at / 1000))
-        .collect()
+        .map(|period| period.starts_at / 1000)
+        .collect();
+    starts.extend(attempted.iter().copied());
+    starts.into_iter().map(obligation).collect()
+}
+
+/// The period starts the request record this app last saw, `seen`, lists as attempted
+/// (`attempted_periods`, seconds), when it is the payer's record of a request from `sender`.
+fn seen_attempted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> Vec<u64> {
+    seen.and_then(|seen| ActivityRecord::read(seen, own, ActivitySide::Payer).ok())
+        .filter(|record| record.counterparty == *sender)
+        .map(|record| record.attempted_periods)
+        .unwrap_or_default()
 }
 
 fn claim_shows_attempt(condition: &Condition) -> bool {
@@ -669,9 +683,11 @@ pub(crate) fn step_admits(
     // Past a count: what shows the request accepted by the user or attempted takes it,
     // cheapest first.
     let hash = stored.hash();
-    if seen_accepted(cx.record_seen(record)?.as_deref(), &own, &sender) {
+    let seen = cx.record_seen(record)?;
+    if seen_accepted(seen.as_deref(), &own, &sender) {
         return Ok(true);
     }
+    let attempted = seen_attempted(seen.as_deref(), &own, &sender);
     let exemptions: Vec<_> = state::cx_scan(cx, key::SEND_EXEMPTIONS)?
         .into_iter()
         .map(|(_, e)| e)
@@ -680,7 +696,7 @@ pub(crate) fn step_admits(
         return Ok(true);
     }
     let until = at.max(cx.highest_service_time().unwrap_or(at));
-    for obligation in obligations(stored, until, |start| {
+    for obligation in obligations(stored, until, &attempted, |start| {
         crate::receive::obligation(cx, &sender, &hash, start)
     }) {
         if claim_shows_attempt(&cx.claim_condition(&obligation)?) {
@@ -739,7 +755,8 @@ pub(crate) enum StoredJudgement {
     /// Left out: the local writes to commit in its place, the notice once among them.
     LeftOut(Vec<LocalWrite>),
     /// Not judged now: the spam rule doesn't admit its sender, as the copy of the lists shows
-    /// it blocked or flagged, or isn't known complete. The entry stays stored, and is given
+    /// it blocked or flagged, or isn't known complete; or, for a one-time request, a raise of
+    /// the block floor for its sender's unblock is owed. The entry stays stored, and is given
     /// up past its 30 days as any write not made: nothing else extends them (Paykit spec 8.1,
     /// "Stored entries").
     SenderHeld,
@@ -785,6 +802,18 @@ impl Paykit {
                 | crate::receive::SenderHold::Flagged => return Ok(StoredJudgement::SenderHeld),
                 crate::receive::SenderHold::Admitted => {}
             }
+        }
+        // A one-time request of a sender whose unblock's floor raise this app owes waits
+        // until the raise applies, as the receive step holds it ([`crate::receive`]'s check
+        // before an effect); under both holds no raise is owed, and the unblock applies
+        // without it (Paykit spec 8.1, "Blocked counterparties"; Paykit wire 5.6).
+        if matches!(stored.body(), Body::PaymentRequest(request) if !request.is_recurring())
+            && self
+                .owed_raises()
+                .await?
+                .holds_one_time_requests_of(&sender)
+        {
+            return Ok(StoredJudgement::SenderHeld);
         }
         let mut indexed = Vec::new();
         for prefix in scan_prefixes(at, self.service_time()) {
@@ -854,20 +883,22 @@ impl Paykit {
             return Ok(StoredJudgement::Admitted(writes));
         };
         let hash = stored.hash();
-        let exempt = seen_accepted(
-            self.app.record_seen(record).await?.as_deref(),
-            &own,
-            &sender,
-        ) || confirmed_while_blocked(
-            &self
-                .local_scan(key::SEND_EXEMPTIONS)
+        let seen = self.app.record_seen(record).await?;
+        let attempted = seen_attempted(seen.as_deref(), &own, &sender);
+        let exempt = seen_accepted(seen.as_deref(), &own, &sender)
+            || confirmed_while_blocked(
+                &self
+                    .local_scan(key::SEND_EXEMPTIONS)
+                    .await?
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .collect::<Vec<_>>(),
+                &sender,
+                &hash,
+            )
+            || self
+                .claims_show_attempt(stored, at, &sender, &hash, &attempted)
                 .await?
-                .into_iter()
-                .map(|(_, e)| e)
-                .collect::<Vec<_>>(),
-            &sender,
-            &hash,
-        ) || self.claims_show_attempt(stored, at, &sender, &hash).await?
             || journal_shows(
                 &self
                     .local_scan::<state::StoredEntry>(key::JOURNAL)
@@ -932,18 +963,20 @@ impl Paykit {
     }
 
     /// Whether a claim this app has read shows an attempt on the request `stored` of
-    /// `sender`, or on one of the Billing Periods [`obligations`] names.
+    /// `sender`, or on one of the Billing Periods [`obligations`] names, those starting at
+    /// `attempted` among them.
     async fn claims_show_attempt(
         &self,
         stored: &StoredMessage,
         at: u64,
         sender: &[u8; 32],
         hash: &[u8; 32],
+        attempted: &[u64],
     ) -> crate::Result<bool> {
         let until = at.max(self.service_time().unwrap_or(at));
         let blinded_payee = self.app.blind(sender);
         let blinded_hash = self.app.blind(hash);
-        for obligation in obligations(stored, until, |start| {
+        for obligation in obligations(stored, until, attempted, |start| {
             paykit_lib::derive::request_obligation_blinded(&blinded_payee, &blinded_hash, start)
         }) {
             if claim_shows_attempt(&self.app.claim_condition(&obligation).await?) {
@@ -1233,6 +1266,61 @@ mod tests {
         record.allowance_id =
             Some(paykit_lib::AllowanceId::parse("0b6e4d1c-3f2a-4b5e-9c7d-1a2b3c4d5e6f").unwrap());
         assert!(!seen_accepted(Some(&seen(&record)), &alice.id(), &bob.id()));
+    }
+
+    #[test]
+    fn test_open_requests_attempted_period_outside_the_probes_is_read() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        // Daily from 2026-01-01, judged at period 40: the probes read periods 0 to 15 and
+        // 25 to 56, so period 20 is read only as the seen record lists it attempted.
+        const START: u64 = 1_767_225_600;
+        let daily = bob.message_accepted(
+            &alice,
+            "paykit.payment_request",
+            object(serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "plan-1",
+                "proposal_expires_at": null,
+                "payment_endpoints": { "btc-lightning-bolt11": "lnbc1" },
+                "payment_deadline": { "type": "period_start", "seconds": 3600 },
+                "recurrence": {
+                    "anchor": "2026-01-01T00:00:00.000Z", "ends_at": null, "every": 1,
+                    "starts_at": "2026-01-01T00:00:00.000Z", "unit": "day"
+                }
+            })),
+            crate::testkit::NOW,
+            Some(AT),
+        );
+        let until = (START + 40 * 86_400) * 1000;
+        let start_of = |k: u64| START + k * 86_400;
+        let as_key = |start: u64| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&start.to_be_bytes());
+            key
+        };
+        let probed = obligations(&daily, until, &[], as_key);
+        assert!(probed.contains(&as_key(start_of(0))));
+        assert!(probed.contains(&as_key(start_of(40))));
+        assert!(!probed.contains(&as_key(start_of(20))));
+        let with_seen = obligations(&daily, until, &[start_of(20)], as_key);
+        assert!(with_seen.contains(&as_key(start_of(20))));
+        assert_eq!(with_seen.len(), probed.len() + 1);
+        // Only the payer's record of a request from the sender names the starts.
+        let mut record = ActivityRecord::new(ActivitySide::Payer, bob.id());
+        record.request = Some(daily);
+        record.attempted_periods = vec![start_of(20)];
+        let seen = record.to_json().unwrap();
+        assert_eq!(
+            seen_attempted(Some(&seen), &alice.id(), &bob.id()),
+            vec![start_of(20)]
+        );
+        assert!(seen_attempted(Some(&seen), &alice.id(), &[9; 32]).is_empty());
+        assert!(seen_attempted(None, &alice.id(), &bob.id()).is_empty());
     }
 
     #[test]

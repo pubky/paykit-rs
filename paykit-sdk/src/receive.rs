@@ -4043,11 +4043,19 @@ impl Paykit {
     /// ([`App::recovery_deny_entries`], or saved local denies before a loss's list step) and
     /// this app's pending own block/unblock changes (`bk/`, Paykit spec 8.1).
     ///
+    /// The flagged senders it reads replace this app's copy of them, which the spam rule
+    /// judges a stored entry's later write by: the client's copy of the lists takes the same
+    /// answer, and the deny list gap the read owes leaves this app's copy of the lists as it
+    /// is when the deny list matches (Paykit wire 4.1).
+    ///
     /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
     pub async fn allow_list(
         &mut self,
     ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
         let mut lists = self.allow_list_with_owed_denies().await?;
+        let mut tx = Tx::default();
+        put_flagged(&mut tx, &lists.flagged)?;
+        self.local_commit(tx).await?;
         if self.loss_lists().await? == LossLists::Before {
             if let Some(saved) = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await? {
                 lists.deny.extend(saved);

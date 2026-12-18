@@ -631,6 +631,89 @@ async fn test_open_requests_stored_request_held_while_an_own_unblock_isnt_shown(
 }
 
 #[tokio::test]
+async fn test_open_requests_stored_request_judged_by_the_flagged_senders_the_host_read() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Bob is flagged since the wallet last read the lists, and its host reads them: the
+    // wallet keeps the flagged senders that read shows, so the stored request isn't
+    // admitted by the copy read before.
+    lists.flag_from_next_copy(&w.bob_id());
+    wallet.allow_list().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_one_time_request_held_while_its_senders_raise_is_owed() {
+    let w = World::new();
+    let (mut wallet, mut other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Another own app's unblock of bob left the wallet owing the block floor's raise, which
+    // can't be written over a floor value that doesn't read: bob's one-time requests wait
+    // for it, at the count of his requests too, rather than being left out.
+    other
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    let pending = json!({ "v": 3, "d": {
+        "to_ms": w.clock.now_ms(),
+        "senders": [w.bob_id()]
+    } });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: b"bf".to_vec(),
+                value: serde_json::to_vec(&pending).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", b"bf")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    assert!(told(&wallet).await.is_empty());
+}
+
+/// The identity's `block_floor` record.
+fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
+    pubky_dispatch_client::app::RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(
+            "paykit.block_floor",
+            paykit_lib::collections::Collection::BlockFloor.fixed_policy(),
+        ),
+        &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
+    )
+}
+
+#[tokio::test]
 async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_entry_goes() {
     let w = World::new();
     let failing = Arc::new(crate::common::FailingRecordReads::default());
