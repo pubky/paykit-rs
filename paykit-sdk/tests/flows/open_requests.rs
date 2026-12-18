@@ -131,9 +131,9 @@ async fn seed_counted(
         .unwrap();
     writes
         .into_iter()
-        .map(|write| match write {
-            LocalWrite::Put { key, .. } => key,
-            LocalWrite::Delete { key } => key,
+        .filter_map(|write| match write {
+            LocalWrite::Put { key, .. } => Some(key),
+            _ => None,
         })
         .collect()
 }
