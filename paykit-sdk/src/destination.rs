@@ -293,6 +293,12 @@ impl Paykit {
 
     /// The checks of a destination before money moves (Paykit spec 4, 7.2): the payee's
     /// `identity.json` that passed them, as the lookup found it, or the refusal.
+    /// `before_attempt` is the check before any write: a public endpoint a fresh read finds
+    /// replaced is refused as [`crate::HeldForUserReason::PublicEndpointChanged`], and one
+    /// withdrawn as [`Refusal::NoDestination`], as the read that planned the payment would
+    /// have refused them (Paykit spec 8.4). Once the attempt is recorded both are
+    /// [`Refusal::Destination`], which fails it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_destination(
         &mut self,
         payee: &[u8; 32],
@@ -301,6 +307,7 @@ impl Paykit {
         request_hash: Option<&[u8; 32]>,
         by: Initiator,
         confirmed: Option<UserConfirmed>,
+        before_attempt: bool,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
         let clocks = self.clocks();
         if let Err(why) = carries(payee, destination, carrier, request_hash, clocks) {
@@ -349,6 +356,28 @@ impl Paykit {
                     &mut failures,
                 ))
                 .await?;
+                // Before any write, a record that verified now and changes the selected
+                // endpoint is refused as the read that planned the payment would have
+                // refused it; anything else keeps the destination's refusal below.
+                let change = match &checked {
+                    Ok((_, records))
+                        if before_attempt
+                            && !records.iter().any(|r| {
+                                record_carries(payee, destination, &r.record, None, self.clocks())
+                                    .is_ok()
+                            })
+                            && !failures.iter().any(|failure| {
+                                failure.app_id == destination.app_id
+                                    && matches!(failure.reason, PublicAppFailureReason::Expired(_))
+                            }) =>
+                    {
+                        public_change(destination, records, &failures)?
+                    }
+                    _ => None,
+                };
+                if let Some(refusal) = change {
+                    return Ok(Err(refusal));
+                }
                 match checked {
                     Ok((checked, records)) if records.iter().any(|r|
                         record_carries(payee, destination, &r.record, None, self.clocks()).is_ok()) => identity = checked,
@@ -750,6 +779,44 @@ pub(crate) fn period_endpoint_matches(
         .ok()
         .and_then(|id| details.payment_endpoints.as_ref()?.get(&id))
         .is_some_and(|payload| payload.as_str() == destination.payload)
+}
+
+/// How the selected app's records read now change the public endpoint `destination`
+/// selected (Paykit spec 8.4): another payload under its identifier is
+/// [`crate::HeldForUserReason::PublicEndpointChanged`]; a record that no longer offers the
+/// identifier, or an app that offers no public endpoint at all with no failure of its
+/// read, is [`Refusal::NoDestination`]. `None` when the app's read failed, or a record
+/// offers the same payload and failed only on its time limits.
+fn public_change(
+    destination: &Destination,
+    records: &[crate::app_records::UsableRecord],
+    failures: &[crate::app_records::PublicAppFailure],
+) -> Result<Option<Refusal>> {
+    let id = destination.endpoint_id()?;
+    for usable in records
+        .iter()
+        .filter(|usable| usable.record.body().app_id == destination.app_id)
+    {
+        match usable.member.public_endpoints.get(&id) {
+            Some(payload) if payload.as_str() != destination.payload => {
+                return Ok(Some(Refusal::HeldForUser(
+                    crate::HeldForUserReason::PublicEndpointChanged,
+                )))
+            }
+            Some(_) => return Ok(None),
+            None => {}
+        }
+    }
+    // An app whose read failed says nothing of a withdrawal; one read with no record, or
+    // none with public endpoints, withdrew them.
+    let failed = failures
+        .iter()
+        .any(|failure| failure.app_id == destination.app_id);
+    Ok((!failed).then(|| {
+        Refusal::NoDestination(
+            "Paykit spec 8.4: the payee app no longer offers the selected public endpoint".into(),
+        )
+    }))
 }
 
 /// A public endpoint's record carries it (Paykit spec 4, Paykit wire 3.2): the payee's

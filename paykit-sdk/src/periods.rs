@@ -1431,6 +1431,7 @@ impl Paykit {
                 .record_key(&crate::allowances::allowance_target(&request.payee, id))?;
             let reservation = Box::pin(self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
+            reservation.refuse_pending_at_method(&obligation)?;
             reservation.request(&record, claim.as_ref(), Some(period.start_secs()))?;
             (Some(key), Some(reservation))
         } else {
@@ -1580,6 +1581,9 @@ impl Paykit {
             )
             .into());
         }
+        // A list_app the request's required app rules out is refused on every period, also
+        // one with no current details yet (Paykit spec 8.1).
+        crate::pay::selected_app(&body.destination, &options)?;
         let Chosen {
             destination,
             carrier,

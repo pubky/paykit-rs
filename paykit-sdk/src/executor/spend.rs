@@ -576,20 +576,31 @@ impl AllowanceReservation {
         Ok(())
     }
 
-    /// Whether this read's account inventory shows an attempt of `obligation` other than
-    /// `own`, one the ledger lists, still pending at the payment method: its money may still
-    /// move, whatever a lookup of it answered, so no other attempt of the obligation is
-    /// handed off automatically meanwhile (Paykit spec 7.1, No automatic payment of
-    /// doubtful claims; 8.3, Pending holds a failure).
-    pub(crate) fn other_attempt_pending(
-        &self,
-        obligation: &[u8; 32],
-        own: &paykit_lib::AttemptId,
-    ) -> bool {
+    /// Refuse an automatic payment of `obligation` while an attempt of it the ledger lists is
+    /// still pending at the payment method, as this read found it
+    /// ([`ReconciledLedger::pending_at_method`]): its money may still move, whatever a lookup
+    /// of it answered, so no attempt of the obligation is opened or handed off automatically
+    /// meanwhile (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending
+    /// holds a failure). The attempt that pays now is never in that list: it hasn't reached
+    /// the method.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::MayBePaid`], as any doubt refuses an automatic payment: it holds, and the
+    /// payment goes once the method no longer reports the earlier attempt pending.
+    pub(crate) fn refuse_pending_at_method(&self, obligation: &[u8; 32]) -> Result<()> {
         let pending = &self.checked.pending_at_method;
-        super::restore::ledger_attempts(&self.checked.ledger)
+        if super::restore::ledger_attempts(&self.checked.ledger)
             .into_iter()
-            .any(|(id, of)| &of == obligation && &id != own && pending.contains(&id))
+            .any(|(id, of)| &of == obligation && pending.contains(&id))
+        {
+            return Err(Refusal::MayBePaid {
+                reason: "Paykit spec 7.1, 8.3: an earlier attempt's payment is still pending at the payment method".into(),
+                doubt: None,
+            }
+            .into());
+        }
+        Ok(())
     }
 
     /// Check the limits again for the attempt `attempt`, reserved in this read's ledger,
@@ -1047,7 +1058,10 @@ impl Paykit {
                 return Ok(true);
             }
         }
-        if reservation.other_attempt_pending(&entry.obligation, &entry.attempt()?) {
+        if reservation
+            .refuse_pending_at_method(&entry.obligation)
+            .is_err()
+        {
             return Ok(true);
         }
         match reservation.limits_hold_own(&entry.attempt()?) {

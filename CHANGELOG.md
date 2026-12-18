@@ -32,7 +32,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `list_app` and `endpoint` set), and is refused with `public_endpoint_changed` when the
   payee replaced it since, before any attempt is made, or as `attempt_failed` for
   `destination` when a later check finds the replacement (Paykit spec 7.2, 8.4).
-- A request that requires one payee app refuses a `list_app` naming another, as `usage`.
+- A request that requires one payee app refuses a `list_app` naming another, as `usage`,
+  on every Billing Period too, including those paid to their own period details.
+- A public endpoint whose record expires after the payment gate fails the unsubmitted
+  first attempt (`attempt_failed` for `destination`) instead of leaving it pending, and a
+  public endpoint replaced or withdrawn before any attempt is refused with
+  `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
 
 - A payment checks its request's payment deadline, by device clock and the
   highest verified service time, right before every handoff, a repeat
@@ -68,11 +73,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A staged payment whose wait ends without a handoff is journaled as ended
   before the batch that writes its `failed` goes, so a batch kept for a later
   submit never sits beside an attempt that could still be funded.
-- An executor's staged payment waits while the account inventory shows an
-  earlier attempt of its obligation still pending, whatever a lookup of that
-  attempt answers (Paykit spec 7.1, 8.3).
+- An executor opens no attempt, and a staged one's wait doesn't end in a
+  handoff, while the account inventory shows an earlier attempt of the same
+  obligation still pending, whatever a lookup of that attempt answers: the
+  payment is refused as `Refusal::MayBePaid` and goes once the method no longer
+  reports it pending (Paykit spec 7.1, 8.3).
+- `resolve_attempt` on a staged payment still waiting before its handoff ends
+  the wait in the journal before its batch goes, so a kept batch never sits
+  beside an attempt that could still be funded.
 - A user's staged payment keeps the earlier attempts whose doubt the user
-  confirmed when it was opened. A doubt found when its wait ends beyond those
+  confirmed when it was opened, `unknown` ones included. A doubt found when its wait ends beyond those
   writes it `failed`, held for the user, so the next payment asks for the
   confirmation (Paykit spec 7.1, 7.2).
 

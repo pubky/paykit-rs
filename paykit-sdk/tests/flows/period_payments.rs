@@ -3764,6 +3764,43 @@ async fn test_period_payments_required_app_is_checked_before_transfer() {
     }).await;
 }
 
+#[tokio::test]
+async fn test_period_payments_required_app_refuses_another_list_app_on_a_later_period() {
+    // A later Billing Period is paid to its own details, which the required app signed: a
+    // list_app naming another app is the caller's mistake there too, refused before anything
+    // is written, before the details come and after, and the period is paid once it names
+    // the required app (Paykit spec 8.1).
+    Box::pin(async {
+        let w = World::new();
+        let mut shop = w.shop().await;
+        let mut wallet = w.wallet("wallet").await;
+        let draft = monthly_requiring(shop.app_id()).with_per_period_endpoints();
+        let (request, sale) = Box::pin(subscribed_to(&w, &mut shop, &mut wallet, draft)).await;
+        w.clock.set_ms(february().starts_at);
+        let paid_before = w.rail.all_executions().len();
+        let other = || PayOptions::default().with_list_app([9; 16]);
+        // Refused before its details come, as after.
+        for send_details in [false, true] {
+            if send_details {
+                let details = details(february(), "lnbc1shop", w.clock.now_ms() + DAY_MS);
+                shop.send_period_details(&sale, details).await.unwrap();
+                wallet.receive(None).await.unwrap();
+            }
+            let error = by_user(&mut wallet, &request, february(), other())
+                .await
+                .unwrap_err();
+            assert!(matches!(refusal(&error), Refusal::Usage(_)), "{error:?}");
+            assert_eq!(w.rail.all_executions().len(), paid_before);
+        }
+        let required = PayOptions::default().with_list_app(shop.app_id());
+        let outcome = by_user(&mut wallet, &request, february(), required)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    })
+    .await;
+}
+
 async fn required_app_period(priced: bool, matching: bool, explicit: bool) {
     let w = World::new();
     let mut shop = w.shop().await;

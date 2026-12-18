@@ -70,6 +70,8 @@ struct Inner {
     history_payer: Option<[u8; 32]>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
+    /// Lookups of an attempt still answered as before, after which it reads pending.
+    lookups_before_pending: BTreeMap<AttemptId, usize>,
     lost_handoff: bool,
     executions: BTreeMap<AttemptId, u64>,
     next: VecDeque<Behaviour>,
@@ -186,6 +188,12 @@ impl FakeRail {
         self.lock()
             .held_lookup_outcomes
             .insert(*key, RailOutcome::Pending);
+    }
+
+    /// Answer the next `lookups` lookups of `key` as now, and every one after them as still
+    /// pending, as a method whose answer changes between two reads of the same payment.
+    pub fn report_lookup_pending_after(&self, key: &AttemptId, lookups: usize) {
+        self.lock().lookups_before_pending.insert(*key, lookups);
     }
 
     /// Report `key` as still pending in the account inventory from now on, as a method whose
@@ -683,6 +691,23 @@ impl Rail for FakeRail {
         let keeps_history = inner.declaration.is_none_or(|d| d.history);
         let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
             None
+        } else if let Some(left) = inner.lookups_before_pending.get(&idempotency_key).copied() {
+            if left == 0 {
+                return Box::pin(async { Ok(Some(RailOutcome::Pending)) });
+            }
+            inner
+                .lookups_before_pending
+                .insert(idempotency_key, left - 1);
+            inner
+                .held_lookup_outcomes
+                .get(&idempotency_key)
+                .cloned()
+                .or_else(|| {
+                    inner
+                        .payments
+                        .get(&idempotency_key)
+                        .map(|p| p.outcome.clone())
+                })
         } else if let Some(held) = inner.held_lookup_outcomes.get(&idempotency_key) {
             Some(held.clone())
         } else {

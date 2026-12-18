@@ -985,6 +985,13 @@ impl Paykit {
         }
         let finished_here = entry.as_ref().is_some_and(|e| e.open());
         if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
+            // An attempt still waiting before its handoff ends there, journaled before the
+            // batch goes, whatever the user resolved: this app never handed it off, so while
+            // the batch is kept no staged call can fund it, and a resume writes it `failed`
+            // if the batch never applies (Paykit spec 7.2, "Waiting before the handoff").
+            if entry.stage == Stage::Attempted && entry.commit_pending {
+                self.end_wait_unfunded(entry).await?;
+            }
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }

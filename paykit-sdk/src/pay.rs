@@ -1164,7 +1164,7 @@ fn first_handoff_hold(held: Held) -> FirstHold {
 /// The payee app a request's payment that isn't to its own endpoints selects: the one it
 /// requires, else `list_app`. A `list_app` naming another app than the one the request
 /// requires is the caller's mistake, never paid to either (Paykit spec 8.1, 8.4).
-fn selected_app(
+pub(crate) fn selected_app(
     destination: &RequestDestination,
     options: &PayOptions,
 ) -> Result<Option<[u8; 16]>> {
@@ -1938,8 +1938,9 @@ impl Answered {
 type StagedFlags = (bool, bool, Option<String>, Vec<String>);
 
 /// The earlier attempts of a payment whose doubt the user confirmed, `confirmed`: those the
-/// payment method still reports pending and other own apps' failures, the doubts a waiting
-/// attempt's renewed view can find again (Paykit spec 7.1).
+/// payment method still reports pending, other own apps' failures and those the claim shows
+/// `unknown`, which may since read failed and pending, the doubts a waiting attempt's renewed
+/// view can find again (Paykit spec 7.1).
 pub(crate) fn doubt_confirmed(confirmed: Option<&PaymentDoubt>) -> Vec<AttemptId> {
     confirmed
         .map(|doubt| {
@@ -1947,6 +1948,7 @@ pub(crate) fn doubt_confirmed(confirmed: Option<&PaymentDoubt>) -> Vec<AttemptId
                 .pending_at_method
                 .iter()
                 .chain(&doubt.other_app_failed)
+                .chain(&doubt.unknown)
                 .copied()
                 .collect()
         })
@@ -2530,6 +2532,7 @@ impl Paykit {
             }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
+            reservation.refuse_pending_at_method(&obligation)?;
             reservation.request(&record, claim.as_ref(), None)?;
             let hold = if blocked {
                 Some(AutomaticHold::Blocked)
@@ -2750,6 +2753,9 @@ impl Paykit {
         identity: &mut Option<PeerIdentity>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Chosen> {
+        // Judged first, so a Billing Period paid to its own details refuses a list_app the
+        // request's required app rules out, as every other destination does (Paykit spec 8.1).
+        let app = selected_app(&body.destination, options)?;
         let accepted_ids = accepted_request_endpoints(body, accepted);
         let accepted = accepted_ids.as_deref();
         let endpoints = match (&body.destination, stored.body()) {
@@ -2826,7 +2832,6 @@ impl Paykit {
                 .choose(payee, gathered, pricing, options, identity.as_ref())?
                 .ok_or_else(|| unsupported("the signed endpoints"));
         }
-        let app = selected_app(&body.destination, options)?;
         on_heap(|| self.list_destination(payee, app, accepted, pricing, options, public_failures))
             .await
     }
@@ -2852,6 +2857,9 @@ impl Paykit {
         identity: &mut Option<PeerIdentity>,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<()> {
+        // Judged first, so a Billing Period paid to its own details refuses a list_app the
+        // request's required app rules out, as every other destination does (Paykit spec 8.1).
+        let app = selected_app(&body.destination, options)?;
         let accepted_ids = accepted_request_endpoints(body, accepted);
         let accepted = accepted_ids.as_deref();
         let endpoints = match (&body.destination, stored.body()) {
@@ -2930,7 +2938,6 @@ impl Paykit {
                 GatheredEligibility::NonePayable => Err(unsupported("the signed endpoints")),
             };
         }
-        let app = selected_app(&body.destination, options)?;
         if let PaymentMode::Public(_) = options.mode {
             let (peer_identity, gathered) = self
                 .gather_public_choices(payee, app, accepted, pricing.by, options, public_failures)
@@ -3827,7 +3834,7 @@ impl Paykit {
     /// `failed`. A `failed` batch kept for a later submit then never sits beside an entry a
     /// staged call could still fund, and both staged calls answer it resolved (Paykit spec
     /// 7.2, "Waiting before the handoff").
-    async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
+    pub(crate) async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
         entry.end_unfunded();
         entry.failed_before_call = true;
         self.set_stage(entry, Stage::RailFailed).await
@@ -5541,6 +5548,7 @@ impl Paykit {
                 request_hash.as_ref(),
                 by,
                 unconfirmed,
+                true,
             )
         })
         .await??;
@@ -8580,6 +8588,7 @@ impl Paykit {
                     entry.request_hash()?.as_ref(),
                     by,
                     confirmed,
+                    false,
                 )
             })
             .await?
@@ -9491,16 +9500,27 @@ impl Paykit {
             }
         }
         let carrier = entry.kept_carrier(&self.identity())?;
-        let destination = self
-            .destination_valid(
-                &entry.payee,
-                &entry.destination,
-                &carrier,
-                entry.request_hash()?.as_ref(),
-                &payee.doc,
-                now,
-            )
-            .is_ok();
+        let destination = match self.destination_valid(
+            &entry.payee,
+            &entry.destination,
+            &carrier,
+            entry.request_hash()?.as_ref(),
+            &payee.doc,
+            now,
+        ) {
+            Ok(()) => true,
+            // A public endpoint whose record expired since the pay gate, judged on the clocks
+            // now, refuses a first handoff, which submitted nothing: its attempt is written
+            // `failed` (Paykit spec 4, 7.2). A repeat, whose first call may have paid, and a
+            // request's own destination hold as before.
+            Err(refusal @ Refusal::Destination(_))
+                if matches!(kind, Handoff::First { .. })
+                    && entry.destination.source()? == DestinationSource::Public =>
+            {
+                return Ok(FinalCheck::Refused(refusal));
+            }
+            Err(_) => false,
+        };
         // An alarm or a restore question raised during any await holds the payment back
         // (Dispatch spec 10.1, 12.4).
         let clear_but_the_copy = may_attempt
@@ -9608,6 +9628,7 @@ impl Paykit {
                 request_hash.as_ref(),
                 by,
                 unconfirmed,
+                false,
             )
             .await?;
         let doc = match checked {

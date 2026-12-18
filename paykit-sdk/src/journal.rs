@@ -394,7 +394,8 @@ pub(crate) struct JournalEntry {
     pub(crate) staged_unconfirmed_identity: Option<String>,
     /// The earlier attempts of the obligation, by their IDs, whose payment the user confirmed
     /// may still be made when this staged attempt was opened: those still pending at the
-    /// payment method and other own apps' failures (Paykit spec 7.1). A doubt the renewed
+    /// payment method, other own apps' failures and those the claim showed `unknown` (Paykit
+    /// spec 7.1). A doubt the renewed
     /// view finds beyond them was never confirmed. Retained only while `commit_pending` is
     /// true.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
