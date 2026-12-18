@@ -92,13 +92,13 @@ fn seen_paid_for(
     Ok(!sightings.is_empty())
 }
 
-/// A payment the Allowance's terms don't cover: final for automatic payment, though the
-/// user may still pay it by hand (Paykit spec 8.3).
 /// Why a resume after a restore holds an obligation from automatic payment.
 const RESUME_HELD: &str = "Paykit spec 8.3: an attempt of this obligation was unsettled when \
      the Allowance resumed after a restore, or another installation's is still open: it is \
      paid only by hand";
 
+/// A payment the Allowance's terms don't cover: final for automatic payment, though the
+/// user may still pay it by hand (Paykit spec 8.3).
 fn not_automatic(why: &str) -> crate::PaykitError {
     Refusal::NotAutomatic(why.into()).into()
 }
