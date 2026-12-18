@@ -49,10 +49,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   first attempt (`attempt_failed` for `destination`) instead of leaving it pending, and a
   public endpoint replaced or withdrawn before any attempt is refused with
   `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
-- A public payment whose payee republishes the same payload with a sooner `expires_at`
-  is judged on that newer record at every later check, the last one before the payment
-  method's call included, so it is never paid after that deadline; a later
-  `expires_at` never extends the deadline of the record the payment was planned on. A
+- A public payment keeps the time limits of every record of its payee app read again
+  after it was planned that still offers the same payload: the soonest `expires_at` and
+  the earliest `updated_at`, journaled with the attempt that read them before anything can
+  stop it. Every later check, the last one before the payment method's call included,
+  judges them beside the planned record's own limits, so the payment is never made past a
+  deadline a verified record set, whatever a later record or `record_max_age` says. A
   `no_destination` refusal names every other payee app the call could not read, as the
   planning read's does (Paykit spec 4, 7.2).
 

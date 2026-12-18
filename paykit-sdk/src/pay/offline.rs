@@ -33,6 +33,7 @@ impl Paykit {
                 .into());
             }
         }
+        // A record it reads again tightens the entry's read limits, journaled with the entry.
         let mut peer = self
             .check_destination(
                 &entry.payee,
@@ -42,11 +43,9 @@ impl Paykit {
                 Initiator::User,
                 options.unconfirmed_identity_confirmed,
                 true,
+                &mut entry.read_limits,
             )
             .await??;
-        // A newer record the check read, offering the same payload, governs from here on.
-        let carrier = self.governing(&entry.destination, carrier);
-        self.refreshed_record = None;
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
         self.save(&entry).await?;
@@ -155,6 +154,7 @@ impl Paykit {
             &entry.payee,
             &entry.destination,
             carrier,
+            entry.read_limits,
             None,
             &peer.doc,
             now,

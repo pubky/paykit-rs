@@ -62,6 +62,7 @@ use pubky_dispatch_client::app::{
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailureReason;
 use crate::error::{Refusal, Result};
@@ -298,6 +299,12 @@ impl Paykit {
     /// withdrawn as [`Refusal::NoDestination`], as the read that planned the payment would
     /// have refused them (Paykit spec 8.4). Once the attempt is recorded both are
     /// [`Refusal::Destination`], which fails it.
+    ///
+    /// `limits` are the payment's [`ReadLimits`]: a public endpoint's record this check
+    /// reads again, still carrying the endpoint, tightens them as soon as it is read, whatever
+    /// the check then decides, and the destination is judged on them beside its carrier's
+    /// own. The caller keeps them with the payment they belong to and journals them before
+    /// anything else that can stop it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn check_destination(
         &mut self,
@@ -308,10 +315,8 @@ impl Paykit {
         by: Initiator,
         confirmed: Option<UserConfirmed>,
         before_attempt: bool,
+        limits: &mut Option<ReadLimits>,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
-        // A record an earlier check read again serves only that payment's checks, which
-        // journal it.
-        self.refreshed_record = None;
         let clocks = self.clocks();
         if let Err(why) = carries(payee, destination, carrier, request_hash, clocks) {
             // A record whose expiry only the service's time shows is judged below with the
@@ -393,15 +398,14 @@ impl Paykit {
                         .max_by_key(|r| r.record.updated_at())
                         .map(|r| r.record.clone())
                 });
+                // Its limits bind the payment from now on, beside the kept record's own: a
+                // sooner deadline it signs, or an earlier `updated_at`, binds every later
+                // check, and nothing it holds loosens what was read before.
+                if let (Carrier::Record(kept), Some(fresh)) = (carrier, &fresh) {
+                    ReadLimits::tighten(limits, kept, fresh);
+                }
                 match (checked, fresh) {
-                    // It is kept: a sooner deadline it signs governs every later check.
-                    (Ok((checked, _)), Some(fresh)) => {
-                        if let Carrier::Record(kept) = carrier {
-                            let max_age_s = checked.doc.record_max_age_ms() / 1000;
-                            self.keep_refreshed(destination, kept, &fresh, max_age_s);
-                        }
-                        identity = checked;
-                    }
+                    (Ok((checked, _)), Some(_)) => identity = checked,
                     // A record the read found expired keeps its reason, a device clock behind
                     // the service's time included (Paykit spec 7.2).
                     (Ok(_), None) => return Ok(Err(Refusal::Destination(
@@ -419,64 +423,18 @@ impl Paykit {
             }
             _ => {}
         }
-        // The lookup awaited the network: the destination is judged again on the clock now,
-        // on the newest record read that carries it.
-        let governing = self.governing(destination, carrier.clone());
+        // The lookup awaited the network: the destination is judged again on the clock now.
         Ok(self
             .destination_valid(
                 payee,
                 destination,
-                &governing,
+                carrier,
+                *limits,
                 request_hash,
                 &identity.doc,
                 self.now(),
             )
             .map(|()| identity))
-    }
-
-    /// Keep `fresh`, read again and carrying the public endpoint `destination` selected, for
-    /// a payment kept on `kept`, when it is trusted until sooner than `kept`, by its
-    /// `expires_at` or by the identity's record age limit `record_max_age_s` (Dispatch spec
-    /// 4.3): that deadline governs, and a later one never extends `kept`'s.
-    fn keep_refreshed(
-        &mut self,
-        destination: &Destination,
-        kept: &AppRecord,
-        fresh: &AppRecord,
-        record_max_age_s: u64,
-    ) {
-        let sooner = fresh.trusted_until(record_max_age_s) < kept.trusted_until(record_max_age_s);
-        if let Some(key) = refreshed_key(destination, kept).filter(|_| sooner) {
-            self.refreshed_record = Some((key, fresh.clone()));
-        }
-    }
-
-    /// The carrier whose limits govern a check of `destination`: for a public endpoint, the
-    /// record with a sooner deadline that the last check read again for a payment kept on
-    /// `kept`, while it still offers the same payload (Paykit spec 4, 7.2). A later deadline
-    /// never extends `kept`'s. Any other carrier is `kept`.
-    pub(crate) fn governing(&self, destination: &Destination, kept: Carrier) -> Carrier {
-        let Carrier::Record(record) = &kept else {
-            return kept;
-        };
-        match &self.refreshed_record {
-            Some((key, fresh))
-                if refreshed_key(destination, record).as_ref() == Some(key)
-                    && offers_payload(destination, fresh) =>
-            {
-                Carrier::Record(Box::new(fresh.clone()))
-            }
-            _ => kept,
-        }
-    }
-
-    /// [`Paykit::governing`] for a journal entry's kept carrier.
-    pub(crate) fn governing_carrier(
-        &self,
-        entry: &crate::journal::JournalEntry,
-    ) -> Result<Carrier> {
-        let kept = entry.kept_carrier(&self.identity())?;
-        Ok(self.governing(&entry.destination, kept))
     }
 
     /// The payee's Dispatch lookup kept from an earlier check, taken if its answer has come,
@@ -537,12 +495,15 @@ impl Paykit {
 
     /// The checks of a destination that need no network, on the clock now and the payee's
     /// `identity.json` taken (Paykit spec 4, 5, 7.2): the carrier carries it and hasn't
-    /// expired, and its app is current. Run again after every await before money moves.
+    /// expired, nor passed the payment's `limits`, and its app is current. Run again after
+    /// every await before money moves.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn destination_valid(
         &self,
         payee: &[u8; 32],
         destination: &Destination,
         carrier: &Carrier,
+        limits: Option<ReadLimits>,
         request_hash: Option<&[u8; 32]>,
         doc: &IdentityDoc,
         now: u64,
@@ -552,8 +513,16 @@ impl Paykit {
             device: now,
             service: self.service_time(),
         };
-        carries_under(payee, destination, carrier, request_hash, Some(doc), clocks)
-            .map_err(Refusal::Destination)?;
+        carries_under(
+            payee,
+            destination,
+            carrier,
+            limits,
+            request_hash,
+            Some(doc),
+            clocks,
+        )
+        .map_err(Refusal::Destination)?;
         current(doc, &destination.app_id, carrier, clocks).map_err(Refusal::Destination)
     }
 }
@@ -752,16 +721,26 @@ pub(crate) fn carries(
     request_hash: Option<&[u8; 32]>,
     clocks: Clocks,
 ) -> std::result::Result<(), String> {
-    carries_under(payee, destination, carrier, request_hash, None, clocks)
+    carries_under(
+        payee,
+        destination,
+        carrier,
+        None,
+        request_hash,
+        None,
+        clocks,
+    )
 }
 
 /// [`carries`], a record judged also by the age limit of `doc`, the payee's
-/// `identity.json`, when it is known: the earliest limit passed then names the refusal, so
-/// it says the device clock is behind only when no limit has passed on the device clock.
+/// `identity.json`, when it is known, and by a public payment's `limits`: the earliest limit
+/// passed then names the refusal, so it says the device clock is behind only when no limit
+/// has passed on the device clock.
 pub(crate) fn carries_under(
     payee: &[u8; 32],
     destination: &Destination,
     carrier: &Carrier,
+    limits: Option<ReadLimits>,
     request_hash: Option<&[u8; 32]>,
     doc: Option<&IdentityDoc>,
     clocks: Clocks,
@@ -769,8 +748,10 @@ pub(crate) fn carries_under(
     let carrier = match carrier {
         Carrier::Message(message) => message,
         Carrier::Record(record) => {
-            let age_limit = doc.map(|doc| record.trusted_until(doc.record_max_age_ms() / 1000));
-            return record_carries(payee, destination, record, age_limit, clocks);
+            let max_age_s = doc.map(|doc| doc.record_max_age_ms() / 1000);
+            let age_limit = max_age_s.map(|age| record.trusted_until(age));
+            record_carries(payee, destination, record, age_limit, clocks)?;
+            return limits.map_or(Ok(()), |limits| limits.check(max_age_s, clocks));
         }
     };
     if &carrier.sender() != payee {
@@ -887,36 +868,6 @@ fn public_change(
     }))
 }
 
-/// A payment's kept record (its signed document's hash), and the public endpoint and
-/// payload it selected.
-pub(crate) type RefreshedKey = ([u8; 32], String, String);
-
-/// The key under which a record read again for a payment kept on `kept` is held: `kept`'s
-/// signed document, and the endpoint and payload selected.
-fn refreshed_key(destination: &Destination, kept: &AppRecord) -> Option<RefreshedKey> {
-    let hash = kept.signed().doc_hash().ok()?;
-    let endpoint = destination.endpoint_id().ok()?;
-    Some((
-        hash,
-        endpoint.as_str().to_owned(),
-        destination.payload.clone(),
-    ))
-}
-
-/// Whether `record` is the destination app's and offers its identifier with its payload,
-/// whatever its time limits (Paykit wire 3.2).
-fn offers_payload(destination: &Destination, record: &AppRecord) -> bool {
-    record.body().app_id == destination.app_id
-        && destination.endpoint_id().is_ok_and(|id| {
-            PaykitMember::read(record).is_ok_and(|member| {
-                member
-                    .public_endpoints
-                    .get(&id)
-                    .is_some_and(|payload| payload.as_str() == destination.payload)
-            })
-        })
-}
-
 /// A public endpoint's record carries it (Paykit spec 4, Paykit wire 3.2): the payee's
 /// record of the app the destination names, whose Paykit member reads and lists the
 /// endpoint with its payload, that is before any signed deadline and whose `updated_at`
@@ -962,22 +913,94 @@ pub(crate) fn check_record_time(
     if record.is_ahead(clocks.device) {
         return Err("Paykit spec 4: the record's updated_at is ahead of the device clock".into());
     }
-    let limits = [
-        record.expires_at().map(|at| (at, "its expires_at")),
-        age_limit.map(|at| (at, "the identity's record age limit")),
-    ];
-    if let Some((at, limit)) = limits
+    past_limit(
+        "the record",
+        [
+            record.expires_at().map(|at| (at, "its expires_at")),
+            age_limit.map(|at| (at, "the identity's record age limit")),
+        ],
+        clocks,
+    )
+}
+
+/// The earliest of `limits` that either clock has passed names the refusal of `what`.
+fn past_limit(
+    what: &str,
+    limits: [Option<(u64, &str)>; 2],
+    clocks: Clocks,
+) -> std::result::Result<(), String> {
+    match limits
         .into_iter()
         .flatten()
         .filter(|(at, _)| clocks.past(*at))
         .min_by_key(|(at, _)| *at)
     {
-        return Err(format!(
-            "Paykit spec 4: the record is past {limit}{}",
+        Some((at, limit)) => Err(format!(
+            "Paykit spec 4: {what} is past {limit}{}",
             clocks.note(at)
-        ));
+        )),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The time limits a public payment keeps from the records of its app read again after
+/// the payment was planned, each still carrying the selected endpoint with its payload
+/// (Paykit spec 4, 7.2): the soonest signed `expires_at` and the earliest `updated_at` of
+/// them and of the record kept. A destination is judged on them beside the kept record's
+/// own limits, the identity's record age limit counted from that `updated_at` at each
+/// check, so they only ever bring the payment's deadline sooner: neither a later record
+/// nor a later `record_max_age`, raised or lowered, lets it go past a deadline a verified
+/// record set, nor on a record the age limit then verified has aged out. A record read
+/// again under a conflict, an earlier one, counts the same (Dispatch spec 4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadLimits {
+    /// The soonest signed `expires_at`, if any of them signs one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    expires_at: Option<u64>,
+    /// The earliest `updated_at`.
+    updated_at: u64,
+}
+
+impl ReadLimits {
+    /// Tighten `limits`, kept for a payment planned on `kept`, by `read`, a record read
+    /// again that still carries its endpoint. Left as they are, `None` included, when
+    /// `read` brings nothing sooner.
+    pub(crate) fn tighten(limits: &mut Option<Self>, kept: &AppRecord, read: &AppRecord) {
+        let held = limits.unwrap_or(Self {
+            expires_at: kept.expires_at(),
+            updated_at: kept.updated_at(),
+        });
+        let next = Self {
+            expires_at: match (held.expires_at, read.expires_at()) {
+                (Some(held), Some(read)) => Some(held.min(read)),
+                (held, read) => held.or(read),
+            },
+            updated_at: held.updated_at.min(read.updated_at()),
+        };
+        if next != held {
+            *limits = Some(next);
+        }
+    }
+
+    /// The limits passed by either clock: the signed deadline, and, with the payee's
+    /// `record_max_age_s` known, the age limit.
+    fn check(
+        self,
+        record_max_age_s: Option<u64>,
+        clocks: Clocks,
+    ) -> std::result::Result<(), String> {
+        let by_age =
+            record_max_age_s.map(|age| self.updated_at.saturating_add(age.saturating_mul(1000)));
+        past_limit(
+            "a record read again for the payment",
+            [
+                self.expires_at.map(|at| (at, "its expires_at")),
+                by_age.map(|at| (at, "the identity's record age limit")),
+            ],
+            clocks,
+        )
+    }
 }
 
 /// The app `app_id` that sent the carrier, or whose record it is, is current in the payee's
@@ -1105,6 +1128,72 @@ mod tests {
                 service: None,
             },
         )
+    }
+
+    /// `party`'s record made at `updated_at`, signed with `expires_at`.
+    fn timed_record(party: &Party, updated_at: u64, expires_at: Option<u64>) -> AppRecord {
+        let mut body = party.record(&[]).body().clone();
+        body.updated_at = updated_at;
+        body.expires_at = expires_at;
+        AppRecord::sign(&party.keys, body).unwrap()
+    }
+
+    #[test]
+    fn test_destination_read_limits_tightened_only_by_a_sooner_limit() {
+        let (_, bob) = parties();
+        let kept = timed_record(&bob, NOW, Some(NOW + 3_600_000));
+        let mut limits = None;
+        // A later record with a later deadline brings nothing sooner: nothing is kept.
+        let later = timed_record(&bob, NOW + 60_000, Some(NOW + 7_200_000));
+        ReadLimits::tighten(&mut limits, &kept, &later);
+        assert_eq!(limits, None);
+        // A later record with a sooner deadline keeps that deadline and the kept record's
+        // `updated_at`.
+        let sooner = timed_record(&bob, NOW + 60_000, Some(NOW + 600_000));
+        ReadLimits::tighten(&mut limits, &kept, &sooner);
+        let expected = ReadLimits {
+            expires_at: Some(NOW + 600_000),
+            updated_at: NOW,
+        };
+        assert_eq!(limits, Some(expected));
+        // An earlier record, as a conflict's fallback, keeps its `updated_at` and never
+        // brings back a later deadline.
+        let earlier = timed_record(&bob, NOW - 60_000, Some(NOW + 7_200_000));
+        ReadLimits::tighten(&mut limits, &kept, &earlier);
+        let expected = ReadLimits {
+            updated_at: NOW - 60_000,
+            ..expected
+        };
+        assert_eq!(limits, Some(expected));
+        // A record without a deadline keeps the sooner one held.
+        let open = timed_record(&bob, NOW + 120_000, None);
+        ReadLimits::tighten(&mut limits, &kept, &open);
+        assert_eq!(limits, Some(expected));
+    }
+
+    #[test]
+    fn test_destination_read_limits_never_loosened_by_the_age_limit() {
+        let clocks = |device: u64| Clocks {
+            device,
+            service: None,
+        };
+        let limits = ReadLimits {
+            expires_at: Some(NOW + 600_000),
+            updated_at: NOW,
+        };
+        // Within both limits, the age limit known or not.
+        assert!(limits.check(Some(3_600), clocks(NOW + 599_999)).is_ok());
+        assert!(limits.check(None, clocks(NOW + 599_999)).is_ok());
+        // The signed deadline binds whatever the age limit: raised, or unknown.
+        let past = limits
+            .check(Some(86_400), clocks(NOW + 600_000))
+            .unwrap_err();
+        assert!(past.contains("its expires_at"), "{past}");
+        assert!(limits.check(None, clocks(NOW + 600_000)).is_err());
+        // A lowered age limit counts from the earliest `updated_at` kept.
+        let aged = limits.check(Some(300), clocks(NOW + 300_000)).unwrap_err();
+        assert!(aged.contains("record age limit"), "{aged}");
+        assert!(limits.check(Some(300), clocks(NOW + 299_999)).is_ok());
     }
 
     #[test]

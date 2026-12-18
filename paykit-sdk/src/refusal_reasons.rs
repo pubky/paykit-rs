@@ -236,10 +236,11 @@ pub enum HeldForUserReason {
     /// payment method; the newer signed record is kept, so an older copy isn't taken as
     /// current after a restart. The host reads the payee's public endpoints again, shows the
     /// current one and pays it only once the user chooses it (Paykit spec 4, 8.4). A
-    /// replacement or a withdrawal found after the attempt is recorded refuses it with
-    /// [`crate::Refusal::AttemptFailed`] for [`crate::Refusal::Destination`] instead, and an
-    /// endpoint withdrawn before the attempt is recorded with
-    /// [`crate::Refusal::NoDestination`]; the host asks again on those too.
+    /// replacement or a withdrawal found after the attempt is recorded refuses its first
+    /// handoff with [`crate::Refusal::AttemptFailed`] for [`crate::Refusal::Destination`]
+    /// instead, and an endpoint withdrawn before the attempt is recorded with
+    /// [`crate::Refusal::NoDestination`]; the host asks again on those too. A repeat after a
+    /// handoff that may have paid stays open instead (Paykit spec 7.2).
     #[error(
         "Paykit spec 8.4: the public endpoint changed since it was reviewed or the payment planned"
     )]

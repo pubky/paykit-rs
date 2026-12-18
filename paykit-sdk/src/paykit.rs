@@ -767,14 +767,6 @@ pub struct Paykit {
     pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
-    /// The record with a sooner deadline that the last destination check read again and
-    /// that still carries the selected endpoint, under the record the payment is kept on and
-    /// that endpoint and payload: its deadline governs the payment's later checks until the
-    /// journal keeps it (Paykit spec 4, 7.2).
-    pub(crate) refreshed_record: Option<(
-        crate::destination::RefreshedKey,
-        pubky_dispatch_core::records::AppRecord,
-    )>,
     pub(crate) config: PaykitConfig,
     /// Whether this load made the restore's identity-confirmed first read.
     pub(crate) first_read_done: bool,
@@ -899,7 +891,6 @@ impl Paykit {
             timer,
             lookups: HashMap::new(),
             last_public_read: None,
-            refreshed_record: None,
             config,
             first_read_done: false,
             first_read_summary: None,

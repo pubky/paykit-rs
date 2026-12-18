@@ -122,7 +122,8 @@ pub struct PaymentOptions {
     /// journal entry is made; the newer signed record is kept. A replacement or a withdrawal
     /// found after the attempt is recorded comes as `NotSent` with `attempt_failed` for
     /// `destination`, the attempt written failed, and an endpoint withdrawn before the attempt
-    /// is recorded as `NotSent` with `no_destination`.
+    /// is recorded as `NotSent` with `no_destination`. A repeat after a handoff that may have
+    /// paid stays open instead.
     /// On each, the host reads the endpoints again, shows the current row and asks again
     /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
     /// `list_app` or `endpoint`, and as `NotSent` with `usage` for a request that names its

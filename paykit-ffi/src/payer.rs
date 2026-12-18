@@ -77,7 +77,8 @@ impl NativeWallet {
     /// with `no_destination`. A replacement or a withdrawal found by a check after the
     /// attempt is recorded comes as `NotSent` with
     /// `attempt_failed`, its `attempted_failure()` `destination`: the attempt is written
-    /// failed and nothing is handed off. On each of these, the host reads
+    /// failed and nothing is handed off. A repeat after a handoff that may have paid stays
+    /// open instead. On each of these, the host reads
     /// `payee_public_endpoints` again and asks the user again.
     /// The result carries the outcome or refusal as `pay_request`'s does.
     ///
