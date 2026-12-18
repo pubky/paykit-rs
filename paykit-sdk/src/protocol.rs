@@ -3015,8 +3015,42 @@ impl Protocol for PaykitProtocol {
         seen: Option<&[u8]>,
         value: &[u8],
     ) -> Option<Result<Vec<u8>, String>> {
-        (input.collection.name == Collection::AllowanceProposals.name())
-            .then(|| self.pending_mark(input, seen, value))
+        if input.collection.name == Collection::AllowanceProposals.name() {
+            return Some(self.pending_mark(input, seen, value));
+        }
+        // The mark was bound to this key when it was taken, so the same value is too.
+        if seen == Some(value) {
+            return None;
+        }
+        // Binding (Paykit wire 5.3, 5.4; Dispatch spec 8.2): a value whose signed contents
+        // belong at another key, or under another label, is refused, every write of it the
+        // first included, so it never becomes the mark the record's own value is then judged
+        // by. Only a refusal is answered here: a bound value goes on to the ordinary seen and
+        // regression rules, whatever mark is held.
+        let own = self.own()?;
+        let collection = Collection::from_name(&input.collection.name)?;
+        let label = collection.policy_label(&input.collection.policy)?;
+        let target = match crate::records::value_target(
+            collection,
+            label.as_ref(),
+            &own.identity,
+            value,
+            &|endpoint, proof| self.settlement_id(endpoint, proof),
+        )? {
+            Ok(target) => target,
+            Err(reason) => return Some(Err(reason.into())),
+        };
+        let bound = target.collection.policy == input.collection.policy
+            && input.record_key(&target).is_ok_and(|key| key == input.key);
+        (!bound).then(|| {
+            Err(match collection {
+                Collection::PayerActivity | Collection::PayeeActivity => {
+                    "Paykit wire 5.3: an activity record that belongs at another key"
+                }
+                _ => "Paykit wire 5.4: a record that belongs at another key",
+            }
+            .into())
+        })
     }
 
     /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4).
@@ -3039,10 +3073,6 @@ impl Protocol for PaykitProtocol {
             (Collection::PayeeActivity, Some(v)) => {
                 activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
             }
-            // The limit: the client gives this mark no record key, so a value is not bound
-            // here to the key its payee and app derive (Paykit wire 5.4), and another payee
-            // app's valid record written at a key becomes the mark there, against which the
-            // real payee app's lists are then refused. Binding needs the key from the client.
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }
