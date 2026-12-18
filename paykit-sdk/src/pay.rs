@@ -1938,8 +1938,9 @@ impl Answered {
 type StagedFlags = (bool, bool, Option<String>, Vec<String>);
 
 /// The earlier attempts of a payment whose doubt the user confirmed, `confirmed`: those the
-/// payment method still reports pending and other own apps' failures, the doubts a waiting
-/// attempt's renewed view can find again (Paykit spec 7.1).
+/// payment method still reports pending, other own apps' failures and those the claim shows
+/// `unknown`, which may since read failed and pending, the doubts a waiting attempt's renewed
+/// view can find again (Paykit spec 7.1).
 pub(crate) fn doubt_confirmed(confirmed: Option<&PaymentDoubt>) -> Vec<AttemptId> {
     confirmed
         .map(|doubt| {
@@ -1947,6 +1948,7 @@ pub(crate) fn doubt_confirmed(confirmed: Option<&PaymentDoubt>) -> Vec<AttemptId
                 .pending_at_method
                 .iter()
                 .chain(&doubt.other_app_failed)
+                .chain(&doubt.unknown)
                 .copied()
                 .collect()
         })
@@ -2530,6 +2532,7 @@ impl Paykit {
             }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
+            reservation.refuse_pending_at_method(&obligation)?;
             reservation.request(&record, claim.as_ref(), None)?;
             let hold = if blocked {
                 Some(AutomaticHold::Blocked)
@@ -3827,7 +3830,7 @@ impl Paykit {
     /// `failed`. A `failed` batch kept for a later submit then never sits beside an entry a
     /// staged call could still fund, and both staged calls answer it resolved (Paykit spec
     /// 7.2, "Waiting before the handoff").
-    async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
+    pub(crate) async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
         entry.end_unfunded();
         entry.failed_before_call = true;
         self.set_stage(entry, Stage::RailFailed).await

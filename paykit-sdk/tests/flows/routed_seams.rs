@@ -2725,6 +2725,123 @@ async fn test_staged_manual_retry_pays_over_the_doubt_confirmed_when_staged() {
 }
 
 #[tokio::test]
+async fn test_staged_calls_answer_resolved_while_a_kept_resolution_waits() {
+    // The user resolves a waiting attempt and the batch that writes the resolution can't
+    // connect, so it is kept. The journal shows the wait ended before that batch went:
+    // funding it meanwhile hands nothing off, and both staged calls answer it resolved
+    // (Paykit spec 7.2).
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.37", w.clock.now_ms())).await;
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+        let kept = wallet
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                resolution,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+        assert!(resolved(&funded, attempt_id), "{resolution:?}: {funded:?}");
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{resolution:?}");
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{resolution:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_staged_manual_retry_pays_over_a_confirmed_unknown_that_reads_failed() {
+    // The user confirmed an earlier attempt the claim showed `unknown` when the retry was
+    // staged. During the wait the user resolves it failed, and the method still reports it
+    // pending: that is the doubt already confirmed, so the retry is paid (Paykit spec 7.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("0.38", now).with_proposal_expires_at_ms(now + 10 * 24 * HOUR_MS),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let first = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap().remove(0).obligation;
+    w.clock.advance_ms(2 * 86_400_000 + 60_000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let doubt = match wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap_err()
+        .refusal()
+    {
+        Some(Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) => *doubt.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(doubt.unknown, vec![first]);
+    assert!(doubt.pending_at_method.is_empty(), "{doubt:?}");
+    let staged = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default()
+                .with_may_be_paid_confirmed(doubt)
+                .with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = staged else {
+        panic!("{staged:?}");
+    };
+    wallet
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
 async fn test_staged_calls_refuse_an_attempt_that_went_to_its_handoff() {
     // Handed to the method, which refused it, so nothing started; and one in flight. The
     // journal shows the handoff, so neither is answered resolved (Paykit spec 7.2).
