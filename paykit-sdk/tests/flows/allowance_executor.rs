@@ -1,6 +1,7 @@
 //! The approving app's first grant from its retained original acceptance.
 
 mod enrolled;
+mod pending;
 mod refusals;
 mod regrant;
 mod sightings;
@@ -9052,9 +9053,11 @@ async fn test_allowance_executor_wait_holds_while_the_inventory_shows_an_earlier
 
 #[tokio::test]
 async fn test_allowance_executor_wait_holds_without_the_account_inventory() {
-    // The method keeps no account inventory for the payer once the retry waits, so only
-    // the lookup of the earlier attempt, which answers failed, is read of it: the retry
-    // isn't handed off on that alone (Paykit spec 7.1, 8.3).
+    // The method keeps no account inventory for the payer once the retry waits, and its
+    // history has a retention, so the executor's own lookups give no answer either: only
+    // the lookup of the earlier attempt, which answers failed, is read of it, and the retry
+    // isn't handed off on that alone (Paykit spec 7.1, 8.3, No answer).
+    use paykit_sdk::Rail;
     for ends in [WaitEnds::Proceed, WaitEnds::Fund] {
         let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
         let (request, attempt) =
@@ -9068,6 +9071,8 @@ async fn test_allowance_executor_wait_holds_without_the_account_inventory() {
             move || {
                 assert!(rail.hold_lookup_outcome(&attempt));
                 rail.set_history_payer([0; 32]);
+                let declared = rail.declaration();
+                rail.set_declaration(declared.with_history_retention_ms(u64::MAX / 2));
             },
         ))
         .await;
