@@ -518,6 +518,18 @@ async fn test_open_requests_stored_request_past_the_count_no_longer_stored() {
     assert_eq!(told(&wallet).await.len(), 1);
 }
 
+/// `request` is written into its record, which the wallet holds, and no entry waits.
+async fn assert_written(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let view = wallet.request(request).await.unwrap();
+    assert!(wallet
+        .app()
+        .shared_record(&view.record)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+}
+
 /// Keep the SETTLED mark of `request`'s obligation (`so/`) on `wallet`, as another own app
 /// settling it leaves once the claim view is gone, after a provider loss among others.
 async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
@@ -552,7 +564,7 @@ async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     mark_settled(&mut wallet, &request).await;
     wallet.receive(None).await.unwrap();
-    assert!(wallet.request(&request).await.is_ok());
+    assert_written(&mut wallet, &request).await;
     assert!(told(&wallet).await.is_empty());
 }
 
@@ -564,7 +576,7 @@ async fn test_open_requests_stored_request_with_its_obligation_marked_settled_wr
         stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
     mark_settled(&mut wallet, &request).await;
     wallet.receive(None).await.unwrap();
-    assert!(wallet.request(&request).await.is_ok());
+    assert_written(&mut wallet, &request).await;
     assert!(told(&wallet).await.is_empty());
 }
 
