@@ -885,19 +885,18 @@ async fn test_final_check_late_public_lookup_rechecks_the_selected_endpoint() {
             payer.pay_without_request(payment).await.outcome
         };
         if replace {
-            if on_acceptance {
-                assert!(
-                    matches!(result, Ok(PayOutcome::Pending { .. })),
-                    "{result:?}"
-                );
-            } else {
-                let refused = result.unwrap_err();
-                assert!(
-                    matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
-                    "{refused:?}"
-                );
-            }
+            // Replaced once the attempt is recorded, the selected endpoint is refused at the
+            // pay gate; replaced once the acceptance is journaled, after the pay gate, at the
+            // final payment check. Either way the first handoff submitted nothing, so its
+            // attempt is written `failed`, never left open (Paykit spec 7.2, 8.4).
+            let refused = result.unwrap_err();
+            assert!(
+                matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
+                "{refused:?}"
+            );
             assert!(w.rail.all_executions().is_empty());
+            let attempt = payer.payments().await.unwrap().remove(0);
+            assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
         } else {
             assert!(matches!(result, Ok(PayOutcome::Paid { .. })), "{result:?}");
             assert_eq!(w.rail.all_executions().len(), 1);

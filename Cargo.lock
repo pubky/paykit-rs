@@ -2024,6 +2024,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "paykit-router"
+version = "0.2.0-rc1"
+dependencies = [
+ "bitcoin",
+ "lightning-invoice",
+ "num-bigint",
+ "paykit-lib",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "paykit-sdk"
 version = "0.2.0-rc1"
 dependencies = [
@@ -2039,18 +2051,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "web-time",
-]
-
-[[package]]
-name = "paykit-solver"
-version = "0.2.0-rc1"
-dependencies = [
- "bitcoin",
- "lightning-invoice",
- "num-bigint",
- "paykit-lib",
- "proptest",
- "thiserror",
 ]
 
 [[package]]

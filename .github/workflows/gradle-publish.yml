@@ -9,6 +9,10 @@ on:
         description: Release version or tag
         required: true
         type: string
+      commit:
+        description: Full 40-hex SHA of the commit the tag must point at
+        required: true
+        type: string
 
 # Publishing is a maintainer's decision: it runs only for a published release or by hand, never
 # for a push or a pull request, and only this job may write packages.
@@ -25,10 +29,15 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Select the release tag
+      - name: Select the release tag and its commit
         id: release
         env:
           REQUESTED: ${{ inputs.version || github.event.release.tag_name }}
+          MANUAL_COMMIT: ${{ inputs.commit }}
+          # For a release, the commit its tag named when the release was published. A release
+          # made for an existing tag carries the default branch in target_commitish, so that
+          # field names no commit.
+          EVENT_COMMIT: ${{ github.sha }}
         run: |
           set -eu
           version="${REQUESTED#v}"
@@ -38,12 +47,35 @@ jobs:
           if [[ $GITHUB_EVENT_NAME == release && $REQUESTED != "v$version" ]]; then
             echo "The published release must use the v-prefixed package tag" >&2; exit 1
           fi
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            commit=$MANUAL_COMMIT
+          elif [[ $GITHUB_EVENT_NAME == release ]]; then
+            commit=$EVENT_COMMIT
+          else
+            echo "Unsupported publication event" >&2; exit 1
+          fi
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || {
+            echo "Expected the full 40-hex commit SHA" >&2; exit 1;
+          }
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ steps.release.outputs.tag }}
           persist-credentials: false
+      # A tag moved after the release was published, or one that doesn't point at the commit
+      # a manual run named, builds nothing.
+      - name: Check the tag points at the expected commit
+        env:
+          EXPECTED_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          set -eu
+          actual=$(git rev-parse HEAD)
+          [[ $actual == "$EXPECTED_COMMIT" ]] || {
+            echo "The tag points at $actual, not at the expected commit $EXPECTED_COMMIT" >&2
+            exit 1
+          }
       - name: Check the package versions in the tag
         env:
           VERSION: ${{ steps.release.outputs.version }}

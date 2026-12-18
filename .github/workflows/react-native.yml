@@ -7,6 +7,10 @@ on:
       - '.cargo/**'
       - '.github/actions/rn-android-setup/**'
       - '.github/workflows/react-native.yml'
+      # The package's tests also check these workflows' release steps.
+      - '.github/workflows/gradle-publish.yml'
+      - '.github/workflows/npm-publish.yml'
+      - '.github/workflows/packages.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'paykit-ffi/**'
@@ -19,6 +23,10 @@ on:
       - '.cargo/**'
       - '.github/actions/rn-android-setup/**'
       - '.github/workflows/react-native.yml'
+      # The package's tests also check these workflows' release steps.
+      - '.github/workflows/gradle-publish.yml'
+      - '.github/workflows/npm-publish.yml'
+      - '.github/workflows/packages.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'paykit-ffi/**'

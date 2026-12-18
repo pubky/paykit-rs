@@ -14,7 +14,7 @@
 - **Definition**: The whole Paykit system/product: Paykit Protocol, Paykit Library and Paykit SDK, and the payment flows, Allowances and Private Payment Lists they carry.
 - **NOT**: Only the protocol layer, only one Rust crate, or the Pubky Dispatch it runs on.
 - **Synonyms to AVOID**: Paykit SDK when referring to the whole product
-- **Related terms**: Paykit Protocol, Paykit Library, Paykit SDK, Pubky Dispatch
+- **Related terms**: Paykit Protocol, Paykit Library, Paykit SDK, Paykit Router, Pubky Dispatch
 
 ### Paykit Protocol
 - **Definition**: The rules Paykit's apps follow on top of the Pubky Dispatch, defined in `specs/v0.2/`: Paykit's scopes and the Dispatch permissions each needs, its message kinds and bodies, its collections and their policies, the payment flows, Allowances, recurring requests and labelled selling scopes (Paykit spec, Dispatch spec 1).
@@ -39,6 +39,12 @@
 - **NOT**: First-class Paykit architecture components.
 - **Synonyms to AVOID**: Paykit SDK
 - **Related terms**: Paykit SDK
+
+### Paykit Router
+- **Definition**: The `paykit-router` crate and its spec (`specs/router/router-modes.md`, and the routing sections of `specs/v0.2/capabilities-and-routing.md`): it plans, ranks and executes the routes a wallet can pay a Payee by (direct rails, Allowances, swaps, bridges) in the user's preference mode, `cheapest`, `fastest` or `most_private`. It sits above the Paykit Library and SDK, which do not depend on it, and is outside Paykit v0.2 conformance.
+- **NOT**: The App record's `capabilities` member or the `paykit_ext:<prefix>` extension channel (those are Paykit's capabilities and extensions); a swap provider; the `swap` protocol on the Dispatch, which the router can use as a leg.
+- **Synonyms to AVOID**: solver, route solver, Paykit Capabilities (for routing)
+- **Related terms**: Rail, Payment Endpoint Identifier, Allowance, Extension kind
 
 ## Apps and Scopes
 
