@@ -468,13 +468,21 @@ fn repeatable(w: &World) {
 
 /// Alice's wallet on a hooked store, and bob's request it holds.
 async fn with_a_request(w: &World) -> (Arc<HookedStore>, [u8; 16], RequestRef) {
+    with_a_request_of(w, draft("1", w.clock.now_ms())).await
+}
+
+/// As [`with_a_request`], for a request of `draft`.
+async fn with_a_request_of(
+    w: &World,
+    draft: paykit_sdk::RequestDraft,
+) -> (Arc<HookedStore>, [u8; 16], RequestRef) {
     let store = Arc::new(HookedStore::default());
     let mut wallet = w
         .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
         .await;
     let app_id = wallet.app_id();
     let mut shop = w.shop().await;
-    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
     wallet.receive(None).await.unwrap();
     (store, app_id, request)
 }
@@ -508,11 +516,24 @@ async fn in_flight(w: &World) -> (Arc<HookedStore>, [u8; 16], paykit_lib::Attemp
 /// payment method: the commit that journals it applied, then failed, as a process that
 /// died at once. A fresh world for each commit tried, until one is found.
 async fn stopped_before_the_rail() -> (World, Arc<HookedStore>, [u8; 16], paykit_lib::AttemptId) {
+    stopped_before_the_rail_with(None).await
+}
+
+/// As [`stopped_before_the_rail`], for a request whose payment deadline is `deadline_in_ms`
+/// after its world's start, if any.
+async fn stopped_before_the_rail_with(
+    deadline_in_ms: Option<u64>,
+) -> (World, Arc<HookedStore>, [u8; 16], paykit_lib::AttemptId) {
     use pubky_dispatch_client::store::{Fault, FaultStore};
     for n in 1..64 {
         let w = World::new();
         repeatable(&w);
-        let (store, app_id, request) = with_a_request(&w).await;
+        let now = w.clock.now_ms();
+        let mut terms = draft("1", now);
+        if let Some(after) = deadline_in_ms {
+            terms = terms.with_payment_deadline_ms(now + after);
+        }
+        let (store, app_id, request) = with_a_request_of(&w, terms).await;
         let faulty: Arc<dyn StateStore> = Arc::new(FaultStore::new(
             Arc::clone(&store) as Arc<dyn StateStore>,
             Fault::FailAfter(n),
@@ -864,19 +885,18 @@ async fn test_final_check_late_public_lookup_rechecks_the_selected_endpoint() {
             payer.pay_without_request(payment).await.outcome
         };
         if replace {
-            if on_acceptance {
-                assert!(
-                    matches!(result, Ok(PayOutcome::Pending { .. })),
-                    "{result:?}"
-                );
-            } else {
-                let refused = result.unwrap_err();
-                assert!(
-                    matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
-                    "{refused:?}"
-                );
-            }
+            // Replaced once the attempt is recorded, the selected endpoint is refused at the
+            // pay gate; replaced once the acceptance is journaled, after the pay gate, at the
+            // final payment check. Either way the first handoff submitted nothing, so its
+            // attempt is written `failed`, never left open (Paykit spec 7.2, 8.4).
+            let refused = result.unwrap_err();
+            assert!(
+                matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
+                "{refused:?}"
+            );
             assert!(w.rail.all_executions().is_empty());
+            let attempt = payer.payments().await.unwrap().remove(0);
+            assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
         } else {
             assert!(matches!(result, Ok(PayOutcome::Paid { .. })), "{result:?}");
             assert_eq!(w.rail.all_executions().len(), 1);
@@ -4632,4 +4652,311 @@ async fn test_final_check_payee_copy_aged_with_the_allowance_expiring_during_the
         "{:?}",
         entries[0].outcome
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// The payment deadline at every handoff (Paykit spec 7.2 step 1, "Handoff window")
+
+/// A first handoff with no wait whose journal write of `Paying` takes the clock `advance_ms`
+/// on, for a request whose payment deadline is 20 seconds after the attempt: less than the
+/// own identity's freshness, so only the deadline can stop it.
+async fn first_handoff_across(advance_ms: u64) -> (World, paykit_sdk::Result<PayOutcome>) {
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (store, app_id, request) =
+        with_a_request_of(&w, draft("1", now).with_payment_deadline_ms(now + 20_000)).await;
+    let clock = Arc::clone(&w.clock);
+    store.on_paying(Box::new(move || clock.advance_ms(advance_ms)));
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    (w, outcome)
+}
+
+#[tokio::test]
+async fn test_handoff_window_deadline_passing_before_the_first_handoff_not_paid() {
+    // (k): no wait; the payment deadline passes before the handoff, and before the allowance
+    // has: nothing is submitted and the attempt is written `failed`.
+    let (w, outcome) = first_handoff_across(20_001).await;
+    let refused = outcome.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(inner))
+                if **inner == paykit_sdk::Refusal::DeadlinePassed
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_deadline_last_millisecond_first_handoff_paid() {
+    // The payment deadline is inclusive: a handoff at its last millisecond goes.
+    let (w, outcome) = first_handoff_across(20_000).await;
+    let paid = outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_repeat_past_the_payment_deadline_not_made() {
+    // (l): on an idempotent method with no history, the wallet stopped after journaling
+    // `Paying` and before the call. At its restart the payment deadline has passed before
+    // the final check before the repeat: no call, and the attempt stays open as possibly
+    // paid.
+    let (w, store, app_id, attempt_id) = stopped_before_the_rail_with(Some(60 * 60_000)).await;
+    w.clock.advance_ms(61 * 60_000);
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    let payment = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
+}
+
+#[tokio::test]
+async fn test_handoff_window_repeat_before_the_payment_deadline_made_once() {
+    // (l), the variant: the final check before the repeat comes before the deadline, and the
+    // repeat goes under the same attempt ID.
+    let (w, store, app_id, attempt_id) = stopped_before_the_rail_with(Some(60 * 60_000)).await;
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Paid { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_cancellation_between_the_rounds_written_failed() {
+    // A waiting attempt goes on. Its final check reads the request open; right after that
+    // read, the payee cancels and another own app records it. The fence after `Paying`
+    // reads the record again: the wait ends `failed`, and nothing is paid (Paykit spec 7.2
+    // step 1, 8.1).
+    let w = World::new();
+    let store = Arc::new(HookedStore::default());
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let mut wallet = w
+        .join_through(
+            &w.alice,
+            "wallet",
+            paykit_sdk::AppScopes::new().pay().build().unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let mut phone = w.wallet("phone").await;
+    let armed = Arc::clone(&reads);
+    store.on_acceptance_journaled(Box::new(move || {
+        armed.after_read("/records/", move || {
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let record = shop.payee_activity().await.unwrap()[0].record;
+                        shop.cancel_sent_request(&record, None).await.unwrap();
+                        phone.receive(None).await.unwrap();
+                    })
+            })
+            .join()
+            .unwrap();
+        });
+    }));
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(reads.fired());
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(inner))
+                if **inner == paykit_sdk::Refusal::Cancelled
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_final_check_public_record_expiring_after_the_pay_gate_fails_the_attempt() {
+    // Bob's record expires 30 s after it is published. Alice pays his request to his
+    // public endpoint, and the record expires once the acceptance is journaled: after the pay
+    // gate, while every copy is still fresh, so only the final payment check sees it. The
+    // first handoff submitted nothing, so its attempt is written `failed`, never left open
+    // (Paykit spec 4, 7.2).
+    let w = World::new();
+    let store = Arc::new(HookedStore::default());
+    let mut payer = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    payer.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let mut invoice = draft("1", w.clock.now_ms());
+    invoice.destination = paykit_lib::bodies::RequestDestination::Any;
+    let request = request_from(&mut shop, w.alice_id(), invoice).await;
+    payer.receive(None).await.unwrap();
+    // Within the own identity.json's 60 s confirmation, so only the record has expired.
+    let expires = w.clock.now_ms() + 30_000;
+    crate::public::publish(
+        &w,
+        crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop"),
+        Some(expires),
+    );
+    let clock = Arc::clone(&w.clock);
+    store.on_acceptance_journaled(Box::new(move || clock.set_ms(expires + 1_000)));
+    let result = payer
+        .pay_request(&request, crate::public::public_to_bob(&w).options)
+        .await
+        .outcome;
+    let refused = result.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let attempt = payer.payments().await.unwrap().remove(0);
+    assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
+}
+
+#[tokio::test]
+async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_refusal() {
+    // Alice reads bob's public endpoints, and her payment is planned on his record just
+    // under 10 minutes later. Her own identity.json is read again before anything is
+    // written, and that read takes 5 s: her copy of bob's record ages past its 10 minutes,
+    // and bob replaces the endpoint, moves it to another identifier or withdraws every
+    // public endpoint meanwhile. The check before the attempt reads the record again and
+    // refuses as the planning read would have: a replaced endpoint as changed, a moved or
+    // withdrawn one as having no destination, with nothing written (Paykit spec 8.4). A
+    // record that keeps the payload but has expired, or one that no longer verifies, shows
+    // no change: each keeps the destination's refusal (Paykit spec 4, 7.2).
+    for change in ["replace", "move", "withdraw", "expire", "unreadable"] {
+        let replace = change == "replace";
+        let w = Arc::new(World::new());
+        let storage = crate::common::store();
+        let original = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let app_id = original.app_id();
+        drop(original);
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let expires = Some(w.clock.now_ms() + 86_400_000);
+        let endpoint = crate::public::one_endpoint;
+        crate::public::publish(&w, endpoint("btc-lightning-bolt12", "lno1first"), expires);
+        let reads = HookedReads::new(&w);
+        let mut env = w.env(&w.alice, storage);
+        env.homeserver = Arc::clone(&reads) as Arc<dyn HomeserverReader>;
+        let mut payer = Paykit::load(
+            env,
+            PaykitConfig::default(),
+            app_id,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        payer.receive(None).await.unwrap();
+        assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+        w.clock.advance_ms(10 * 60_000 - 2_000);
+        let changed = Arc::clone(&w);
+        reads.then(
+            w.alice_id(),
+            5_000,
+            Some(Box::new(move || {
+                let member = match change {
+                    "replace" => endpoint("btc-lightning-bolt12", "lno1next"),
+                    "move" => endpoint("btc-lightning-bolt12-b", "lno1first"),
+                    "expire" => endpoint("btc-lightning-bolt12", "lno1first"),
+                    _ => serde_json::json!({ "public_endpoints": {} }),
+                };
+                let now = changed.clock.now_ms();
+                if change == "unreadable" {
+                    let app_id = changed.bob.identity().app_keys("shop").app_id_bytes();
+                    let path = pubky_dispatch_core::records::app_record_path(&app_id);
+                    changed
+                        .homeserver
+                        .put(changed.bob_id(), &path, b"not a record".to_vec());
+                    return;
+                }
+                let expires = if change == "expire" {
+                    Some(now)
+                } else {
+                    expires
+                };
+                crate::public::publish_app_at(&changed, "shop", member, now, expires);
+            })),
+        );
+        let refused = payer
+            .pay_without_request(crate::public::public_to_bob(&w))
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(reads.steps.lock().unwrap().is_empty());
+        let refusal = refused.refusal().cloned().unwrap();
+        if replace {
+            assert_eq!(
+                refusal,
+                paykit_sdk::Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::PublicEndpointChanged
+                ),
+                "{refused:?}"
+            );
+        } else if change == "expire" || change == "unreadable" {
+            assert!(
+                matches!(refusal, paykit_sdk::Refusal::Destination(_)),
+                "{refused:?}"
+            );
+        } else {
+            assert!(
+                matches!(refusal, paykit_sdk::Refusal::NoDestination(_)),
+                "{refused:?}"
+            );
+        }
+        assert!(w.rail.all_executions().is_empty());
+        assert!(payer.payments().await.unwrap().is_empty());
+    }
 }

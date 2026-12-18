@@ -2435,3 +2435,582 @@ async fn test_public_restored_history_over_the_bound_never_brings_back_a_dropped
     serve(&w, &last);
     assert!(listed(&mut wallet, &w).await.is_empty());
 }
+
+/// A payment by hand of a request to bob's public endpoint, journaled waiting on a staged
+/// commit, which its user confirmed over bob's Dispatch serving a stale copy. When `newer`,
+/// bob then publishes a newer `identity.json` to his Homeserver only. The wallet goes on once
+/// its copy of bob's document is due to be read again. Returns the world, the attempt and
+/// what funding gave.
+async fn staged_over_a_stale_dispatch(
+    newer: bool,
+) -> (World, paykit_lib::AttemptId, paykit_sdk::Result<PayOutcome>) {
+    use pubky_dispatch_client::clock::TestClock;
+    use pubky_dispatch_client::testing::START_MS;
+    use std::sync::Arc;
+
+    let w = World::on_clocks(
+        Arc::new(TestClock::new(START_MS)),
+        Arc::new(TestClock::new(START_MS)),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut draft = crate::common::draft("1", w.clock.now_ms());
+    draft.destination = paykit_lib::bodies::RequestDestination::Any;
+    let request = crate::common::request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    w.clock.advance_ms(11 * 60_000 + 1);
+    let options = public_to_bob(&w)
+        .options
+        .with_unconfirmed_identity_confirmed(UserConfirmed::new())
+        .with_orphan_after_s(2 * 86_400);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(&request, options, |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    if newer {
+        w.bob.sign_next(|_| {}).unwrap();
+    }
+    w.clock.advance_ms(11 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await;
+    (w, attempt_id, funded)
+}
+
+#[tokio::test]
+async fn test_public_staged_confirmation_pays_the_version_it_was_given_for() {
+    let (w, attempt_id, funded) = staged_over_a_stale_dispatch(false).await;
+    let funded = funded.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_public_staged_confirmation_not_reused_for_another_identity_version() {
+    // The user confirmed paying over the exact version observed at the Homeserver: a newer
+    // version, which the Dispatch hasn't confirmed either, needs the Dispatch's answer, and
+    // nothing is paid meanwhile.
+    let (w, attempt_id, funded) = staged_over_a_stale_dispatch(true).await;
+    assert!(!matches!(funded, Ok(PayOutcome::Paid { .. })), "{funded:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_public_waiting_payment_without_a_request_held_on_an_unreadable_record() {
+    // While a payment without a request waits, another own app writes a value over its own
+    // record that doesn't read: the renewed view can't read the payment's record, so
+    // nothing is paid and the attempt keeps waiting (Paykit spec 7.2 step 1).
+    use paykit_lib::derive::natural_key;
+    use pubky_dispatch_client::app::{Collection as DispatchCollection, OpBatch, RecordTarget};
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_without_request_staged(
+            public_to_bob(&w)
+                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let collection = paykit_lib::collections::Collection::PayerActivity;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.policy(None)),
+        &natural_key::payer_payment_record(&w.alice_id(), &attempt_id),
+    );
+    let mut phone = w.wallet("phone").await;
+    let op = phone
+        .app_mut()
+        .record_op(&target, Some(crate::outcome_record::INVALID), Vec::new())
+        .await
+        .unwrap();
+    phone
+        .app_mut()
+        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
+        .await
+        .unwrap();
+    let held = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(held.refusal(), Some(Refusal::NotNow(_))),
+        "{held:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(
+        wallet.payments().await.unwrap()[0].stage,
+        paykit_sdk::Stage::Attempted
+    );
+}
+
+#[tokio::test]
+async fn test_public_waiting_payment_closed_at_resume_once_its_endpoint_record_expires() {
+    // The public endpoint record a waiting payment pays expires: the resume writes the
+    // attempt failed, as funding would, judging the record kept with it by both clocks with
+    // no read (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + DAY_MS));
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_without_request_staged(
+            public_to_bob(&w)
+                .with_options(public_to_bob(&w).options.with_orphan_after_s(2 * 86_400)),
+            |_staged| async { paykit_sdk::CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.clock.advance_ms(DAY_MS + 1);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_public_payment_bound_to_the_reviewed_payload() {
+    // Alice reviews bob's public endpoint; bob replaces its payload under the same
+    // identifier. A payment bound to the reviewed payload is refused before anything is
+    // written or handed to the method, and one bound to the current payload pays it (Paykit
+    // spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    publish(&w, tip_jar(), expires);
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = json!({
+        "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+        "public_endpoints": { "btc-lightning-bolt12": "lno1replaced" }
+    });
+    publish_at(&w, replaced, w.clock.now_ms() + 1, expires);
+    let bound = |hash: [u8; 32]| {
+        UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+            PayOptions::default()
+                .with_mode(PaymentMode::Public(UserConfirmed::new()))
+                .with_list_app(reviewed.app_id)
+                .with_endpoint(reviewed.endpoint_id.clone())
+                .with_expected_payload_hash(hash),
+        )
+    };
+
+    let error = wallet
+        .pay_without_request(bound(reviewed.payload_hash()))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.refusal(),
+            Some(Refusal::HeldForUser(
+                paykit_sdk::HeldForUserReason::PublicEndpointChanged
+            ))
+        ),
+        "{error:?}"
+    );
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    assert_eq!(current.payload.as_str(), "lno1replaced");
+    let outcome = wallet
+        .pay_without_request(bound(current.payload_hash()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    let (handed, _) = w.rail.selections().pop().unwrap();
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].payload.as_str(), "lno1replaced");
+
+    // An expected payload binds only a public payment.
+    let private = UnrequestedPayment::new(w.bob_id(), btc("0.001"))
+        .with_options(PayOptions::default().with_expected_payload_hash(current.payload_hash()));
+    let error = wallet
+        .pay_without_request(private)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(error.refusal(), Some(Refusal::Usage(_))),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_public_payload_replaced_after_the_attempt_fails_it_unsubmitted() {
+    // Alice reviews bob's public endpoint and pays it: the record read at payment time still
+    // offers the reviewed payload, so it passes the first comparison and the attempt is
+    // recorded. Just after, bob replaces the payload under the same identifier and the copy
+    // ages, so the record is read again before the handoff and offers the replacement:
+    // nothing is handed off and the attempt is written `failed` (Paykit spec 7.2, 8.4).
+    let w = World::new();
+    let base = std::sync::Arc::new(crate::period_payments::StageStore::default());
+    let mut wallet = w
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&base)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let original = publish(&w, tip_jar(), expires);
+    let read = w.clock.now_ms();
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = json!({
+        "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+        "public_endpoints": { "btc-lightning-bolt12": "lno1replaced" }
+    });
+    // Signed now, served only once the attempt is recorded.
+    let replacement = publish_at(&w, replaced, read + 1, expires);
+    serve(&w, &original);
+    w.clock.set_ms(read + 9 * 60_000);
+    let clock = std::sync::Arc::clone(&w.clock);
+    let homeserver = std::sync::Arc::clone(&w.homeserver);
+    let (bob, path) = (w.bob_id(), app_record_path(&reviewed.app_id));
+    base.on_stage("recorded", move || {
+        homeserver.put(bob, &path, replacement);
+        clock.set_ms(read + 10 * 60_000 + 20_000);
+    });
+    let payment = UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+        PayOptions::default()
+            .with_mode(PaymentMode::Public(UserConfirmed::new()))
+            .with_list_app(reviewed.app_id)
+            .with_endpoint(reviewed.endpoint_id.clone())
+            .with_expected_payload_hash(reviewed.payload_hash()),
+    );
+    let refused = wallet
+        .pay_without_request(payment)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(base.fired(), "{refused:?}");
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::AttemptFailed(inner)) if matches!(&**inner, Refusal::Destination(_))
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    let attempt = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
+    assert_eq!(w.rail.pay_calls(&attempt.attempt_id), 0);
+
+    // The user chooses the current endpoint again, and it is paid.
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    assert_eq!(current.payload.as_str(), "lno1replaced");
+    let outcome = wallet
+        .pay_without_request(
+            UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+                PayOptions::default()
+                    .with_mode(PaymentMode::Public(UserConfirmed::new()))
+                    .with_list_app(current.app_id)
+                    .with_endpoint(current.endpoint_id.clone())
+                    .with_expected_payload_hash(current.payload_hash()),
+            ),
+        )
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn test_public_expected_payload_refused_for_a_request_with_its_own_endpoints() {
+    // A request that names its own endpoints is paid to them, never to a public endpoint, so
+    // an expected payload hash for it is the caller's mistake (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = crate::common::request_from(
+        &mut shop,
+        w.alice_id(),
+        crate::common::draft("1", w.clock.now_ms()),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    for mode in [
+        PaymentMode::Private,
+        PaymentMode::Public(UserConfirmed::new()),
+    ] {
+        let options = PayOptions::default()
+            .with_mode(mode)
+            .with_expected_payload_hash([7; 32]);
+        let error = wallet
+            .pay_request(&request, options)
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(
+            matches!(error.refusal(), Some(Refusal::Usage(_))),
+            "{error:?}"
+        );
+    }
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+}
+
+/// A public payment bound to the payload `hash`, reviewed under `app` and `endpoint`.
+fn bound_to(w: &World, app: [u8; 16], endpoint: &str, hash: [u8; 32]) -> UnrequestedPayment {
+    UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(
+        PayOptions::default()
+            .with_mode(PaymentMode::Public(UserConfirmed::new()))
+            .with_list_app(app)
+            .with_endpoint(crate::common::endpoint(endpoint))
+            .with_expected_payload_hash(hash),
+    )
+}
+
+/// The refusal of a payment expected to send nothing and record no attempt.
+async fn refused_unsent(
+    wallet: &mut paykit_sdk::Paykit,
+    w: &World,
+    payment: UnrequestedPayment,
+) -> Refusal {
+    let error = wallet
+        .pay_without_request(payment)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+    error.refusal().cloned().unwrap()
+}
+
+#[tokio::test]
+async fn test_public_expected_payload_needs_list_app_and_endpoint() {
+    // A reviewed payload is one app's under one identifier: bound without either, the
+    // payment is the caller's mistake (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let base = PayOptions::default()
+        .with_mode(PaymentMode::Public(UserConfirmed::new()))
+        .with_expected_payload_hash(reviewed.payload_hash());
+    for options in [
+        base.clone().with_endpoint(reviewed.endpoint_id.clone()),
+        base.clone().with_list_app(reviewed.app_id),
+    ] {
+        let payment = UnrequestedPayment::new(w.bob_id(), btc("0.001")).with_options(options);
+        let refusal = refused_unsent(&mut wallet, &w, payment).await;
+        assert!(matches!(refusal, Refusal::Usage(_)), "{refusal:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_public_expected_payload_not_paid_to_another_app_with_the_same_bytes() {
+    // Bob's shop and second wallet offer the same payload under one identifier. Alice
+    // reviews the shop's; the shop then moves it to another identifier. The payment bound to
+    // the shop's reviewed endpoint has no destination: the wallet's identical bytes are
+    // never paid in its place (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut seller_wallet = w
+        .join(
+            &w.bob,
+            "seller-wallet",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    seller_wallet.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let now = w.clock.now_ms();
+    for app in ["shop", "seller-wallet"] {
+        let same = one_endpoint("btc-lightning-bolt12", "lno1same");
+        publish_app_at(&w, app, same, now, expires);
+    }
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .into_iter()
+        .find(|e| e.app_id == shop.app_id())
+        .unwrap();
+    let moved = one_endpoint("btc-lightning-bolt12-b", "lno1same");
+    publish_app_at(&w, "shop", moved, now + 1, expires);
+    let payment = bound_to(
+        &w,
+        shop.app_id(),
+        "btc-lightning-bolt12",
+        reviewed.payload_hash(),
+    );
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert!(matches!(refusal, Refusal::NoDestination(_)), "{refusal:?}");
+}
+
+#[tokio::test]
+async fn test_public_expected_payload_not_paid_under_another_identifier_with_the_same_bytes() {
+    // Bob's shop offers the same payload under two identifiers. Alice reviews one; the shop
+    // then withdraws it. The payment bound to it has no destination: the other identifier's
+    // identical bytes are never paid in its place (Paykit spec 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let now = w.clock.now_ms();
+    let both = json!({
+        "public_endpoints": {
+            "btc-lightning-bolt12": "lno1same",
+            "btc-lightning-bolt12-b": "lno1same"
+        }
+    });
+    publish_at(&w, both, now, expires);
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .into_iter()
+        .find(|e| e.endpoint_id.as_str() == "btc-lightning-bolt12")
+        .unwrap();
+    let left = one_endpoint("btc-lightning-bolt12-b", "lno1same");
+    publish_at(&w, left, now + 1, expires);
+    let payment = bound_to(
+        &w,
+        shop.app_id(),
+        "btc-lightning-bolt12",
+        reviewed.payload_hash(),
+    );
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert!(matches!(refusal, Refusal::NoDestination(_)), "{refusal:?}");
+}
+
+#[tokio::test]
+async fn test_public_required_app_refuses_another_list_app() {
+    // A request that requires the shop is paid only to the shop: a list_app naming another
+    // app is the caller's mistake, never paid to either (Paykit spec 8.1, 8.4).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    publish(&w, tip_jar(), Some(w.clock.now_ms() + 30 * DAY_MS));
+    let mut invoice = crate::common::draft("1", w.clock.now_ms());
+    invoice.destination = paykit_lib::bodies::RequestDestination::RequiredApp(shop.app_id());
+    let request = crate::common::request_from(&mut shop, w.alice_id(), invoice).await;
+    wallet.receive(None).await.unwrap();
+    let public = || PayOptions::default().with_mode(PaymentMode::Public(UserConfirmed::new()));
+    let error = wallet
+        .pay_request(&request, public().with_list_app([9; 16]))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(error.refusal(), Some(Refusal::Usage(_))),
+        "{error:?}"
+    );
+    assert!(w.rail.selections().is_empty());
+    assert!(wallet.payments().await.unwrap().is_empty());
+    let outcome = wallet
+        .pay_request(&request, public().with_list_app(shop.app_id()))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn test_public_endpoint_changed_keeps_the_newer_record_across_a_restart() {
+    // Refused as changed, the payment kept the newer record it compared. Restarted, the
+    // wallet is served the older record again: it isn't taken as current, the wallet still
+    // answers from the newer one, and the reviewed payload isn't paid on the older copy
+    // (Paykit spec 4, 8.4; Dispatch spec 4.2).
+    let w = World::new();
+    let storage = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", std::sync::Arc::clone(&storage)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let expires = Some(w.clock.now_ms() + 30 * DAY_MS);
+    let original = publish(&w, tip_jar(), expires);
+    let reviewed = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints
+        .remove(0);
+    let replaced = one_endpoint("btc-lightning-bolt12", "lno1replaced");
+    publish_at(&w, replaced, w.clock.now_ms() + 1, expires);
+    let id = reviewed.endpoint_id.as_str().to_owned();
+    let payment = bound_to(&w, reviewed.app_id, &id, reviewed.payload_hash());
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert_eq!(
+        refusal,
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PublicEndpointChanged)
+    );
+    drop(wallet);
+
+    let mut wallet = w
+        .load_on_clock(&w.alice, storage, app_id, std::sync::Arc::clone(&w.clock))
+        .await;
+    wallet.receive(None).await.unwrap();
+    serve(&w, &original);
+    let current = wallet
+        .public_endpoints(&w.bob_id(), None)
+        .await
+        .unwrap()
+        .endpoints;
+    assert_eq!(current.len(), 1, "{current:?}");
+    assert_eq!(current[0].payload.as_str(), "lno1replaced");
+    let payment = bound_to(&w, reviewed.app_id, &id, reviewed.payload_hash());
+    let refusal = refused_unsent(&mut wallet, &w, payment).await;
+    assert_eq!(
+        refusal,
+        Refusal::HeldForUser(paykit_sdk::HeldForUserReason::PublicEndpointChanged)
+    );
+}

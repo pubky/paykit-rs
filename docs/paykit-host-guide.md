@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/836f6aa2582ac56bc5db7908b97e4b6f958321cb/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/40bae79fa479a7aafd2ecd2e21f3c90571771f4a/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -455,6 +455,47 @@ After durably recording or showing an outcome returned by `pay_*`, `resume_payme
 again unless a more conclusive outcome supersedes it (such as a payment found paid
 after an earlier open or failed outcome; Paykit spec 7.2).
 
+A payment that waits before its handoff, staged with `CommitOutcome::Pending`,
+goes on only through `fund_staged_attempt`. That call reads the claim and the
+request record again and repeats every check before the method is called.
+Anything that means the wait can no longer end in a payment writes the attempt
+`failed` and returns `Refusal::AttemptFailed` with the reason, and nothing is
+paid: the obligation found paid by another attempt, a cancellation or
+rejection, a payment deadline passed, an ended or conflicted Allowance, an
+automatic payment marked manual only, held by a block floor raised past its
+request or past its Billing Period's automatic window, or too little time left
+before the attempt's orphan age. The payment method is asked about earlier
+attempts only after these checks, and an executor reads the account inventory
+and checks the Allowance's limits again before the handoff, counting the
+attempt's own reservation once; a lookup that fails, an earlier payment still in
+doubt for an automatic one (by a lookup or by the account inventory), or a limit
+whose room can come back leaves the attempt waiting. The waiting attempt itself
+in the account inventory, as a host that records its own funding before calling
+`fund_staged_attempt` (a swap) lists it, holds nothing. A limit no outcome
+frees, or a destination past its expiry, writes it `failed`. A user's payment
+goes on over only the doubt the user confirmed when it was staged
+(`PayOptions::with_may_be_paid_confirmed`); a doubt found since writes it
+`failed` with `Refusal::HeldForUser`, and the user's next payment returns
+`Refusal::MayBePaid` with that doubt to confirm. A hold placed during
+the wait, such as a `missed` feed item, returns `Refusal::HeldAfterRestore`,
+and a record that doesn't read returns `Refusal::NotNow`; both leave the
+attempt waiting: show the hold, and
+call `fund_staged_attempt` again once the user confirms with
+`confirm_possibly_cancelled`. `resume_payments` writes `failed` for a waiting
+attempt that can no longer go on and reports it as `PayOutcome::Failed`; one
+that can still go on stays `PayOutcome::Pending`. Once the wait has ended before
+the handoff, by that call or a resume, a later `fund_staged_attempt` or
+`fail_staged_attempt` answers `PayOutcome::Resolved`: nothing was funded, so a
+host that recorded its own funding-started evidence first can record that the
+payment was never funded. An entry restored from a backup, or one that reached
+its handoff, is refused as `Refusal::Usage` and never reads as unpaid. A user's confirmation of an
+unconfirmed payee identity holds only for the `identity.json` version it was
+given for (Paykit spec 7.2, "Handoff window").
+
+A request's payment deadline binds every handoff, the repeat of an attempt
+included: past it, the wallet ends a first handoff `failed` and makes no repeat,
+which leaves the attempt open as possibly paid (`PayOutcome::Uncertain`).
+
 When another wallet marks a subscription manual-only, the wallet that started
 a payment by hand can still resume that attempt after a restart. The SDK
 reuses the same attempt ID if the method still guarantees idempotency. A
@@ -823,7 +864,7 @@ These three are not kept after the call returns. A crash before the host handles
 
 To stop offering public endpoints, call `set_public_endpoints` with an empty set while publication is on, and check the result. `Published` means the Homeserver holds the record without them. After a load, a withdrawal waits for a read to the end of the feed, as "Publish a public endpoint" says: a removal signs the whole record too, so it builds on the record it reads afresh. While that read is owed, the call is refused with `NotNowReason::RecordReadOwed`: the call makes the reads itself, so call `receive` and withdraw again later. The refusal lasts while the feed has entries not read yet, a read stops, or a listing of the app's shared records is still owed or waits for a scope key. A read that stops under a certificate Paykit refuses returns `Refusal::CertificateRefused` instead, and one stopped for good, such as by the app's removal, returns the client's refusal. While every read stops, the withdrawal can't go through this device. For any other result, check that the withdrawal is visible before going further. Turn `publishes_record` off only if the app should stop publishing its record on the Homeserver altogether; it still gives its app record to the Dispatch. Until the withdrawal is visible, the old endpoints expire, or the app is revoked, a payer can still pay the endpoints it read before.
 
-With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and the endpoint named in the payment's options. It needs the app's own identity document confirmed within the last 60 seconds, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
+With the own Dispatch unreachable, `pay_without_request` can still pay a reusable public endpoint the user picked explicitly, with `PaymentMode::Public` and, in the payment's options, the endpoint's app as `list_app`, its identifier as `endpoint` and the payload hash the user reviewed as `expected_payload_hash`. It needs the app's own identity document confirmed within the last 60 seconds, a copy of the deny list read within the last 10 minutes, and the payee's identity checked. Once the Dispatch is back, call `resume_payments`: it records the payment the method made offline, and never sends that payment again.
 
 ### Reply grants and push
 
@@ -944,6 +985,7 @@ service.
 | `NoticeKind::AllowanceAcceptanceBeforeLoss` | Show that the identified acceptance cannot open a budget after the payer’s declared provider loss. The proposing wallet withdraws only its verified original pending write. An uncertain read or a later lifetime keeps that record intact. The seller ends its matching accepted Allowance when the withdrawal arrives. |
 | `NoticeKind::AllowanceWithdrawalConfirmed` | The seller returned its signed end for the proposal and acceptance this wallet withdrew. The notice identifies that end. The original Allowance stays closed after acknowledgement and reopen. |
 | `NoticeKind::StopNotRecorded` | The record no longer shows the user's stop. `Notice::stop` names what it was for, as the call that stops it again takes it: `StopSubject::Request` for a request the user was asked to pay (`cancel_request` or `reject_request`), `StopSubject::SentRequest` for one the user sent (`cancel_sent_request` with its `record`), `StopSubject::Allowance` for an Allowance (`end_allowance` with its `record`). Show that request or Allowance as still open, and let the user stop it again with that call. A counterparty can have several open at once, so go by the subject, never by the counterparty alone (Paykit spec 7.2). |
+| `NoticeKind::RequestsNotRecorded` | A request of `counterparty` wasn't recorded: the wallet already holds as many requests not yet accepted as Paykit allows, 128 of that sender or 512 of all senders together, as `request_count` says (`RequestCount::Sender` or `RequestCount::AllSenders`). Nothing of the request was kept, and the sender gets no reply. It is told once per sender, and again only after the wallet has recorded a request of that sender since. For the count of all senders, `most_counted` names up to 8 senders holding the most counted requests: offer to block one that floods, which frees its share as soon as the block is written. Blocked senders, and the Allowees of the user's own Allowances in force, don't take from the count of all senders. A request stops counting once it is paid or the user accepts it, or 30 days after the wallet's inbox accepted it; rejecting, cancelling or letting it expire doesn't free it. The same message sent again is a duplicate and isn't recorded, except after a restore that lost the wallet's record of having taken it, when it is judged again: to be paid, the sender makes a new request once there is room (Paykit spec 8.1, "Requests not yet accepted"). Each notice is its own, by the time it was raised: acknowledging one never removes a later one. |
 | `NoticeKind::PossiblyDelivered` | Reconcile the original message with its recipient using its ID and signed hash. Acknowledging the notice records that the host has seen it. It authorizes no send or replacement. |
 | `NoticeKind::ListDeliveryUnknown` | The counterparty may not have this list. For a withdrawal it may keep paying the earlier list; otherwise it may lack the list. Acknowledging the notice authorizes nothing. `publish_list_to` for a chosen counterparty and `withdraw_list_from` for a withdrawn one report `Refusal::ListDeliveryUnknown`; a call that changes the list sends the new version instead. |
 | `NoticeKind::BlockedMessagesLost` | Show the affected counterparty and acceptance-time range. Consult the payment method for payments that may have been among the lost messages. |
@@ -1122,7 +1164,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `attempted_periods_full` | `Refusal::AttemptedPeriodsFull` | `RetryLater` | Wait for an open period attempt to finish. |
 | `no_destination` | `Refusal::NoDestination` | `NotSent` | No endpoint could be used; the payment result's public failures name the payee apps that couldn't be read. Pay again when the payee has one, or choose another destination. |
 | `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | Choose an endpoint or method that pays it. |
-| `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before anything was written. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. |
+| `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before any attempt was made. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed`, the check failed after the attempt was recorded and nothing was handed off; for a public endpoint, the payee replaced or withdrew it, or its record expired: read the payee's public endpoints again and ask the user again. |
 | `label` | `Refusal::Label` | `NotSent` | Send under a selling label the app holds. |
 | `recurring` | `Refusal::Recurring` | `NotSent` | Pay a recurring request by its Billing Periods. |
 | `attempt_failed` | `Refusal::AttemptFailed` | as its cause | The attempt was written and failed before money moved, and nothing was paid. It comes as the case of `attemptedFailure()`, and follows that refusal's row; a confirmation passes `attemptedFailure()` back. |
@@ -1158,6 +1200,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `call_again` | `NotNowReason::CallAgain` | `RetryLater` | Make the same call again. |
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
+| `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement found after the attempt is recorded comes as `attempt_failed` for `destination`, and a withdrawn endpoint as `no_destination`; ask again on those too. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

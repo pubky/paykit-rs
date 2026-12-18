@@ -35,6 +35,11 @@ pub(super) struct ReconciledLedger {
     /// The evidence an outcome copied into the ledger may rest on, per attempt: narrower
     /// than what counts, so never count usage with it.
     pub(super) facts: HashMap<paykit_lib::AttemptId, paykit_lib::allowances::AttemptEvidence>,
+    /// The attempts the ledger lists that this read's account inventory shows still pending
+    /// at the payment method, whatever their claim or a lookup of them shows: their money
+    /// may still move (Paykit spec 7.2, "a payment reported failed may still complete";
+    /// 8.3, Pending holds a failure). Empty for a read without the inventory.
+    pub(super) pending_at_method: Vec<paykit_lib::AttemptId>,
     pub(super) signers: super::checkpoint::ReservationSigners,
     pub(super) applied_proposals: Vec<String>,
     /// The attempts the accepted ledger listed that this read, its verified successor, no
@@ -890,25 +895,27 @@ impl Paykit {
             .map(|(id, _)| id)
             .filter(|id| !listed.contains(id))
             .collect();
-        let result = |usage, ledger, grant, compaction, facts| ReconciledLedger {
-            signers,
-            facts,
-            applied_proposals: applied_proposals.suffixes,
-            compaction,
-            at_initial_ledger: current.revision == approval.ledger.revision,
-            at,
-            terms: proposed.terms.clone(),
-            dropped,
-            ledger,
-            usage,
-            evidence: evidence.clone(),
-            grant,
-            current: Condition::RecordCurrent {
-                key: ledger_key,
-                revision: current.revision,
-                deleted: false,
-            },
-        };
+        let result =
+            |usage, ledger, grant, compaction, facts, pending_at_method| ReconciledLedger {
+                signers,
+                facts,
+                pending_at_method,
+                applied_proposals: applied_proposals.suffixes,
+                compaction,
+                at_initial_ledger: current.revision == approval.ledger.revision,
+                at,
+                terms: proposed.terms.clone(),
+                dropped,
+                ledger,
+                usage,
+                evidence: evidence.clone(),
+                grant,
+                current: Condition::RecordCurrent {
+                    key: ledger_key,
+                    revision: current.revision,
+                    deleted: false,
+                },
+            };
         if !needs_inventory {
             // Counted with no claim read, but never without a payment this installation saw.
             let seen: HashMap<_, _> = self
@@ -932,6 +939,7 @@ impl Paykit {
                 exact_grant,
                 compaction,
                 Default::default(),
+                Vec::new(),
             )));
         }
         // The account-wide history when the method gives one; else, for an executor never
@@ -1285,6 +1293,15 @@ impl Paykit {
         if own_lookups {
             retired.retain(|_, entry| !matches!(entry, Retired::Paid(_)));
         }
+        let pending_at_method: Vec<_> = ledger_attempts(&ledger)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                handed_off
+                    .get(id)
+                    .is_some_and(|d| matches!(d.outcome, crate::rail::RailOutcome::Pending))
+            })
+            .collect();
         // The count and the outcomes copied into the ledger take the same verdicts.
         let Some(Accounting {
             counted,
@@ -1496,6 +1513,7 @@ impl Paykit {
             exact_grant,
             compaction,
             writes,
+            pending_at_method,
         )))
     }
 }

@@ -773,8 +773,8 @@ impl Paykit {
         // becomes of the copy it carries, which a kept floor write leaves as it is.
         let now = self.now();
         // The copy carries the deny entries a provider loss's list upload still owes, as every
-        // read of it does (`Paykit::allow_list_with_owed_denies`).
-        match self.allow_list_with_owed_denies().await {
+        // read of it does (`Paykit::read_lists`).
+        match self.read_lists().await? {
             Ok(lists) => {
                 self.observe_service_time();
                 if !Box::pin(self.floor_write_is_kept()).await? {
@@ -797,6 +797,9 @@ impl Paykit {
                         Err(_) => {}
                     }
                 }
+            }
+            Err(error) if crate::receive::lists_not_kept(&error) => {
+                self.lists_read_not_kept().await?;
             }
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => return Err(error.into()),
             // A read that fails observes nothing, and leaves the copy of the lists not

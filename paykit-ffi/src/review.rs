@@ -611,6 +611,12 @@ pub enum HeldForUserKind {
     AllowanceLedgerFull,
     /// The original Allowance answer's delivery isn't known, and may never be.
     AnswerOutcomeUnknown,
+    /// The public endpoint the user reviewed (`PaymentOptions.expected_payload_hash`), or the
+    /// one a public payment was planned on, changed since: no attempt, activity record or journal entry was made and nothing was paid; the
+    /// newer signed record is kept, so an older copy isn't taken as current after a restart.
+    /// Read `payee_public_endpoints` again, show the current row and pay it only once the user
+    /// chooses it.
+    PublicEndpointChanged,
     /// A reason these bindings don't know.
     Unknown,
 }
@@ -677,6 +683,7 @@ impl From<&paykit_sdk::HeldForUserReason> for HeldForUserKind {
             R::PendingProposalsFull => Self::PendingProposalsFull,
             R::AllowanceLedgerFull => Self::AllowanceLedgerFull,
             R::AnswerOutcomeUnknown => Self::AnswerOutcomeUnknown,
+            R::PublicEndpointChanged => Self::PublicEndpointChanged,
             _ => Self::Unknown,
         }
     }
