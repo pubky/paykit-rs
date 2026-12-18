@@ -2139,6 +2139,21 @@ pub(crate) enum Verdict {
 /// | none, a history that vouches, retained | `NotMade` | `Doubt` |
 /// | none, otherwise | `NoWord` | `Doubt` |
 ///
+/// `restored` is the history's view of the attempt, not the entry's: every caller with a
+/// journal entry passes [`JournalEntry::restored_for_history`], which is `false` for an entry
+/// a reconcile rebuilt for an attempt no restore left in doubt
+/// ([`JournalEntry::history_vouched`]) until the next restore clears that mark; the entry's
+/// own `restored` stays what the repeat guard, the journal's state rules and the proof's
+/// keeping read. Callers without an entry pass what they judged: the reconcile, the restore
+/// hold or the entry's mark for an own attempt; the check before a new payment, `false` for
+/// another own app's attempt.
+///
+/// | Caller | `restored` | `journaled_at_ms` |
+/// |---|---|---|
+/// | journal step, own step, offline step, `failed` over `unknown`, recheck | `restored_for_history()` | the entry's |
+/// | check before a new payment | the entry's `restored_for_history()`, else the restore hold; `false` for another own app | the entry's, else none |
+/// | reconcile | the entry's `restored_for_history()`, else whether a restore may have lost it | none |
+///
 /// A history that was to be read and couldn't be gives no verdict: the error is returned
 /// ([`combined`]). `Running` and `Doubt` are kept as the doubt ([`Paykit::verdict`]), so a
 /// later silence, or the method's own `Failed` the doubt already stood over, never fails the
@@ -8282,14 +8297,11 @@ impl Paykit {
     }
 
     /// The [`Verdict`] on the handoff of `attempt_id`, which the own app `maker` made: the
-    /// method is asked ([`Paykit::method_answer`]) and its answer judged by the one rule
-    /// ([`judge`]), for an attempt a restore left in doubt or not (`restored`), journaled at
-    /// `journaled_at_ms` (`None` for one this installation never journaled), at the caller's
-    /// `now_ms`. Only the answer is ever worth keeping between uses, never the verdict: the
-    /// time it is judged at decides the history's silence. The doubt kept beside the attempt
-    /// is read
-    /// ([`AttemptFacts::running_seen`]), and a verdict of `Running` or `Doubt` keeps it, so
-    /// every reader, with a journal entry or without one, meets it later.
+    /// method is asked ([`Paykit::method_answer`]) and its answer judged
+    /// ([`Paykit::verdict_on`]), for an attempt a restore left in doubt for the method's
+    /// history or not (`restored`: [`JournalEntry::restored_for_history`] where an entry is
+    /// held), journaled at `journaled_at_ms` (`None` for one this installation never
+    /// journaled), at the caller's `now_ms`.
     ///
     /// # Errors
     ///
@@ -8303,8 +8315,32 @@ impl Paykit {
         journaled_at_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<Verdict> {
+        let answer = self.method_answer(attempt_id, maker).await;
+        self.verdict_on(attempt_id, answer, restored, journaled_at_ms, now_ms)
+            .await
+    }
+
+    /// The [`Verdict`] on `answer`, the method's answer about the handoff of `attempt_id` or
+    /// the error of a history that was to be read and couldn't be, however it was obtained: a
+    /// lookup made now, or one kept from earlier, which takes this as it is. Only the answer
+    /// (or its error) is ever kept between uses, never the verdict: each use judges it with
+    /// its own time, which decides the history's silence ([`judge`]). The doubt kept beside the
+    /// attempt is read ([`AttemptFacts::running_seen`]), and a verdict of `Running` or `Doubt`
+    /// keeps it, so every reader, with a journal entry or without one, meets it later.
+    ///
+    /// # Errors
+    ///
+    /// The answer's error, with no verdict: the payment stays open. A store failure.
+    async fn verdict_on(
+        &mut self,
+        attempt_id: AttemptId,
+        answer: std::result::Result<MethodAnswer, RailError>,
+        restored: bool,
+        journaled_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Verdict> {
+        let answer = answer?;
         let declaration = self.rail.declaration();
-        let answer = self.method_answer(attempt_id, maker).await?;
         let held = self.attempt_facts(&attempt_id).await?;
         let running_seen = held.as_ref().is_some_and(|facts| facts.running_seen);
         let verdict = judge(
