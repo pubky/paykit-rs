@@ -890,7 +890,6 @@ async fn test_open_requests_stored_request_judged_by_the_flagged_senders_the_hos
     assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
 }
 
-/// The wallet's own `GET /allow` in its next read can't be reached.
 #[tokio::test]
 async fn test_open_requests_stored_request_held_while_a_stopped_receive_owes_the_lists() {
     let w = World::new();
@@ -921,11 +920,71 @@ async fn test_open_requests_stored_request_held_while_a_stopped_receive_owes_the
     blocker.block(&w.bob_id()).await.unwrap();
     wallet.app_mut().allow_list().await.unwrap();
     allow_unreachable(&w);
-    let stopped = wallet.receive(None).await;
-    assert!(stopped.as_ref().map_or(true, |r| r.report.stopped));
+    let stopped = wallet.receive(None).await.unwrap();
+    assert!(stopped.report.stopped);
     still_parked(&mut wallet, &request).await;
 }
 
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_an_unfinished_listing_owes_the_lists() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A `missed` item leaves a listing of the collections owed, which takes more than one
+    // read. Another own app blocks bob, and the host reads the lists through the client.
+    let earlier = w.alice.dispatch().tip_seq();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    crate::common::delay_listing_pages(&w.alice, earlier);
+    wallet.receive(None).await.unwrap();
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    // The next read's listing is unfinished: the client skips its owed calls and tells
+    // nothing, and the read doesn't stop. The stored request isn't judged on the copy this
+    // app kept before.
+    // As a listing an upload makes the client owe, which marks none of this app's records
+    // unlisted: the `missed` item's own mark goes.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Delete {
+                key: b"ml".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    crate::common::delay_listing_pages(&w.alice, earlier);
+    let unfinished = wallet.receive(None).await.unwrap();
+    assert!(!unfinished.report.stopped);
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    // Once the listing finishes and the lists are told, the request is judged on them: bob
+    // is blocked, and it stays stored.
+    crate::common::finish_listing(&mut wallet).await;
+    still_parked(&mut wallet, &request).await;
+}
+
+/// The wallet's own `GET /allow` in its next read can't be reached.
 fn allow_unreachable(w: &World) {
     w.alice
         .dispatch()

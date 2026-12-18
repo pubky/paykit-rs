@@ -1693,6 +1693,19 @@ impl Paykit {
     }
 
     /// The steps of [`Paykit::after_read`].
+    /// Whether the read that gave `report` may have left untold a deny list gap or change
+    /// the client owes this app, which reads the lists. The client tells what it owes about
+    /// the lists only on a read that goes past its listing and its owed calls: not on one
+    /// that stopped (an owed call or the gap held, or the app no longer current here), nor
+    /// on one whose listing is unfinished or waits for a scope key, which leaves a listing
+    /// owed and the read unstopped. A read that returned an error gives no report, and no
+    /// stored request is judged on it. The client keeps no public mark of an owed gap, so
+    /// these two are what is known.
+    async fn lists_maybe_untold(&self, report: &ReceiveReport) -> Result<bool> {
+        Ok(crate::receive::reads_lists(self.app.cert().scopes())
+            && (report.stopped || self.app.listing_owed().await?))
+    }
+
     async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
         let ReadResult {
             report,
@@ -1833,11 +1846,11 @@ impl Paykit {
         // The entries the client stored for good: their messages, kept above, written into
         // their records as room frees (`stored.rs`), unless the payer's side waits for its
         // scope keys or its listing, as for the payees' cancellations below.
-        // A receive that stopped early may leave a deny list gap or change the client owes this
-        // app untold, after a read of the lists the host made through the client: this app's
-        // copy is marked behind, so a stored request is judged only on the lists read again
-        // (Paykit spec 8.1, "When it is judged"; `open_requests.rs`).
-        if report.stopped && crate::receive::reads_lists(self.app.cert().scopes()) {
+        // A read that may have left a deny list gap or change the client owes untold, after a
+        // read of the lists the host made through the client, leaves this app's copy behind:
+        // a stored request is judged only on the lists read again (Paykit spec 8.1, "When it
+        // is judged"; `open_requests.rs`).
+        if self.lists_maybe_untold(&report).await? {
             self.local_put(key::FLAGGED_BEHIND, &true).await?;
         }
         if !on_heap(|| self.payer_waits(keys)).await? {
