@@ -240,7 +240,7 @@ pub async fn enrolled_test_checkout(
         declaration,
         endpoints: crate::environment::supported_endpoints(endpoints)?,
     };
-    crate::runtime::run(async move {
+    crate::runtime::run(move || async move {
         harness(async move || {
             CheckoutFixture::open(store, method, config)
                 .await
@@ -274,7 +274,7 @@ impl CheckoutFixture {
 
     /// Let the current device rotate its receive key on its next ordinary foreground read.
     pub async fn pass_rotation_interval(self: Arc<Self>) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let world = self.world.lock().await;
             let world = world
                 .as_ref()
@@ -311,7 +311,7 @@ impl CheckoutFixture {
         request: Vec<u8>,
         secret: Vec<u8>,
     ) -> Result<Vec<u8>, WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let secret = crate::fixed(secret, "test authentication secret")?;
             harness(async move || {
                 self.approve_request(&request, secret)
@@ -326,7 +326,7 @@ impl CheckoutFixture {
     pub async fn restored_list_seller(
         self: Arc<Self>,
     ) -> Result<Arc<crate::NativeWallet>, WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let (id, backup) = {
                 let mut shop = self.seller.lock().await;
                 (shop.app_id(), shop.backup().await?.to_bytes()?)
@@ -348,7 +348,7 @@ impl CheckoutFixture {
     }
     /// Wait until the enrolled service actually holds the payer's long feed read.
     pub async fn wait_for_held_feed(self: Arc<Self>) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let held = self
@@ -372,7 +372,7 @@ impl CheckoutFixture {
 
     /// Send a seven-unit signed checkout from the shop after the buyer admits its conversation.
     pub async fn send_checkout(self: Arc<Self>) -> Result<RequestId, WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let mut seller = self.seller.lock().await;
             let draft = invoice().map_err(paykit_sdk::PaykitError::from)?;
             Ok(Box::pin(seller.send_request(self.buyer, draft))
@@ -387,7 +387,7 @@ impl CheckoutFixture {
     /// (Paykit spec 8.2, Paykit wire 4.4).
     pub async fn send_recurring_checkout(self: Arc<Self>) -> Result<RequestId, WalletError> {
         use paykit_lib::periods::{AnchoredRule, Recurrence, Unit};
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let start = self.host.clock.now_ms();
             let terms = AnchoredRule::new(start, 1, Unit::Day)
                 .and_then(|rule| Recurrence::new(rule, start, None))
@@ -409,7 +409,7 @@ impl CheckoutFixture {
         self: Arc<Self>,
         request: RequestId,
     ) -> Result<String, WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let request: RequestRef = request.try_into()?;
             let mut seller = self.seller.lock().await;
             Box::pin(shop_listed(&mut seller)).await?;
@@ -428,7 +428,7 @@ impl CheckoutFixture {
     /// Have the shop pay a request the buyer's wallet sent it, through the host's payment
     /// method, so the buyer's wallet holds the proof as the payee (Paykit spec 7.2, 8.1).
     pub async fn pay_request(self: Arc<Self>, request: RequestId) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let request: RequestRef = request.try_into()?;
             let mut seller = self.seller.lock().await;
             Box::pin(shop_holds(&mut seller, &request)).await?;
@@ -446,7 +446,7 @@ impl CheckoutFixture {
         request: RequestId,
         period: crate::BillingPeriod,
     ) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let request: RequestRef = request.try_into()?;
             let period = paykit_lib::periods::PeriodRef {
                 starts_at: period.starts_at,
@@ -469,7 +469,7 @@ impl CheckoutFixture {
         self: Arc<Self>,
         role: crate::AllowanceRole,
     ) -> Result<String, WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
                 "asset": "btc",
                 "per_payment_amount": {"minimum": "0.01", "maximum": "2.00"},
@@ -510,7 +510,7 @@ impl CheckoutFixture {
     }
     /// Withhold or reattach the actual enrolled payer account at its provider for signed recovery notices.
     pub async fn set_account_missing(self: Arc<Self>, missing: bool) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             harness(async move || {
                 let world = self.world.lock().await;
                 let world = world
@@ -535,7 +535,7 @@ impl CheckoutFixture {
         app_id: Vec<u8>,
         record: Vec<u8>,
     ) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let app_id = crate::fixed(app_id, "test app ID")?;
             let record: [u8; 32] = crate::fixed(record, "test record key")?;
             let namespace = pubky_dispatch_client::store::client_namespace(&app_id);
@@ -556,7 +556,7 @@ impl CheckoutFixture {
     /// Replace the buyer's lost provider through its enrolled identity signer. Leave
     /// the wallet's receive, reconciliation and user statements to the language caller.
     pub async fn replace_lost_provider(self: Arc<Self>, second: bool) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             harness(async move || {
                 let world = self.world.lock().await;
                 let world = world
@@ -599,7 +599,7 @@ impl CheckoutFixture {
 
     /// Close both enrolled test services after the host shuts down its wallet.
     pub async fn finish(self: Arc<Self>) -> Result<(), WalletError> {
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             harness(async move || {
                 if let Some(world) = self.world.lock().await.take() {
                     world
@@ -693,7 +693,7 @@ pub async fn test_callback_answers(
         }
     }
     let limit = Duration::from_secs(2);
-    crate::runtime::run(async move {
+    crate::runtime::run(move || async move {
         let space = String::from("callback-check");
         let owner = vec![7; 32];
         let mut answers = vec![
