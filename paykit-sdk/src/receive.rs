@@ -3156,10 +3156,11 @@ pub(crate) fn make_room_for_reply(
             Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
             Err(error) => return Err(error.into()),
         }
+        let kept_key = &gone.key;
         keep_local(
             cx,
             LocalWrite::Delete {
-                key: gone.key.as_bytes().to_vec(),
+                key: kept_key.as_bytes().to_vec(),
             },
         );
         marks.push((gone.sender, (gone.at.0, gone.at.0)));

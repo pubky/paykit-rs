@@ -1632,8 +1632,9 @@ impl Paykit {
                 return Ok(());
             };
             writes.extend(retiring);
+            let kept_key = &gone.key;
             writes.push(pubky_dispatch_client::app::LocalWrite::Delete {
-                key: gone.key.as_bytes().to_vec(),
+                key: kept_key.as_bytes().to_vec(),
             });
             match self
                 .app
@@ -2201,6 +2202,10 @@ pub(crate) mod tests {
             // bound); not a give-up.
             (("receive.rs", "make_room_for_reply"), 1),
             (("divergent.rs", "step_keep"), 1),
+            // The same drop outside the receive step, once the pool is over its bounds: the
+            // reply's delete, its mark and its pair's forgetting go in one client commit
+            // (`forget_processed`).
+            (("stored.rs", "keep_replies_in_bounds"), 1),
             // Cleanup of a note whose entry is done: placed, or released by the client as a
             // duplicate of one it processed.
             (("stored.rs", "place_stored"), 1),

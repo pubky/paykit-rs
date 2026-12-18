@@ -2721,3 +2721,45 @@ async fn test_waiting_proofs_proof_held_after_a_read_that_stops() {
     );
     assert!(shop.payee_activity().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_waiting_proofs_picked_proof_opens_before_an_unfinished_listing_tells_a_block() {
+    // The user picks alice. Another own app then blocks her, and the host reads the lists
+    // through the client, which owes the shop the change. The shop's next read finishes no
+    // listing (a `missed` item leaves one owed), so the client tells it nothing and the read
+    // doesn't stop. The pass before that read opens alice's record on the copy of the lists
+    // as the client last told it, as `confirm_payment` would have at the pick: what the read
+    // brings is judged after it.
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = contacts_shop(&w).await;
+    picked_alice(&w, &mut wallet, &mut shop).await;
+    let earlier = w.bob.dispatch().tip_seq();
+    let now = pubky_dispatch_client::clock::Clock::now_ms(&*w.clock);
+    w.bob.dispatch().push_missed(1, now - 1_000, now);
+    let mut blocker = w
+        .join(
+            &w.bob,
+            "blocker",
+            AppScopes::new()
+                .request()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+        )
+        .await;
+    blocker.block(&w.alice_id()).await.unwrap();
+    shop.app_mut().allow_list().await.unwrap();
+    crate::common::delay_listing_pages(&w.bob, earlier);
+    let unfinished = shop.receive(None).await.unwrap();
+    assert!(!unfinished.report.stopped);
+    assert!(shop.app().listing_owed().await.unwrap());
+    // Her proof went into its record, the pick with it; the records read back once listed.
+    assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
+    assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
+    // Once the listing finishes and the lists are told, alice shows blocked; her record
+    // stays as it opened.
+    crate::common::finish_listing(&mut shop).await;
+    assert_eq!(shop.payee_activity().await.unwrap().len(), 1);
+}
