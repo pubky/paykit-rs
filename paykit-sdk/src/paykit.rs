@@ -1898,31 +1898,40 @@ impl Paykit {
         // only this side of the read can make (`marks::LostOwed`).
         on_heap(|| self.settle_lost_owed()).await?;
         on_heap(|| self.forget_blocked_pairs()).await?;
-        // The markers of batches the client no longer keeps go (`stored.rs`), then a pool of
-        // kept replies over its bounds comes back within them, so what it drops is asked
-        // for below (Paykit spec 8.1, "Replies before their record").
+        // The markers of batches the client no longer keeps go (`stored.rs`): a proof whose
+        // opening batch the read dropped is then judged again below, as any.
         on_heap(|| self.sweep_batch_markers()).await?;
-        on_heap(|| self.keep_replies_in_bounds()).await?;
-        let mut resend_refused = None;
-        let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
         // A higher floor or a divergence the reads showed is kept (`crate::floor`). The
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
         on_heap(|| self.keep_held_floor()).await?;
         // A loss followed in this read is told as at a load (`crate::loss`).
         on_heap(|| self.tell_identity_notices()).await?;
-        if !on_heap(|| self.payer_waits(keys)).await? {
+        let payer_waits = on_heap(|| self.payer_waits(keys)).await?;
+        if !payer_waits {
             on_heap(|| self.sweep_floor()).await?;
         }
         // The replies and period details kept for requests whose record wasn't held yet,
         // unless the payer's side waits (`Paykit::payer_waits`), as above; each record they
-        // go into that is absent while its side isn't listed waits on its own. The messages
-        // kept over divergent records whose user has confirmed them, a list to its held list,
-        // are placed next (`divergent.rs`).
-        if !on_heap(|| self.payer_waits(keys)).await? {
+        // go into that is absent while its side isn't listed waits on its own. The proofs
+        // of payments without a request that may open their records open first. The
+        // messages kept over divergent records whose user has confirmed them, a list to its
+        // held list, are placed next (`divergent.rs`).
+        if !payer_waits {
             on_heap(|| self.place_kept_replies()).await?;
             on_heap(|| self.place_divergent_writes()).await?;
         }
+        // Only then a pool of kept replies over its bounds comes back within them, so no
+        // reply that goes into its record in this receive is dropped for them; the picks
+        // and pick notices of the proofs it or the read's admission dropped end, which the
+        // pass above made only if it ran; and what was dropped is asked for in this receive
+        // (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid").
+        let trimmed = on_heap(|| self.keep_replies_in_bounds()).await?;
+        if trimmed || payer_waits {
+            on_heap(|| self.end_stale_picks()).await?;
+        }
+        let mut resend_refused = None;
+        let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
         // Lists held over a `payment_lists` record that didn't read, once it reads.
         on_heap(|| self.place_held_lists()).await?;
         // The counterparties' Allowance ends kept as stops go into their records, with their

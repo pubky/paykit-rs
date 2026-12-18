@@ -1561,19 +1561,26 @@ impl Paykit {
     /// at a time: the reply goes as one never processed, its pair forgotten, and counts in
     /// its sender's mark by admission's one count ([`crate::receive::drop_marks`]), a window
     /// the bound on marks retires told to the host, all in one commit. A reply whose pair
-    /// the client won't forget now, or a drop whose recovery state wouldn't fit, stops it
-    /// there: the next admission waits on it as the step does.
+    /// the client won't forget now leaves its sender over the bound for the next admission,
+    /// which waits on it as the step does, and the other senders' drops go on; a drop whose
+    /// recovery state wouldn't fit stops it there. Run after the receive's pass that opens
+    /// and places what it can ([`Paykit::place_kept_replies`]), so no reply that could go
+    /// into its record in this receive is dropped for the bounds. Returns whether any reply
+    /// went.
     ///
     /// # Errors
     ///
     /// A store failure, or a kept reply that doesn't read.
-    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
+    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<bool> {
+        let mut trimmed = false;
+        // Senders whose next drop the client refused now: left for the next admission.
+        let mut refused = std::collections::BTreeSet::<[u8; 32]>::new();
         loop {
             let own = self.identity();
             let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
             // No pool this small stands over either bound.
             if pool.len() <= crate::receive::MAX_KEPT_REPLIES_PER_SENDER {
-                return Ok(());
+                return Ok(trimmed);
             }
             let mut entries = Vec::with_capacity(pool.len());
             for (rest, kept) in pool {
@@ -1606,11 +1613,16 @@ impl Paykit {
                 self.app.received_order(a, b)
             }) {
                 Ok(Some(drops)) => drops,
-                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(()),
+                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(trimmed),
                 Err(_) => return Err(PaykitError::corrupt()),
             };
-            let Some(gone) = drops.dropped.first().and_then(|index| entries.get(*index)) else {
-                return Ok(());
+            let Some(gone) = drops
+                .dropped
+                .iter()
+                .filter_map(|index| entries.get(*index))
+                .find(|entry| !refused.contains(&entry.sender))
+            else {
+                return Ok(trimmed);
             };
             let marks = self
                 .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
@@ -1628,7 +1640,7 @@ impl Paykit {
                 self.service_time().unwrap_or(0),
             )?
             else {
-                return Ok(());
+                return Ok(trimmed);
             };
             writes.extend(retiring);
             let kept_key = &gone.key;
@@ -1645,8 +1657,10 @@ impl Paykit {
                 )
                 .await
             {
-                Ok(_) => {}
-                Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Ok(()),
+                Ok(_) => trimmed = true,
+                Err(AppError::Refused(ClientRefusal::NotNow(_))) => {
+                    refused.insert(gone.sender);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1815,10 +1829,17 @@ impl Paykit {
                 if !creates {
                     return Ok(Placed::Not);
                 }
-                // Held deleted at an app that saw its messages: the message is one for the
-                // record it saw, written nowhere (Paykit spec 8.1, "Records not listed yet";
-                // `receive::place`).
-                if content.is_some() && self.app.record_seen(&key).await?.is_some() {
+                // Held deleted at an app that saw its messages, or a payee record whose delete
+                // holds its credit (`ch/`): the message is one for the record it saw, written
+                // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
+                // listed yet"; `receive::place`). The local writes the caller staged with it,
+                // a kept copy's drop and a pick's end among them, go all the same.
+                if content.is_some()
+                    && (self.app.record_seen(&key).await?.is_some()
+                        || (target.side.side() == paykit_lib::records::ActivitySide::Payee
+                            && self.payee_deletion_held(&key).await?))
+                {
+                    self.local_commit(locals).await?;
                     return Ok(Placed::Done);
                 }
                 // A request that would open its payer's record is judged by the limit on

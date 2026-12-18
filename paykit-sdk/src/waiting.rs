@@ -34,7 +34,7 @@
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::StoredMessage;
 use paykit_lib::{Body, PaymentAmount, PaymentEndpointIdentifier};
-use pubky_dispatch_client::app::UserConfirmed;
+use pubky_dispatch_client::app::{RecordContent, UserConfirmed};
 use pubky_dispatch_core::enc::serde_b64;
 use serde::{Deserialize, Serialize};
 
@@ -140,11 +140,21 @@ pub(crate) struct OpeningBatch {
 /// loses none of it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Standing {
-    /// The record that credits the settlement and the sender it names; `None` when no record
-    /// this app's copy can read credits it.
-    credited: Option<([u8; 32], [u8; 32])>,
+    /// Each record that credits the settlement with a verified receipt, held live or retained
+    /// (`rc/`), with the sender it names.
+    pub(crate) credited: Vec<([u8; 32], [u8; 32])>,
+    /// Each held record of Paykit's policy whose credit this app can't tell: a value that
+    /// doesn't open, read or bind, or a receipt of the settlement whose signed request is
+    /// unavailable.
+    pub(crate) unknown: Vec<[u8; 32]>,
+    /// Each retained receipt of the settlement whose signed request is unavailable, by the
+    /// record it names.
+    pub(crate) retained_unknown: Vec<[u8; 32]>,
+    /// Each record holding a different write at its held version: counted for no one here;
+    /// a credit's own check decides on it ([`Paykit::confirm_payment`]).
+    pub(crate) disputed: Vec<[u8; 32]>,
     /// Each record of the settlement opened by a proof without a request, with its sender.
-    open: Vec<([u8; 32], [u8; 32])>,
+    pub(crate) open: Vec<([u8; 32], [u8; 32])>,
 }
 
 /// One proof waiting for its record: kept before it (`pr/`), or a stored entry's
@@ -246,6 +256,44 @@ pub(crate) fn unrequested_target(
 
 /// The local key of the notice that `record` waits for the user's pick
 /// ([`crate::SettlementSubject::PickNeeded`]).
+/// How a held `payee_activity` record of Paykit's policy enters a settlement's standing,
+/// before its value is read ([`Paykit::settlement_standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandingEntry {
+    /// Deleted: it credits no one.
+    Skipped,
+    /// A different write at its held version: counted for no one, whatever its value says,
+    /// as by every reader of a record's value; the credit's own check decides on it.
+    Disputed,
+    /// A value this app can't open: its credit can't be told.
+    Unknown,
+    /// A value to read and bind.
+    Read,
+}
+
+fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEntry {
+    if different_write {
+        return StandingEntry::Disputed;
+    }
+    match content {
+        RecordContent::Deleted => StandingEntry::Skipped,
+        RecordContent::Value(_) => StandingEntry::Read,
+        _ => StandingEntry::Unknown,
+    }
+}
+
+/// Whether a record's proofs judged in one pass ask the user who paid
+/// ([`Paykit::settle_pick_notices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickChoice {
+    /// Every proof judged leaves nothing to pick: paid by another.
+    NoneAsked,
+    /// A proof asks the user, the first such sender named.
+    Asked([u8; 32]),
+    /// The method states who paid the settlement: no record of it asks, whatever its proofs.
+    Stated,
+}
+
 fn pick_needed(record: &[u8; 32]) -> String {
     format!(
         "{}{}",
@@ -334,17 +382,17 @@ impl Paykit {
         if self.past_its_window(one).await? {
             return Err(Refusal::NotFound.into());
         }
-        // A settlement credited to another sender is decided for good.
-        if self.credited_to_other(one).await? {
-            return Err(Refusal::Rejected.into());
-        }
-        // A kept batch that opens a record of the settlement decides first: no pick
-        // replaces it.
+        // In the order every judgement takes ([`Paykit::judge`]): a kept batch that opens a
+        // record of the settlement decides first, and no pick replaces it; then a settlement
+        // credited to another sender is decided for good.
         if self.opening_kept(&one.settlement, &all).await? {
             return Err(Refusal::NotNow(crate::NotNowReason::CallAgain(
                 "a batch that opens a record of this settlement is kept",
             ))
             .into());
+        }
+        if self.credited_to_other(one).await? {
+            return Err(Refusal::Rejected.into());
         }
         if self.stated_other(one, &all).await? == Some(true) {
             return Err(Refusal::Rejected.into());
@@ -438,20 +486,44 @@ impl Paykit {
         }))
     }
 
-    /// Who `settlement` stands for ([`Standing`]), read from shared state: its mark, from
-    /// this app's copy of the bucket and the marks it has seen (Paykit wire 5.7), and this
-    /// app's copy of the `payee_activity` records. A record with a verified receipt
-    /// ([`Paykit::verified_credit`]) credits the settlement when the mark's occurrence tag is
-    /// the record's, or, marked or not, when the method names the settlement for the record's
-    /// proof, as for a credit the user confirmed without a mark. A record of the settlement
-    /// opened without a request is found by the key its own proof's endpoint and the
-    /// settlement give. Kept for the rest of the receive, until a writer forgets it
-    /// ([`Paykit::standing_changed`]). A record that doesn't read or bind says nothing.
+    /// Who `settlement` is credited to ([`Standing`]): the one answer every judgement of a
+    /// proof, every pick and every credit ([`Paykit::confirm_payment`]) asks (Paykit spec 6,
+    /// "Verified receipts"; 8.1 step 4; 8.4, "Who paid"). Read from this app's copy of the
+    /// `payee_activity` records, the settlement's mark, from this app's copy of the bucket and
+    /// the marks it has seen (Paykit wire 5.7), and the verified receipts it retained (`rc/`),
+    /// read only, which stand for a record a provider loss or a restore took from the copy.
+    ///
+    /// A record credits the settlement with a verified receipt
+    /// ([`Paykit::verified_credit`]) when the mark's occurrence tag is the record's, or,
+    /// marked or not, when the method names the settlement for the record's proof, as for a
+    /// credit the user confirmed without a mark; a retained receipt by the latter. A record
+    /// holding a different write at its held version is counted for no one, as by every
+    /// other reader of a record's value, and listed for the credit's check. A record of the
+    /// settlement opened without a request is found by the key its own proof's endpoint and
+    /// the settlement give. Kept for the rest of the receive, until a writer forgets it
+    /// ([`Paykit::standing_changed`]).
     pub(crate) async fn settlement_standing(&self, settlement: &[u8]) -> Result<Standing> {
         if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
             return Ok(known);
         }
         let mark = self.known_settlement_mark(settlement).await?;
+        let names = |bound: &paykit_lib::records::ActivityRecord| {
+            bound
+                .proof
+                .as_ref()
+                .is_some_and(|stored| match stored.body() {
+                    Body::PaymentProof(proof) => {
+                        self.settlement_named(
+                            stored,
+                            &proof.payment_endpoint_identifier,
+                            &proof.proof,
+                        )
+                        .as_deref()
+                            == Some(settlement)
+                    }
+                    _ => false,
+                })
+        };
         let mut standing = Standing::default();
         for held in self
             .app
@@ -461,42 +533,52 @@ impl Paykit {
             if paykit_lib::collections::Collection::PayeeActivity
                 .policy_label(&held.policy)
                 .is_none()
-                || !matches!(
-                    held.content,
-                    pubky_dispatch_client::app::RecordContent::Value(_)
-                )
             {
                 continue;
             }
+            match standing_entry(held.different_write_at_held_version, &held.content) {
+                StandingEntry::Skipped => continue,
+                StandingEntry::Disputed => {
+                    standing.disputed.push(held.key);
+                    continue;
+                }
+                StandingEntry::Unknown => {
+                    standing.unknown.push(held.key);
+                    continue;
+                }
+                StandingEntry::Read => {}
+            }
             let (target, bound) = match self.bound_payee_record(&held) {
                 Ok(bound) => bound,
-                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => continue,
+                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
+                    standing.unknown.push(held.key);
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
-            let proof = bound.proof.as_ref().and_then(|stored| match stored.body() {
-                Body::PaymentProof(proof) => Some((stored, proof)),
-                _ => None,
-            });
-            // A receipt credits only once it verifies, as for any credit of the settlement
-            // ([`Paykit::verified_credit`]): one that binds but doesn't verify credits no one.
-            if matches!(
-                self.verified_credit(&target, &bound).await?,
-                crate::receipts::ReceiptBinding::Verified
-            ) && (mark.as_ref().is_some_and(|m| {
+            let marked = mark.as_ref().is_some_and(|m| {
                 m.occurrence
                     == paykit_lib::derive::occurrence_tag(
                         self.app.naming_key(),
                         &target.natural_key,
                     )
-            }) || proof.is_some_and(|(stored, proof)| {
-                self.settlement_named(stored, &proof.payment_endpoint_identifier, &proof.proof)
-                    .as_deref()
-                    == Some(settlement)
-            })) {
-                standing.credited = Some((held.key, bound.counterparty));
+            });
+            if bound.receipt.is_some() && (marked || names(&bound)) {
+                match self.verified_credit(&target, &bound).await? {
+                    crate::receipts::ReceiptBinding::Verified => {
+                        standing.credited.push((held.key, bound.counterparty));
+                    }
+                    crate::receipts::ReceiptBinding::MissingRequest => {
+                        standing.unknown.push(held.key);
+                    }
+                    crate::receipts::ReceiptBinding::Invalid => {}
+                }
             }
-            if let Some((stored, proof)) = proof {
-                if stored.message().refs.is_empty()
+            if let Some(Body::PaymentProof(proof)) = bound.proof.as_ref().map(|p| p.body()) {
+                if bound
+                    .proof
+                    .as_ref()
+                    .is_some_and(|p| p.message().refs.is_empty())
                     && target.natural_key
                         == natural_key::payee_payment_record(
                             &proof.payment_endpoint_identifier,
@@ -505,6 +587,22 @@ impl Paykit {
                 {
                     standing.open.push((held.key, bound.counterparty));
                 }
+            }
+        }
+        for (record, activity, status) in self.retained_credits().await? {
+            if !names(&activity) {
+                continue;
+            }
+            match status {
+                crate::receipts::ReceiptBinding::Verified => {
+                    if !standing.credited.iter().any(|(r, _)| *r == record) {
+                        standing.credited.push((record, activity.counterparty));
+                    }
+                }
+                crate::receipts::ReceiptBinding::MissingRequest => {
+                    standing.retained_unknown.push(record);
+                }
+                crate::receipts::ReceiptBinding::Invalid => {}
             }
         }
         self.with_answers(|a| a.standing.insert(settlement.to_vec(), standing.clone()));
@@ -533,7 +631,8 @@ impl Paykit {
             .settlement_standing(&one.settlement)
             .await?
             .credited
-            .is_some_and(|(record, sender)| record != one.record && sender != one.stored.sender()))
+            .iter()
+            .any(|(record, sender)| *record != one.record && *sender != one.stored.sender()))
     }
 
     /// Whether another sender is who paid `one`'s settlement: a record of it is open for
@@ -779,6 +878,9 @@ impl Paykit {
         // One record of a settlement opens per pass: the others are judged against it at the
         // next.
         let mut decided = std::collections::BTreeSet::new();
+        // Whether each record judged still asks the user who paid, decided once all its
+        // proofs are judged ([`Paykit::settle_pick_notices`]).
+        let mut choices = std::collections::BTreeMap::<[u8; 32], PickChoice>::new();
         for one in &all {
             if decided.contains(&one.settlement) {
                 continue;
@@ -791,9 +893,10 @@ impl Paykit {
                     }
                     decided.insert(one.settlement.clone());
                     // The method states this sender paid: a pick of another sender, on any
-                    // record of the settlement, ends.
+                    // record of the settlement, ends, and no record of it asks for one.
                     if !picked {
                         for other in all.iter().filter(|o| o.settlement == one.settlement) {
+                            choices.insert(other.record, PickChoice::Stated);
                             if other.stored.sender() != one.stored.sender() {
                                 self.end_pick_of(other).await?;
                             }
@@ -807,22 +910,57 @@ impl Paykit {
                 ProofWait::OpeningPending => {
                     decided.insert(one.settlement.clone());
                 }
-                // Another sender paid: nothing is left to pick for this record.
+                // Another sender paid: this proof leaves nothing to pick.
                 ProofWait::PaidByOther => {
                     self.end_pick_of(one).await?;
-                    self.local_delete(&pick_needed(&one.record)).await?;
+                    choices.entry(one.record).or_insert(PickChoice::NoneAsked);
                 }
                 ProofWait::PayerToPick { .. } => {
-                    self.raise_settlement_notice(
-                        crate::SettlementSubject::PickNeeded { record: one.record },
-                        one.stored.sender(),
-                    )
-                    .await?;
+                    let choice = choices
+                        .entry(one.record)
+                        .or_insert(PickChoice::Asked(one.stored.sender()));
+                    if *choice == PickChoice::NoneAsked {
+                        *choice = PickChoice::Asked(one.stored.sender());
+                    }
                 }
                 ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld => {}
             }
         }
+        self.settle_pick_notices(choices).await
+    }
+
+    /// The one place a record's notice that it waits for a pick is raised or cleared, once
+    /// every proof of the record this pass judged is judged: it stands while any of them
+    /// still asks the user who paid, whatever the order they came in, and goes when none
+    /// does, as once the method states who paid the settlement (Paykit spec 8.4, "Who
+    /// paid"). A record no proof waits for any more loses it with its pick
+    /// ([`Paykit::clear_stale_picks`]).
+    async fn settle_pick_notices(
+        &mut self,
+        choices: std::collections::BTreeMap<[u8; 32], PickChoice>,
+    ) -> Result<()> {
+        for (record, choice) in choices {
+            match choice {
+                PickChoice::Asked(sender) => {
+                    self.raise_settlement_notice(
+                        crate::SettlementSubject::PickNeeded { record },
+                        sender,
+                    )
+                    .await?;
+                }
+                PickChoice::NoneAsked | PickChoice::Stated => {
+                    self.local_delete(&pick_needed(&record)).await?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// [`Paykit::clear_stale_picks`] on the proofs waiting now: after a step that drops kept
+    /// proofs outside the pass that opens them.
+    pub(crate) async fn end_stale_picks(&mut self) -> Result<()> {
+        let waiting = self.waiting().await?;
+        self.clear_stale_picks(&waiting).await
     }
 
     /// Clear the picks and pick notices of records no proof in `waiting` waits for any more:
@@ -1054,5 +1192,40 @@ impl Paykit {
             Some(wait) => Ok(Err(wait)),
             None => Err(Refusal::NotFound.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pubky_dispatch_client::app::Unopened;
+
+    #[test]
+    fn test_settlement_standing_different_write_credits_no_one() {
+        // A record holding a different write at its held version is counted for no one,
+        // whatever its value or a delete says (Paykit spec 6; Dispatch spec 8.2).
+        for content in [
+            RecordContent::Value(b"{}".to_vec()),
+            RecordContent::Deleted,
+            RecordContent::Unreadable(Unopened::Refused),
+        ] {
+            assert_eq!(standing_entry(true, &content), StandingEntry::Disputed);
+        }
+    }
+
+    #[test]
+    fn test_settlement_standing_entry_without_a_different_write() {
+        assert_eq!(
+            standing_entry(false, &RecordContent::Value(b"{}".to_vec())),
+            StandingEntry::Read
+        );
+        assert_eq!(
+            standing_entry(false, &RecordContent::Deleted),
+            StandingEntry::Skipped
+        );
+        assert_eq!(
+            standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
+            StandingEntry::Unknown
+        );
     }
 }

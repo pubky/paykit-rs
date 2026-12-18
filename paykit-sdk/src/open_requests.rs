@@ -917,11 +917,6 @@ pub(crate) enum StoredJudgement {
 }
 
 impl Paykit {
-    /// [`step_admits`], for a stored request's later write into the request record
-    /// `record`, judged by the same times (Paykit spec 8.1, "When it is judged"), once the
-    /// lists are completely read and the spam rule admits its sender, as the receive step
-    /// judges it: a sender the copy of the lists shows blocked or flagged, or whose standing
-    /// it doesn't know, waits, its entry stored, as the step stores nothing of one.
     /// The receive step's rule ([`crate::receive::hold_of`]) for `sender`, outside a step,
     /// on what this app keeps of the lists, where the client's own copy isn't readable: its
     /// read of them, which no restore keeps and a provider loss voids, as the client's copy
@@ -960,6 +955,11 @@ impl Paykit {
             || self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some())
     }
 
+    /// [`step_admits`], for a stored request's later write into the request record
+    /// `record`, judged by the same times (Paykit spec 8.1, "When it is judged"), once the
+    /// lists are completely read and the spam rule admits its sender, as the receive step
+    /// judges it: a sender the copy of the lists shows blocked or flagged, or whose standing
+    /// it doesn't know, waits, its entry stored, as the step stores nothing of one.
     pub(crate) async fn admits_stored_request(
         &self,
         stored: &StoredMessage,

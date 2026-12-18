@@ -44,9 +44,7 @@ use crate::pay::{BlockedPayment, WriteStamp};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::rail::ProofCheck;
-use crate::receipts::{
-    displayed_receipt, received_receipt, ReceiptBinding, ReceiptDetails, ReceivedReceipt,
-};
+use crate::receipts::{displayed_receipt, received_receipt, ReceiptDetails, ReceivedReceipt};
 use crate::receive::KEPT_MESSAGE_MS;
 use crate::records::{compare_received, conflict, first_received, KeptMessage, ReceivedAt};
 use crate::settlements::{SettlementCredit, SettlementWrite};
@@ -1322,12 +1320,14 @@ impl Paykit {
         };
         let mut other_uncertain = false;
         if bound.receipt.is_none() {
+            // Who the settlement is credited to, the one answer of it, for the retained
+            // receipts of other occurrences beside this one's own.
+            let standing = match settlement_id.as_deref() {
+                Some(settlement) => self.settlement_standing(settlement).await?,
+                None => crate::waiting::Standing::default(),
+            };
             match on_heap(|| {
-                self.retained_credit(
-                    record,
-                    bound.receipt.as_ref().map(|r| r.hash()),
-                    settlement_id.as_deref(),
-                )
+                self.retained_credit(record, bound.receipt.as_ref().map(|r| r.hash()), &standing)
             })
             .await?
             {
@@ -1340,7 +1340,10 @@ impl Paykit {
                 RetainedCredit::None => {}
             }
             if let Some(settlement) = settlement_id.as_ref() {
-                match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await?
+                match on_heap(|| {
+                    self.other_credit(record, &bound.counterparty, settlement, &standing)
+                })
+                .await?
                 {
                     OtherCredit::Credited => {
                         self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
@@ -1493,73 +1496,55 @@ impl Paykit {
     }
 
     /// Whether another `payee_activity` record than `record` credits `settlement` from
-    /// any payer: its signed proof and receipt belong to the same occurrence (Paykit spec
-    /// 6 and 8.1 step 4). When the app cannot open a held value or its copy may lack
-    /// records, it cannot tell whether another occurrence was credited. A record under a
-    /// policy that isn't Paykit's is ignored.
+    /// any payer, held live or by a retained receipt: the settlement's one answer of who it
+    /// is credited to ([`Paykit::settlement_standing`], Paykit spec 6 and 8.1 step 4). When
+    /// the app cannot open a held value or its copy may lack records, it cannot tell whether
+    /// another occurrence was credited. A record holding a different write at its held
+    /// version refuses the credit, unless its key fixes it to another payer or settlement.
     async fn other_credit(
         &self,
         record: &[u8; 32],
         payer: &[u8; 32],
         settlement: &[u8],
+        standing: &crate::waiting::Standing,
     ) -> Result<OtherCredit> {
+        if standing.credited.iter().any(|(other, _)| other != record) {
+            return Ok(OtherCredit::Credited);
+        }
+        for key in standing.disputed.iter().filter(|other| *other != record) {
+            // A failure to read it is the call's error, never "no other credit".
+            let other = match self.app.shared_record(key).await? {
+                Some(held) if held.content.value().is_some() => {
+                    match self.bound_payee_record(&held) {
+                        Ok(bound) => Some(bound),
+                        Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => None,
+            };
+            if let Some((target, other)) = &other {
+                if self
+                    .disputed_credit_unrelated(target, other, payer, settlement)
+                    .await?
+                {
+                    continue;
+                }
+            }
+            return Err(crate::records::activity_base_refusal());
+        }
         // Both callers list the records first ([`Paykit::records_known`]), which refuses
         // while the copy may lack records; held here all the same, a copy that may lack
         // records can't tell.
-        let mut cant_tell = self.side_unlisted(crate::hold::RecordSide::Payee).await?;
-        for held in self
-            .app
-            .records_of(Collection::PayeeActivity.name())
-            .await?
-        {
-            // A record under a policy Paykit doesn't use is ignored, as every reader ignores
-            // it (Paykit spec 6, Paykit wire 5.1): it holds no credit of Paykit's.
-            if held.key == *record
-                || Collection::PayeeActivity
-                    .policy_label(&held.policy)
-                    .is_none()
+        Ok(
+            if self.side_unlisted(crate::hold::RecordSide::Payee).await?
+                || standing.unknown.iter().any(|other| other != record)
             {
-                continue;
-            }
-            // A value of a Paykit policy that doesn't read or bind can't be told; a failure
-            // to read it is the call's error, never "no other credit".
-            let other = match held.content {
-                RecordContent::Deleted if !held.different_write_at_held_version => continue,
-                RecordContent::Value(_) => match self.bound_payee_record(&held) {
-                    Ok(bound) => Some(bound),
-                    Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => None,
-                    Err(error) => return Err(error),
-                },
-                _ => None,
-            };
-            if held.different_write_at_held_version {
-                if let Some((target, other)) = &other {
-                    if self
-                        .disputed_credit_unrelated(target, other, payer, settlement)
-                        .await?
-                    {
-                        continue;
-                    }
-                }
-                return Err(crate::records::activity_base_refusal());
-            }
-            let Some((target, other)) = other else {
-                cant_tell = true;
-                continue;
-            };
-            if self.credits_settlement(&other, settlement) {
-                match self.verified_credit(&target, &other).await? {
-                    ReceiptBinding::Verified => return Ok(OtherCredit::Credited),
-                    ReceiptBinding::MissingRequest => cant_tell = true,
-                    ReceiptBinding::Invalid => {}
-                }
-            }
-        }
-        Ok(if cant_tell {
-            OtherCredit::CantTell
-        } else {
-            OtherCredit::None
-        })
+                OtherCredit::CantTell
+            } else {
+                OtherCredit::None
+            },
+        )
     }
 
     /// Exclude a disputed activity only from evidence fixed by its key. The signed

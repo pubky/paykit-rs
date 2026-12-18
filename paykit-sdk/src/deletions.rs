@@ -468,6 +468,21 @@ impl Paykit {
         evidence: &mut ReceiptEvidence,
     ) -> Result<Option<(ActivityRecord, ReceiptBinding)>> {
         let was_pending = evidence.source.bound().is_none();
+        let Some(checked) = self.receipt_status(evidence).await? else {
+            return Ok(None);
+        };
+        if was_pending {
+            self.local_put(&evidence.key(), evidence).await?;
+        }
+        Ok(Some(checked))
+    }
+
+    /// [`Paykit::checked_receipt`] without keeping what it resolves: `evidence` is bound to
+    /// its source here only, for a reader that writes nothing.
+    async fn receipt_status(
+        &self,
+        evidence: &mut ReceiptEvidence,
+    ) -> Result<Option<(ActivityRecord, ReceiptBinding)>> {
         let (decision, activity) = evidence.resolve(
             &self.identity(),
             &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
@@ -476,9 +491,6 @@ impl Paykit {
         )?;
         if decision != SourceDecision::Bound {
             return Ok(None);
-        }
-        if was_pending {
-            self.local_put(&evidence.key(), evidence).await?;
         }
         let label = evidence.label.as_deref().map(Label::parse).transpose()?;
         let read = |bytes: &[u8], key: &[u8; 32]| {
@@ -511,6 +523,33 @@ impl Paykit {
         Ok(Some((activity, status)))
     }
 
+    /// The verified receipts this app retained, each with the record it credits and the
+    /// sender that record names, that may credit `settlement`, by the test of
+    /// [`Paykit::settlement_standing`]; read only, nothing resolved is kept. Each comes with
+    /// its binding: one whose signed request is unavailable can't be told.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a retained receipt that doesn't read.
+    pub(crate) async fn retained_credits(
+        &self,
+    ) -> Result<Vec<([u8; 32], ActivityRecord, ReceiptBinding)>> {
+        let mut out = Vec::new();
+        for (_, mut evidence) in self
+            .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
+            .await?
+        {
+            let Some((activity, status)) = self.receipt_status(&mut evidence).await? else {
+                continue;
+            };
+            let Some(record) = evidence.source.bound() else {
+                continue;
+            };
+            out.push((record, activity, status));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn credits_settlement(&self, other: &ActivityRecord, settlement: &[u8]) -> bool {
         other.receipt.is_some()
             && other.proof.as_ref().is_some_and(|p| {
@@ -519,10 +558,11 @@ impl Paykit {
             })
     }
 
-    /// Which occurrence a verified receipt this app retained credits: `record`'s own, or
-    /// another holding a proof of `settlement` (Paykit spec 6, "Verified receipts", and 8.1
-    /// step 4). A receipt of `record` wins over another occurrence's, so every retained
-    /// receipt is checked.
+    /// Which occurrence a verified receipt credits: `record`'s own, retained by this app, or
+    /// another, held live or retained, by `standing`, the settlement's one answer of who it
+    /// is credited to ([`Paykit::settlement_standing`]) (Paykit spec 6, "Verified receipts",
+    /// and 8.1 step 4). A receipt of `record` wins over another occurrence's, so every
+    /// retained receipt of it is checked.
     ///
     /// # Errors
     ///
@@ -532,7 +572,7 @@ impl Paykit {
         &mut self,
         record: &[u8; 32],
         already_shown: Option<[u8; 32]>,
-        settlement: Option<&[u8]>,
+        standing: &crate::waiting::Standing,
     ) -> Result<RetainedCredit> {
         let mut scan = RetainedScan::default();
         for (_, mut evidence) in self
@@ -542,17 +582,26 @@ impl Paykit {
             if Some(evidence.hash) == already_shown {
                 continue;
             }
-            let Some((activity, status)) = self.checked_receipt(&mut evidence).await? else {
+            let Some((_, status)) = self.checked_receipt(&mut evidence).await? else {
                 continue;
             };
-            let same_occurrence = evidence.source.contains(record);
-            let same_settlement =
-                settlement.is_some_and(|settlement| self.credits_settlement(&activity, settlement));
-            if same_occurrence || same_settlement {
-                if let Some(credit) = scan.add(same_occurrence, status) {
+            if evidence.source.contains(record) {
+                if let Some(credit) = scan.add(true, status) {
                     return Ok(credit);
                 }
             }
+        }
+        // Another occurrence's credit of the settlement, retained or live, and a retained
+        // receipt of it whose signed request is unavailable, from the settlement's standing.
+        if standing.credited.iter().any(|(other, _)| other != record) {
+            scan.add(false, ReceiptBinding::Verified);
+        }
+        if standing
+            .retained_unknown
+            .iter()
+            .any(|other| other != record)
+        {
+            scan.add(false, ReceiptBinding::MissingRequest);
         }
         scan.finish()
     }
