@@ -781,6 +781,16 @@ impl Paykit {
 /// Keep the flagged senders a read of the lists gave (`fg`), in `tx`: none past
 /// [`crate::marks::MAX_FLAGGED_COPY`], so that every sender's flagged state counts as not
 /// known, which holds every ask of a block's mark (`marks.rs`).
+/// Whether a read of the lists failed only because its answer is too large for one commit of
+/// the client's copy (Dispatch wire 7.4.6): the read is taken as one that failed
+/// ([`Paykit::lists_read_not_kept`]), never as a store that stopped.
+pub(crate) fn lists_not_kept(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::Store(pubky_dispatch_client::error::StoreError::TooLarge { .. })
+    )
+}
+
 fn put_flagged(
     tx: &mut Tx,
     flagged: &[pubky_dispatch_client::client::answers::Flagged],
@@ -3939,11 +3949,12 @@ impl Paykit {
         if self.floor_write_is_kept().await? {
             return Ok(());
         }
-        match self.allow_list_with_owed_denies().await {
+        match self.read_lists().await? {
             Ok(lists) => match self.record_lists(lists, now).await {
                 Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(()),
                 result => result.map(|_| ()),
             },
+            Err(error) if lists_not_kept(&error) => self.lists_read_not_kept().await,
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => Err(error.into()),
             Err(_) => {
                 // The call reads the time no more ([`crate::send_holds::DeliveryClock`]).
@@ -3973,11 +3984,15 @@ impl Paykit {
         if self.floor_write_is_kept().await? || !self.lists_read_adds().await? {
             return Ok(false);
         }
-        match self.allow_list_with_owed_denies().await {
+        match self.read_lists().await? {
             Ok(lists) => match self.record_lists(lists, now).await {
                 Err(error) if crate::floor::is_unreadable_floor(&error) => Ok(false),
                 result => result.map(|_| true),
             },
+            Err(error) if lists_not_kept(&error) => {
+                self.lists_read_not_kept().await?;
+                Ok(false)
+            }
             Err(error @ (AppError::Alarm(_) | AppError::Store(_))) => Err(error.into()),
             Err(_) => {
                 self.protocol.delivery.read_failed();
@@ -3985,6 +4000,18 @@ impl Paykit {
                 Ok(false)
             }
         }
+    }
+
+    /// A read of the lists whose answer this app can't keep: too large for one commit of
+    /// the client's copy ([`lists_not_kept`]). It is taken as a read that failed: the copy
+    /// isn't known complete (`lr` goes) and the flagged senders' copy is behind (`lf`), so
+    /// the receive goes on, no stored request is judged on the copy, and one waiting is
+    /// given up at its days (Paykit spec 8.1, "When it is judged"; Paykit wire 4.1).
+    pub(crate) async fn lists_read_not_kept(&mut self) -> crate::error::Result<()> {
+        self.protocol.delivery.read_failed();
+        let mut tx = Tx::default();
+        tx.delete(key::LISTS_READ).put(key::FLAGGED_BEHIND, &true)?;
+        self.local_commit(tx).await
     }
 
     /// Whether the identity's deny list holds `pubky` (Paykit spec 8.1, "Blocked
@@ -4010,7 +4037,7 @@ impl Paykit {
         if self.floor_write_is_kept().await? {
             return Err(crate::floor::unreadable_floor());
         }
-        let lists = self.allow_list_with_owed_denies().await.map_err(|error| {
+        let lists = self.read_lists().await?.map_err(|error| {
             if crate::pay::dispatch_unavailable(&error) {
                 crate::error::Refusal::DispatchUnavailable(error.to_string()).into()
             } else {
@@ -4018,6 +4045,30 @@ impl Paykit {
             }
         })?;
         self.record_lists(lists, self.now()).await
+    }
+
+    /// Read the lists ([`Paykit::allow_list_with_owed_denies`]), every read of them made by
+    /// Paykit going through here. The client replaces its own copy with the answer before
+    /// Paykit can keep it, in another commit, so this app's copy is marked behind the lists
+    /// first (`lf`), and only the commit that keeps the read (`record_lists`) clears the
+    /// mark: a read that fails, isn't kept, or is kept only by the client never leaves a
+    /// stored request judged on a copy older than the client's (Paykit spec 8.1, "When it is
+    /// judged"; Paykit wire 4.1). Under a certificate Paykit refuses nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// The outer error is the mark's commit; the inner one the read's.
+    pub(crate) async fn read_lists(
+        &mut self,
+    ) -> crate::error::Result<
+        std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError>,
+    > {
+        if self.certificate_refused().is_none() {
+            let mut behind = Tx::default();
+            behind.put(key::FLAGGED_BEHIND, &true)?;
+            self.local_commit(behind).await?;
+        }
+        Ok(self.allow_list_with_owed_denies().await)
     }
 
     /// The Dispatch's lists as Paykit judges senders and payees by: the answer of
@@ -4029,7 +4080,7 @@ impl Paykit {
     /// and never pays a peer the user blocked (Paykit spec 8.1, "Blocked identities").
     ///
     /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
-    pub(crate) async fn allow_list_with_owed_denies(
+    async fn allow_list_with_owed_denies(
         &mut self,
     ) -> std::result::Result<pubky_dispatch_client::client::answers::AllowList, AppError> {
         let mut lists = self.app.allow_list().await?;
@@ -4044,10 +4095,24 @@ impl Paykit {
     /// this app's pending own block/unblock changes (`bk/`, Paykit spec 8.1).
     ///
     /// [`App::recovery_deny_entries`]: pubky_dispatch_client::app::App::recovery_deny_entries
+    ///
+    /// The answer is a full read of both lists, so this app keeps it as its own read of
+    /// them (`record_lists`, the one writer of its copy): the deny list, the
+    /// flagged senders and the read's time in one commit ([`Paykit::read_lists`]).
     pub async fn allow_list(
         &mut self,
     ) -> crate::error::Result<pubky_dispatch_client::client::answers::AllowList> {
-        let mut lists = self.allow_list_with_owed_denies().await?;
+        let keeps = self.certificate_refused().is_none() && reads_lists(self.app.cert().scopes());
+        let now = self.now();
+        let mut lists = self.read_lists().await??;
+        if keeps && !self.floor_write_is_kept().await? && self.lists_read_adds().await? {
+            match self.record_lists(lists.clone(), now).await {
+                Err(error) if crate::floor::is_unreadable_floor(&error) => {}
+                result => {
+                    result?;
+                }
+            }
+        }
         if self.loss_lists().await? == LossLists::Before {
             if let Some(saved) = self.local_get::<Vec<[u8; 32]>>(key::DENIED).await? {
                 lists.deny.extend(saved);

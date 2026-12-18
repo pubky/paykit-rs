@@ -475,14 +475,12 @@ async fn kept_cancellations(wallet: &Paykit) -> usize {
         .len()
 }
 
-/// Whether the wallet recorded `request`.
+/// Whether the wallet recorded `request`: it is open, neither parked nor left out.
 async fn holds_request(wallet: &Paykit, request: &paykit_sdk::RequestRef) -> bool {
     wallet
-        .requests()
+        .request(request)
         .await
-        .unwrap()
-        .iter()
-        .any(|r| r.request.request_hash == request.request_hash)
+        .is_ok_and(|view| view.status == paykit_sdk::RequestStatus::Open)
 }
 
 #[tokio::test]
@@ -749,6 +747,111 @@ async fn test_open_requests_stored_request_judged_by_the_flagged_senders_the_hos
         paykit_sdk::RequestStatus::Unrecorded
     );
     assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+}
+
+/// The wallet's own `GET /allow` in its next read can't be reached.
+fn allow_unreachable(w: &World) {
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/allow".into(),
+            after: 0,
+        });
+}
+
+/// The stored request waits, Unrecorded, with its entry still parked.
+async fn still_parked(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    assert_eq!(
+        wallet.request(request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_judged_by_the_host_read_flagged_while_allow_unreachable()
+{
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // The host reads lists flagging bob; the next read of them can't be reached, so the
+    // client's deny list gap isn't told: the stored request is still judged on what the
+    // host's read showed.
+    lists.flag_from_next_copy(&w.bob_id());
+    wallet.allow_list().await.unwrap();
+    allow_unreachable(&w);
+    let _ = wallet.receive(None).await;
+    still_parked(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_judged_by_the_host_read_deny_while_allow_unreachable() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Another own app blocks bob; the host reads the lists that deny him, and the next
+    // read of them can't be reached.
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.allow_list().await.unwrap();
+    allow_unreachable(&w);
+    let _ = wallet.receive(None).await;
+    still_parked(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_given_up_at_its_days_while_the_lists_dont_fit() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Lists too large for one commit through the request's 30 days: every receive goes
+    // on, and the request is given up at its days, the host told.
+    lists.lists_too_large(true);
+    let _ = wallet.app_mut().allow_list().await;
+    wallet.receive(None).await.unwrap();
+    still_parked(&mut wallet, &request).await;
+    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(24 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    // Given up: no longer a request of the wallet's, its entry left for the host.
+    assert!(wallet.request(&request).await.is_err());
+    assert!(wallet
+        .notices()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.kind == paykit_sdk::NoticeKind::MessageGivenUp));
 }
 
 #[tokio::test]
