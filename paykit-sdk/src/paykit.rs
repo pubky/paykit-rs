@@ -812,6 +812,16 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// Whether the last pass over the proofs of payments without a request found one
+    /// waiting for its record; `None` until a pass runs on this handle. A receive judges
+    /// them before its read too unless none waited ([`Paykit::open_waiting_proofs`]).
+    pub(crate) proofs_waiting: Option<bool>,
+    /// The method's answers about the waiting proofs, kept while a receive is under way
+    /// ([`crate::waiting::MethodAnswers`]).
+    pub(crate) method_answers: crate::waiting::AnswersCell,
+    /// Whether a proof of a payment without a request came back under the bounds on kept
+    /// replies in this receive, its opening batch dropped ([`Paykit::trim_kept_replies`]).
+    pub(crate) exemption_ended: bool,
     /// Whether the read of the lists in progress already left a raise unwritten: one read
     /// counts one try, however many raises it leaves unwritten ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_tried_in_read: bool,
@@ -903,6 +913,9 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             lists_read_this_pass: false,
+            proofs_waiting: None,
+            method_answers: crate::waiting::AnswersCell::default(),
+            exemption_ended: false,
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
@@ -1528,8 +1541,18 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
+        // The method is asked once per proof in this receive, by the pass before the read
+        // and the one after it alike.
+        // They are forgotten when the receive ends, by the guard, even one dropped midway.
+        let _answers = self.begin_method_answers();
         let read = on_heap(|| self.read_before_effects(wait)).await?;
-        on_heap(|| self.after_read(read)).await
+        let summary = on_heap(|| self.after_read(read)).await?;
+        // A proof that came back under the bounds in this receive leaves no pool above them
+        // (Paykit spec 8.1, "Replies before their record").
+        if std::mem::take(&mut self.exemption_ended) {
+            on_heap(|| self.trim_kept_replies()).await?;
+        }
+        Ok(summary)
     }
 
     /// Complete the client's read before a caller's already-recorded block is sent.
@@ -1599,6 +1622,18 @@ impl Paykit {
         // whose batch the client neither keeps nor applied, a restored one among them.
         if self.certificate_refused().is_none() && !first_read {
             on_heap(|| self.send_own_blocks_again()).await?;
+        }
+        // The proofs of payments without a request are judged before the read as well as
+        // after it: each that can open its record opens now, so none that could is held under
+        // the bounds on kept replies when the read's steps admit later replies (Paykit spec
+        // 8.1, "Replies before their record"; 8.4). Skipped when the last pass found none
+        // waiting: a proof kept since then arrived in a read, and the pass after it judged it.
+        if self.certificate_refused().is_none() && !first_read && self.proofs_waiting != Some(false)
+        {
+            let keys = on_heap(|| self.scope_keys_awaited()).await?;
+            if !on_heap(|| self.payer_waits(keys)).await? {
+                on_heap(|| self.open_waiting_proofs()).await?;
+            }
         }
         // The records paused before this read, for the summary's new ones.
         let paused_before = on_heap(|| self.paused_records()).await?;

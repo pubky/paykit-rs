@@ -1130,11 +1130,11 @@ impl Paykit {
                         // neither counted nor given up, and the receive returns the error.
                     }) => {
                         // A proof of a payment without a request opens its record only once
-                        // it may (Paykit spec 8.1, "Stored entries"; 8.4).
-                        let unrequested = crate::waiting::unrequested_target(&stored, |e, p| {
-                            self.rail.settlement_id(e, p)
-                        })
-                        .is_some();
+                        // it may (Paykit spec 8.1, "Stored entries"; 8.4). It is told by the
+                        // message itself, a proof naming no request, never by asking the
+                        // method again: a lookup that fails now must not let it open unjudged.
+                        let unrequested = matches!(stored.body(), Body::PaymentProof(_))
+                            && stored.message().refs.is_empty();
                         let creates = if creates && unrequested {
                             Box::pin(self.may_open(&stored)).await?
                         } else {
@@ -1146,7 +1146,6 @@ impl Paykit {
                         if creates && unrequested {
                             let record = self.activity_key(&target)?;
                             Box::pin(self.end_pick(&mut locals, &record, &stored)).await?;
-                            self.opened_uncredited(&mut locals, &record, &stored)?;
                         }
                         self.place_note(&target, role, creates, stored.clone(), order, locals)
                             .await?
@@ -1448,9 +1447,116 @@ impl Paykit {
                     tx.delete(&at);
                 }
                 self.local_commit(tx).await?;
+                // A proof its batch was to open the record with counts in the bounds again.
+                self.exemption_ended = true;
                 Ok(HeldWrite::None)
             }
         }
+    }
+
+    /// Bring the kept replies back within both bounds, 64 per sender and 128 in all, once a
+    /// proof of a payment without a request came back under them in this receive, its
+    /// opening batch dropped: as an admission would, past a sender's bound its reply
+    /// accepted earliest goes, past the total the earliest of the sender holding the most,
+    /// each dropped as one never processed and counted in its sender's mark, so it is asked
+    /// for again (Paykit spec 8.1, "Replies before their record"). A proof that opens its
+    /// record now stays outside the bounds. Allowance answers, which an admission counts by
+    /// their proposal, are neither counted nor dropped here, and a reply whose pair the
+    /// client won't forget now is protected: the trim stops there, and the next admission
+    /// waits on it as the step does.
+    pub(crate) async fn trim_kept_replies(&mut self) -> Result<()> {
+        use crate::receive::{MAX_KEPT_REPLIES, MAX_KEPT_REPLIES_PER_SENDER};
+        let own = self.identity();
+        let mut members = Vec::new();
+        for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
+            let at = format!("{}{rest}", key::KEPT_REPLIES);
+            let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(at.as_bytes()) else {
+                return Err(PaykitError::corrupt());
+            };
+            let reply = kept.stored(&own)?;
+            if crate::allowances::is_allowance_response(reply.body())
+                || self.opens_record_now(&record, &reply).await?
+            {
+                continue;
+            }
+            members.push((
+                kept.order()?,
+                reply.sender(),
+                reply.message().msg_id.clone(),
+                at,
+            ));
+        }
+        members.sort();
+        let mut counts = std::collections::BTreeMap::<[u8; 32], usize>::new();
+        for (_, sender, _, _) in &members {
+            *counts.entry(*sender).or_default() += 1;
+        }
+        let mut gone = vec![false; members.len()];
+        loop {
+            let donor = match counts
+                .iter()
+                .find(|(_, count)| **count > MAX_KEPT_REPLIES_PER_SENDER)
+            {
+                Some((sender, _)) => *sender,
+                None if counts.values().sum::<usize>() > MAX_KEPT_REPLIES => {
+                    match counts
+                        .iter()
+                        .max_by_key(|(from, count)| (**count, std::cmp::Reverse(**from)))
+                    {
+                        Some((sender, _)) => *sender,
+                        None => return Ok(()),
+                    }
+                }
+                None => return Ok(()),
+            };
+            let Some(index) = (0..members.len()).find(|i| !gone[*i] && members[*i].1 == donor)
+            else {
+                return Ok(());
+            };
+            let (order, sender, msg_id, at) = &members[index];
+            let mut tx = Tx::default();
+            tx.delete(at);
+            self.count_dropped_reply(&mut tx, *sender, order.0).await?;
+            match self
+                .app
+                .forget_processed(
+                    crate::protocol::BACKUP_NAME,
+                    *sender,
+                    msg_id,
+                    &tx.into_writes(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            gone[index] = true;
+            if let Some(count) = counts.get_mut(&donor) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Whether `reply`, kept for `record`, is the proof that opens it, by a batch the client
+    /// keeps (`hw/`, `ob/`), while the record holds nothing: outside the bounds, as the
+    /// receive step counts it (`receive::opens_record_in_step`).
+    async fn opens_record_now(&self, record: &[u8; 32], reply: &StoredMessage) -> Result<bool> {
+        if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+            return Ok(false);
+        }
+        if crate::receive::holds_activity(self.app.shared_record(record).await?.as_ref()) {
+            return Ok(false);
+        }
+        let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+        Ok(self
+            .local_get::<[u8; 16]>(&key::held_write(&sender, msg_id))
+            .await?
+            .is_some()
+            || self
+                .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
+                .await?
+                .is_some())
     }
 
     /// The ID of the receipt batch that opens a record with `stored`, a proof of a payment
@@ -1468,6 +1574,7 @@ impl Paykit {
             Some(batch) => Ok(Some(batch.id())),
             None => {
                 self.local_delete(&at).await?;
+                self.exemption_ended = true;
                 Ok(None)
             }
         }
@@ -2344,6 +2451,89 @@ pub(crate) mod tests {
         let parked = wallet.app_mut().parked_entries().await.unwrap();
         let id = parked.iter().find(|p| p.seq == seq).unwrap().stored_id;
         (wallet, bob, id, report.events)
+    }
+
+    #[tokio::test]
+    async fn test_stored_unrequested_proof_judged_whatever_a_lookup_answers() {
+        // Alice's proof of a payment without a request is stored at bob's shop, and the
+        // method doesn't confirm it. Whichever settlement lookup fails while the shop places
+        // it, the proof is told by the message itself, so it is judged before it opens the
+        // record, and doesn't open it (Paykit spec 8.1, "Stored entries"; 8.4).
+        use std::sync::Arc;
+        for after in 0..8 {
+            let w = crate::testkit::Dispatches::new();
+            let rail = Arc::new(crate::rail::FakeRail::with_clock(
+                Arc::clone(&w.clock) as Arc<dyn pubky_dispatch_client::clock::Clock>
+            ));
+            let mut shop = Box::pin(w.join_with_rail(
+                &w.bob,
+                "shop",
+                crate::AppScopes::new().request().build().unwrap(),
+                Arc::clone(&rail),
+            ))
+            .await;
+            let wallet = Box::pin(w.join(
+                &w.alice,
+                "wallet",
+                crate::AppScopes::new().pay().build().unwrap(),
+            ))
+            .await;
+            let alice = wallet.identity();
+            let body = paykit_lib::bodies::PaymentProof {
+                attempt_id: paykit_lib::AttemptId::generate().unwrap(),
+                billing_period: None,
+                payment_endpoint_identifier: paykit_lib::PaymentEndpointIdentifier::new(
+                    "btc-lightning-bolt12",
+                )
+                .unwrap(),
+                payment_app_id: shop.app_id(),
+                list_version: None,
+                amount: Some(paykit_lib::PaymentAmount {
+                    value: paykit_lib::Decimal::new("0.0015").unwrap(),
+                    asset: paykit_lib::Asset::new("btc").unwrap(),
+                }),
+                allowance_id: None,
+                label: None,
+                payment_reference: None,
+                proof: serde_json::json!({ "rail": "fake", "tx": "t1" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            }
+            .to_body(0)
+            .unwrap();
+            let signed = wallet
+                .sign(
+                    shop.identity(),
+                    paykit_lib::kinds::Kind::PaymentProof,
+                    Vec::new(),
+                    body,
+                )
+                .unwrap();
+            let notice = key::message_notice(&alice, signed.msg_id());
+            shop.local_put(&notice, &false).await.unwrap();
+            w.bob
+                .dispatch()
+                .send_plaintext(
+                    alice,
+                    wallet.app.cert(),
+                    signed.plaintext(),
+                    &[shop.app_id()],
+                )
+                .unwrap();
+            Box::pin(shop.app_mut().receive(None)).await.unwrap();
+            shop.local_delete(&notice).await.unwrap();
+            assert_eq!(
+                shop.app_mut().parked_entries().await.unwrap().len(),
+                1,
+                "{after}"
+            );
+            rail.fail_settlement_lookup(after);
+            for _ in 0..2 {
+                Box::pin(shop.receive(None)).await.unwrap();
+            }
+            assert!(shop.payee_activity().await.unwrap().is_empty(), "{after}");
+        }
     }
 
     /// Whether the wallet keeps no stored note at all.

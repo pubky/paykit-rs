@@ -511,6 +511,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         },
         RefusalKind::Label,
         RefusalKind::Rejected,
+        RefusalKind::OpenedForOther { payer: vec![9; 32] },
         RefusalKind::Cancelled,
         RefusalKind::AllowanceEnded,
         RefusalKind::AllowanceConflicted,
@@ -638,6 +639,7 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::ScopeMissing { .. }
             | K::Label
             | K::Rejected
+            | K::OpenedForOther { .. }
             | K::Cancelled
             | K::AllowanceEnded
             | K::AllowanceConflicted

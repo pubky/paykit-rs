@@ -320,6 +320,8 @@ pub(crate) fn refusal_category(kind: &crate::RefusalKind) -> (Category, &'static
         // Confirmed by passing the same refusal back (`PaymentOptions.confirmed_refusals`).
         K::HeldAfterRestore { .. } => (NeedsUser, "held_after_restore"),
         K::Blocked { .. } => (NeedsUser, "blocked"),
+        // The user is shown the sender the record names; nothing was written.
+        K::OpenedForOther { .. } => (NeedsUser, "opened_for_other"),
         K::MayBePaid { doubt: Some(_) } => (NeedsUser, "may_be_paid"),
         // No doubt to confirm: the user settles it with `reconcile` first.
         K::MayBePaid { doubt: None } => (NeedsUser, "may_be_paid_reconcile"),

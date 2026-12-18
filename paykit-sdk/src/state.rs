@@ -895,17 +895,6 @@ impl Stored for crate::waiting::PayerPick {
     }
 }
 
-impl sealed::Sealed for crate::waiting::OpenedSettlement {}
-
-impl Stored for crate::waiting::OpenedSettlement {
-    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
-        match family {
-            StateKey::OpenedSettlement { .. } => Ok(()),
-            _ => corrupt(),
-        }
-    }
-}
-
 impl sealed::Sealed for crate::waiting::OpeningBatch {}
 
 impl Stored for crate::waiting::OpeningBatch {
@@ -2926,18 +2915,6 @@ pub(crate) mod key {
         format!("{OPENING_BATCHES}{}/{msg_id}", b64(sender))
     }
 
-    pub(crate) const OPENED_SETTLEMENTS: &str = "os/";
-    /// The records of the settlement tagged `tag` that a proof of a payment without a request
-    /// opened, uncredited yet (`os/<tag>/`, [`crate::waiting::OpenedSettlement`]).
-    pub(crate) fn opened_settlement_records(tag: &[u8; 32]) -> String {
-        format!("{OPENED_SETTLEMENTS}{}/", b64(tag))
-    }
-    /// The record `record` of the settlement tagged `tag`, opened by a proof of a payment
-    /// without a request and not credited yet.
-    pub(crate) fn opened_settlement(tag: &[u8; 32], record: &[u8; 32]) -> String {
-        format!("{}{}", opened_settlement_records(tag), b64(record))
-    }
-
     pub(crate) const PAYER_PICKS: &str = "wp/";
     pub(crate) fn payer_pick(record: &[u8; 32]) -> String {
         format!("{PAYER_PICKS}{}", b64(record))
@@ -3174,12 +3151,6 @@ pub(crate) enum StateKey {
     OwnBlock([u8; 32]),
     /// `wp/<record key>`: the user's pick of who paid a payment without a request.
     PayerPick([u8; 32]),
-    /// `os/<settlement tag>/<record key>`: a record of that settlement a proof of a payment
-    /// without a request opened, not credited yet.
-    OpenedSettlement {
-        tag: [u8; 32],
-        record: [u8; 32],
-    },
     /// `ob/<sender>/<msg_id>`: the receipt batch that opens a record with that proof.
     OpeningBatch {
         sender: [u8; 32],
@@ -3492,13 +3463,6 @@ impl StateKey {
                     }
                     "bk" => Self::OwnBlock(b64_32(rest)?),
                     "wp" => Self::PayerPick(b64_32(rest)?),
-                    "os" => {
-                        let (tag, record) = rest.split_once('/')?;
-                        Self::OpenedSettlement {
-                            tag: b64_32(tag)?,
-                            record: b64_32(record)?,
-                        }
-                    }
                     "ob" => {
                         let (sender, id) = rest.split_once('/')?;
                         Self::OpeningBatch {
@@ -4697,13 +4661,6 @@ mod tests {
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
             (key::payer_pick(&pubky), StateKey::PayerPick(pubky)),
-            (
-                key::opened_settlement(&pubky, &[7; 32]),
-                StateKey::OpenedSettlement {
-                    tag: pubky,
-                    record: [7; 32],
-                },
-            ),
             (
                 key::opening_batch(&pubky, id),
                 StateKey::OpeningBatch {

@@ -1451,6 +1451,14 @@ impl Paykit {
             }
             decision
         };
+        // A credit that opens its record checks the proof's 30 days again on the service time
+        // the bucket's read verified: a proof whose window ended meanwhile opens nothing
+        // (Paykit spec 8.1, "Kept batch").
+        if let Some(one) = &opening {
+            if self.past_its_window(one).await? {
+                return Ok(None);
+            }
+        }
         Ok(Some(Box::new(VerifiedCredit {
             paid_at,
             target,
@@ -1634,6 +1642,9 @@ impl Paykit {
         self.records_known().await?;
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;
+        // The sender whose proof this confirmation opens the record for, once a pass found
+        // the record absent and opened it: a retry credits that sender alone.
+        let mut opening_payer: Option<[u8; 32]> = None;
         let msg_id = loop {
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {
@@ -1657,6 +1668,19 @@ impl Paykit {
                 ..
             } = *credit;
             let bound = &activity;
+            // A record absent on entry that another own app opened meanwhile for another
+            // sender is shown, never credited by this confirmation (Paykit spec 8.4, "Who
+            // paid").
+            match opening_payer {
+                Some(payer) if payer != bound.counterparty => {
+                    return Err(Refusal::OpenedForOther {
+                        payer: bound.counterparty,
+                    }
+                    .into());
+                }
+                None if opening.is_some() => opening_payer = Some(bound.counterparty),
+                _ => {}
+            }
             if let Some(receipt) = &bound.receipt {
                 return Ok(Some(receipt.message().msg_id.clone()));
             }
@@ -1668,7 +1692,6 @@ impl Paykit {
             let Body::PaymentProof(proof) = proof_stored.body() else {
                 return Err(Refusal::NotFound.into());
             };
-            let opened = self.opened_settlement_key(record, proof_stored);
             let mut refs = vec![proof_stored.hash()];
             match bound.binding()? {
                 RecordBinding::Request { request_hash }
@@ -1713,13 +1736,6 @@ impl Paykit {
             // record: the batch's own ID at the proof's later-write marker when it delivers
             // nothing, otherwise a marker naming where its ID is kept, written before the batch
             // and removed by it.
-            // The credit decides the settlement's payer with its mark: the record no longer
-            // stands open uncredited ([`crate::waiting::OpenedSettlement`]).
-            if let Some(opened) = opened {
-                batch = batch.local(pubky_dispatch_client::app::LocalWrite::Delete {
-                    key: opened.into_bytes(),
-                });
-            }
             let mut opening_marker = None;
             // Where the client keeps this batch's ID: the receipt's delivery marker, or the
             // opening proof's later-write marker when the receipt is only stored.

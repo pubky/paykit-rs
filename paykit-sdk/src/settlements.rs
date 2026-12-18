@@ -4,7 +4,7 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::{occurrence_tag, settlement_bucket, settlement_tag};
 use paykit_lib::records::{
-    CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SettlementBucket,
+    CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SeenMarks, SettlementBucket,
 };
 use pubky_dispatch_client::app::{
     AppError, KeptReason, OpBatch, RecordRead, RecordTarget, SharedRecord,
@@ -63,6 +63,56 @@ pub(crate) fn readable(record: &SharedRecord) -> bool {
 }
 
 impl Paykit {
+    /// The marks of bucket `number` this app has seen, with those of its copy of the bucket's
+    /// current write (Paykit wire 5.7, Reading): what it knows without reading the Dispatch.
+    async fn known_marks(&self, number: u16, key: &[u8; 32]) -> Result<SeenMarks> {
+        let mut seen = self.seen_settlement_marks(number, key).await?;
+        if let Some(record) = self
+            .app
+            .shared_record(key)
+            .await?
+            .filter(|record| record.policy == Collection::Settlements.fixed_policy())
+        {
+            if let Some(bucket) = record.content.value().and_then(|json| {
+                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), key)
+                    .ok()
+            }) {
+                seen.add(&bucket)?;
+            }
+        }
+        Ok(seen)
+    }
+
+    /// The mark of settlement `id`, when it is credited already as this app's copy of its
+    /// bucket and the marks it has seen show (Paykit wire 5.7): store reads only, no Dispatch
+    /// read. A credit made since and not seen yet is refused by the credit's own read of the
+    /// bucket.
+    pub(crate) async fn known_settlement_mark(
+        &self,
+        id: &[u8],
+    ) -> Result<Option<paykit_lib::records::SettlementMark>> {
+        let tag = settlement_tag(self.app.naming_key(), id);
+        let number = settlement_bucket(&tag);
+        let key = self
+            .app
+            .record_key(&crate::settlement_marks::target(number))?;
+        let seen = self.known_marks(number, &key).await?;
+        Ok(
+            match SettlementBucket::decide_credit(
+                &tag,
+                OccurrenceKind::PaymentWithoutRequest,
+                [0; paykit_lib::derive::OCCURRENCE_TAG_LEN],
+                &self.identity(),
+                self.app.naming_key(),
+                CurrentBucket::Unopened,
+                &seen,
+            )? {
+                CreditDecision::Marked(mark) => Some(mark),
+                _ => None,
+            },
+        )
+    }
+
     pub(crate) async fn settlement_credit(
         &mut self,
         id: &[u8],
@@ -75,20 +125,7 @@ impl Paykit {
         let number = settlement_bucket(&tag);
         let target = crate::settlement_marks::target(number);
         let key = self.app.record_key(&target)?;
-        let mut seen = self.seen_settlement_marks(number, &key).await?;
-        if let Some(record) = self
-            .app
-            .shared_record(&key)
-            .await?
-            .filter(|record| record.policy == Collection::Settlements.fixed_policy())
-        {
-            if let Some(bucket) = record.content.value().and_then(|json| {
-                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), &key)
-                    .ok()
-            }) {
-                seen.add(&bucket)?;
-            }
-        }
+        let seen = self.known_marks(number, &key).await?;
 
         let read = self.read_settlement_bucket(number, &target, &key).await?;
         let version = match &read {

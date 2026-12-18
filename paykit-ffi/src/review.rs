@@ -183,6 +183,12 @@ pub enum RefusalKind {
     /// The request was rejected by this identity (Paykit spec 8.1), or the Allowance by either
     /// side (Paykit spec 8.3): nothing more is done under it.
     Rejected,
+    /// The record a credit was to open was opened meanwhile by another own app for another
+    /// sender, `payer`: show the user that sender. Nothing was written.
+    OpenedForOther {
+        /// The identity key of the sender the record names.
+        payer: Vec<u8>,
+    },
     /// The request was cancelled by either side (Paykit spec 8.1).
     Cancelled,
     /// The Allowance has ended, by either side, by its proposal's withdrawal or when its terms
@@ -378,6 +384,9 @@ impl PaymentRefusal {
             },
             Refusal::Label(_) => D::Label,
             Refusal::Rejected => D::Rejected,
+            Refusal::OpenedForOther { payer } => D::OpenedForOther {
+                payer: payer.to_vec(),
+            },
             Refusal::Cancelled => D::Cancelled,
             Refusal::AllowanceEnded => D::AllowanceEnded,
             Refusal::AllowanceConflicted => D::AllowanceConflicted,

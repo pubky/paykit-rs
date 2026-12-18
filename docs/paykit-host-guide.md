@@ -788,7 +788,7 @@ A proof of a payment without a request opens its `payee_activity` record only on
 - `NotConfirmed` or `MethodUnavailable`: the payment method doesn't confirm the payment yet, or can't answer now.
 - `SenderHeld`: the sender is blocked or flagged, or the copy of the lists isn't known yet.
 - `PayerToPick`: the method confirms the payment but doesn't say who paid it. The user picks one of `senders` with `Paykit::pick_payer`, on that proof's `record`, `sender` and `msg_id`: each sender chooses its own message IDs, so a `msg_id` names a proof only with its sender. Nothing is credited automatically, even when only one sender claims the payment. The wallet raises `NoticeKind::PayerToPick` once per record, so a host that only reads notices learns of it.
-- `PaidByOther`: another sender paid this payment: the method states so, or a record of the same payment, under any endpoint, is open for another sender and not credited yet.
+- `PaidByOther`: another sender paid this payment: it is credited already to another sender's record (or to one this app can't name), a record of the same payment, under any endpoint, is open for another sender, or the method states so. Once the payment is credited this is for good: no pick notice, and `pick_payer` refuses the proof.
 - `Opens`: the record opens at the next `receive`, or now with `verify_payment` or `confirm_payment` on its `record`.
 - `OpeningPending`: a kept batch that opens the record waits to be sent.
 
@@ -1025,6 +1025,7 @@ The method declares `payment_time_tolerance_ms` with its declaration. The payee 
 | `Refusal::ScopeMissing` | Obtain the required scope from the signer. |
 | `Refusal::Label` | Select a selling label the app holds. |
 | `Refusal::Rejected` | Show that the request, or the Allowance, has already been rejected. It is final. |
+| `Refusal::OpenedForOther` | Another own app opened the record meanwhile for another sender, `payer`: show the user that sender. Nothing was written; the user may confirm the record again, now open for `payer` (Paykit spec 8.4, "Who paid"). |
 | `Refusal::HeldAfterRestore` | Show the exact hold and possibility of cancellation. Confirm only the hold shown. |
 | `Refusal::Cancelled` | Show that the request has already been cancelled. |
 | `Refusal::AllowanceEnded` | Show the stop and close actions on this Allowance. It is final: a scheduler stops paying under it and does not retry. |
@@ -1098,6 +1099,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 |---|---|---|---|
 | `held_after_restore` | `Refusal::HeldAfterRestore` | `NeedsUser` | Show the hold and that the request may be cancelled; on the user's yes pass the refusal back. |
 | `blocked` | `Refusal::Blocked` | `NeedsUser` | Show the blocked payee and the exact payment; on the user's yes pass the refusal back. |
+| `opened_for_other` | `Refusal::OpenedForOther` | `NeedsUser` | Another own app opened the record for another sender meanwhile: show the user `payer`, the sender it names. Nothing was written; the user may confirm the record again, now open for that sender. |
 | `may_be_paid` | `Refusal::MayBePaid` with a doubt | `NeedsUser` | Show the doubt; on the user's yes pass the refusal back. |
 | `may_be_paid_reconcile` | `Refusal::MayBePaid` without a doubt | `NeedsUser` | Show that an earlier payment may be paid; `reconcile` and answer its doubtful payments with `resolveConfirmedAttempt`, passing each attempt's handle, then pay again. |
 | `transfer` | `Refusal::Transfer` | `NeedsUser` | Show the amount asked beside the amount and asset the payment method would transfer, or that it can't tell; on the user's yes pass the refusal back. |

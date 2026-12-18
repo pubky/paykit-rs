@@ -3172,11 +3172,10 @@ pub(crate) fn make_room_for_reply(
             })
             .collect();
         let first = crate::records::first_received(&candidates, compare);
+        // The reply that must go can't be told apart now: the admission waits, whoever's
+        // excess it is (Paykit spec 8.1, "Replies before their record").
         let index = match first {
             Some(first) if !uncertain.contains(&candidates[first]) => candidates[first],
-            // Another sender's excess that can't be told apart now waits for a later
-            // admission; it never holds up this one.
-            _ if other => break,
             _ => return Err(Fail::AwaitAdmission),
         };
         // The incoming reply counts in `overflow_sender`'s `additional` while it is to be
@@ -3191,14 +3190,13 @@ pub(crate) fn make_room_for_reply(
         dropped.push((index, other));
     }
     let mut marks = Vec::with_capacity(dropped.len() + 1);
-    for (index, other) in dropped {
+    for (index, _) in dropped {
         let gone = &members[index];
         match cx.forget_processed(gone.sender, &gone.msg_id) {
             Ok(_) => {}
-            // Another sender's excess whose earlier effect is still owed stays for now.
-            Err(AppError::Refused(ClientRefusal::NotNow(_))) if other => continue,
-            // Its earlier effect is still owed. Keep both the pair and the reply
-            // while the incoming entry waits for admission.
+            // Its earlier effect is still owed, whoever's excess it is: it is protected, so
+            // the pair and the reply stay, and the incoming entry waits for admission (Paykit
+            // spec 8.1, "Replies before their record"), never admitted over a later drop.
             Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Err(Fail::AwaitAdmission),
             // Past the step's bound on local writes: the context marks the step, and the
             // client stores the entry as too large, applying none of it (`keep_local`).
@@ -3224,14 +3222,16 @@ pub(crate) fn make_room_for_reply(
 }
 
 /// Whether `reply`, kept for `record`, is the proof of a payment without a request that
-/// opens that record, while the app holds nothing there: the proof a batch the client keeps
-/// opens it with, its own later write (`hw/`) or a receipt's naming it (`ob/`,
-/// [`crate::waiting::OpeningBatch`]), or else the proof the user picked to open it
-/// (`wp/`, [`crate::waiting::PayerPick`]), which opens it at the next pass. Only that
-/// proof is outside the bounds; the record's other proofs count, and so does a later write
-/// to a record already open, which updates it (Paykit spec 8.1, "Replies before their
-/// record"; 8.4, "Opened once verified"). The step can't ask the client about the batch,
-/// so a marker that names one waiting counts as kept.
+/// opens that record, while the app holds nothing there (Paykit spec 8.1, "Replies before
+/// their record"; 8.4, "Opened once verified"). Which proof can open a record is the
+/// judgement of the pass over the waiting proofs ([`Paykit::open_waiting_proofs`]), which
+/// runs before each read: every proof it finds able to open its record opens then, so the
+/// only one still kept here is the proof whose opening batch the client keeps, by its own
+/// later write (`hw/`) or a receipt's naming it (`ob/`, [`crate::waiting::OpeningBatch`]).
+/// Only that proof is outside the bounds; a picked proof the method doesn't confirm counts
+/// like any reply, and so does a later write to a record already open, which updates it.
+/// The step asks the method nothing, and can't ask the client about the batch, so a marker
+/// that names one waiting counts as kept.
 fn opens_record_in_step(
     cx: &mut ReceiveContext<'_>,
     record: &[u8; 32],
@@ -3244,15 +3244,13 @@ fn opens_record_in_step(
         return Ok(false);
     }
     let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
-    if state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
-        || state::cx_get::<crate::waiting::OpeningBatch>(cx, &key::opening_batch(&sender, msg_id))?
-            .is_some()
-    {
-        return Ok(true);
-    }
     Ok(
-        state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(record))?
-            .is_some_and(|pick| pick.sender == sender && pick.msg_id == *msg_id),
+        state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
+            || state::cx_get::<crate::waiting::OpeningBatch>(
+                cx,
+                &key::opening_batch(&sender, msg_id),
+            )?
+            .is_some(),
     )
 }
 

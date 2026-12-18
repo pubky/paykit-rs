@@ -256,6 +256,21 @@ impl Dispatches {
         name: &str,
         scopes: crate::RequestedScopes,
     ) -> crate::Paykit {
+        let rail = std::sync::Arc::new(crate::rail::FakeRail::with_clock(std::sync::Arc::clone(
+            &self.clock,
+        )
+            as std::sync::Arc<dyn pubky_dispatch_client::clock::Clock>));
+        self.join_with_rail(signer, name, scopes, rail).await
+    }
+
+    /// [`Dispatches::join`], on `rail`.
+    pub(crate) async fn join_with_rail(
+        &self,
+        signer: &pubky_dispatch_client::testing::TestSigner,
+        name: &str,
+        scopes: crate::RequestedScopes,
+        rail: std::sync::Arc<crate::rail::FakeRail>,
+    ) -> crate::Paykit {
         use std::sync::Arc;
         let keys = signer.identity().app_keys(name);
         let names: Vec<&str> = scopes.scopes.iter().map(String::as_str).collect();
@@ -267,9 +282,6 @@ impl Dispatches {
             store,
             Arc::clone(&self.router) as Arc<dyn pubky_dispatch_client::transport::Transport>,
         );
-        let rail = Arc::new(crate::rail::FakeRail::with_clock(
-            Arc::clone(&self.clock) as Arc<dyn pubky_dispatch_client::clock::Clock>
-        ));
         let mut app = crate::Paykit::join(
             env,
             crate::PaykitConfig::default(),
