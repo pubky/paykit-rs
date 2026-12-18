@@ -270,7 +270,9 @@ impl FloorReadiness {
 
 /// The loss bound while the declaration time of the loss isn't known: above every floor, so
 /// the floor needs rewriting and nothing is paid automatically, and no rewrite is written,
-/// until it is known (Paykit wire 5.6, Rewriting the floor).
+/// until it is known (Paykit wire 5.6, Rewriting the floor). The client's next receive ends
+/// it: it finishes the loss's Register step, which gives the declaration time (Dispatch spec
+/// 12.6).
 pub(crate) const BOUND_UNKNOWN: u64 = u64::MAX;
 
 /// The most raises a retry record names; one naming more doesn't read, so the raise is tried

@@ -72,8 +72,9 @@ const WIDEST_WINDOW_MS: u64 = RESIDUAL_WINDOW_MS + 4 * CLOCK_TOLERANCE_MS + 60_0
 
 /// Whether the loss bound of `window`, the loss window the app keeps or the client's view of
 /// the loss it follows, is unknown: its declaration time isn't known, so no bound holds, and
-/// the floor needs rewriting until it is (Paykit wire 5.6, Rewriting the floor). A moving
-/// time would make the floor need rewriting at every read.
+/// the floor needs rewriting until it is (Paykit wire 5.6, Rewriting the floor). The client's
+/// next receive finishes the loss's Register step, which gives that time (Dispatch spec 12.6).
+/// A moving time would make the floor need rewriting at every read.
 pub(crate) fn bound_unknown(window: Option<&LossBoundary>) -> bool {
     window.is_some_and(|window| window.generation > 0 && window.bound_ms().is_none())
 }
