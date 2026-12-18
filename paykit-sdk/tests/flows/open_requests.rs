@@ -748,6 +748,26 @@ async fn test_open_requests_stored_request_with_its_obligation_seen_signed_done_
 }
 
 #[tokio::test]
+async fn test_open_requests_stored_request_seen_paid_without_its_sighting_held_until_repaired() {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    // The record names an attempt with no facts: the store breaks its rule, the receive
+    // fails, and the stored request is judged on none of it, neither written nor left out.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, None)]).await;
+    assert!(wallet.receive(None).await.is_err());
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+    // Once the facts are back, the signed `done` they hold counts, and the request is
+    // written.
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
 async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_past_the_count() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
