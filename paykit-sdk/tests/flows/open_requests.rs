@@ -483,6 +483,17 @@ async fn holds_request(wallet: &Paykit, request: &paykit_sdk::RequestRef) -> boo
         .is_ok_and(|view| view.status == paykit_sdk::RequestStatus::Open)
 }
 
+/// Whether the wallet holds no record of `request`: a successful listing that names it in
+/// no status.
+async fn lacks_request(wallet: &Paykit, request: &paykit_sdk::RequestRef) -> bool {
+    wallet
+        .requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| r.request.request_hash != request.request_hash)
+}
+
 #[tokio::test]
 async fn test_open_requests_stored_request_written_later_under_the_count() {
     let w = World::new();
@@ -502,7 +513,7 @@ async fn test_open_requests_stored_request_past_the_count_no_longer_stored() {
     // Judged at its later write by its own times, against the records the other app wrote:
     // left out, no longer stored, told.
     assert!(wallet.request(&request).await.is_err());
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
     assert_eq!(told(&wallet).await.len(), 1);
 }
@@ -579,7 +590,7 @@ async fn test_open_requests_stored_request_with_the_flagged_copy_past_its_bound_
     );
     w.clock.advance_ms(31 * 24 * HOUR_MS);
     wallet.receive(None).await.unwrap();
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
     assert!(wallet
         .notices()
         .await
@@ -685,7 +696,7 @@ async fn test_open_requests_stored_request_given_up_at_its_days_while_the_lists_
     );
     w.clock.advance_ms(31 * 24 * HOUR_MS);
     wallet.receive(None).await.unwrap();
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
     assert!(wallet
         .notices()
         .await
@@ -928,7 +939,7 @@ async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_e
     failing.fail_forgets(true);
     wallet.receive(None).await.unwrap();
     assert_eq!(told(&wallet).await.len(), 1);
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
     assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
     // The next receive forgets the entry, never judging it again: told once, not recorded.
     failing.fail_forgets(false);
@@ -936,7 +947,7 @@ async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_e
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
     assert!(wallet.request(&request).await.is_err());
     assert_eq!(told(&wallet).await.len(), 1);
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
 }
 
 #[tokio::test]
@@ -977,7 +988,7 @@ async fn test_open_requests_stored_request_left_out_and_sent_again_while_its_ent
         .unwrap();
     send_request_again(&w, &mut shop, &request).await;
     wallet.receive(None).await.unwrap();
-    assert!(!holds_request(&wallet, &request).await);
+    assert!(lacks_request(&wallet, &request).await);
     assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
     assert_eq!(told(&wallet).await.len(), 1);
     assert!(wallet
@@ -1032,7 +1043,7 @@ async fn test_open_requests_stored_request_left_out_stays_out_across_a_backup() 
         .await
         .unwrap()
         .is_empty());
-    assert!(!holds_request(&restored, &request).await);
+    assert!(lacks_request(&restored, &request).await);
     assert!(restored.request(&request).await.is_err());
     assert_eq!(told(&restored).await.len(), 1);
     assert!(restored
