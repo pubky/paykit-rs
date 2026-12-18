@@ -2647,22 +2647,10 @@ async fn test_period_payments_seller_stop_crosses_the_first_handoff_by_policy() 
     Box::pin(seller_stop_after_attempt(StopAt::Policy)).await;
 }
 
-#[tokio::test]
-async fn test_period_payments_seller_stop_between_policy_reads_finishes_the_open_attempt() {
-    Box::pin(seller_stop_after_attempt(StopAt::PolicyRead)).await;
-}
-
-#[tokio::test]
-async fn test_period_payments_seller_stop_between_policy_reads_keeps_an_independent_mark() {
-    Box::pin(seller_stop_after_attempt(StopAt::PolicyReadMarked)).await;
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopAt {
     Manual,
     Policy,
-    PolicyRead,
-    PolicyReadMarked,
 }
 
 async fn seller_stop_after_attempt(stop_at: StopAt) {
@@ -2712,24 +2700,6 @@ async fn seller_stop_after_attempt(stop_at: StopAt) {
                         tablet.request(&request).await.unwrap().status,
                         RequestStatus::Cancelled
                     );
-                    if stop_at == StopAt::PolicyReadMarked {
-                        let natural =
-                            natural_key::request_record(&request.payee, &request.request_hash);
-                        let key = tablet.app().record_key(&natural_target(&natural)).unwrap();
-                        let current = tablet.app().shared_record(&key).await.unwrap().unwrap();
-                        let mut record = ActivityRecord::bind(
-                            current.content.value().unwrap(),
-                            &tablet.identity(),
-                            ActivitySide::Payer,
-                            tablet.app().naming_key(),
-                            &key,
-                            None,
-                            &|_, proof| paykit_sdk::rail::fake_settlement_id(proof),
-                        )
-                        .unwrap();
-                        record.manual_only = true;
-                        write_payer_record(&mut tablet, &natural, &record).await;
-                    }
                     shop
                 })
         })
@@ -2737,39 +2707,13 @@ async fn seller_stop_after_attempt(stop_at: StopAt) {
         .unwrap();
         assert!(finished.send(shop).is_ok());
     };
-    let parent = natural_target(&natural_key::request_record(
-        &request.payee,
-        &request.request_hash,
-    ));
-    let path = format!(
-        "/records/{}",
-        pubky_dispatch_core::enc::b64(&payer.app().record_key(&parent).unwrap())
-    );
-    if matches!(stop_at, StopAt::PolicyRead | StopAt::PolicyReadMarked) {
-        base.on_stage("paying", move || {
-            let next = reads.clone();
-            reads.after_read("/allow", move || next.after_read(&path, cancel));
-        });
-    } else {
-        base.on_stage("paying", cancel);
-    }
+    base.on_stage("paying", cancel);
     let paid = if stop_at == StopAt::Manual {
         by_user(&mut payer, &request, january(), PayOptions::default()).await
     } else {
         by_policy(&mut payer, &request, january()).await
     }
     .unwrap();
-    if stop_at == StopAt::PolicyReadMarked {
-        assert!(matches!(paid, PayOutcome::Pending { .. }), "{paid:?}");
-        assert_eq!(w.rail.pay_calls(&paid.attempt_id()), 0);
-        assert!(period_record(&w, &payer, &request, january())
-            .await
-            .unwrap()
-            .proof
-            .is_none());
-        assert!(seller.try_recv().is_ok());
-        return;
-    }
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(w.rail.pay_calls(&paid.attempt_id()), 1);
     let record = period_record(&w, &payer, &request, january())
@@ -2824,10 +2768,11 @@ pub(super) fn diverge_at_paying(base: &Arc<StageStore>, app: [u8; 16], record: [
 }
 
 #[tokio::test]
-async fn test_period_payments_period_record_divergent_after_the_paying_commit_holds_it() {
+async fn test_period_payments_period_record_divergent_after_the_paying_commit_too_late() {
     // Right after the wallet journals January's `Paying`, by hand or by its policy, a view
-    // shows January's period record divergent: the handoff is held, nothing paid, as the
-    // check before it judges every pause after its last read (Paykit spec 6).
+    // shows January's period record divergent: after the one round of reads, too late for
+    // the handoff, which goes; the outcome waits for the user to confirm the record (Paykit
+    // spec 6; Paykit spec 14, Payment checks).
     for automatic in [false, true] {
         let w = World::new();
         let base = Arc::new(StageStore::default());
@@ -2845,10 +2790,10 @@ async fn test_period_payments_period_record_divergent_after_the_paying_commit_ho
         }
         .unwrap();
         assert!(
-            matches!(outcome, PayOutcome::Pending { .. }),
+            matches!(outcome, PayOutcome::RecordDivergent { .. }),
             "automatic {automatic}: {outcome:?}"
         );
-        assert!(w.rail.all_executions().is_empty(), "automatic {automatic}");
+        assert_eq!(w.rail.all_executions().len(), 1, "automatic {automatic}");
         assert!(
             base.fired(),
             "automatic {automatic}: the record diverged after Paying"
@@ -3614,10 +3559,12 @@ async fn handoff_past_the_window(
 
 #[tokio::test]
 async fn test_period_payments_by_policy_window_ended_before_the_handoff_fails_the_attempt() {
-    // The hour's automatic window ends after its attempt is journaled, once before the
-    // `Paying` commit and once just after it: the attempt isn't handed off, it is written
-    // `failed`, and the user pays the hour by hand (Paykit spec 8.2).
-    for stage in ["attempted", "paying"] {
+    // The hour's automatic window ends after its attempt is journaled, before the service
+    // reads of its checks: judged on the service time those reads verify, the attempt isn't
+    // handed off, it is written `failed`, and the user pays the hour by hand (Paykit spec
+    // 8.2).
+    {
+        let stage = "attempted";
         let (w, mut wallet, request, outcome) = Box::pin(handoff_past_the_window(stage)).await;
         let refused = outcome.unwrap_err();
         assert!(
@@ -3634,6 +3581,18 @@ async fn test_period_payments_by_policy_window_ended_before_the_handoff_fails_th
             "{stage}: {outcome:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_period_payments_by_policy_window_judged_on_the_service_time_verified() {
+    // The device clock passes the hour's automatic window just after the `Paying` commit,
+    // after the one round of service reads: the window is judged on the highest service time
+    // verified, which no later answer moved, so the handoff goes (Paykit spec 8.2; Paykit
+    // spec 14, Payment checks).
+    let (w, _wallet, _request, outcome) = Box::pin(handoff_past_the_window("paying")).await;
+    let outcome = outcome.unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(w.rail.all_executions().len(), 1);
 }
 
 #[tokio::test]

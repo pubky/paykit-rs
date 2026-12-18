@@ -1728,7 +1728,7 @@ async fn test_provider_loss_missing_record_epoch_holds_the_original_request_proo
 }
 
 #[tokio::test]
-async fn test_provider_loss_the_final_activity_read_precedes_the_payment_method_call() {
+async fn test_provider_loss_no_activity_read_between_the_paying_commit_and_the_method_call() {
     use crate::blocked_return::PayingStore;
     use crate::common::{btc, endpoint, list_version};
     use paykit_sdk::UnrequestedPayment;
@@ -1743,9 +1743,11 @@ async fn test_provider_loss_the_final_activity_read_precedes_the_payment_method_
         UnrequestedPayment::new(w.bob_id(), btc("0.0015"))
             .with_options(PayOptions::default().with_endpoint(endpoint("btc-lightning-bolt12")))
     };
-    // The first checks succeeded. At the Paying commit the app's next read of
-    // this payer activity becomes unavailable, before the call to the method: the
-    // store's failure is the call's error, and nothing is paid.
+    // The checks read once, before the Paying commit (Paykit spec 14, Payment checks). At
+    // that commit the app's next read of this payer activity becomes unavailable: no read
+    // comes before the call to the method, so the method is called once, and the store's
+    // failure, at the outcome's write after it, is the call's error. A resume doesn't pay it
+    // again.
     let at_commit = disk.clone();
     disk.on_paying(move || at_commit.fail_next_payer_activity_read());
     let failed = wallet
@@ -1760,13 +1762,8 @@ async fn test_provider_loss_the_final_activity_read_precedes_the_payment_method_
         ),
         "{failed:?}"
     );
-    assert_eq!(executions(&w), 0);
+    assert_eq!(executions(&w), 1);
     wallet.resume_payments().await.unwrap();
-    assert_eq!(executions(&w), 0);
-    assert!(matches!(
-        wallet.pay_without_request(payment()).await.outcome.unwrap(),
-        PayOutcome::Paid { .. }
-    ));
     assert_eq!(executions(&w), 1);
 }
 

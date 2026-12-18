@@ -49,7 +49,7 @@ use paykit_lib::{
 use pubky_dispatch_client::app::{
     claim_conflict, AppError, ClaimAttempt, ClaimOp, DispatchCopy, Initiator, KeptBatch,
     KeptBatchStatus, LocalWrite, ObligationDeadline, OpBatch, PeerIdentity, RecordContent,
-    Refusal as ClientRefusal, SharedRecord, SignedMessage, UserConfirmed, REVALIDATION_MS,
+    Refusal as ClientRefusal, SignedMessage, UserConfirmed, REVALIDATION_MS,
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::chain::TransitionProof;
@@ -5591,7 +5591,7 @@ impl Paykit {
         };
         if let Some(original) = &mut create {
             if on_record {
-                let (fresh, _) = on_heap(|| self.fresh_request_stamped(&record)).await?;
+                let fresh = on_heap(|| self.fresh_request(&record)).await?;
                 if !matches!(fresh, crate::requests::Fresh::Held(ref value) if value.to_json()? == original.to_json()?)
                 {
                     return Err(PaykitError::Conflict(
@@ -8394,6 +8394,10 @@ impl Paykit {
     /// held the floor): the request is paid only by hand, and a repeat is an automatic
     /// payment (Paykit spec 8.1, 8.3), so the attempt stays open and the user's payment
     /// method's history or a receipt settles it. A payment without a request has nothing a payee cancels.
+    /// The record isn't read again before the repeat: the deny list and the floor are, at
+    /// its last check ([`Paykit::automatic_handoff_held`]; Paykit spec 14, Payment checks).
+    /// An automatic repeat is withheld too when the record names another Allowance than the
+    /// one the attempt was made under.
     async fn repeat_withheld(&mut self, entry: &JournalEntry) -> Result<bool> {
         // The obligation is known paid: nothing is repeated before money moves again.
         if self.obligation_known_paid(entry).await? {
@@ -8418,17 +8422,22 @@ impl Paykit {
         let target = ActivityTarget::payer(natural);
         if let Some(period) = entry.period()?.filter(|_| !entry.user_started) {
             return Ok(
-                on_heap(|| self.automatic_period_conditions(entry, &target, period, None))
-                    .await?
-                    .is_none(),
+                !on_heap(|| self.automatic_period_authorized(entry, &target, period, None)).await?,
             );
         }
         if self.kept_stop(&target).await? {
             return Ok(true);
         }
+        let allowance = entry
+            .allowance
+            .as_ref()
+            .map(crate::executor::JournalAllowance::id)
+            .transpose()?;
+        let hand_repeat = entry.user_started && allowance.is_none();
         Ok(match self.fresh_request(&target).await? {
             Fresh::Held(fresh) => {
-                self.fresh_record_withholds(entry, &target, &fresh).await?
+                (!hand_repeat && fresh.allowance_id != allowance)
+                    || self.fresh_record_withholds(entry, &target, &fresh).await?
                     || match crate::requests::request_of(&fresh) {
                         Some((stored, _)) => self.floor_holds(stored).await?,
                         None => false,
@@ -8501,13 +8510,12 @@ impl Paykit {
     /// the call (Paykit spec 4, 7.2). In order:
     ///
     /// 0. for an automatic first handoff, the deny list, the request record and the block
-    ///    floor, each read again and confirmed by a second read
-    ///    ([`Paykit::automatic_handoff_held`]): a blocked payee, a record that withholds it
-    ///    ([`Paykit::fresh_record_withholds`]: cancelled, rejected, `manual_only`, held after
-    ///    a restore, divergent), isn't there or can't be read, a one-time request dated before
-    ///    the floor, a read that fails, or a second read that shows another write, holds it
-    ///    ([`FinalCheck::Hold`], Paykit spec 8.1, 8.3, `crate::floor`); an automatic repeat
-    ///    makes that check after this one;
+    ///    floor, each read once ([`Paykit::automatic_handoff_held`]): a blocked payee, a
+    ///    record that withholds it ([`Paykit::fresh_record_withholds`]: cancelled, rejected,
+    ///    `manual_only`, held after a restore, divergent), isn't there or can't be read, a
+    ///    one-time request dated before the floor, or a read that fails holds it
+    ///    ([`FinalCheck::Hold`], Paykit spec 8.1, 8.3, 14, `crate::floor`); an automatic repeat
+    ///    makes that check in the fence, after this one;
     /// 1. a Dispatch lookup kept for the payee whose answer has come is taken, so a late
     ///    answer that removes the destination's app is acted on (Dispatch spec 4.3), and one
     ///    the client refuses, such as an equivocation, stops the payment
@@ -8553,12 +8561,11 @@ impl Paykit {
         // No automatic payment to a blocked payee (Paykit spec 8.1), nor of a request its
         // record withholds ([`Paykit::fresh_record_withholds`]: cancelled, rejected,
         // `manual_only`, held after a restore, divergent; Paykit spec 8.1, 8.3), or a one-time
-        // request dated before the block floor (`crate::floor`), each read now and confirmed by
-        // a second read ([`Paykit::automatic_handoff_held`]), a read that fails holding it
-        // too. A first handoff judges them before its attempt's `Paying` commit,
-        // so that a held one is known unsubmitted, and again after it ([`Paykit::handoff`]);
-        // a repeat, whose entry is `Paying` already, judges them once, after every other
-        // await before its call.
+        // request dated before the block floor (`crate::floor`), each read once
+        // ([`Paykit::automatic_handoff_held`]), a read that fails holding it too. A first
+        // handoff judges them here, before its attempt's `Paying` commit, so that a held one
+        // is known unsubmitted; a repeat, whose entry is `Paying` already, judges them in the
+        // fence, after every other await before its call (Paykit spec 14, Payment checks).
         if matches!(kind, Handoff::First { .. }) {
             if let Some(stop) = self.handoff_held(entry, by, kind).await? {
                 return Ok((stop, payee));
@@ -9038,169 +9045,125 @@ impl Paykit {
     }
 
     /// Whether `entry` is held from an automatic handoff, a first handoff or a repeat, as
-    /// the Dispatch holds the identity's state now. Every automatic handoff makes this check,
-    /// including after taking a late seller lookup. The final local checks follow the
-    /// last read without waiting ([`Paykit::payment_fence`]).
+    /// the Dispatch holds the identity's state now, read once per handoff (Paykit spec 14,
+    /// Payment checks): for a first handoff after its attempt's batch has succeeded and any
+    /// wait has ended, before `Paying` is journaled, so a handoff it holds is known not
+    /// started; for a repeat, before the repeat ([`Paykit::payment_fence`]).
     ///
-    /// It reads three things from the Dispatch, one after the other ([`Paykit::shared_collect`]):
-    /// the deny list, the request record ([`Paykit::fresh_request_stamped`]) and the block
-    /// floor ([`Paykit::floor_read_now`], for a one-time request only), and judges them: the
-    /// deny list holds the payee (Paykit spec 8.1); the record withholds the request
+    /// It reads, one after the other ([`Paykit::shared_holds`]), the deny list, then the
+    /// request record ([`Paykit::fresh_request`]) and, for a one-time request, the block floor
+    /// ([`Paykit::floor_read_now`]), and an executor's Allowance record
+    /// ([`Paykit::executor_handoff_held`]); for a period started under the host's policy, the
+    /// subscription and period records instead. It holds when the deny list holds the payee
+    /// (Paykit spec 8.1); the record withholds the request
     /// ([`Paykit::fresh_record_withholds`]: cancelled, rejected, `manual_only`, held after a
     /// restore, divergent), or isn't there, doesn't read as the request or holds none; or the
-    /// floor holds the request ([`Paykit::floor_holds_read`]). Then it reads the three again,
-    /// in the same order, and holds unless each shows what its first read did (the deny list
-    /// the same entries, each record the same write, [`WriteStamp`]), or the deny list now
-    /// holds the payee, or the record isn't there, doesn't read or holds no request. Each read
-    /// shows the Dispatch's current state, never a copy this app keeps: the deny list from
-    /// `GET /allow`, which the client always fetches, with this app's own block or unblock
-    /// that the list doesn't show yet counting at once (Paykit spec 8.1, `judged_deny`): an
-    /// unblock whose batch the client still keeps takes the payee out even while
-    /// `GET /allow` lists them; the record and the floor from
-    /// `read_record_fresh`, a read that shows anything but the Dispatch's current write holding
-    /// the handoff.
+    /// floor holds the request ([`Paykit::floor_holds_read`]); a read that fails holds it too.
+    /// Each read shows the Dispatch's current state, never a copy this app keeps: the deny
+    /// list from `GET /allow`, which the client always fetches, with this app's own block or
+    /// unblock that the list doesn't show yet counting at once (Paykit spec 8.1,
+    /// `judged_deny`); the records from `read_record_fresh`, a read that shows anything but
+    /// the Dispatch's current write holding the handoff. The floor is asked for after the
+    /// deny list's answer has come, so its signed head is at no earlier `seq` than the deny
+    /// list's, and an unblock, whose raise of the floor comes first (Paykit spec 8.1), is
+    /// never split between them.
     ///
-    /// For a period started under the host's policy, each pass instead reads the deny list,
-    /// subscription and occurrence. Compare the exact applications of both permitted records,
-    /// keeping every independent restriction found during either pass.
-    ///
-    /// Another own app can block the payee, record a cancellation or a rejection, mark the
-    /// record `manual_only` or raise the floor while this app awaits anything, between these
-    /// reads included. A record's version only grows, whoever writes, a delete included, so an
-    /// unchanged version is the same write; the deny list carries no version and is compared
-    /// whole. Both reads of the record and of the floor bracket the second read of the deny
-    /// list, so each value judged held at that instant. A read that fails, or a record not
-    /// there or not readable at either read, holds the handoff. A write that lands after its
-    /// own second read is too late for this call: the payment method's call can't be made
-    /// conditional on the Dispatch's state, so no read before it sees a write after that read.
-    /// After the second collect's last Dispatch read, only this app's own store is awaited
-    /// (for a recurring request, the copy of the record just taken; for a payment without a
-    /// request, the commit of the deny list read and the widenings it applies), and then
-    /// only code with no await runs before the call.
+    /// A block, cancellation, rejection, end or floor raise another own app applies after
+    /// these reads is too late for this payment, as one applied after the call began always
+    /// is (Paykit spec 14, Payment checks). The local checks of the handoff window still run
+    /// after `Paying` is journaled, with no wait before the call ([`Paykit::final_gates`]).
     async fn automatic_handoff_held(
         &mut self,
         entry: &JournalEntry,
         kind: Handoff,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
-        let Some(judged) =
-            on_heap(|| self.shared_collect(entry, kind, true, crossing_payee)).await?
-        else {
-            return Ok(true);
-        };
-        let Some(confirmed) =
-            on_heap(|| self.shared_collect(entry, kind, false, crossing_payee)).await?
-        else {
-            return Ok(true);
-        };
-        if judged == confirmed {
-            return Ok(false);
-        }
-        // A seller's cancellation arrived between the two reads. Confirm the new
-        // parent, unchanged occurrence, deny list and independent holds together.
-        if judged.deny == confirmed.deny
-            && matches!((&judged.period, &confirmed.period),
-            (Some(before), Some(after)) if !before[0].crossed_stop && after[0].crossed_stop && before[1] == after[1])
-        {
-            let latest =
-                on_heap(|| self.shared_collect(entry, kind, false, crossing_payee)).await?;
-            return Ok(latest.as_ref() != Some(&confirmed));
-        }
-        Ok(true)
+        on_heap(|| self.shared_holds(entry, kind, crossing_payee)).await
     }
 
-    /// An automatic period payment must still be authorized by both current
-    /// records at resume and immediately before the rail call (Paykit spec 8.2, 8.3).
-    async fn automatic_period_conditions(
+    /// Whether an automatic period payment is authorized by both current records, the
+    /// subscription's and the period's, read now (Paykit spec 8.2, 8.3).
+    async fn automatic_period_authorized(
         &mut self,
         entry: &JournalEntry,
         parent: &ActivityTarget,
         period: PeriodRef,
         crossing_payee: Option<[u8; 32]>,
-    ) -> Result<Option<Box<[crate::periods::AutomaticPeriodWrite; 2]>>> {
+    ) -> Result<bool> {
         let occurrence = ActivityTarget::payer(entry.natural_key.clone());
         let funding = entry
             .allowance
             .as_ref()
             .map(crate::executor::JournalAllowance::id)
             .transpose()?;
-        let Some(parent) = on_heap(|| {
+        if !on_heap(|| {
             self.automatic_period_condition(parent, period, true, funding.as_ref(), crossing_payee)
         })
         .await?
-        else {
-            return Ok(None);
-        };
-        let Some(current) = on_heap(|| {
+        {
+            return Ok(false);
+        }
+        if !on_heap(|| {
             self.automatic_period_condition(&occurrence, period, false, funding.as_ref(), None)
         })
         .await?
-        else {
-            return Ok(None);
-        };
-        if on_heap(|| self.divergent_withholds(entry)).await? {
-            return Ok(None);
+        {
+            return Ok(false);
         }
-        Ok(Some(Box::new([parent, current])))
+        Ok(!on_heap(|| self.divergent_withholds(entry)).await?)
     }
 
-    /// One read of the identity's state an automatic handoff of `entry` is judged by
-    /// ([`Paykit::automatic_handoff_held`]): the deny list, then the request record, then the
-    /// block floor for a one-time request, each from the Dispatch now. `None` when a read fails,
-    /// the deny list holds the payee, the record isn't there, doesn't read or holds no
-    /// request, or, when `judge`, the record withholds the request or the floor holds it.
-    /// Without `judge`, nothing more is read from the Dispatch after the last read; only the
-    /// app's own store is.
-    async fn shared_collect(
+    /// Whether the identity's state, read once from the Dispatch now, holds an automatic
+    /// handoff of `entry` ([`Paykit::automatic_handoff_held`]): the deny list, then the
+    /// request record, then the block floor for a one-time request. A read that fails, the
+    /// deny list holding the payee, a record that isn't there, doesn't read, holds no request
+    /// or withholds it, and a floor that holds it each hold it.
+    async fn shared_holds(
         &mut self,
         entry: &JournalEntry,
         kind: Handoff,
-        judge: bool,
         crossing_payee: Option<[u8; 32]>,
-    ) -> Result<Option<SharedState>> {
+    ) -> Result<bool> {
         if on_heap(|| self.executor_handoff_held(entry, kind)).await? {
-            return Ok(None);
+            return Ok(true);
         }
-        let deny = match self.deny_list_now().await {
-            Ok(deny) => deny,
+        match self.deny_list_now().await {
+            Ok(deny) if deny.contains(&entry.payee) => return Ok(true),
+            Ok(_) => {}
             Err(error) => {
                 unless_stop(error)?;
-                return Ok(None);
+                return Ok(true);
             }
-        };
-        if deny.contains(&entry.payee) {
-            return Ok(None);
         }
         let Some(natural) = entry.request_record()? else {
-            return Ok(Some(SharedState {
-                deny,
-                record: None,
-                floor: None,
-                period: None,
-            }));
+            return Ok(false);
         };
+        // A repeat's records were read for it once already, before the claim's checks
+        // ([`Paykit::repeat_withheld`]); here only the floor is, for the request the entry
+        // keeps.
+        if matches!(kind, Handoff::Repeat { .. }) {
+            if entry.period()?.is_some() {
+                return Ok(false);
+            }
+            let Some(kept) = &entry.request else {
+                return Ok(false);
+            };
+            let stored = kept.stored(&self.identity())?;
+            return self.floor_holds_now(&stored).await;
+        }
         let target = ActivityTarget::payer(natural);
         if let Some(period) = entry.period()?.filter(|_| !entry.user_started) {
-            let Some(conditions) = on_heap(|| {
-                self.automatic_period_conditions(entry, &target, period, crossing_payee)
+            return Ok(!on_heap(|| {
+                self.automatic_period_authorized(entry, &target, period, crossing_payee)
             })
-            .await?
-            else {
-                return Ok(None);
-            };
-            return Ok(Some(SharedState {
-                deny,
-                record: None,
-                floor: None,
-                period: Some(conditions),
-            }));
+            .await?);
         }
-        let (record, stamp) = match self.fresh_request_stamped(&target).await {
-            Ok((Fresh::Held(record), Some(stamp))) => (*record, stamp),
-            Ok(_) => return Ok(None),
+        let record = match self.fresh_request(&target).await {
+            Ok(Fresh::Held(record)) => *record,
+            Ok(_) => return Ok(true),
             Err(error) => {
                 unless_stop(error)?;
-                return Ok(None);
+                return Ok(true);
             }
         };
         let allowance = entry
@@ -9211,48 +9174,41 @@ impl Paykit {
         let hand_repeat =
             entry.user_started && allowance.is_none() && matches!(kind, Handoff::Repeat { .. });
         if !hand_repeat && record.allowance_id != allowance {
-            return Ok(None);
+            return Ok(true);
         }
-        if judge && self.fresh_record_withholds(entry, &target, &record).await? {
-            return Ok(None);
+        if self.fresh_record_withholds(entry, &target, &record).await? {
+            return Ok(true);
         }
         let Some((stored, _)) = crate::requests::request_of(&record) else {
-            return Ok(None);
+            return Ok(true);
         };
-        if !crate::floor::floor_applies(stored) {
-            return Ok(Some(SharedState {
-                deny,
-                record: Some(stamp),
-                floor: None,
-                period: None,
-            }));
-        }
         let stored = stored.clone();
-        // The shared post-loss hold, judged at both collects by the newest own `identity.json`
-        // verified, holds every automatic handoff of a one-time request, a repeat included
-        // (Paykit spec 8.1).
-        if self.shared_loss_hold().await? {
-            return Ok(None);
-        }
-        let Some(floor) = on_heap(|| self.floor_read_now()).await? else {
-            return Ok(None);
-        };
-        if judge && self.floor_holds_read(&stored, floor.as_ref()).await? {
-            return Ok(None);
-        }
-        Ok(Some(SharedState {
-            deny,
-            record: Some(stamp),
-            floor: Some(floor.as_ref().map(WriteStamp::of)),
-            period: None,
-        }))
+        self.floor_holds_now(&stored).await
     }
 
-    /// Recheck the payer's shared state after journaling `Paying` and immediately before
-    /// handoff (Paykit spec 7.2, 8.1, 8.3). A first payment to a message-carried
-    /// destination can use a late Dispatch confirmation of the exact signed seller identity
-    /// already checked. Taking it awaits storage, so read the payer's state again. A
-    /// public endpoint needs its app record checked too, and a repeat may already have paid.
+    /// Whether the block floor, read from the Dispatch now, holds an automatic handoff of
+    /// the one-time request `stored` (Paykit spec 8.1): a read that fails holds it. The
+    /// shared post-loss hold, judged by the newest own `identity.json` verified, holds every
+    /// automatic handoff of a one-time request, a repeat included.
+    async fn floor_holds_now(&mut self, stored: &StoredMessage) -> Result<bool> {
+        if !crate::floor::floor_applies(stored) {
+            return Ok(false);
+        }
+        if self.shared_loss_hold().await? {
+            return Ok(true);
+        }
+        let Some(floor) = on_heap(|| self.floor_read_now()).await? else {
+            return Ok(true);
+        };
+        self.floor_holds_read(stored, floor.as_ref()).await
+    }
+
+    /// The last checks before the call, after journaling `Paying` (Paykit spec 7.2, 8.1,
+    /// 8.3, 14). The payer's shared state is read once per handoff: a first handoff's was read
+    /// before `Paying` was journaled ([`Paykit::final_payment_check`]), a repeat's is read
+    /// here. A first payment to a message-carried destination can use a late Dispatch
+    /// confirmation of the exact signed seller identity already checked. The local checks
+    /// of the handoff window then run with no wait before the call ([`Paykit::final_gates`]).
     async fn payment_fence(
         &mut self,
         entry: &JournalEntry,
@@ -9262,13 +9218,15 @@ impl Paykit {
         kind: Handoff,
     ) -> Result<FinalCheck> {
         let mut may_take_answer = matches!(kind, Handoff::First { .. });
-        loop {
-            // A check that fails here, a payment by hand's fresh reads or the store, is the
-            // caller's error, not a hold ([`Paykit::unread_at_the_fence`]). An automatic
-            // payment's checks take a read that fails as a hold themselves.
+        // A check that fails here, a payment by hand's fresh reads or the store, is the
+        // caller's error, not a hold ([`Paykit::unread_at_the_fence`]). An automatic
+        // payment's checks take a read that fails as a hold themselves.
+        if matches!(kind, Handoff::Repeat { .. }) {
             if let Some(stop) = self.handoff_held(entry, by, kind).await? {
                 return Ok(stop);
             }
+        }
+        loop {
             if on_heap(|| self.period_recovery_held(entry)).await? {
                 return Ok(FinalCheck::Hold);
             }
@@ -9856,41 +9814,6 @@ fn staged_answer(entry: &JournalEntry) -> Result<Option<PayOutcome>> {
 fn not_staged() -> PaykitError {
     Refusal::Usage("Paykit spec 7.2: attempt is not awaiting staged commit resolution".into())
         .into()
-}
-
-/// The write of a shared record a read showed: its version, which only grows across the
-/// account whoever writes, a delete included, and what the client marks on
-/// it without a new write: a write refused, a removed app's write nothing dates, a view that
-/// conflicts. Two reads that show the same stamp show the same write, as the client holds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WriteStamp {
-    version: RecordVersion,
-    flagged: bool,
-    doubtful: bool,
-    divergent: bool,
-}
-
-impl WriteStamp {
-    /// The stamp of `record` as read.
-    pub(crate) fn of(record: &SharedRecord) -> Self {
-        Self {
-            version: record.version,
-            flagged: record.flagged,
-            doubtful: record.doubtful,
-            divergent: record.divergent,
-        }
-    }
-}
-
-/// What one read of the identity's state for an automatic handoff showed
-/// ([`Paykit::shared_collect`]): the deny list, the request record's write, and the floor
-/// record's (`None` inside for no record), each `None` when not read.
-#[derive(Debug, PartialEq, Eq)]
-struct SharedState {
-    deny: Vec<[u8; 32]>,
-    record: Option<WriteStamp>,
-    floor: Option<Option<WriteStamp>>,
-    period: Option<Box<[crate::periods::AutomaticPeriodWrite; 2]>>,
 }
 
 #[cfg(test)]

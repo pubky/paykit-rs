@@ -2971,7 +2971,7 @@ async fn wallet_about_to_raise_the_floor(w: &World, wallet: &mut Paykit, shop: &
 
 /// The phone starts carol's payment automatically, a first handoff, and `during` runs
 /// while its journal write of `Paying` commits, the wallet about to raise the floor. Returns
-/// the attempt, left open.
+/// the attempt.
 async fn automatic_first_handoff(
     w: &Arc<World>,
     during: impl FnOnce(&World, Paykit, Paykit) + Send + 'static,
@@ -3004,18 +3004,20 @@ async fn automatic_first_handoff_with(
         .await
         .outcome
         .unwrap();
-    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = outcome else {
+    let (paykit_sdk::PayOutcome::Pending { attempt_id, .. }
+    | paykit_sdk::PayOutcome::Paid { attempt_id, .. }) = outcome
+    else {
         panic!("{outcome:?}");
     };
     (phone, attempt_id)
 }
 
 #[tokio::test]
-async fn test_blocked_return_floor_raised_during_the_paying_commit_holds_a_first_handoff() {
-    // An automatic first handoff reads the floor, which no app has raised, and journals
-    // `Paying`. While that write commits, the wallet asks for bob's request again, raising
-    // the floor past carol's request. The floor read again after the commit holds the
-    // payment: the method isn't called, and the attempt is known unsubmitted.
+async fn test_blocked_return_floor_raised_during_the_paying_commit_too_late_for_a_first_handoff() {
+    // Paykit spec 14, Payment checks: an automatic first handoff reads the floor, which no
+    // app has raised, once, and journals `Paying`. While that write commits, the wallet asks
+    // for bob's request again, raising the floor past carol's request: too late for this
+    // payment, which goes.
     let w = Arc::new(World::new());
     let (phone, attempt_id) = automatic_first_handoff(&w, |w, mut wallet, _shop| {
         let bob = w.bob_id();
@@ -3036,27 +3038,160 @@ async fn test_blocked_return_floor_raised_during_the_paying_commit_holds_a_first
         assert!(raised.is_some());
     })
     .await;
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    assert_ne!(payment.stage, paykit_sdk::Stage::Attempted);
 }
 
 #[tokio::test]
-async fn test_blocked_return_floor_read_that_fails_after_the_paying_commit_holds_a_first_handoff() {
-    // No raise at all, but the read of the floor after the journal write of `Paying` fails:
-    // it never counts as a floor that doesn't hold the request, so the method isn't called.
+async fn test_blocked_return_payee_blocked_after_the_checks_gets_the_acceptance_and_proof() {
+    // Paykit spec 8.1 and 14, Payment checks: the phone's automatic first handoff reads the
+    // deny list, the request record and the floor once, before it journals `Paying`. While
+    // that write commits, the wallet blocks carol: too late for this payment, which goes,
+    // and its acceptance and proof, a payment whose handoff that read authorized, still go
+    // to carol, blocked.
     let w = Arc::new(World::new());
-    let (phone, attempt_id) = automatic_first_handoff(&w, |w, _wallet, _shop| {
-        // The request record is read again first, then the floor, which fails.
-        w.alice
-            .dispatch()
-            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
-                path: "/records/".into(),
-                after: 1,
-            });
-    })
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_idempotent(true),
+    );
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    let phone_store = Arc::new(PayingStore::default());
+    let mut phone = w
+        .join_with(
+            &w.alice,
+            "phone",
+            AppScopes::new().pay().build().unwrap(),
+            crate::common::day_window(),
+            Arc::clone(&phone_store) as Arc<dyn StateStore>,
+        )
+        .await;
+    let mut carol_shop = w
+        .join(
+            &w.carol,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let carols = request_from(&mut carol_shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    phone.receive(None).await.unwrap();
+    w.clock.advance_ms(MINUTE_MS);
+    let carol = w.carol_id();
+    phone_store.on_paying(move || {
+        // The wallet runs on its own thread while the phone's commit waits for it.
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async { wallet.block(&carol).await.unwrap() })
+        })
+        .join()
+        .unwrap();
+    });
+    let outcome = phone
+        .pay_request_automatically(&carols, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    phone.receive(None).await.unwrap();
+    assert!(phone
+        .app_mut()
+        .allow_list()
+        .await
+        .unwrap()
+        .deny
+        .contains(&w.carol_id()));
+    carol_shop.receive(None).await.unwrap();
+    let sale = carol_shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sale| sale.request_hash == Some(carols.request_hash))
+        .unwrap();
+    assert_eq!(sale.status, paykit_sdk::PayeeStatus::ProofReceived);
+}
+
+#[tokio::test]
+async fn test_blocked_return_handoff_window_checked_after_the_paying_commit() {
+    // Paykit spec 14, Payment checks: the Dispatch is read once, before `Paying` is
+    // journaled, but the local checks of the handoff window run after that write, with no
+    // wait before the call. The clock jumps past the request's payment deadline while the
+    // write commits: the method isn't called. Without the jump the payment goes.
+    for (advance_ms, paid) in [(20_001, false), (20_000, true)] {
+        let w = World::new();
+        let phone_store = Arc::new(PayingStore::default());
+        let mut phone = contacts_wallet(&w, Arc::clone(&phone_store) as Arc<dyn StateStore>).await;
+        let mut shop = w.shop().await;
+        let now = w.clock.now_ms();
+        let request = request_from(
+            &mut shop,
+            w.alice_id(),
+            draft("1", now).with_payment_deadline_ms(now + 20_000),
+        )
+        .await;
+        phone.receive(None).await.unwrap();
+        let clock = Arc::clone(&w.clock);
+        let elapsed = w.clock.now_ms() - now;
+        phone_store.on_paying(move || clock.advance_ms(advance_ms - elapsed));
+        let outcome = phone
+            .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+            .await
+            .outcome;
+        assert_eq!(
+            w.rail.all_executions().len(),
+            usize::from(paid),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            matches!(outcome, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+            paid,
+            "{outcome:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_blocked_return_floor_read_that_fails_before_paying_holds_a_first_handoff() {
+    // No raise at all, but the read of the floor before the journal write of `Paying` fails:
+    // it never counts as a floor that doesn't hold the request, so `Paying` isn't journaled
+    // and the method isn't called (Paykit spec 8.1, 14).
+    let w = Arc::new(World::new());
+    let phone_store = Arc::new(PayingStore::default());
+    // On the heap: the setup nests deep.
+    let (_wallet, mut phone, _shop, carols) = Box::pin(phone_paying_carol_on(
+        &w,
+        Arc::clone(&phone_store) as Arc<dyn StateStore>,
+    ))
     .await;
+    let paying = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&paying);
+    phone_store.on_paying(move || seen.store(true, std::sync::atomic::Ordering::SeqCst));
+    // The check reads the request record first, then the floor, which fails.
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/records/".into(),
+            after: 1,
+        });
+    let outcome = phone
+        .pay_request_automatically(&carols, paykit_sdk::PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
     assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert!(!paying.load(std::sync::atomic::Ordering::SeqCst));
     let payment = phone.payments().await.unwrap().remove(0);
     assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
 }
@@ -3107,11 +3242,11 @@ async fn test_blocked_return_request_back_by_a_live_mark_not_paid_automatically(
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_marked_manual_only_during_the_paying_commit_not_paid() {
-    // An automatic first handoff reads carol's record, open and not `manual_only`, and
-    // journals `Paying`. While that write commits, another payer app marks the record
-    // `manual_only`, raising no floor. The record read again after the commit holds the
-    // payment: the method isn't called, and the attempt is known unsubmitted.
+async fn test_blocked_return_request_marked_manual_only_during_the_paying_commit_too_late() {
+    // Paykit spec 14, Payment checks: an automatic first handoff reads carol's record, open
+    // and not `manual_only`, once, and journals `Paying`. While that write commits, another
+    // payer app marks the record `manual_only`, raising no floor: too late for this payment,
+    // which goes.
     let w = Arc::new(World::new());
     let (phone, attempt_id) = automatic_first_handoff_with(&w, false, |w, mut wallet, _shop| {
         let carol = w.carol_id();
@@ -3130,17 +3265,16 @@ async fn test_blocked_return_request_marked_manual_only_during_the_paying_commit
         .unwrap();
     })
     .await;
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    assert_ne!(payment.stage, paykit_sdk::Stage::Attempted);
 }
 
 #[tokio::test]
-async fn test_blocked_return_payee_blocked_during_the_paying_commit_not_paid() {
-    // An automatic first handoff reads the deny list, which doesn't hold carol, and journals
-    // `Paying`. While that write commits, another payer app blocks her. The deny list read
-    // again after the commit holds the payment: the method isn't called, and the attempt is
-    // known unsubmitted.
+async fn test_blocked_return_payee_blocked_during_the_paying_commit_too_late() {
+    // Paykit spec 14, Payment checks: an automatic first handoff reads the deny list, which
+    // doesn't hold carol, once, and journals `Paying`. While that write commits, another
+    // payer app blocks her: too late for this payment, which goes.
     let w = Arc::new(World::new());
     let (phone, attempt_id) = automatic_first_handoff_with(&w, false, |w, mut wallet, _shop| {
         let carol = w.carol_id();
@@ -3155,35 +3289,35 @@ async fn test_blocked_return_payee_blocked_during_the_paying_commit_not_paid() {
         .unwrap();
     })
     .await;
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    assert_ne!(payment.stage, paykit_sdk::Stage::Attempted);
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_marked_manual_only_after_the_repeat_read_not_repeated() {
+async fn test_blocked_return_request_marked_manual_only_after_the_repeat_read_too_late() {
     // At the resume, the repeat reads carol's record, open and not `manual_only`; then
-    // another payer app marks it `manual_only`, raising no floor. The record read again just
-    // before the call holds the repeat.
+    // another payer app marks it `manual_only`, raising no floor. The record is read once per
+    // handoff, so the mark is too late for this one (Paykit spec 14, Payment checks).
     let w = World::new();
     Box::pin(repeat_while_the_wallet_writes(&w, OwnWrite::ManualOnly)).await;
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_cancelled_after_the_repeat_read_not_repeated() {
+async fn test_blocked_return_request_cancelled_after_the_repeat_read_too_late() {
     // Carol cancels her request. At the resume, the repeat reads her record, open: no payer
     // app has received the cancellation yet. Then another payer app receives it and records
-    // it. The record read again just before the call holds the repeat.
+    // it, too late for this handoff (Paykit spec 14, Payment checks).
     let w = World::new();
     Box::pin(repeat_while_the_wallet_writes(&w, OwnWrite::Cancellation)).await;
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_cancelled_during_the_paying_commit_not_paid() {
-    // An automatic first handoff reads carol's record, open, and journals `Paying`. While
-    // that write commits, carol cancels her request, and another payer app receives the
-    // cancellation and records it. The record read again after the commit holds the payment:
-    // the method isn't called, and the attempt is known unsubmitted.
+async fn test_blocked_return_request_cancelled_during_the_paying_commit_too_late() {
+    // Paykit spec 14, Payment checks: an automatic first handoff reads carol's record, open,
+    // once, and journals `Paying`. While that write commits, carol cancels her request, and
+    // another payer app receives the cancellation and records it: too late for this payment,
+    // which goes.
     let w = Arc::new(World::new());
     let (phone, attempt_id) = automatic_first_handoff_with(&w, false, |w, mut wallet, _shop| {
         let carol = w.carol_id();
@@ -3201,9 +3335,9 @@ async fn test_blocked_return_request_cancelled_during_the_paying_commit_not_paid
         });
     })
     .await;
-    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
     let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
+    assert_ne!(payment.stage, paykit_sdk::Stage::Attempted);
 }
 
 /// What another payer app writes to carol's request record while the phone pays it.
@@ -3260,9 +3394,8 @@ async fn carol_cancels(w: &World) {
 
 /// The phone leaves an automatic payment of carol's request in flight. At the resume, the repeat reads
 /// her record; then, while the phone reads the deny list, the wallet makes `write` (carol's
-/// cancellation is sent before the resume). The
-/// method isn't called again, and the attempt stays open for the method's history or a
-/// receipt, at this resume and the next.
+/// cancellation is sent before the resume). The write lands after the one read of the
+/// handoff, so the repeat goes ahead, once: the next resume doesn't call the method again.
 async fn repeat_while_the_wallet_writes(w: &World, write: OwnWrite) {
     let phone_store = Arc::new(PayingStore::default());
     // On the heap: the setup nests deep.
@@ -3289,11 +3422,9 @@ async fn repeat_while_the_wallet_writes(w: &World, write: OwnWrite) {
         .unwrap();
     });
     Box::pin(phone.resume_payments()).await.unwrap();
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-    let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 2);
     Box::pin(phone.resume_payments()).await.unwrap();
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 2);
 }
 
 /// `app` writes the payer record of `payee`'s one request it holds with `manual_only`.
@@ -3395,53 +3526,10 @@ impl LandsAfter {
     }
 }
 
-/// The phone starts carol's payment automatically, a first handoff; after its journal
-/// write of `Paying`, the wallet makes `write` right after the phone's next read of it. The
-/// method isn't called, and the attempt is known unsubmitted.
-async fn first_handoff_with_a_write_after_its_read(w: &Arc<World>, write: LandsAfter) {
-    let phone_store = Arc::new(PayingStore::default());
-    let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
-    // On the heap: the setup nests deep.
-    let (mut wallet, mut phone, mut shop, carols) = Box::pin(phone_paying_carol_through(
-        w,
-        Arc::clone(&phone_store) as Arc<dyn StateStore>,
-        Arc::clone(&reads) as Arc<dyn Transport>,
-    ))
-    .await;
-    if matches!(write, LandsAfter::Floor) {
-        Box::pin(wallet_about_to_raise_the_floor(w, &mut wallet, &mut shop)).await;
-    }
-    assert_eq!(shared_floor(&wallet).await, None);
-    let path = write.path(w, &phone, &carols);
-    let world = Arc::clone(w);
-    let armed = Arc::clone(&reads);
-    phone_store.on_paying(move || {
-        armed.after_read(&path, move || write.write(&world, wallet));
-    });
-    let outcome =
-        Box::pin(phone.pay_request_automatically(&carols, paykit_sdk::PayOptions::default()))
-            .await
-            .outcome
-            .unwrap();
-    let (paykit_sdk::PayOutcome::Pending { attempt_id, .. }
-    | paykit_sdk::PayOutcome::Paid { attempt_id, .. }) = &outcome
-    else {
-        panic!("{outcome:?}");
-    };
-    assert!(reads.fired());
-    assert_eq!(w.rail.pay_calls(attempt_id), 0);
-    assert!(
-        matches!(outcome, paykit_sdk::PayOutcome::Pending { .. }),
-        "{outcome:?}"
-    );
-    let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Attempted);
-}
-
-/// The phone leaves an automatic payment of carol's request in flight. At the resume, once the repeat's
-/// check has read the deny list, the wallet makes `write`: at once for the deny list, which
-/// that read has answered, or right after the phone's next read of the record or the floor.
-/// The method isn't called again, and the attempt stays open, at this resume and the next.
+/// The phone leaves an automatic payment of carol's request in flight. At the resume, the
+/// wallet makes `write` right after the repeat's one read of it: of the record, before the
+/// claim's checks, of the deny list, or of the floor, which follows the deny list's. Too late
+/// for that repeat, which goes once (Paykit spec 14, Payment checks).
 async fn repeat_with_a_write_after_its_read(w: &Arc<World>, write: LandsAfter) {
     let phone_store = Arc::new(PayingStore::default());
     let reads = Arc::new(ReadHook::new(Arc::clone(&w.router)));
@@ -3462,85 +3550,42 @@ async fn repeat_with_a_write_after_its_read(w: &Arc<World>, write: LandsAfter) {
     let armed = Arc::clone(&reads);
     let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let done = Arc::clone(&wrote);
-    phone_store.on_deny_list_read(move || {
-        if matches!(write, LandsAfter::DenyList) {
+    match write {
+        LandsAfter::Record => armed.after_read(&path, move || write.write(&world, wallet)),
+        LandsAfter::DenyList => phone_store.on_deny_list_read(move || {
             write.write(&world, wallet);
             done.store(true, std::sync::atomic::Ordering::SeqCst);
-        } else {
+        }),
+        LandsAfter::Floor => phone_store.on_deny_list_read(move || {
             armed.after_read(&path, move || write.write(&world, wallet));
-        }
-    });
+        }),
+    }
     Box::pin(phone.resume_payments()).await.unwrap();
     assert!(reads.fired() || wrote.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
-    let payment = phone.payments().await.unwrap().remove(0);
-    assert_eq!(payment.stage, paykit_sdk::Stage::Paying);
-    Box::pin(phone.resume_payments()).await.unwrap();
-    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 2);
 }
 
 #[tokio::test]
-async fn test_blocked_return_payee_blocked_after_the_deny_list_read_not_paid() {
-    // After the journal write of `Paying`, the phone reads the deny list, which doesn't hold
-    // carol; right after that read, another payer app blocks her. The second read of the deny
-    // list holds the payment.
-    let w = Arc::new(World::new());
-    Box::pin(first_handoff_with_a_write_after_its_read(
-        &w,
-        LandsAfter::DenyList,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn test_blocked_return_request_marked_manual_only_after_the_record_read_not_paid() {
-    // After the journal write of `Paying`, the phone reads carol's record, open and not
-    // `manual_only`; right after that read, another payer app marks it `manual_only`. The
-    // second read of the record shows another write and holds the payment.
-    let w = Arc::new(World::new());
-    Box::pin(first_handoff_with_a_write_after_its_read(
-        &w,
-        LandsAfter::Record,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn test_blocked_return_floor_raised_after_the_floor_read_not_paid() {
-    // After the journal write of `Paying`, the phone reads the floor, which no app has
-    // raised; right after that read, another payer app raises it past carol's request. The
-    // second read of the floor shows another write and holds the payment.
-    let w = Arc::new(World::new());
-    Box::pin(first_handoff_with_a_write_after_its_read(
-        &w,
-        LandsAfter::Floor,
-    ))
-    .await;
-}
-
-#[tokio::test]
-async fn test_blocked_return_payee_blocked_after_the_repeat_deny_list_read_not_repeated() {
+async fn test_blocked_return_payee_blocked_after_the_repeat_deny_list_read_too_late() {
     // At the resume, the repeat's check reads the deny list, which doesn't hold carol; right
-    // after that read, another payer app blocks her. The second read holds the repeat.
+    // after that read, another payer app blocks her: too late for that repeat.
     let w = Arc::new(World::new());
     Box::pin(repeat_with_a_write_after_its_read(&w, LandsAfter::DenyList)).await;
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_marked_manual_only_after_the_repeat_record_read_not_repeated()
-{
-    // At the resume, the repeat's check reads carol's record, open and not `manual_only`;
-    // right after that read, another payer app marks it `manual_only`. The second read of
-    // the record holds the repeat.
+async fn test_blocked_return_request_marked_manual_only_after_the_repeat_record_read_too_late() {
+    // At the resume, the repeat reads carol's record, open and not `manual_only`; right after
+    // that read, another payer app marks it `manual_only`: too late for that repeat.
     let w = Arc::new(World::new());
     Box::pin(repeat_with_a_write_after_its_read(&w, LandsAfter::Record)).await;
 }
 
 #[tokio::test]
-async fn test_blocked_return_floor_raised_after_the_repeat_floor_read_not_repeated() {
+async fn test_blocked_return_floor_raised_after_the_repeat_floor_read_too_late() {
     // At the resume, the repeat's check reads the floor, which no app has raised; right
-    // after that read, another payer app raises it past carol's request. The second read of
-    // the floor holds the repeat.
+    // after that read, another payer app raises it past carol's request: too late for that
+    // repeat.
     let w = Arc::new(World::new());
     Box::pin(repeat_with_a_write_after_its_read(&w, LandsAfter::Floor)).await;
 }
@@ -6554,12 +6599,12 @@ async fn test_blocked_return_floor_read_that_fails_at_the_repeat_holds_it() {
     let (_wallet, mut phone, _shop, carols) = phone_paying_carol(&w).await;
     let attempt_id = paid_in_flight(&w, &mut phone, &carols, Initiator::User).await;
     w.clock.advance_ms(MINUTE_MS);
-    // The resume reads the request record again, twice, then the floor, which fails.
+    // The resume reads the request record again, once, then the floor, which fails.
     w.alice
         .dispatch()
         .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
             path: "/records/".into(),
-            after: 2,
+            after: 1,
         });
     phone.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);

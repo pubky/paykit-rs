@@ -931,17 +931,10 @@ pub(crate) fn automatic_window_ended(
     time.is_none_or(|now| now >= deadline.unwrap_or(period.ends_at).min(period.ends_at))
 }
 
-/// The physical write checked by an app paying under its policy, and whether it held
-/// the payee's signed stop that crosses this first handoff (Paykit spec 8.1, 8.2).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct AutomaticPeriodWrite {
-    condition: Condition,
-    pub(crate) crossed_stop: bool,
-}
-
 impl Paykit {
-    /// Read a record used to authorize an automatic period payment from its current
-    /// physical application. Applying the read can itself reveal a restricted write.
+    /// Whether a record used to authorize an automatic period payment, read from its current
+    /// physical application, authorizes it. Applying the read can itself reveal a restricted
+    /// write.
     pub(crate) async fn automatic_period_condition(
         &mut self,
         target: &ActivityTarget,
@@ -949,34 +942,34 @@ impl Paykit {
         parent: bool,
         funding: Option<&paykit_lib::AllowanceId>,
         crossing_payee: Option<[u8; 32]>,
-    ) -> Result<Option<AutomaticPeriodWrite>> {
+    ) -> Result<bool> {
         let held = match self.app.read_record_fresh(&target.record_target()).await {
             Ok(RecordRead::Fresh(held)) => held,
             Ok(RecordRead::Kept { reason, .. }) => {
                 if let Some(stop) = crate::pay::kept_read_stop(&reason) {
                     return Err(stop);
                 }
-                return Ok(None);
+                return Ok(false);
             }
-            Ok(_) => return Ok(None),
+            Ok(_) => return Ok(false),
             Err(error) => {
                 crate::pay::unless_stop(error)?;
-                return Ok(None);
+                return Ok(false);
             }
         };
         if held.doubtful || self.pause_of(&held).await?.blocks_automatic() {
-            return Ok(None);
+            return Ok(false);
         }
         let Ok(record) = self.checked_period_activity(target, &held) else {
-            return Ok(None);
+            return Ok(false);
         };
         if record.billing_period != (!parent).then_some(period)
             || automatic_period_held(&record, &period, funding)
             || payment_ended(&record, crossing_payee)
         {
-            return Ok(None);
+            return Ok(false);
         }
-        if parent
+        Ok(!(parent
             && (request_of(&record).is_none_or(|(_, request)| !request.is_recurring())
                 || !accepted(&record)
                 || !held.authenticated
@@ -987,14 +980,7 @@ impl Paykit {
                     .is_some_and(|stop| Some(stop.sender()) != crossing_payee)
                 || self
                     .held_across_payee_stop(&held.key, &record, crossing_payee)
-                    .await?)
-        {
-            return Ok(None);
-        }
-        Ok(Some(AutomaticPeriodWrite {
-            condition: self.app.record_condition(&held.key).await?,
-            crossed_stop: record.cancellation.is_some(),
-        }))
+                    .await?)))
     }
 
     /// Pay one Billing Period, `period`, of the subscription `request` by hand, to the
