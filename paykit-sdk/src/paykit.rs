@@ -812,6 +812,9 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// Whether this handle's last receive read the feed and stopped early: what waits on a
+    /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
+    pub(crate) read_stopped: bool,
     /// Whether the pass over the proofs of payments without a request found one waiting for
     /// its record, since the last read of the feed and the last pick: `None` after either,
     /// since a proof is kept only by a read and a pick may let one open. A receive judges
@@ -911,6 +914,7 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             lists_read_this_pass: false,
+            read_stopped: false,
             proofs_waiting: None,
             method_answers: crate::waiting::AnswersCell::default(),
             raise_tried_in_read: false,
@@ -1538,6 +1542,7 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
+        self.read_stopped = false;
         // The method is asked once per proof in this receive, by the pass before the read
         // and the one after it alike.
         // They are forgotten when the receive ends, by the guard, even one dropped midway.
@@ -1743,6 +1748,7 @@ impl Paykit {
         let duties = Box::pin(self.app.unacknowledged_events()).await?;
         let account_gone =
             account_gone(&report.events) || (report.stopped && account_gone(&duties));
+        self.read_stopped = report.stopped;
         // The duty events about stored entries and divergent records are taken before
         // anything returns, so that once the host acknowledges what this report showed none
         // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
@@ -1909,14 +1915,8 @@ impl Paykit {
         // go into that is absent while its side isn't listed waits on its own. The messages
         // kept over divergent records whose user has confirmed them, a list to its held list,
         // are placed next (`divergent.rs`).
-        // A read that stopped for the app's own stop leaves the report to tell the host, as
-        // above: the writes that open records with proofs, first here, meet the same stop.
         if !on_heap(|| self.payer_waits(keys)).await? {
-            if let Err(error) = on_heap(|| self.place_kept_replies()).await {
-                if !report.stopped || !client_stopped_in_report(&error) {
-                    return Err(error);
-                }
-            }
+            on_heap(|| self.place_kept_replies()).await?;
             on_heap(|| self.place_divergent_writes()).await?;
         }
         // Lists held over a `payment_lists` record that didn't read, once it reads.
