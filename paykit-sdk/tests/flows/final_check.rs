@@ -4635,7 +4635,7 @@ async fn test_final_check_payee_copy_aged_with_the_allowance_expiring_during_the
 
 #[tokio::test]
 async fn test_final_check_public_record_expiring_after_the_pay_gate_fails_the_attempt() {
-    // Bob's record expires a minute after it is published. Alice pays his request to his
+    // Bob's record expires 30 s after it is published. Alice pays his request to his
     // public endpoint, and the record expires once the acceptance is journaled: after the pay
     // gate, while every copy is still fresh, so only the final payment check sees it. The
     // first handoff submitted nothing, so its attempt is written `failed`, never left open
@@ -4652,7 +4652,8 @@ async fn test_final_check_public_record_expiring_after_the_pay_gate_fails_the_at
     invoice.destination = paykit_lib::bodies::RequestDestination::Any;
     let request = request_from(&mut shop, w.alice_id(), invoice).await;
     payer.receive(None).await.unwrap();
-    let expires = w.clock.now_ms() + 60_000;
+    // Within the own identity.json's 60 s confirmation, so only the record has expired.
+    let expires = w.clock.now_ms() + 30_000;
     crate::public::publish(
         &w,
         crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop"),
@@ -4682,8 +4683,10 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
     // and bob replaces the endpoint, moves it to another identifier or withdraws every
     // public endpoint meanwhile. The check before the attempt reads the record again and
     // refuses as the planning read would have: a replaced endpoint as changed, a moved or
-    // withdrawn one as having no destination, with nothing written (Paykit spec 8.4).
-    for change in ["replace", "move", "withdraw"] {
+    // withdrawn one as having no destination, with nothing written (Paykit spec 8.4). A
+    // record that keeps the payload but has expired is no change: it keeps the destination's
+    // refusal (Paykit spec 4, 7.2).
+    for change in ["replace", "move", "withdraw", "expire"] {
         let replace = change == "replace";
         let w = Arc::new(World::new());
         let storage = crate::common::store();
@@ -4718,9 +4721,15 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
                 let member = match change {
                     "replace" => endpoint("btc-lightning-bolt12", "lno1next"),
                     "move" => endpoint("btc-lightning-bolt12-b", "lno1first"),
+                    "expire" => endpoint("btc-lightning-bolt12", "lno1first"),
                     _ => serde_json::json!({ "public_endpoints": {} }),
                 };
                 let now = changed.clock.now_ms();
+                let expires = if change == "expire" {
+                    Some(now)
+                } else {
+                    expires
+                };
                 crate::public::publish_app_at(&changed, "shop", member, now, expires);
             })),
         );
@@ -4737,6 +4746,11 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
                 paykit_sdk::Refusal::HeldForUser(
                     paykit_sdk::HeldForUserReason::PublicEndpointChanged
                 ),
+                "{refused:?}"
+            );
+        } else if change == "expire" {
+            assert!(
+                matches!(refusal, paykit_sdk::Refusal::Destination(_)),
                 "{refused:?}"
             );
         } else {
