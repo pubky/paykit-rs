@@ -23,13 +23,14 @@ thiserror = "2"
 
 # The Pubky Dispatch crates, as git dependencies pinned to one commit of pubky/pubky-dispatch.
 # Moving the pin is its own change, which says what changed in the crates Paykit uses.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb", default-features = false }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "40bae79fa479a7aafd2ecd2e21f3c90571771f4a" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
-# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above.
-swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "6c8b8123815546ac44ce1e5446a53e9d811a63b4" }
+# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above: the head of
+# its pull request #147 until that merges, then the merged commit.
+swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "34d01aae5b2922fcde68c3679379896987f46352" }
 
 [patch.crates-io]
 rustls-platform-verifier-android = { path = "vendor/rustls-platform-verifier-android" }
