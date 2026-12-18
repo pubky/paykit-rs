@@ -28,6 +28,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   folder again, as 0.1 did, so an app can link it beside another static
   XCFramework whose module map sits at the top, such as bitkit-core's.
   0.2.0-rc1 put them at the top, and Xcode refused to build such an app.
+- A `paykit.resend_request` is sent only by an app holding
+  `paykit_contacts` (Paykit spec 3.1, Outbound authorization; 3.3). A
+  recipient drops one from any other app at check 8, so it queues no answer
+  and spends none of its re-send budget. `paykit_lib::kinds::Role` gains
+  `Contacts`, the sender role of `Kind::ResendRequest`, and `may_send`,
+  `check_sender_for_request` and `check_sender_scopes` agree on it.
 - `NativeWallet.payWithoutRequest` pays a contact without a request, to the
   Private Payment List it shared or, when the user chose them, its public
   endpoints, and `NativeWallet.payeePublicEndpoints` reads a payee's public
