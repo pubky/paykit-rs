@@ -144,11 +144,16 @@ async fn test_other_app_failed_attempt_answered_failed_here_still_holds() {
     held_automatically(&w, &mut second, &request, attempt).await;
 }
 
+/// The history here shows the other app's payment running: the attempt is held as that
+/// app's, and no doubt is kept for it here, where no reader consults it: only its maker's
+/// history answers for it (Paykit spec 7.2).
 #[tokio::test]
 async fn test_other_app_failed_attempt_answered_pending_here_is_held_as_another_apps() {
     let w = World::new();
     let (_first, mut second, request, attempt) = failed_by_another_app(&w).await;
     held_automatically(&w, &mut second, &request, attempt).await;
+    let facts = format!("jf/{}", attempt.to_text());
+    assert!(crate::local_state::held(&second, &facts).await.is_none());
 }
 
 /// The payment of `request` by `app` fails with the method's error, automatically and by
