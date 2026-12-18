@@ -601,8 +601,24 @@ counterparty, terms and this executor before calling
 Call `Paykit::reconcile_allowance` to read this executor's verified usage.
 The method adapter supplies `Rail::allowance_history` for the payer's entire
 wallet account, including other installations and previous certificate lifetimes.
-Return `None` when that history is incomplete. When reconciliation returns
-`None`, show usage as unknown and keep automatic payment on hold.
+Return `None` when that history is incomplete. While it answers `None`, Paykit
+can still pay automatically from the method's lookup (`Rail::payment_by`) of each
+attempt the Allowance ledger lists that isn't `done`, reading an attempt the
+lookup doesn't know as never handed off (Paykit spec 8.3, Own lookups outside a
+restore), but only when all of these hold:
+
+- the executor's state for the Allowance was never restored from a backup;
+- its app has held every grant of the Allowance and has written no repair;
+- the method keeps its history for good (it declares no history retention);
+- the lookup answers for every installation that uses the App ID: a wallet that
+  shares its App ID across installations answers it for all of them, or supplies
+  the complete history.
+
+Otherwise `None` holds automatic payment, and the complete history is what lets
+it pay. An error from `Rail::allowance_history` is no answer: it holds automatic
+payment and never falls back to the lookups, so return one when the history
+exists but can't be read now. When reconciliation
+returns `None`, show usage as unknown and keep automatic payment on hold.
 An older backup can predate the proof of the original grant. When the
 installed wallet still has that proof and its later ledger, reconciliation
 counts the outstanding reservations. Show the existing consent prompt if the
@@ -657,8 +673,9 @@ this app's payment method shows that attempt paid.
 
 To pay an eligible one-time request, call `Paykit::pay_under_allowance`
 with the same permanent Allowance handle. The wallet reserves the transfer
-amount under the grant before calling the payment method. A refused limit or
-incomplete wallet history leaves the request unpaid. Use the request and
+amount under the grant before calling the payment method. A refused limit, or
+usage left unknown (no complete history and no own lookups it may use, or a
+lookup that fails), leaves the request unpaid. Use the request and
 receipt views to show a completed payment. The user can still choose to pay
 a request by hand with `Paykit::pay_request`.
 

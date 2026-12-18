@@ -41,12 +41,8 @@ private suspend fun checkExecutorCheckout(
         val result = wallet.payUnderAllowance(request, record)
         check(result.publicFailures.isEmpty())
         val refused = (result.decision as PaymentDecision.Error).error
-        if (account == null) {
-            (refused as WalletException.NeedsUser).failure.use { check(it.code() == "allowance_execution_held") }
-        } else {
-            (refused as WalletException.Permanent).failure.use { check(it.code() == "not_automatic") }
-            check(account.transfers == 0)
-        }
+        (refused as WalletException.Permanent).failure.use { check(it.code() == "not_automatic") }
+        check(account == null || account.transfers == 0)
         check(wallet.payments().none { it.requestHash?.contentEquals(request.requestHash) == true })
     } finally {
         wallet.endAllowance(record)
@@ -54,8 +50,10 @@ private suspend fun checkExecutorCheckout(
     wallet.allowance(record).use { check(it.status == AllowanceStatus.ENDED) }
 }
 
-// The shared wallet lacks account-wide history. A fresh account can verify its empty ledger
-// and refuse the same checkout at the per-payment limit (Paykit spec 8.3).
+// The shared wallet supplies no account-wide history: never restored, it counts usage from
+// its own method's lookups instead. A fresh account verifies its empty history. Both refuse
+// the same checkout at the per-payment limit (Paykit spec 8.3, Own lookups outside a
+// restore).
 internal suspend fun checkExecutor(fixture: CheckoutFixture, wallet: NativeWallet) {
     checkExecutorCheckout(fixture, wallet, null)
     val account = EmptyExecutorAccount()

@@ -776,6 +776,9 @@ pub struct Paykit {
     /// The payees' Dispatch lookups still running after their grace: an answer that arrives
     /// before money moves is still used (Paykit spec 4).
     pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
+    /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
+    /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
+    pub(crate) resume_lookups: crate::executor::ResumeLookups,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
@@ -901,6 +904,7 @@ impl Paykit {
             rail,
             timer,
             lookups: HashMap::new(),
+            resume_lookups: Default::default(),
             last_public_read: None,
             config,
             first_read_done: false,
