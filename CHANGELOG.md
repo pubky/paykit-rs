@@ -67,8 +67,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   earlier development build with the older shape of that field is refused.
 - After a provider loss, a wallet holding `paykit_pay` that followed it
   rewrites the block floor at its next receive while the floor is below its
-  loss bound (the end of the loss's window plus the clock tolerance), or below
-  a floor it saw before the loss, whoever wrote it; also once the floor is seen
+  loss bound (the later of the end of the loss's window plus the clock
+  tolerance and the declaration plus 120 seconds and five tolerances; unknown,
+  so the floor needs rewriting, while the declaration time is), or below a
+  floor it saw before the loss, whoever wrote it; also once the floor is seen
   divergent, unreadable or refused (Paykit wire 5.6, Rewriting the floor).
   One-time requests created after the rewritten floor are paid automatically
   again. A wallet keeps one loss window, never moved earlier; a wallet added
