@@ -638,7 +638,6 @@ async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult
     let lookups_before = account.lookups.load(Ordering::SeqCst);
     reconcile(&restored).await?;
     let lookups = account.lookups.load(Ordering::SeqCst) - lookups_before;
-    eprintln!("late answer after restore: in flight {in_flight}, host lookups {lookups}");
     if in_flight {
         // The bindings answered for the running `pay`: the host was not asked.
         assert_eq!(lookups, 0);
