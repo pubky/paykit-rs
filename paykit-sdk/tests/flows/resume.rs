@@ -1473,6 +1473,43 @@ async fn test_resume_reconcile_kept_failed_answer_does_not_hide_later_paid_histo
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// The method's own `Failed` finishes the open attempt (its outcome), but doesn't answer
+/// whether the attempt completed after it was reported failed: before a replacement the
+/// method's history is still read, and its `Paid` refuses the replacement (Paykit spec 7.1, No
+/// new attempt once paid; 7.2).
+#[tokio::test]
+async fn test_resume_own_failed_outcome_then_paid_history_refuses_a_replacement() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    w.rail.settle(&attempt_id, true);
+    // The outcome: the method's own answer finishes the attempt failed.
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Finished);
+    // Whether it completed since: the history says it did.
+    assert_not_paid_again(&w, &mut wallet, &request).await;
+}
+
 /// The method's own `Paid` answer to the handoff counts before a replacement even when the
 /// method keeps no history (Paykit spec 7.1, No new attempt once paid).
 #[tokio::test]
