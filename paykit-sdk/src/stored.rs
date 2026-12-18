@@ -1538,25 +1538,38 @@ impl Paykit {
         }
     }
 
-    /// Whether `reply`, kept for `record`, is the proof that opens it, by a batch the client
-    /// keeps (`hw/`, `ob/`), while the record holds nothing: outside the bounds, as the
-    /// receive step counts it (`receive::opens_record_in_step`).
-    async fn opens_record_now(&self, record: &[u8; 32], reply: &StoredMessage) -> Result<bool> {
+    /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds
+    /// on kept replies ([`crate::receive::opens_record_now`]), on this app's copy of the
+    /// record and markers. The record is read only for such a proof.
+    pub(crate) async fn opens_record_now(
+        &self,
+        record: &[u8; 32],
+        reply: &StoredMessage,
+    ) -> Result<bool> {
+        use crate::receive::OpeningMarker;
         if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
             return Ok(false);
         }
-        if crate::receive::holds_activity(self.app.shared_record(record).await?.as_ref()) {
-            return Ok(false);
-        }
+        let holds = crate::receive::holds_activity(self.app.shared_record(record).await?.as_ref());
         let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
-        Ok(self
+        let held = self
             .local_get::<[u8; 16]>(&key::held_write(&sender, msg_id))
             .await?
-            .is_some()
-            || self
-                .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
-                .await?
-                .is_some())
+            .is_some();
+        let batch = self
+            .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
+            .await?
+            .is_some();
+        crate::receive::opens_record_now(
+            reply,
+            || Ok(holds),
+            |marker| {
+                Ok(match marker {
+                    OpeningMarker::HeldWrite(_) => held,
+                    OpeningMarker::OpeningBatch(_) => batch,
+                })
+            },
+        )
     }
 
     /// The ID of the receipt batch that opens a record with `stored`, a proof of a payment

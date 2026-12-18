@@ -1909,3 +1909,50 @@ async fn test_waiting_proofs_pick_notice_goes_with_every_opening() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_waiting_proofs_credit_read_with_a_proof_comes_first() {
+    // Bob's other app opens alice's record on its user's pick and credits it. Carol's copy
+    // naming another endpoint reaches the shop in the same read as that credit, and the
+    // method states that carol paid: the judgement reads the credit first, so carol's proof
+    // is paid by another and her record never opens (Paykit spec 8.4, "Who paid").
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let mut other = w
+        .join(&w.bob, "other", AppScopes::new().request().build().unwrap())
+        .await;
+    let attempt = paid(&w, &mut wallet, &mut other).await;
+    other.receive(None).await.unwrap();
+    let alice = other.waiting_proofs().await.unwrap().remove(0);
+    other
+        .pick_payer(
+            &alice.record,
+            &alice.sender,
+            &alice.msg_id,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    other.receive(None).await.unwrap();
+    assert!(other
+        .confirm_payment(&alice.record)
+        .await
+        .unwrap()
+        .is_some());
+    copy_to(&w, &other, attempt, &w.carol, "btc-onchain", shop.app_id()).await;
+    w.rail.state_payer(&attempt, w.carol_id());
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(sales[0].payer, w.alice_id());
+    let waiting = shop.waiting_proofs().await.unwrap();
+    assert_eq!(
+        waiting.iter().map(|p| p.wait.clone()).collect::<Vec<_>>(),
+        vec![ProofWait::PaidByOther]
+    );
+}

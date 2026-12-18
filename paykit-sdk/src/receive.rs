@@ -3221,36 +3221,68 @@ pub(crate) fn make_room_for_reply(
     mark_dropped(cx, marks)
 }
 
-/// Whether `reply`, kept for `record`, is the proof of a payment without a request that
-/// opens that record, while the app holds nothing there (Paykit spec 8.1, "Replies before
-/// their record"; 8.4, "Opened once verified"). Which proof can open a record is the
-/// judgement of the pass over the waiting proofs ([`Paykit::open_waiting_proofs`]), which
-/// runs before each read: every proof it finds able to open its record opens then, so the
-/// only one still kept here is the proof whose opening batch the client keeps, by its own
-/// later write (`hw/`) or a receipt's naming it (`ob/`, [`crate::waiting::OpeningBatch`]).
-/// Only that proof is outside the bounds; a picked proof the method doesn't confirm counts
-/// like any reply, and so does a later write to a record already open, which updates it.
-/// The step asks the method nothing, and can't ask the client about the batch, so a marker
-/// that names one waiting counts as kept.
+/// The key of a marker that a batch the client keeps opens a record with a proof
+/// ([`opens_record_now`]).
+pub(crate) enum OpeningMarker {
+    /// The proof's own later write (`hw/`): the kept batch ID.
+    HeldWrite(String),
+    /// A receipt's batch naming the proof (`ob/`, [`crate::waiting::OpeningBatch`]).
+    OpeningBatch(String),
+}
+
+/// Whether `reply` is the proof that opens its record now, so is outside the bounds on kept
+/// replies, 64 per sender and 128 in all (Paykit spec 8.1, "Replies before their record";
+/// 8.4, "Opened once verified"): a proof of a payment without a request whose opening batch
+/// the client keeps, by its own later write or a receipt's naming it, while its record holds
+/// nothing. `record_holds` tells whether the record holds a value; `marked` whether a marker
+/// is present. Every count of the bounds decides by this one function, in a receive step
+/// ([`opens_record_in_step`]) or outside one (`Paykit::opens_record_now`), each reading its
+/// own view of the same state.
+///
+/// Which proof can open a record is the judgement of the pass over the waiting proofs
+/// ([`Paykit::open_waiting_proofs`]), which runs before each read: every proof it finds able
+/// to open its record opens then, so the only one still kept is the proof whose opening batch
+/// the client keeps. A picked proof the method doesn't confirm counts like any reply, and so
+/// does a later write to a record already open, which updates it. Neither view asks the
+/// method, nor the client about the batch, so a marker that names one counts as kept.
+pub(crate) fn opens_record_now<E>(
+    reply: &StoredMessage,
+    record_holds: impl FnOnce() -> Result<bool, E>,
+    mut marked: impl FnMut(OpeningMarker) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+        return Ok(false);
+    }
+    if record_holds()? {
+        return Ok(false);
+    }
+    let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+    Ok(
+        marked(OpeningMarker::HeldWrite(key::held_write(&sender, msg_id)))?
+            || marked(OpeningMarker::OpeningBatch(key::opening_batch(
+                &sender, msg_id,
+            )))?,
+    )
+}
+
+/// [`opens_record_now`] in a receive step, on the step's view of the record and markers.
 fn opens_record_in_step(
     cx: &mut ReceiveContext<'_>,
     record: &[u8; 32],
     reply: &StoredMessage,
 ) -> Result<bool, Fail> {
-    if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
-        return Ok(false);
-    }
-    if holds_activity(cx.record_at(record)?.as_ref()) {
-        return Ok(false);
-    }
-    let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
-    Ok(
-        state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
-            || state::cx_get::<crate::waiting::OpeningBatch>(
-                cx,
-                &key::opening_batch(&sender, msg_id),
-            )?
-            .is_some(),
+    let holds = holds_activity(cx.record_at(record)?.as_ref());
+    opens_record_now(
+        reply,
+        || Ok(holds),
+        |marker| {
+            Ok(match marker {
+                OpeningMarker::HeldWrite(at) => state::cx_get::<[u8; 16]>(cx, &at)?.is_some(),
+                OpeningMarker::OpeningBatch(at) => {
+                    state::cx_get::<crate::waiting::OpeningBatch>(cx, &at)?.is_some()
+                }
+            })
+        },
     )
 }
 
