@@ -308,20 +308,94 @@ async fn test_floor_rewrite_corrects_a_low_floor_written_after_the_loss() {
     assert!(corrected >= rewritten, "{corrected} {rewritten}");
 }
 
+/// A transport over [`crate::common::ReadHook`] that counts the `409 conflict` answers to
+/// operation batches.
+struct Conflicts {
+    inner: Arc<crate::common::ReadHook>,
+    seen: std::sync::atomic::AtomicUsize,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+impl pubky_dispatch_client::transport::Transport for Conflicts {
+    fn send(
+        &self,
+        request: pubky_dispatch_client::transport::Request,
+    ) -> pubky_dispatch_client::transport::BoxFuture<
+        '_,
+        Result<
+            pubky_dispatch_client::transport::Response,
+            pubky_dispatch_client::error::TransportError,
+        >,
+    > {
+        let batch = request.method == "POST" && request.path_and_query.contains("/ops");
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", request.method, request.path_and_query));
+        Box::pin(async move {
+            let answer = self.inner.send(request).await;
+            if batch && answer.as_ref().is_ok_and(|answer| answer.status == 409) {
+                self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            answer
+        })
+    }
+}
+
 #[tokio::test]
 async fn test_floor_rewrite_app_that_loses_the_race_writes_nothing_more() {
-    // Paykit wire 5.6, Rewriting the floor: both apps follow the loss; the phone's write
-    // can't go at first, and the wallet rewrites the floor meanwhile. The phone, reading the
-    // floor again, finds it at no lower bound than its own and doesn't write.
+    // Paykit wire 5.6, Rewriting the floor: both apps follow the loss. Right after the
+    // phone reads the floor record, before its rewrite, the wallet rewrites the floor, so the phone's
+    // view is stale by construction and its write meets `409 conflict`. The phone reads the
+    // floor again, finds it no longer needs rewriting, and writes nothing more.
     let w = World::new();
-    let mut wallet = w.wallet("wallet").await;
-    let mut phone = w.wallet("phone").await;
+    let wallet = w.wallet("wallet").await;
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let conflicts = Arc::new(Conflicts {
+        inner: Arc::clone(&reads),
+        seen: std::sync::atomic::AtomicUsize::new(0),
+        sent: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut phone = Box::pin(w.join_through(
+        &w.alice,
+        "phone",
+        paykit_sdk::AppScopes::new().pay().build().unwrap(),
+        PaykitConfig::default(),
+        store(),
+        Arc::clone(&conflicts) as Arc<dyn pubky_dispatch_client::transport::Transport>,
+    ))
+    .await;
+    phone.receive(None).await.unwrap();
     w.clock.advance_ms(60_000);
     let next = declare_loss(&w);
-    follow_loss(&mut wallet).await;
-    let written = floor_revision(&w, &wallet, &next);
-    assert!(written.is_some());
+    phone.app_mut().refresh_identity().await.unwrap();
+    conflicts.sent.lock().unwrap().clear();
+    let (wrote, written) = std::sync::mpsc::channel();
+    let floor_key = phone.app().record_key(&floor_record(&w)).unwrap();
+    let at = Arc::clone(&next);
+    reads.after_read("/records/", move || {
+        let mut wallet = wallet;
+        // The wallet runs on its own thread while the phone waits for its answer.
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async move { follow_loss(&mut wallet).await })
+        })
+        .join()
+        .unwrap();
+        assert!(wrote.send(at.record(&floor_key).map(|held| held.revision)).is_ok());
+    });
     follow_loss(&mut phone).await;
+    assert!(reads.fired());
+    let written = written.try_recv().unwrap();
+    assert!(written.is_some());
+    assert_eq!(
+        conflicts.seen.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "{:?}",
+        conflicts.sent.lock().unwrap()
+    );
     phone.receive(None).await.unwrap();
     assert_eq!(floor_revision(&w, &phone, &next), written);
 }
