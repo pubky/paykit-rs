@@ -2555,7 +2555,11 @@ impl Paykit {
     /// or another certificate, or while one of them waits for its scope key; a store
     /// failure, also one reading a single record: the list is never partial.
     pub async fn allowances(&self) -> Result<Vec<AllowanceView>> {
-        Box::pin(self.allowances_inner()).await
+        let mut views = Box::pin(self.allowances_inner()).await?;
+        for view in &mut views {
+            view.resume_needed = Box::pin(self.resume_needed(view)).await?;
+        }
+        Ok(views)
     }
 
     async fn allowances_inner(&self) -> Result<Vec<AllowanceView>> {
@@ -2585,10 +2589,14 @@ impl Paykit {
     ///
     /// [`Refusal::NotFound`]; as [`Paykit::allowances`].
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
-        Box::pin(self.allowance_inner(record)).await
+        let mut view = Box::pin(self.allowance_inner(record)).await?;
+        view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
+        Ok(view)
     }
 
-    async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
+    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false:
+    /// for the payment and grant paths, which read the executor's state themselves.
+    pub(crate) async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         Box::pin(self.refuse_while_unlisted()).await?;
         Box::pin(self.refuse_while_awaiting_key(record)).await?;
         if let Some(held) = Box::pin(self.held_allowance(record)).await? {
@@ -2733,7 +2741,6 @@ impl Paykit {
             crate::executor::standing(self, &view, consent),
             crate::executor::Standing::Confirm
         );
-        view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
         Ok(view)
     }
 

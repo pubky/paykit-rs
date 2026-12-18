@@ -129,7 +129,7 @@ impl Paykit {
         self.refuse_while_payer_pass_owed().await?;
         // An Allowance already known to have stopped for good refuses so first, kept grant or
         // not: nothing sent again changes it.
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         if let Standing::Final(refusal) = standing(self, &shown, consent) {
             return Err(refusal.into());
@@ -139,7 +139,7 @@ impl Paykit {
         Box::pin(self.land_kept_grant(record)).await?;
         // Where the Allowance stands decides then, by the classification a payment under it
         // follows: the user is asked to confirm only where confirming lifts the refusal.
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         let standing = standing(self, &shown, consent);
         match standing {
@@ -177,7 +177,7 @@ impl Paykit {
             let accepted = checkpoint
                 .accepted(&self.app, record, &opening)
                 .ok_or_else(held)?;
-            let view = self.allowance(record).await?;
+            let view = Box::pin(self.allowance_inner(record)).await?;
             let allow = allowance_target(&view.counterparty, &view.allowance_id);
             let (fresh, _) = self.current_executor_record(&allow).await?;
             let ledger = ledger_target(&view.counterparty, &view.allowance_id);
@@ -281,7 +281,7 @@ impl Paykit {
         if confirmed.is_none() && !self.execution_approved(record).await? {
             return Err(held().into());
         }
-        let view = self.allowance(record).await?;
+        let view = Box::pin(self.allowance_inner(record)).await?;
         if view.role != Some(AllowanceRole::Allower)
             || view.status != AllowanceStatus::Accepted
             || view.blocked != Some(false)
@@ -573,7 +573,7 @@ impl Paykit {
             .await?
             .ok_or_else(regrant_waits)?;
         Box::pin(self.still_standing(record)).await?;
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         if shown.hold != view.hold {
             return Err(Refusal::AllowanceConfirmationNeeded { hold: shown.hold }.into());
         }
@@ -600,7 +600,7 @@ impl Paykit {
     /// the records, which bring the service time up to date: an Allowance that expired
     /// since the last receive refuses as ended before anything is written.
     async fn still_standing(&self, record: &[u8; 32]) -> Result<()> {
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         match standing(self, &shown, consent) {
             Standing::Final(refusal) => Err(refusal.into()),

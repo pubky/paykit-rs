@@ -858,7 +858,7 @@ impl Paykit {
                 "the accepted executor grant, ledger or wallet history is unavailable",
             ))
         };
-        let view = self.allowance(record).await?;
+        let view = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         let standing = standing(self, &view, consent);
         if standing == Standing::Confirm {
