@@ -617,6 +617,8 @@ pub struct FailingRecordReads {
     /// While set, every commit that removes a stored entry of the client fails, as a crash
     /// right before it would.
     forgets_fail: std::sync::atomic::AtomicBool,
+    /// The next listing of local keys under this prefix fails, once.
+    failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl FailingRecordReads {
@@ -664,6 +666,11 @@ impl FailingRecordReads {
     pub fn fail_forgets(&self, fail: bool) {
         self.forgets_fail
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail the next listing of local keys under `prefix`, once.
+    pub fn fail_next_scan(&self, prefix: &[u8]) {
+        *self.failing_scan.lock().unwrap() = Some(prefix.to_vec());
     }
 
     /// Fail only the `n`th read of a held record from now on, once.
@@ -735,6 +742,15 @@ impl StateStore for FailingRecordReads {
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }
+        let mut failing = self.failing_scan.lock().unwrap();
+        if failing
+            .as_deref()
+            .is_some_and(|armed| prefix.ends_with(armed))
+        {
+            *failing = None;
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        drop(failing);
         self.inner.scan(ns, prefix, after, limit)
     }
 

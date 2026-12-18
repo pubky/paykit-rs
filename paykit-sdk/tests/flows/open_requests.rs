@@ -1780,6 +1780,36 @@ async fn test_open_requests_left_out_mark_without_its_entry_dropped_after_a_rest
 }
 
 #[tokio::test]
+async fn test_open_requests_left_out_sweep_failing_leaves_reconcile_open_until_ended_again() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    drop(wallet);
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let mut restored = Paykit::restore(
+        w.env(
+            &w.alice,
+            Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        ),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    // The sweep of the left-out marks fails: reconcile mode stays open, and ending it
+    // again sweeps and ends it.
+    failing.fail_next_scan(b"lo/");
+    assert!(restored.end_reconcile(UserConfirmed::new()).await.is_err());
+    assert!(restored.app().reconcile_mode());
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.app().reconcile_mode());
+}
+
+#[tokio::test]
 async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation() {
     let w = World::new();
     let kept = store();
