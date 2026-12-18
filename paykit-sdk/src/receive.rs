@@ -236,7 +236,10 @@ pub(crate) fn effect(
                 // the user's confirmation (`manual_only`).
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
-                if held.is_none() && one_time && came_back_from_block(cx, &sender, stored)? {
+                if held.is_none()
+                    && one_time
+                    && came_back_from_block(cx, &sender, stored, continuity.recovery_from)?
+                {
                     place_manual_only(
                         cx,
                         &target,
@@ -713,13 +716,15 @@ fn mark_blocked(
 /// Whether `stored`, a request from `sender`, may have come back after a block (`marks.rs`):
 /// its signed `created_at` is earlier than its sender's block mark's latest time, or the
 /// block floor, the identity's or the raise this app owes, plus the clock tolerance, or the
-/// floor can't be read (`crate::floor`). Such a request is paid only by hand: it is never paid
+/// floor can't be read or needs rewriting, with `lost`, the generation the newest own
+/// `identity.json` names lost, and the loss bound kept (`crate::floor`). Such a request is paid only by hand: it is never paid
 /// automatically, by this app or another own app's executor (`manual_only`, Paykit wire 5.3;
 /// Paykit spec 8.1, "Blocked counterparties").
 fn came_back_from_block(
     cx: &ReceiveContext<'_>,
     sender: &[u8; 32],
     stored: &StoredMessage,
+    lost: Option<u64>,
 ) -> Result<bool, Fail> {
     let mark = state::cx_get::<crate::marks::DropMark>(cx, &MarkFamily::Blocked.key(sender))?;
     let owed = crate::floor::owed_raises_at(cx)?.to_ms();
@@ -727,8 +732,19 @@ fn came_back_from_block(
     let held = cx.record(&target)?;
     let seen = cx.record_seen(&cx.record_key(&target)?)?;
     let kept = state::cx_get::<crate::floor::FloorKept>(cx, key::FLOOR_KEPT)?.unwrap_or_default();
-    // The receive step can't tell the loss: an absence after a live floor holds the request.
-    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, None);
+    // The loss bound kept: the loss step writes it in the receive that follows a loss. One
+    // whose declaration time isn't known holds (Paykit wire 5.6, Rewriting the floor); with
+    // no loss named, no window is kept for one.
+    let window = match lost {
+        Some(_) => state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?,
+        None => None,
+    };
+    let bound = if crate::loss::bound_unknown(window.as_ref()) {
+        Some(crate::floor::BOUND_UNKNOWN)
+    } else {
+        kept.loss_bound_ms
+    };
+    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, lost, bound);
     Ok(came_back_by(
         stored,
         mark.map(|mark| mark.latest_ms),
@@ -4238,8 +4254,8 @@ impl Paykit {
             // a newer deny list or delete a block the user has made since this read.
             match Box::pin(self.commit_with_floor(pending.to_ms, tx)).await {
                 Ok(()) => {}
-                // A raise that can't be written, for now or while the divergence hold stands,
-                // or that still conflicts after its retry, leaves the unblock's senders held
+                // A raise that can't be written now, or that still conflicts after its retry,
+                // leaves the unblock's senders held
                 // (`bf`) and is tried again at the next read; it never leaves the lists unread,
                 // which would hold every payment, intake and send (Paykit spec 8.1; Paykit
                 // wire 5.6).

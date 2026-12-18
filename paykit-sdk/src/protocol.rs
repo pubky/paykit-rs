@@ -38,10 +38,10 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, AppBackup, AppError, Collection as DispatchCollection, Effect, LocalView,
-    LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer,
-    ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry,
-    RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
+    decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
+    LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
+    PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
+    ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
 use pubky_dispatch_client::error::StoreError;
@@ -515,6 +515,27 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// The provider loss window the installation an in-place restore replaces keeps (`pl`), if
+/// any. A fresh destination has none.
+fn previous_loss_boundary(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<Option<crate::LossBoundary>, String> {
+    let mut kept = None;
+    for (k, value) in restoring
+        .previous_local_scan(key::LOSS_BOUNDARY.as_bytes())
+        .map_err(|_| "the installation's provider loss cannot be read")?
+    {
+        if k == key::LOSS_BOUNDARY.as_bytes() {
+            kept = Some(
+                state::restored::<crate::LossBoundary>(&k, &value, binder)
+                    .map_err(|_| "invalid provider loss boundary")?,
+            );
+        }
+    }
+    Ok(kept)
+}
+
 /// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
 /// A fresh destination has none.
 fn previous_pending_unblocks(
@@ -804,15 +825,19 @@ pub(crate) fn restore_paykit_layer(
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
     let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
-    // An in-place restore from an earlier backup keeps the installation's divergence hold
-    // and highest floor seen, its held floor record's included (Paykit wire 5.6).
+    // An in-place restore from an earlier backup keeps the installation's divergence seen and
+    // highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
     // Keep the installation's owed unblock raises and merge any the backup carries too: the
     // later cutoff covers both, and either copy's senders stay held until the raise applies.
     let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
-    // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
-    // (Paykit spec 8.1, wire 5.6).
+    // And its recorded loss: an in-place restore keeps it (Paykit spec 7.3).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
+    // And its loss window, which never moves earlier (Paykit spec 7.3): the backup's merged
+    // over it below, and the backup's statements kept only for the loss that window is of.
+    let previous_loss = previous_loss_boundary(restoring, &binder)?;
+    let mut backup_loss = None;
+    let mut statements = Vec::new();
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec
     // 8.1, 9).
@@ -1255,9 +1280,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::LossBoundary => {
-                state::restored::<crate::LossBoundary>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                backup_loss = Some(
+                    state::restored::<crate::LossBoundary>(&key, &value, &binder)
+                        .map_err(|_| unread())?,
+                );
                 continue;
             }
             StateKey::LossRecorded => {
@@ -1267,7 +1293,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::NotPaidBeforeLoss(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                statements.push(LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::SettledObligation(_) => {
@@ -2071,6 +2097,16 @@ pub(crate) fn restore_paykit_layer(
             );
         }
     }
+    if let Some(loss) = crate::loss::restored_loss(previous_loss, backup_loss) {
+        // The user's statements are of the backup's loss: none count for a newer one.
+        if backup_loss.is_some_and(|backup| backup.generation == loss.generation) {
+            writes.extend(statements);
+        }
+        writes.push(
+            state::local_put(key::LOSS_BOUNDARY, &loss)
+                .map_err(|_| "the provider loss boundary cannot be written")?,
+        );
+    }
     if let Some(recorded) = loss_recorded {
         writes.push(
             state::local_put(key::LOSS_RECORDED, &recorded)
@@ -2442,75 +2478,6 @@ fn keep_installation_stops(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// Refuses `backup` when the provider loss its Paykit layer keeps (`pl`) was recovered at a
-/// later generation than the one its client follows (Paykit spec 7.3): the protocol's loss
-/// step writes the boundary of the loss the client follows, in the commit that follows it,
-/// so no run keeps one above it, and one above would leave every later loss's step writing
-/// nothing ([`crate::loss::loss_writes`]). Checked before the restore writes anything. A
-/// layer with repeated keys or a value that doesn't read is left to the layer's own check
-/// ([`restore_paykit_layer`]), which refuses it.
-///
-/// The client offers no reading of the generation a backup's client follows before the
-/// restore's one commit, which writes Paykit's layer too, so this reads it from the
-/// backup's bytes as the client writes them (`meta`): a backup in which it can't be read
-/// is refused, never restored unchecked.
-///
-/// # Errors
-///
-/// [`pubky_dispatch_client::app::AppError::InvalidData`] for such a backup, and for one
-/// keeping a loss whose client's generation can't be read; the client's errors for one
-/// whose bytes don't read.
-pub(crate) fn check_restored_loss(backup: &AppBackup) -> crate::error::Result<()> {
-    /// The part of the client's backup this check reads: the identity and the generation
-    /// its client follows.
-    #[derive(Deserialize)]
-    struct Followed {
-        meta: FollowedMeta,
-    }
-    #[derive(Deserialize)]
-    struct FollowedMeta {
-        #[serde(with = "serde_b64")]
-        identity: [u8; 32],
-        generation: u64,
-    }
-    let Some(layer) = backup
-        .layers()?
-        .into_iter()
-        .find(|layer| layer.protocol == BACKUP_NAME)
-    else {
-        return Ok(());
-    };
-    let Some(state) = decode_local_state(&layer.data) else {
-        return Ok(());
-    };
-    let Some((at, value)) = state
-        .iter()
-        .find(|(at, _)| at.as_slice() == key::LOSS_BOUNDARY.as_bytes())
-    else {
-        return Ok(());
-    };
-    let followed: Followed = serde_json::from_slice(&backup.to_bytes()?).map_err(|_| {
-        AppError::InvalidData(
-            "the backup: Paykit spec 7.3: the generation its client follows can't be read, \
-             so its provider loss can't be checked"
-                .into(),
-        )
-    })?;
-    let binder = state::Binder::unblinded(followed.meta.identity);
-    let Ok(kept) = state::restored::<crate::loss::LossBoundary>(at, value, &binder) else {
-        return Ok(());
-    };
-    if kept.generation > followed.meta.generation {
-        return Err(AppError::InvalidData(
-            "the backup: Paykit spec 7.3: its provider loss is of a later generation than \
-             its client follows"
-                .into(),
-        )
-        .into());
     }
     Ok(())
 }

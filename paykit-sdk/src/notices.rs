@@ -127,29 +127,17 @@ pub enum NoticeKind {
     /// A bounded recovery family discarded a window before a request covering it was
     /// delivered. Recovery of those messages is no longer tracked (Paykit spec 9).
     DroppedMessagesLost,
-    /// The identity's block floor was seen divergent after a provider loss and is held for
-    /// good (Paykit wire 5.6, Divergent floor): no automatic one-time payment goes, every
-    /// one-time request is paid only by hand, and an unblock or a widening that needs the
-    /// floor raised waits ([`crate::Refusal::FloorHeld`]), unless the shared post-loss hold
-    /// stands too, when it goes without the raise. Raised when the hold is first kept
-    /// and again at each load while it stands; it names no attempt, message or counterparty.
-    BlockFloorHeld,
-    /// A block floor raise this wallet owes was tried and isn't written, with no divergence
-    /// hold: the floor doesn't read, or the Dispatch refuses the write for now (Paykit wire 5.6,
-    /// Raising). Until it is, an unblocked sender's one-time requests wait and it is asked
-    /// nothing, and while a widening's raise waits no one is asked to re-send. It is tried again
-    /// at the next receive, and from its second unwritten try in a row after a wait of one
-    /// minute, doubling to ten; a change to the floor record, the floor becoming readable or a
-    /// new raise owed ends the wait. Raised once per load while it stands, and again after a
-    /// reopen when a receive leaves it unwritten; removed when the raise is written or the
-    /// divergence hold stands, which its own notice tells. It names no attempt, message or
-    /// counterparty.
+    /// A block floor raise this wallet owes, or the floor's rewrite, was tried and isn't
+    /// written: the floor can't be read now, or the Dispatch refuses the write for now (Paykit
+    /// wire 5.6, Raising and Rewriting the floor). Until it is, an unblocked sender's one-time
+    /// requests wait and it is asked nothing, while a widening's raise waits no one is asked to
+    /// re-send, and while the floor needs rewriting no one-time request is paid automatically.
+    /// It is tried again at the next receive, and from its second unwritten try in a row after
+    /// a wait of one minute, doubling to ten; a change to the floor record, the floor becoming
+    /// readable or a new raise owed ends the wait. Raised once per load while it stands, and
+    /// again after a reopen when a receive leaves it unwritten; removed when it is written. It
+    /// names no attempt, message or counterparty.
     FloorRaiseWaiting,
-    /// Automatic one-time payments for the identity are held for good after a provider
-    /// loss, and each request can still be paid by hand (Paykit spec 8.1, Paykit wire 5.6,
-    /// Shared post-loss hold). Raised once, and again after each reopen, while the hold
-    /// stands; it names no attempt, message or counterparty.
-    AutomaticPaymentsHeld,
     /// A change of the app's public endpoints that it saved and didn't sign wasn't published:
     /// a later run of the app or a restore held it aside, and Paykit never signs such a
     /// change, a withdrawal included (Paykit spec 4, "Changes saved and not yet signed").
@@ -200,9 +188,7 @@ impl NoticeKind {
             Self::SettlementCreditedTwice => "settlement_credited_twice",
             Self::SettlementCreditedElsewhere => "settlement_credited_elsewhere",
             Self::DroppedMessagesLost => "dropped_lost",
-            Self::BlockFloorHeld => "floor_held",
             Self::FloorRaiseWaiting => "raise_waiting",
-            Self::AutomaticPaymentsHeld => "loss_hold",
             Self::PublicEndpointChangeNotPublished => "endpoint_change_not_published",
             Self::RequestsNotRecorded => "not-recorded",
         }
@@ -211,13 +197,7 @@ impl NoticeKind {
     /// The identity-wide kind a key names (`nt/<tag>`): one about the identity as a whole,
     /// at most one kept, naming no attempt, message or counterparty.
     pub(crate) fn identity_from_tag(tag: &str) -> Option<Self> {
-        [
-            Self::BlockFloorHeld,
-            Self::FloorRaiseWaiting,
-            Self::AutomaticPaymentsHeld,
-        ]
-        .into_iter()
-        .find(|kind| kind.tag() == tag)
+        (tag == Self::FloorRaiseWaiting.tag()).then_some(Self::FloorRaiseWaiting)
     }
 
     /// The kind a key names.
@@ -1436,26 +1416,6 @@ impl Paykit {
         Ok(())
     }
 
-    /// Tell the host, at a load, a restore or a receive's end, of every identity-wide hold
-    /// that stands: the block floor held after it was seen divergent
-    /// ([`NoticeKind::BlockFloorHeld`]) and the shared post-loss hold
-    /// ([`NoticeKind::AutomaticPaymentsHeld`], `crate::loss`).
-    ///
-    /// # Errors
-    ///
-    /// A store failure, or a kept floor that doesn't read.
-    pub(crate) async fn tell_identity_notices(&mut self) -> Result<()> {
-        if self.floor_kept().await?.divergent {
-            self.tell_identity_notice(NoticeKind::BlockFloorHeld)
-                .await?;
-        }
-        if self.shared_loss_hold().await? {
-            self.tell_identity_notice(NoticeKind::AutomaticPaymentsHeld)
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Tell the host that a change of public endpoints saved earlier wasn't published, with
     /// the endpoints `classes` names, if known ([`NoticeKind::PublicEndpointChangeNotPublished`]).
     /// Each telling is at a key of its own, the ID of what it keeps: told again,
@@ -1590,30 +1550,23 @@ mod tests {
 
     #[test]
     fn test_identity_notices_bind_only_at_their_key_and_name_nothing() {
-        for kind in [
-            NoticeKind::BlockFloorHeld,
-            NoticeKind::FloorRaiseWaiting,
-            NoticeKind::AutomaticPaymentsHeld,
-        ] {
-            let key = key::identity_notice(kind);
-            let notice = KeptNotice::identity(kind, 5);
-            assert!(bind_notice(&key, &notice).is_ok(), "{kind:?}");
-            // Never kept acknowledged: acknowledging removes it.
-            let mut acknowledged = notice.clone();
-            acknowledged.acknowledged = true;
-            assert!(bind_notice(&key, &acknowledged).is_err());
-            let mut named = notice.clone();
-            named.counterparty = Some(b64(&[1; 32]));
-            assert!(bind_notice(&key, &named).is_err());
-            let mut other = notice.clone();
-            other.kind = NoticeKind::MessageGivenUp;
-            assert!(bind_notice(&key, &other).is_err());
-            // Nor at another notice's key.
-            let attempt = AttemptId::from_bytes([5; 16]);
-            assert!(
-                bind_notice(&key::notice(&attempt, NoticeKind::HeldWithoutPay), &notice).is_err()
-            );
-        }
+        let kind = NoticeKind::FloorRaiseWaiting;
+        let key = key::identity_notice(kind);
+        let notice = KeptNotice::identity(kind, 5);
+        assert!(bind_notice(&key, &notice).is_ok(), "{kind:?}");
+        // Never kept acknowledged: acknowledging removes it.
+        let mut acknowledged = notice.clone();
+        acknowledged.acknowledged = true;
+        assert!(bind_notice(&key, &acknowledged).is_err());
+        let mut named = notice.clone();
+        named.counterparty = Some(b64(&[1; 32]));
+        assert!(bind_notice(&key, &named).is_err());
+        let mut other = notice.clone();
+        other.kind = NoticeKind::MessageGivenUp;
+        assert!(bind_notice(&key, &other).is_err());
+        // Nor at another notice's key.
+        let attempt = AttemptId::from_bytes([5; 16]);
+        assert!(bind_notice(&key::notice(&attempt, NoticeKind::HeldWithoutPay), &notice).is_err());
     }
 
     #[test]
@@ -1657,9 +1610,9 @@ mod tests {
         bare.unrecorded = None;
         assert!(bind_notice(&key, &bare).is_err());
         // Nor is its count carried by another notice.
-        let mut other = KeptNotice::identity(NoticeKind::BlockFloorHeld, 5);
+        let mut other = KeptNotice::identity(NoticeKind::FloorRaiseWaiting, 5);
         other.unrecorded = own.unrecorded.clone();
-        assert!(bind_notice(&key::identity_notice(NoticeKind::BlockFloorHeld), &other).is_err());
+        assert!(bind_notice(&key::identity_notice(NoticeKind::FloorRaiseWaiting), &other).is_err());
     }
 
     fn classes(withdrawn: &[&str], offered: &[&str], changed: &[&str]) -> EndpointClasses {
@@ -1755,7 +1708,7 @@ mod tests {
         named.counterparty = Some(b64(&[1; 32]));
         assert!(bind_notice(&key, &named).is_err());
         let mut other_kind = notice.clone();
-        other_kind.kind = NoticeKind::BlockFloorHeld;
+        other_kind.kind = NoticeKind::FloorRaiseWaiting;
         assert!(bind_notice(&key, &other_kind).is_err());
     }
 
@@ -1768,12 +1721,13 @@ mod tests {
         assert!(bind_notice(&key, &empty).is_err());
         let change = classes(&["old"], &[], &[]);
         // No other notice names endpoints or keeps a telling.
-        let mut other = KeptNotice::identity(NoticeKind::BlockFloorHeld, 5);
+        let waiting = NoticeKind::FloorRaiseWaiting;
+        let mut other = KeptNotice::identity(waiting, 5);
         other.endpoints = Some(change.clone());
-        assert!(bind_notice(&key::identity_notice(NoticeKind::BlockFloorHeld), &other).is_err());
-        let mut told = KeptNotice::identity(NoticeKind::BlockFloorHeld, 5);
+        assert!(bind_notice(&key::identity_notice(waiting), &other).is_err());
+        let mut told = KeptNotice::identity(waiting, 5);
         told.telling = with_lists.telling.clone();
-        assert!(bind_notice(&key::identity_notice(NoticeKind::BlockFloorHeld), &told).is_err());
+        assert!(bind_notice(&key::identity_notice(waiting), &told).is_err());
         let attempt = AttemptId::from_bytes([5; 16]);
         let mut paid = kept(&attempt);
         assert!(bind_notice(&key::notice(&attempt, paid.kind), &paid).is_ok());

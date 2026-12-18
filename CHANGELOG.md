@@ -81,6 +81,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A confirmation of an unconfirmed payee identity is kept with a staged
   payment for the identity version it was given for. A journal written by an
   earlier development build with the older shape of that field is refused.
+- After a provider loss, a wallet holding `paykit_pay` that followed it
+  rewrites the block floor at its next receive while the floor is below its
+  loss bound (the later of the end of the loss's window plus the clock
+  tolerance and the declaration plus 120 seconds and five tolerances; unknown,
+  so the floor needs rewriting, while the declaration time is), or below a
+  floor it saw before the loss, whoever wrote it; also once the floor is seen
+  divergent, unreadable or refused (Paykit wire 5.6, Rewriting the floor).
+  One-time requests created after the rewritten floor are paid automatically
+  again. A wallet keeps one loss window, never moved earlier; a wallet added
+  after a loss takes it from the first service time it verified, keeps it in
+  its backup, and never rewrites the floor for that loss (Paykit spec 7.3).
+  Removed: `Refusal::FloorHeld`, `HeldForUserReason::FloorRecordUnreadable`,
+  `NoticeKind::BlockFloorHeld` and `NoticeKind::AutomaticPaymentsHeld`, with
+  their binding codes `floor_held` and `floor_record_unreadable`.
 - A staged payment whose wait ends without a handoff is journaled as ended
   before the batch that writes its `failed` goes, so a batch kept for a later
   submit never sits beside an attempt that could still be funded.

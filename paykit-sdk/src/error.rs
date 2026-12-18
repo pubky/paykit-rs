@@ -187,9 +187,8 @@ pub enum Refusal {
     /// or with its lifetime limit used up and nothing reserved that could come back; the Allowance
     /// the payment was reserved under expired before its first handoff; or the Allowance was
     /// set up before a provider loss and never granted here, so it can't be granted now and
-    /// the user can end it and set up a new one (Paykit spec 8.3, "After provider loss"); or,
-    /// after a provider loss, the request is one-time, under the shared post-loss hold
-    /// (Paykit spec 8.1). The user may still pay it by hand. At an open
+    /// the user can end it and set up a new one (Paykit spec 8.3, "After provider loss"). The
+    /// user may still pay it by hand. At an open
     /// attempt's first handoff this is an [`Self::AttemptFailed`].
     #[error("Paykit spec 8.2, 8.3: not paid automatically: {0}")]
     NotAutomatic(String),
@@ -314,15 +313,6 @@ pub enum Refusal {
     /// A recovery step clears this, as the reason names; no wait does.
     #[error("recovery needed: {0}")]
     RecoveryNeeded(crate::RecoveryReason),
-    /// The identity's block floor was seen divergent, and nothing can show what the hidden
-    /// upload held: no raise of the floor can be written, so an unblock or a widening that
-    /// needs one waits, and no automatic one-time payment goes (Paykit wire 5.6, Divergent
-    /// floor). Payments by hand, Billing Periods and payments without a request go on under
-    /// their own rules. Retrying changes nothing until the shared post-loss hold stands too,
-    /// when the unblock or widening goes without the raise (Unblocking under the divergence
-    /// hold).
-    #[error("Paykit wire 5.6: the block floor is held after it was seen divergent, so no raise of it can be written and this waits until the shared post-loss hold stands too; each request can still be paid by hand, and Billing Periods and payments without a request go on")]
-    FloorHeld,
     /// A value the caller gave breaks a rule: the text names it.
     #[error("usage: {0}")]
     Usage(String),
