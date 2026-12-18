@@ -733,7 +733,9 @@ impl Paykit {
             offline: None,
             commit_pending: false,
             staged_blocked_confirmed: false,
-            staged_unconfirmed_identity: false,
+            staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
+            ended_unfunded: false,
             restored,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
@@ -926,6 +928,11 @@ impl Paykit {
         if resolution == Resolution::Done && basis == Basis::Owner {
             if let Some(owed) = entry.as_mut().filter(|e| e.may_have_handed_off()) {
                 if owed.owes_acceptance()? {
+                    // A restored wait may have been handed off, so it reads as one that may
+                    // have been: its staged flags no staged call can use are settled before
+                    // the acceptance is journaled released, and the method's history still
+                    // decides it (Paykit spec 7.2, "Starting to pay").
+                    owed.clear_staged_commit();
                     self.release_acceptance(owed, None).await?;
                 }
             }
@@ -985,6 +992,7 @@ impl Paykit {
                     && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
+                entry.end_unfunded();
                 entry.clear_staged_commit();
                 entry.stage = Stage::Finished;
                 if ask {
@@ -1003,6 +1011,13 @@ impl Paykit {
         }
         let finished_here = entry.as_ref().is_some_and(|e| e.open());
         if let Some(entry) = entry.as_mut().filter(|e| e.open()) {
+            // An attempt still waiting before its handoff ends there, journaled before the
+            // batch goes, whatever the user resolved: this app never handed it off, so while
+            // the batch is kept no staged call can fund it, and a resume writes it `failed`
+            // if the batch never applies (Paykit spec 7.2, "Waiting before the handoff"). A
+            // restored entry may have been funded by the original device after its backup:
+            // it stays as it is, for the history to settle ([`Paykit::end_wait_unfunded`]).
+            self.end_wait_unfunded(entry).await?;
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }
@@ -1018,6 +1033,7 @@ impl Paykit {
             }
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
+            entry.end_unfunded();
             entry.clear_staged_commit();
             entry.stage = Stage::Finished;
             batch = batch.local(self.journal_write(entry)?);

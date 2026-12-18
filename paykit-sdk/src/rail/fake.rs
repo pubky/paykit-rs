@@ -71,6 +71,11 @@ struct Inner {
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
     handoff_answers: BTreeMap<AttemptId, RailOutcome>,
+    /// Lookups of an attempt still answered as before, after which it reads pending.
+    lookups_before_pending: BTreeMap<AttemptId, usize>,
+    /// Attempts not handed off yet that the account inventory lists pending, for their
+    /// amount: a host's own funding record, made before it asks for the handoff.
+    funding_before_handoff: BTreeMap<AttemptId, PaymentAmount>,
     lost_handoff: bool,
     executions: BTreeMap<AttemptId, u64>,
     next: VecDeque<Behaviour>,
@@ -179,6 +184,36 @@ impl FakeRail {
         let outcome = payment.outcome.clone();
         inner.held_lookup_outcomes.insert(*key, outcome);
         true
+    }
+
+    /// Answer a lookup of `key` ([`crate::rail::Rail::payment`]) as still pending from now
+    /// on, as a method that reported the payment failed and then doubts it, while the account
+    /// inventory keeps its outcome.
+    pub fn report_lookup_pending(&self, key: &AttemptId) {
+        self.lock()
+            .held_lookup_outcomes
+            .insert(*key, RailOutcome::Pending);
+    }
+
+    /// Answer the next `lookups` lookups of `key` as now, and every one after them as still
+    /// pending, as a method whose answer changes between two reads of the same payment.
+    pub fn report_lookup_pending_after(&self, key: &AttemptId, lookups: usize) {
+        self.lock().lookups_before_pending.insert(*key, lookups);
+    }
+
+    /// Report `key` as still pending in the account inventory from now on, as a method whose
+    /// lookup of the payment answers otherwise ([`FakeRail::hold_lookup_outcome`]).
+    pub fn report_history_pending(&self, key: &AttemptId) {
+        self.lock()
+            .held_history_outcomes
+            .insert(*key, RailOutcome::Pending);
+    }
+
+    /// List `key`, not handed off yet, in the account inventory as pending for `amount`
+    /// until it is, as a host has it that records its own funding before it asks for the
+    /// handoff, such as a swap.
+    pub fn report_history_funding(&self, key: &AttemptId, amount: PaymentAmount) {
+        self.lock().funding_before_handoff.insert(*key, amount);
     }
 
     /// Keep reporting the current outcome in the account inventory while the
@@ -697,6 +732,23 @@ impl Rail for FakeRail {
         let keeps_history = inner.declaration.is_none_or(|d| d.history);
         let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
             None
+        } else if let Some(left) = inner.lookups_before_pending.get(&idempotency_key).copied() {
+            if left == 0 {
+                return Box::pin(async { Ok(Some(RailOutcome::Pending)) });
+            }
+            inner
+                .lookups_before_pending
+                .insert(idempotency_key, left - 1);
+            inner
+                .held_lookup_outcomes
+                .get(&idempotency_key)
+                .cloned()
+                .or_else(|| {
+                    inner
+                        .payments
+                        .get(&idempotency_key)
+                        .map(|p| p.outcome.clone())
+                })
         } else if let Some(held) = inner.held_lookup_outcomes.get(&idempotency_key) {
             Some(held.clone())
         } else {
@@ -742,6 +794,17 @@ impl Rail for FakeRail {
                         .unwrap_or(&p.outcome)
                         .clone(),
                 })
+                .chain(
+                    inner
+                        .funding_before_handoff
+                        .iter()
+                        .filter(|(id, _)| !inner.payments.contains_key(id))
+                        .map(|(id, amount)| AllowanceHandoff {
+                            attempt_id: *id,
+                            amount: amount.clone(),
+                            outcome: RailOutcome::Pending,
+                        }),
+                )
                 .collect()
         });
         Box::pin(async move { Ok(history) })
