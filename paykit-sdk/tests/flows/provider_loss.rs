@@ -2575,18 +2575,19 @@ async fn test_provider_loss_confirm_not_paid_before_loss_refused_without_a_loss_
 }
 
 #[tokio::test]
-async fn test_provider_loss_restore_refuses_a_loss_above_the_clients_generation() {
+async fn test_provider_loss_restore_keeps_a_loss_above_the_clients_generation() {
+    // Paykit spec 7.3: an in-place restore keeps an installation's loss newer than the
+    // backup's client follows, until the app follows it again, so a backup can hold one; its
+    // restore keeps it, never lowered.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     w.clock.advance_ms(60_000);
     declare_loss(&w);
     follow_loss(&mut wallet).await;
     let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
-    let id = wallet.app_id();
     drop(wallet);
     let backup: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let followed = backup["meta"]["generation"].as_u64().unwrap();
-    // The kept loss as no run writes it: recovered at a generation after the client's.
     let mut raised = false;
     let state = layer_of(&backup)
         .into_iter()
@@ -2601,10 +2602,9 @@ async fn test_provider_loss_restore_refuses_a_loss_above_the_clients_generation(
         .collect();
     assert!(raised);
     let backup = with_layer(&backup, state);
-    let at = store();
-    let refused = refused_restore(&w, backup, Arc::clone(&at)).await;
-    assert!(is_refused(&refused), "{refused:?}");
-    nothing_restored(&w, at, id).await;
+    let backup = PaykitBackup::from_bytes(&serde_json::to_vec(&backup).unwrap()).unwrap();
+    let app = restored(&w, &backup).await;
+    assert_eq!(kept_loss(&app).await.generation(), followed + 1);
 }
 
 /// The obligations a reconcile of `app` lists as in doubt after a provider loss.
@@ -3046,15 +3046,16 @@ async fn loss_commit_reload(applied: bool) {
     )
     .await
     .unwrap();
+    // Applied or not, the window the registration measured is kept by the time the app
+    // loads, and the older loss's statement goes with it (Paykit spec 7.3).
     let retained = kept_loss(&wallet).await;
     let statements = wallet.app().protocol_scan("paykit", b"pn/").await.unwrap();
-    if applied {
-        assert!(retained.generation() > old.generation());
-        assert!(statements.is_empty());
-    } else {
-        assert_eq!(retained, old);
-        assert_eq!(statements, statement);
-    }
+    assert!(
+        retained.generation() > old.generation(),
+        "applied: {applied}"
+    );
+    assert!(statements.is_empty(), "applied: {applied}");
+    assert_ne!(statements, statement);
     // The followed newer loss still decides before retrying its callback.
     wallet
         .confirm_not_paid_before_loss(&doubt.obligation, &old, UserConfirmed::new())
@@ -3073,7 +3074,7 @@ async fn loss_commit_reload(applied: bool) {
 }
 
 #[tokio::test]
-async fn test_provider_loss_failed_commit_retains_boundary_and_statements_for_retry() {
+async fn test_provider_loss_failed_commit_keeps_the_measured_window_at_reload() {
     loss_commit_reload(false).await;
 }
 

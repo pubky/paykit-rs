@@ -1370,3 +1370,190 @@ async fn test_floor_rewrite_payment_without_a_request_goes_after_a_loss() {
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(executions(&w), 1);
 }
+
+/// Alice's wallet on `storage`, its provider lost and every evidence upload unanswered, so
+/// its recovery waits at the upload step with the loss's window known from its registration
+/// (Dispatch spec 12.6).
+async fn wallet_waiting_at_upload(
+    w: &World,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> Paykit {
+    let mut wallet = w.wallet_on("wallet", storage).await;
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(w);
+    for _ in 0..64 {
+        next.fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+            path: "/recovery/upload".into(),
+            after: 0,
+        });
+    }
+    wallet.app_mut().refresh_identity().await.unwrap();
+    for _ in 0..2 {
+        let _ = wallet.receive(None).await;
+    }
+    let info = wallet.app().recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.step, pubky_dispatch_client::app::RecoveryStep::Upload);
+    assert!(info.loss.declared_at_ms > 0);
+    wallet
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_backup_during_a_recovery_keeps_the_window_known() {
+    // Paykit spec 7.3: the window an app knows is kept, in its backup too. A backup taken
+    // while the recovery waits at its upload step carries the window the registration
+    // measured; restored on a fresh store or in place, the app keeps that window and not
+    // one it would take as an app added after the loss.
+    for in_place in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = wallet_waiting_at_upload(&w, Arc::clone(&storage)).await;
+        let info = wallet.app().recovery_info().await.unwrap().unwrap();
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        w.clock.advance_ms(60_000);
+        let target = if in_place {
+            Arc::clone(&storage)
+        } else {
+            store()
+        };
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(&w.alice, target),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        let _ = restored.receive(None).await;
+        let kept = kept_loss(&restored).await;
+        assert_eq!(
+            (kept.generation(), kept.declared_at_ms()),
+            (info.loss.generation, info.loss.declared_at_ms),
+            "in place: {in_place}"
+        );
+        assert!(
+            kept.uncertain_until_ms() >= info.loss.uncertain_until_ms,
+            "in place: {in_place}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_backup_after_an_in_place_restore_restores() {
+    // Paykit spec 7.3: an in-place restore keeps the installation's newer loss over an older
+    // backup's generation, until the app follows the losses again. A backup taken then
+    // restores, on a fresh store and in place, and keeps that loss and its window.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+    let before = wallet.backup().await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let first = wallet.backup().await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_second_loss(&w);
+    follow_loss(&mut wallet).await;
+    let (kept, kept_window) = (recorded(&wallet).await, window(&wallet).await);
+    drop(wallet);
+    for (generation, older) in [(1, &before), (2, &first)] {
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(&w.alice, Arc::clone(&storage)),
+            PaykitConfig::default(),
+            older,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        let again = restored.backup().await.unwrap();
+        drop(restored);
+        for in_place in [false, true] {
+            let target = if in_place {
+                Arc::clone(&storage)
+            } else {
+                store()
+            };
+            let back = Box::pin(Paykit::restore(
+                w.env(&w.alice, target),
+                PaykitConfig::default(),
+                &again,
+                Arc::clone(&w.rail) as Arc<dyn Rail>,
+                w.timer(),
+            ))
+            .await;
+            let back = match back {
+                Ok(back) => back,
+                Err(error) => panic!("generation {generation}, in place {in_place}: {error}"),
+            };
+            assert_eq!(recorded(&back).await, kept, "generation {generation}");
+            assert_eq!(window(&back).await, kept_window, "generation {generation}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_recorded_loss_alone_holds_automatic_payments() {
+    // Paykit spec 6, 7.3: a recorded loss no kept or followed boundary covers leaves history
+    // unverified: an automatic payment of a request is held, and a payment by hand shows the
+    // doubt.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"rl".to_vec(),
+                value: br#"{"v":3,"d":2}"#.to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(window(&wallet).await, None);
+    let automatic = wallet
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(held(&automatic), "{automatic:?}");
+    let options = crate::common::over_hold(&wallet, &request).await;
+    let by_hand = wallet.pay_request(&request, options).await.outcome;
+    assert!(by_hand.is_err(), "{by_hand:?}");
+    assert_eq!(executions(&w), 0);
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_added_app_window_from_the_joins_answer() {
+    // Paykit spec 7.3: an app added after a loss takes its window from the service time of
+    // the first answer it verified after it joined, not from a later one.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let request = w.approve(
+        &w.alice,
+        "laptop",
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+    );
+    next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
+        .unwrap();
+    let mut laptop = Paykit::join(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        request,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let joined = w.clock.now_ms();
+    w.clock.advance_ms(10 * 60_000);
+    let _ = laptop.receive(None).await;
+    let kept = kept_loss(&laptop).await;
+    assert!(kept.declared_at_ms() <= joined, "{kept:?} after {joined}");
+}

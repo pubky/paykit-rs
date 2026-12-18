@@ -38,10 +38,10 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, AppBackup, AppError, Collection as DispatchCollection, Effect, LocalView,
-    LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer,
-    ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry,
-    RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
+    decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
+    LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
+    PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
+    ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
 use pubky_dispatch_client::error::StoreError;
@@ -2478,75 +2478,6 @@ fn keep_installation_stops(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// Refuses `backup` when the provider loss its Paykit layer keeps (`pl`) was recovered at a
-/// later generation than the one its client follows (Paykit spec 7.3): the protocol's loss
-/// step writes the boundary of the loss the client follows, in the commit that follows it,
-/// so no run keeps one above it, and one above would leave every later loss's step writing
-/// nothing ([`crate::loss::loss_writes`]). Checked before the restore writes anything. A
-/// layer with repeated keys or a value that doesn't read is left to the layer's own check
-/// ([`restore_paykit_layer`]), which refuses it.
-///
-/// The client offers no reading of the generation a backup's client follows before the
-/// restore's one commit, which writes Paykit's layer too, so this reads it from the
-/// backup's bytes as the client writes them (`meta`): a backup in which it can't be read
-/// is refused, never restored unchecked.
-///
-/// # Errors
-///
-/// [`pubky_dispatch_client::app::AppError::InvalidData`] for such a backup, and for one
-/// keeping a loss whose client's generation can't be read; the client's errors for one
-/// whose bytes don't read.
-pub(crate) fn check_restored_loss(backup: &AppBackup) -> crate::error::Result<()> {
-    /// The part of the client's backup this check reads: the identity and the generation
-    /// its client follows.
-    #[derive(Deserialize)]
-    struct Followed {
-        meta: FollowedMeta,
-    }
-    #[derive(Deserialize)]
-    struct FollowedMeta {
-        #[serde(with = "serde_b64")]
-        identity: [u8; 32],
-        generation: u64,
-    }
-    let Some(layer) = backup
-        .layers()?
-        .into_iter()
-        .find(|layer| layer.protocol == BACKUP_NAME)
-    else {
-        return Ok(());
-    };
-    let Some(state) = decode_local_state(&layer.data) else {
-        return Ok(());
-    };
-    let Some((at, value)) = state
-        .iter()
-        .find(|(at, _)| at.as_slice() == key::LOSS_BOUNDARY.as_bytes())
-    else {
-        return Ok(());
-    };
-    let followed: Followed = serde_json::from_slice(&backup.to_bytes()?).map_err(|_| {
-        AppError::InvalidData(
-            "the backup: Paykit spec 7.3: the generation its client follows can't be read, \
-             so its provider loss can't be checked"
-                .into(),
-        )
-    })?;
-    let binder = state::Binder::unblinded(followed.meta.identity);
-    let Ok(kept) = state::restored::<crate::loss::LossBoundary>(at, value, &binder) else {
-        return Ok(());
-    };
-    if kept.generation > followed.meta.generation {
-        return Err(AppError::InvalidData(
-            "the backup: Paykit spec 7.3: its provider loss is of a later generation than \
-             its client follows"
-                .into(),
-        )
-        .into());
     }
     Ok(())
 }

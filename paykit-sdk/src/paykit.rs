@@ -1059,6 +1059,11 @@ impl Paykit {
             // `Paykit::unlisted`) and a call that reads them lists first or is refused.
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // An app added after a provider loss takes its window from the service time of
+            // the first answer it verified, the join's, before any later answer raises it
+            // (Paykit spec 7.3). A store failure here leaves it to the next keep, at a later
+            // time, which only lengthens the window; the joined app is returned either way.
+            let _kept = Box::pin(paykit.keep_added_app_loss()).await;
             // The app is joined and kept: an error here would hide it from the host, which
             // could join again or lose it. A failed update stays owed instead, for the next
             // receive or `update_own_record`, after a reload if the store result was unknown
@@ -1275,7 +1280,6 @@ impl Paykit {
             // whole journal (`PaykitProtocol::restore_layer`), before anything is written; then
             // both go in one commit: on an error, neither is in the store.
             check_orphan_window(&config, rail.as_ref())?;
-            crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
             if let Some(taken_service_ms) = backup.taken_service_ms() {
                 protocol.set_restore_unblock_bound(

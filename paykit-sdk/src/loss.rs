@@ -5,13 +5,15 @@
 //! declaration plus the residual window: another own app may have paid it at the old service,
 //! and nothing of that reaches the new one. The app keeps the loss it followed last
 //! ([`LossBoundary`], `p/pl`): the generation recovered at, the declaration time and the end
-//! of the residual window. The protocol's loss step writes it with the loss's re-sends, in
-//! their one commit ([`loss_writes`]); a newer loss replaces it and drops the user's
-//! statements about the older one, an older one leaves it. A backup carries it, with those
-//! statements; an app restored from a backup taken before it learned of the loss writes it
-//! again when it follows the loss. While the client follows a newer loss than the one kept,
-//! before its loss step has run, the client's view of that loss counts instead, with no
-//! statement of the user's.
+//! of the residual window. The app keeps it as soon as the client's registration at the new
+//! service has measured it, and the protocol's loss step writes it again with the loss's
+//! re-sends, in their one commit, both through one writer ([`loss_writes`]); a newer loss
+//! replaces it and drops the user's statements about the older one, an older one leaves it.
+//! A backup carries it, with those statements; an app restored from a backup taken before it
+//! learned of the loss writes it again when it follows the loss. While the client follows a
+//! newer loss than the one kept, before its registration has measured the window, the
+//! client's view of that loss counts instead, with no statement of the user's. A recorded
+//! loss (`p/rl`) no kept or followed boundary covers leaves history unverified.
 //!
 //! An uncertain one-time request stays in doubt, whichever own app attempted it or may have, this
 //! app included, until its claim at the new service shows it SETTLED or the user states that
@@ -35,7 +37,11 @@
 //! joined, plus the residual window with the largest offset Dispatch wire 7.3 allows between
 //! two services' times, four tolerances and one minute, as the end of the loss's window, and
 //! keeps it, in its backup too, never moving it ([`Paykit::keep_added_app_loss`]). Until it
-//! has it, every obligation is in doubt.
+//! has it, every obligation is in doubt. An app restored from a backup taken after its
+//! client moved to the new generation but before its registration measured the window holds
+//! nothing that tells it from an added app, and takes the same window: from a service time
+//! after the declaration, with the widest offset, so never shorter than the window its
+//! registration would have measured within that offset.
 //! An app that followed the loss keeps its loss bound: the later of the window it keeps plus
 //! the clock tolerance and the declaration plus that widest residual window, never lowered.
 //! The block floor needs rewriting while it is below that bound (`crate::floor`), which holds
@@ -234,15 +240,30 @@ pub(crate) fn loss_writes(
 ) -> std::result::Result<Vec<LocalWrite>, StoreFailure> {
     let kept = state::view_get::<LossBoundary>(view, key::LOSS_BOUNDARY)
         .map_err(crate::protocol::view_failure)?;
-    let boundary = LossBoundary::of(loss).over(kept.as_ref());
-    let mut writes = writes_over(kept, boundary).map_err(crate::protocol::view_failure)?;
+    let recorded =
+        state::view_get::<u64>(view, key::LOSS_RECORDED).map_err(crate::protocol::view_failure)?;
     let floor = state::view_get::<crate::floor::FloorKept>(view, key::FLOOR_KEPT)
         .map_err(crate::protocol::view_failure)?
         .unwrap_or_default();
+    window_writes(kept, recorded, floor, LossBoundary::of(loss))
+        .map_err(crate::protocol::view_failure)
+}
+
+/// The one writer of the loss window an app keeps (Paykit spec 7.3; Paykit wire 5.6,
+/// Rewriting the floor): `boundary`, a loss followed, over `kept` and `recorded`, the
+/// boundary and the recorded loss kept before it, with `floor`'s loss bound raised to it.
+/// The protocol's loss step writes through it, and so does the keep of a window the client
+/// has measured before that step runs ([`Paykit::keep_added_app_loss`]).
+fn window_writes(
+    kept: Option<LossBoundary>,
+    recorded: Option<u64>,
+    floor: crate::floor::FloorKept,
+    boundary: LossBoundary,
+) -> Result<Vec<LocalWrite>> {
+    let boundary = boundary.over(kept.as_ref());
+    let mut writes = writes_over(kept, recorded, boundary)?;
     if let Some(after) = bound_kept(floor, &boundary) {
-        writes.push(
-            state::local_put(key::FLOOR_KEPT, &after).map_err(crate::protocol::view_failure)?,
-        );
+        writes.push(state::local_put(key::FLOOR_KEPT, &after)?);
     }
     Ok(writes)
 }
@@ -264,19 +285,25 @@ fn bound_kept(
 }
 
 /// The writes of [`loss_writes`] for `boundary`, the loss followed, over `kept`, the boundary
-/// kept before it. The one window the app keeps is the later of theirs, never moved earlier
-/// (Paykit spec 7.3).
-fn writes_over(kept: Option<LossBoundary>, boundary: LossBoundary) -> Result<Vec<LocalWrite>> {
+/// kept before it, and `recorded`, the loss recorded, each judged by itself: the newer of
+/// the two decides (Paykit spec 6, 7.3). The one window the app keeps is the later of
+/// theirs, never moved earlier.
+fn writes_over(
+    kept: Option<LossBoundary>,
+    recorded: Option<u64>,
+    boundary: LossBoundary,
+) -> Result<Vec<LocalWrite>> {
     let boundary = boundary.over(kept.as_ref());
     let put = || state::local_put(key::LOSS_BOUNDARY, &boundary);
     // The recorded loss, never lowered: an older loss writes nothing at all.
-    let recorded = || state::local_put(key::LOSS_RECORDED, &boundary.generation);
-    Ok(match kept {
-        Some(kept) if kept.generation > boundary.generation => Vec::new(),
-        Some(kept) if kept.generation == boundary.generation => vec![put()?, recorded()?],
+    let recorded_put = || state::local_put(key::LOSS_RECORDED, &boundary.generation);
+    let newest = kept.map(|kept| kept.generation).max(recorded);
+    Ok(match newest {
+        Some(newest) if newest > boundary.generation => Vec::new(),
+        Some(newest) if newest == boundary.generation => vec![put()?, recorded_put()?],
         _ => vec![
             put()?,
-            recorded()?,
+            recorded_put()?,
             LocalWrite::DeletePrefix {
                 prefix: key::NOT_PAID_BEFORE_LOSS.as_bytes().to_vec(),
             },
@@ -376,8 +403,8 @@ fn statement_refused(state: LossState, loss: &LossBoundary) -> Option<Refusal> {
             })
         }
         LossState::Decisive(_) => Some(Refusal::NotNow(crate::NotNowReason::ReadAgain(
-            "Paykit spec 7.3: the provider loss followed has no step run yet, so nothing is in \
-             doubt after it",
+            "Paykit spec 7.3: the provider loss followed has no window measured yet, so nothing \
+             is in doubt after it",
         ))),
         LossState::Unverified {
             chain_gap: true, ..
@@ -493,13 +520,9 @@ impl Paykit {
         let recovery_from = self.app.own_identity().body().recovery_from;
         let uncovered_identity = recovery_from
             .is_some_and(|from| real.as_ref().is_none_or(|d| d.boundary.generation <= from));
-        // Only check `p/rl` when a boundary or identity recovery is already known, avoiding an
-        // extra store read on warm non-loss paths.
-        let recorded = if real.is_some() || recovery_from.is_some() {
-            self.local_get::<u64>(key::LOSS_RECORDED).await?
-        } else {
-            None
-        };
+        // The recorded loss is read by itself: one no kept or followed boundary covers
+        // leaves history unverified, whatever else the app holds (Paykit spec 6, 7.3).
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
         let uncovered_recorded =
             recorded.is_some_and(|gen| real.as_ref().is_none_or(|d| d.boundary.generation < gen));
         let chain_gap = self.chain_gap();
@@ -525,6 +548,7 @@ impl Paykit {
         let Some(lost) = self.app.own_identity().body().recovery_from else {
             return Ok(());
         };
+        self.keep_measured_loss().await?;
         let Some(first_ms) = self.service_time() else {
             return Ok(());
         };
@@ -540,10 +564,53 @@ impl Paykit {
             return Ok(());
         }
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
-        let writes = writes_over(kept, LossBoundary::added_after(generation, first_ms))?;
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
+        let writes = writes_over(
+            kept,
+            recorded,
+            LossBoundary::added_after(generation, first_ms),
+        )?;
         self.app
             .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
             .await?;
+        Ok(())
+    }
+
+    /// Keep the window of the loss the client follows as soon as its registration has
+    /// measured it, before the protocol's loss step runs (Paykit spec 7.3: the window an
+    /// app knows is kept, in its backup too). The client's backup leaves out a recovery
+    /// before that step, so a backup or an in-place restore meanwhile would otherwise lose
+    /// the window. Written by the one writer of the window ([`window_writes`]); the step
+    /// then finds the same loss kept and keeps the user's statements about it.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept loss that doesn't read.
+    async fn keep_measured_loss(&mut self) -> Result<()> {
+        let Some(info) = self.app.recovery_info().await? else {
+            return Ok(());
+        };
+        // Before the registration the declaration isn't known, and nothing is measured.
+        if info.loss.declared_at_ms == 0 {
+            return Ok(());
+        }
+        let following = LossBoundary::of(&info.loss);
+        let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
+        if kept.is_some_and(|kept| {
+            kept.generation > following.generation
+                || (kept.generation == following.generation
+                    && kept.uncertain_until_ms >= following.uncertain_until_ms)
+        }) {
+            return Ok(());
+        }
+        let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
+        let floor = self.floor_kept().await?;
+        let writes = window_writes(kept, recorded, floor, following)?;
+        if !writes.is_empty() {
+            self.app
+                .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                .await?;
+        }
         Ok(())
     }
 
@@ -694,9 +761,10 @@ impl Paykit {
     /// leaves the obligation in doubt. The statement holds for the loss it was given after;
     /// a newer loss puts the obligation in doubt again. Without a loss kept, it is refused
     /// and nothing is written: no loss followed leaves nothing in doubt, and a statement given
-    /// before the loss's step has run would be dropped by that step, the loss being newer
-    /// than any kept. The statement is of `loss` alone: an answer that comes once another
-    /// loss decides, a newer one kept or one followed before its step has run, is refused
+    /// before the loss's window is kept, at the client's registration, would be dropped when
+    /// it is, the loss being newer than any kept. The statement is of `loss` alone: an answer
+    /// that comes once another loss decides, a newer one kept or one followed before its
+    /// window is kept, is refused
     /// and writes nothing, so it never ends the doubt of a loss the user wasn't shown.
     /// A Billing Period of an earlier subscription stays held pending its payment history.
     ///
@@ -705,7 +773,7 @@ impl Paykit {
     /// [`crate::Refusal::LossChanged`] when `loss` isn't the loss that decides the doubt now,
     /// with the one that does; [`crate::Refusal::Usage`] while the app follows no provider
     /// loss, so nothing is in doubt after one; [`crate::Refusal::NotNow`] while the one
-    /// followed, `loss`, has no step run yet; [`crate::Refusal::HeldForUser`] while chain
+    /// followed, `loss`, has no window kept yet; [`crate::Refusal::HeldForUser`] while chain
     /// continuity or the provider loss boundary is unverified.
     /// [`crate::PaykitError::Lib`] for a certificate Paykit refuses; a store failure.
     pub async fn confirm_not_paid_before_loss(
@@ -957,12 +1025,12 @@ mod tests {
             ..at(3)
         };
         assert_eq!(
-            writes_over(Some(at(2)), newer).unwrap(),
+            writes_over(Some(at(2)), None, newer).unwrap(),
             vec![put(newer), recorded(newer), statements_dropped()]
         );
         // The first loss the app keeps drops any statement as well.
         assert_eq!(
-            writes_over(None, at(2)).unwrap(),
+            writes_over(None, None, at(2)).unwrap(),
             vec![put(at(2)), recorded(at(2)), statements_dropped()]
         );
     }
@@ -974,14 +1042,30 @@ mod tests {
             ..at(2)
         };
         assert_eq!(
-            writes_over(Some(at(2)), again).unwrap(),
+            writes_over(Some(at(2)), None, again).unwrap(),
             vec![put(again), recorded(again)]
         );
     }
 
     #[test]
     fn test_loss_writes_older_loss_writes_nothing() {
-        assert!(writes_over(Some(at(3)), at(2)).unwrap().is_empty());
+        assert!(writes_over(Some(at(3)), None, at(2)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_loss_writes_judge_the_recorded_loss_by_itself() {
+        // Paykit spec 6, 7.3: a recorded loss newer than the one followed writes nothing,
+        // with no boundary kept too; one at the same generation keeps the statements.
+        assert!(writes_over(None, Some(3), at(2)).unwrap().is_empty());
+        assert!(writes_over(Some(at(2)), Some(3), at(2)).unwrap().is_empty());
+        assert_eq!(
+            writes_over(None, Some(2), at(2)).unwrap(),
+            vec![put(at(2)), recorded(at(2))]
+        );
+        assert_eq!(
+            writes_over(None, Some(1), at(2)).unwrap(),
+            vec![put(at(2)), recorded(at(2)), statements_dropped()]
+        );
     }
 
     #[test]
@@ -1078,7 +1162,7 @@ mod tests {
         };
         assert_eq!(second.over(Some(&joined)), kept);
         assert_eq!(
-            writes_over(Some(joined), second).unwrap(),
+            writes_over(Some(joined), None, second).unwrap(),
             vec![put(kept), recorded(kept), statements_dropped()]
         );
         let later = LossBoundary {
@@ -1092,7 +1176,7 @@ mod tests {
             ..at(2)
         };
         assert_eq!(
-            writes_over(Some(at(2)), again).unwrap(),
+            writes_over(Some(at(2)), None, again).unwrap(),
             vec![put(at(2)), recorded(at(2))]
         );
     }

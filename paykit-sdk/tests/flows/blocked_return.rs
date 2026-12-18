@@ -6812,3 +6812,62 @@ async fn test_blocked_return_owed_raise_holds_no_payment_by_hand() {
     assert!(unblock_raise_owed(&wallet).await);
     assert_eq!(w.rail.all_executions().len(), 3);
 }
+
+#[tokio::test]
+async fn test_blocked_return_rewrite_for_one_raise_carries_every_raise_owed() {
+    // Paykit wire 5.6, Rewriting the floor: a rewrite carries the highest raise this app
+    // owes, whichever raise it is written for. The wallet saw a floor an hour ahead and owes
+    // another app's unblock's raise two hours ahead, and the floor stops reading. The user's
+    // unblock of carol writes its own raise, the latest read plus the tolerance, as the
+    // rewrite: the floor another app reads after it is the owed raise's.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    wallet.block(&w.carol_id()).await.unwrap();
+    let mut other = w
+        .join(
+            &w.alice,
+            "other",
+            AppScopes::new().pay().contacts().build().unwrap(),
+        )
+        .await;
+    let seen = w.clock.now_ms() + 60 * MINUTE_MS;
+    let owed = w.clock.now_ms() + 120 * MINUTE_MS;
+    other
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(seen)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&wallet).await, Some(seen));
+    other
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    put_pending_unblocks(&mut wallet, owed, &[w.bob_id()]).await;
+    // The owed raise's own write fails, so only the unblock's write lands.
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
+    let _ = wallet.receive(None).await;
+    let _ = wallet.unblock(&w.carol_id()).await;
+    other.receive(None).await.unwrap();
+    let floor = shared_floor(&other).await;
+    assert!(
+        floor.is_some_and(|floor| floor >= owed),
+        "{floor:?} below {owed}"
+    );
+}

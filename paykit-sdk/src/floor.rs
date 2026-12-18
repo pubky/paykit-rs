@@ -1210,7 +1210,10 @@ impl Paykit {
         let held = self.app.shared_record(&key).await?;
         let (floor, to) = match (shared, to_ms) {
             (SharedFloor::Rewrite(floor), _) => {
-                let at = self.rewrite_to().await?;
+                // Every rewrite carries the highest raise this app owes, whichever raise or
+                // none it writes for (Paykit wire 5.6, Rewriting the floor).
+                let owed = self.owed_raises().await?.to_ms;
+                let at = self.rewrite_to().await?.max(owed.unwrap_or(0));
                 (floor, floor.max(to_ms).map_or(at, |floor| floor.max(at)))
             }
             (SharedFloor::Known(_), None) => return Ok(None),
