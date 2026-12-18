@@ -3647,12 +3647,21 @@ impl Paykit {
     /// [`Paykit::journal`], each entry with the facts laid over it ([`AttemptFacts`]): the
     /// one read of the whole journal.
     pub(crate) async fn journal_with_facts(&self) -> Result<Vec<(JournalEntry, AttemptFacts)>> {
+        Ok(self.journal_and_loose_facts().await?.0)
+    }
+
+    /// [`Paykit::journal_with_facts`], and the facts no journal entry holds, from the same two
+    /// scans.
+    pub(crate) async fn journal_and_loose_facts(
+        &self,
+    ) -> Result<(Vec<(JournalEntry, AttemptFacts)>, Vec<AttemptFacts>)> {
         let mut facts: HashMap<String, state::StoredFacts> = self
             .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
             .await?
             .into_iter()
             .collect();
-        self.local_scan::<state::StoredEntry>(key::JOURNAL)
+        let journal = self
+            .local_scan::<state::StoredEntry>(key::JOURNAL)
             .await?
             .into_iter()
             .map(|(_, stored)| {
@@ -3667,7 +3676,12 @@ impl Paykit {
                     ),
                 ))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        let loose = facts
+            .into_values()
+            .map(state::StoredFacts::into_facts)
+            .collect();
+        Ok((journal, loose))
     }
 
     /// Every journal entry of `obligation`, each read with the facts laid over it

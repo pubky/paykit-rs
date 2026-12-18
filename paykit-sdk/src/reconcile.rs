@@ -358,7 +358,9 @@ impl Paykit {
             doubtful: Vec::new(),
             payer_skipped: !payer_pass,
         };
-        let journal = self.journal().await?;
+        // The journal, and the facts no entry holds, whose doubts this pass may retire.
+        let (journal, loose) = self.journal_and_loose_facts().await?;
+        let journal: Vec<JournalEntry> = journal.into_iter().map(|(entry, _)| entry).collect();
         let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
@@ -579,7 +581,7 @@ impl Paykit {
             });
         }
         // The doubts no reader can consult any more go (Paykit spec 7.2).
-        self.retire_doubts(claims_read, payer_pass).await?;
+        self.retire_doubts(loose, claims_read, payer_pass).await?;
         // Every own attempt on the payer's obligations was read: new attempts may follow
         // once reconcile mode ends.
         if payer_pass {
@@ -591,8 +593,10 @@ impl Paykit {
 
     /// Retire each doubt a running payment left that no reader can consult any more
     /// ([`crate::journal::AttemptFacts::running_seen`]), for an attempt no journal entry
-    /// holds: its claim is settled, by this app's settled mark or a claim read, or no longer
-    /// lists the attempt, or is gone. `read` holds the claims this pass read; any other
+    /// holds (`loose`, read with the journal): its claim is settled, by this app's settled
+    /// mark or a claim read, or no longer lists the attempt, or is gone. A doubt raised later
+    /// in the same pass is on an attempt the claim shows open or `unknown`, which no end
+    /// retires yet. `read` holds the claims this pass read; any other
     /// claim a doubt names is read here, where the app may read claims (`may_read`).
     /// Nothing else ends a doubt: not age, and not the attempt showing `failed` on a claim
     /// not settled, which the check before a new payment still judges with it (Paykit spec
@@ -600,22 +604,13 @@ impl Paykit {
     /// entry, and the entry's prune leaves it here.
     pub(crate) async fn retire_doubts(
         &mut self,
+        loose: Vec<crate::journal::AttemptFacts>,
         mut read: HashMap<[u8; 32], Option<ClaimSeen>>,
         may_read: bool,
     ) -> Result<()> {
-        let journaled: HashSet<String> = self
-            .local_scan::<crate::state::StoredEntry>(key::JOURNAL)
-            .await?
+        let doubts: Vec<(crate::journal::AttemptFacts, [u8; 32])> = loose
             .into_iter()
-            .map(|(attempt, _)| attempt)
-            .collect();
-        let doubts: Vec<(crate::journal::AttemptFacts, [u8; 32])> = self
-            .local_scan::<crate::state::StoredFacts>(key::ATTEMPT_FACTS)
-            .await?
-            .into_iter()
-            .filter(|(attempt, _)| !journaled.contains(attempt))
-            .filter_map(|(_, stored)| {
-                let facts = stored.into_facts();
+            .filter_map(|facts| {
                 let claim = facts.running_seen?.obligation;
                 Some((facts, claim))
             })

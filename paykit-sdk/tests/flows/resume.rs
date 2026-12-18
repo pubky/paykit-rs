@@ -5324,6 +5324,111 @@ async fn test_resume_failed_attempt_doubt_kept_until_its_claim_settles() {
     assert!(crate::local_state::held(&restored, &facts).await.is_none());
 }
 
+/// A request without a deadline: the user marks the attempt `failed` a day after it started,
+/// and the method's history then shows the payment running, so a new payment is refused. The
+/// history no longer lists it, and a second past `MAX_CLAIM_AGE_MS` from the journaling the
+/// finished entry is pruned, while the claim, which counts from its own last entry, still lists the
+/// attempt `failed` and is not settled (Dispatch spec 6.3): the doubt outlives the entry, and a
+/// new payment is still refused, never made a second time (Paykit spec 7.1, 7.2).
+#[tokio::test]
+async fn test_resume_failed_attempt_doubt_outlives_its_entry_past_the_claim_age() {
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+    let w = World::new();
+    // The method keeps its history two days.
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(2 * DAY_MS)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let mut unexpiring = draft("1", w.clock.now_ms());
+    unexpiring.proposal_expires_at_ms = None;
+    let request = request_from(&mut shop, w.alice_id(), unexpiring).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    w.clock.advance_ms(DAY_MS);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
+    let refused = |outcome: &paykit_sdk::Result<PayOutcome>| {
+        matches!(
+            outcome,
+            Err(paykit_sdk::PaykitError::Refused(Refusal::MayBePaid { .. }))
+        )
+    };
+    // The history shows the payment running: a new payment is refused, and the doubt kept.
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(refused(&again), "{again:?}");
+    let facts = format!("jf/{}", attempt_id.to_text());
+    assert!(crate::local_state::held(&wallet, &facts).await.is_some());
+    w.rail.forget_history(&attempt_id);
+    w.rail.forget_handoff_answer(&attempt_id);
+    // Past the journaling's `MAX_CLAIM_AGE_MS`, under a renewed certificate.
+    let me = wallet.app_id();
+    let old = wallet.app().cert().clone();
+    let renewed = crate::certificate::renew(
+        &w,
+        me,
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+        pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS - DAY_MS - 60_000,
+    );
+    crate::certificate::list(&w, me, &old, &renewed);
+    let _ = wallet.receive(None).await;
+    wallet.receive(None).await.unwrap();
+    // A minute before: the entry is kept, and a new payment refused.
+    let resumed = wallet.resume_payments().await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(refused(&again), "{again:?}");
+    // A second past.
+    w.clock.advance_ms(61_000);
+    wallet.receive(None).await.unwrap();
+    let resumed = wallet.resume_payments().await;
+    assert!(resumed.is_ok(), "{resumed:?}");
+    let entry = format!("j/{}", attempt_id.to_text());
+    assert!(
+        crate::local_state::held(&wallet, &entry).await.is_none(),
+        "the entry is pruned"
+    );
+    assert!(crate::local_state::held(&wallet, &facts).await.is_some());
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(refused(&again), "{again:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 /// The user marks a payment `unknown` after the method's two-day history showed it running,
 /// on a request with a one-day deadline. Past the history's window, the deadline and the
 /// Dispatch's 30 days, the finished entry is pruned while the claim still holds the attempt

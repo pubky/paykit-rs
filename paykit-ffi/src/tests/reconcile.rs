@@ -829,7 +829,7 @@ async fn late_paid_for_a_closed_maker(world: &World) -> TestResult {
         .await?
         .request
         .ok_or("missing request")?;
-    let request_ref = RequestRef::try_from(request.clone())?;
+    let request_ref = request;
     receive(&wallet, 0).await?;
     let paying =
         Box::pin(wallet.pay_request(request.into(), crate::PaymentOptions::default())).await?;
