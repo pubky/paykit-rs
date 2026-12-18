@@ -1723,16 +1723,22 @@ async fn test_stored_write_kept_after_a_preflight_failure_waits_and_lands() {
     assert_eq!(kept(&wallet, "se/").await.len(), 1);
     w.clock.advance_ms(paykit_sdk::KEPT_MESSAGE_MS);
     wallet.app_mut().receive(None).await.unwrap();
-    // Right after the receive's own read, the held service time ages past a day, so the
-    // write's first send reads it again, and that read is refused.
+    // Right after the receive's last read before the write, the held service time ages past
+    // a day, so the write's first send reads it again, and that read is refused. That last
+    // read is of the lists, after the receive's own: the deny list gap the client told
+    // leaves the copy of the flagged senders behind them, so they are read before a stored
+    // request is placed.
     let clock = std::sync::Arc::clone(&w.clock);
     let dispatch = std::sync::Arc::clone(w.alice.dispatch());
+    let then = std::sync::Arc::clone(&reads);
     reads.after_read("feed", move || {
-        clock.advance_ms(24 * 60 * 60 * 1000 + 1);
-        dispatch.fail_next(Fault::Error {
-            path: "feed".into(),
-            code: ErrorCode::BadSignature,
-            current: serde_json::Value::Null,
+        then.after_read("allow", move || {
+            clock.advance_ms(24 * 60 * 60 * 1000 + 1);
+            dispatch.fail_next(Fault::Error {
+                path: "feed".into(),
+                code: ErrorCode::BadSignature,
+                current: serde_json::Value::Null,
+            });
         });
     });
     wallet.receive(None).await.unwrap();
