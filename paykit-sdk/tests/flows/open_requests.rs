@@ -673,6 +673,55 @@ async fn test_open_requests_request_seen_paid_without_its_sighting_is_a_corrupt_
 }
 
 #[tokio::test]
+async fn test_open_requests_request_seen_signed_done_then_without_a_sighting_is_a_corrupt_store() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // A valid signed `done` named first decides nothing alone: every attempt the record
+    // names is read, and the next has no facts.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[(ATTEMPT, Some("signed_done")), (OTHER_ATTEMPT, None)],
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(
+        parked[0].reason,
+        pubky_dispatch_client::app::ParkReason::StoreRejected
+    );
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_seen_signed_done_then_of_another_obligation_held() {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    // The record names a valid signed `done`, then an attempt whose facts are of another
+    // obligation: the store breaks its rule, and the stored request stays stored.
+    let obligation = obligation_of(&wallet, &request, 0);
+    let another = obligation_of(&wallet, &request, 1_769_817_600);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[(ATTEMPT, Some("signed_done")), (OTHER_ATTEMPT, None)],
+    )
+    .await;
+    mark_seen_paid(
+        &mut wallet,
+        another,
+        &[(OTHER_ATTEMPT, Some("signed_done"))],
+    )
+    .await;
+    assert!(wallet.receive(None).await.is_err());
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
 async fn test_open_requests_stored_recurring_request_with_a_period_seen_signed_done_written() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
