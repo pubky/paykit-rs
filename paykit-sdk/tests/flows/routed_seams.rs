@@ -313,13 +313,14 @@ async fn test_staged_commit_pending_holds_open_across_resume_then_fails_cleanly(
         PayeeStatus::Requested
     );
 
-    // Calling fail_staged_attempt again on a finished attempt is refused as Usage.
+    // Calling fail_staged_attempt again on the attempt that ended unfunded answers that it
+    // is resolved.
     let again = wallet
         .fail_staged_attempt(attempt_id, "again".into())
         .await
-        .unwrap_err();
+        .unwrap();
     assert!(
-        matches!(again.refusal(), Some(Refusal::Usage(_))),
+        matches!(again, PayOutcome::Resolved { attempt_id: id, .. } if id == attempt_id),
         "{again:?}"
     );
 
@@ -1468,4 +1469,1619 @@ async fn test_executor_hook_skips_authorization_when_only_incompatible_transfer_
     );
     assert!(!called_period_staged.load(Ordering::SeqCst));
     assert!(!period_commit_called.load(Ordering::SeqCst));
+}
+
+// ---------------------------------------------------------------------------------------
+// The handoff window of an attempt that waits before its handoff (Paykit spec 7.2 step 1)
+
+/// A payment of `draft` by hand, journaled waiting on a staged commit, with a two-day
+/// `orphan_after`. Returns the wallet, the shop, the request and the attempt.
+async fn waiting(
+    w: &World,
+    draft: RequestDraft,
+) -> (
+    paykit_sdk::Paykit,
+    paykit_sdk::Paykit,
+    paykit_sdk::RequestRef,
+    AttemptId,
+) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    (wallet, shop, request, attempt_id)
+}
+
+/// The payer record of `request` holds no acceptance and no proof: nothing was sent.
+async fn no_acceptance(wallet: &mut paykit_sdk::Paykit, request: &paykit_sdk::RequestRef) {
+    wallet.flush().await.unwrap();
+    let value = crate::outcome_record::record_value(wallet, request)
+        .await
+        .unwrap();
+    assert!(value["response"].is_null(), "{value}");
+    assert!(value["proof"].is_null(), "{value}");
+}
+
+/// The shop cancels its one sent request, and the wallet receives the cancellation.
+async fn shop_cancels(wallet: &mut paykit_sdk::Paykit, shop: &mut paykit_sdk::Paykit) {
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+}
+
+fn attempt_failed_for(error: &PaykitError, why: &Refusal) -> bool {
+    matches!(error.refusal(), Some(Refusal::AttemptFailed(inner)) if **inner == *why)
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_ended_after_the_allowance_hands_off_once() {
+    // (c): the attempt waits past the allowance before the handoff; another own app told to
+    // pay meanwhile finds it open; told to go on, the wallet renews its view and pays once,
+    // and only then does the payee see the acceptance.
+    let w = World::new();
+    let (mut wallet, mut shop, request, attempt_id) =
+        waiting(&w, draft("0.08", w.clock.now_ms())).await;
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    let other = phone
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(other.refusal().is_some(), "{other:?}");
+    assert!(w.rail.all_executions().is_empty());
+    no_acceptance(&mut wallet, &request).await;
+    w.clock.advance_ms(20 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(funded, PayOutcome::Paid { attempt_id: id, .. } if id == attempt_id),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+    wallet.flush().await.unwrap();
+    let value = crate::outcome_record::record_value(&mut wallet, &request)
+        .await
+        .unwrap();
+    assert!(!value["response"].is_null(), "{value}");
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::ProofReceived
+    );
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_cancelled_before_going_on_written_failed() {
+    // (g): the payee's cancellation reaches the wallet while the attempt waits, before the
+    // allowance has passed: the handoff that ends the wait is never made.
+    let w = World::new();
+    let (mut wallet, mut shop, request, attempt_id) =
+        waiting(&w, draft("0.09", w.clock.now_ms())).await;
+    shop_cancels(&mut wallet, &mut shop).await;
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::Cancelled),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+    let view = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(view.stage, Stage::Finished);
+    assert!(!view.commit_pending);
+    no_acceptance(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_cancelled_written_failed_at_the_resume() {
+    // (d): the wallet starts again after the allowance, and the cancellation has reached it:
+    // the resume writes the waiting attempt `failed`, and nothing goes on.
+    let w = World::new();
+    let (mut wallet, mut shop, request, attempt_id) =
+        waiting(&w, draft("0.10", w.clock.now_ms())).await;
+    w.clock.advance_ms(20 * 60_000);
+    shop_cancels(&mut wallet, &mut shop).await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    let again = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(resolved(&again, attempt_id), "{again:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+    no_acceptance(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_past_the_payment_deadline_written_failed() {
+    // (f): the request's payment deadline passes while the attempt waits: the payee would
+    // credit nothing, so the funding pays nothing and writes the attempt `failed`.
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, _, request, attempt_id) = waiting(
+        &w,
+        draft("0.11", now).with_payment_deadline_ms(now + 30 * 60_000),
+    )
+    .await;
+    w.clock.advance_ms(31 * 60_000);
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+    no_acceptance(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_past_the_payment_deadline_written_failed_at_the_resume() {
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, _, _, attempt_id) = waiting(
+        &w,
+        draft("0.12", now).with_payment_deadline_ms(now + 30 * 60_000),
+    )
+    .await;
+    // Before the deadline the resume leaves it waiting.
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    w.clock.advance_ms(31 * 60_000);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_past_the_proposal_expiry_hands_off() {
+    // (j): a proposal expiry that passes after the `attempt` stops nothing; the payment
+    // deadline hasn't passed, so the wait ends with the handoff.
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, mut shop, _, attempt_id) = waiting(
+        &w,
+        draft("0.13", now)
+            .with_proposal_expires_at_ms(now + 10 * 60_000)
+            .with_payment_deadline_ms(now + 2 * HOUR_MS),
+    )
+    .await;
+    w.clock.advance_ms(20 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(
+        matches!(funded, PayOutcome::Paid { attempt_id: id, .. } if id == attempt_id),
+        "{funded:?}"
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.payee_activity().await.unwrap()[0].status,
+        PayeeStatus::ProofReceived
+    );
+}
+
+#[tokio::test]
+async fn test_handoff_window_agreement_after_the_allowance_renews_the_view() {
+    // The agreement comes after the allowance since the `attempt`: the wait ends on a view
+    // renewed after it, so the handoff goes.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.14", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let clock = Arc::clone(&w.clock);
+    let outcome = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            move |_staged| async move {
+                clock.advance_ms(20 * 60_000);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_agreement_after_the_payment_deadline_written_failed() {
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("0.15", now).with_payment_deadline_ms(now + 60_000),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let clock = Arc::clone(&w.clock);
+    let refused = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            move |_staged| async move {
+                clock.advance_ms(2 * 60_000);
+                CommitOutcome::Proceed
+            },
+        )
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+    no_acceptance(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_handoff_window_unknown_waiting_attempt_written_failed_on_its_claim() {
+    // Another own app resolved the orphaned waiting attempt `unknown`: its owner, which
+    // never handed it off, reports it `failed` on the claim.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.16", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let floor = orphan_floor_s(&w.rail.declaration());
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(floor),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    w.clock.advance_ms(floor * 1000 + 60_000);
+    phone
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            paykit_sdk::Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::AttemptFailed(_))),
+        "{refused:?}"
+    );
+    let claim = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.view.attempt(&attempt_id.to_bytes()).unwrap().outcome,
+        pubky_dispatch_core::claims::Outcome::Failed
+    );
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_ended_allowance_fails_the_waiting_attempt() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let request = request_from(&mut shop, payer.identity(), draft("60", w.clock.now_ms())).await;
+    payer.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = payer
+        .pay_under_allowance_staged(
+            &request,
+            &key,
+            |_ctx| async { ExecutorDecision::Allow(ExecutorPayOptions::default()) },
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    payer.end_allowance(&key).await.unwrap();
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_waiting_attempt_past_its_deadline_frees_the_allowance() {
+    // A waiting attempt past its payment deadline is written `failed` at the resume, which
+    // frees its reservation: a second payment the reservation would have left over the
+    // lifetime limit is made.
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let now = w.clock.now_ms();
+    let first = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("60", now).with_payment_deadline_ms(now + 30 * 60_000),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = payer
+        .pay_under_allowance_staged(
+            &first,
+            &key,
+            |_ctx| async {
+                ExecutorDecision::Allow(
+                    ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                )
+            },
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.clock.advance_ms(31 * 60_000);
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    let second = request_from(&mut shop, payer.identity(), draft("60", w.clock.now_ms())).await;
+    payer.receive(None).await.unwrap();
+    let paid = payer
+        .pay_under_allowance(&second, &key)
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_earlier_attempt_found_paid_ends_the_waiting_retry() {
+    // An earlier attempt the method reported failed is found made while its retry waits:
+    // the obligation is paid, and the retry is written `failed` without a call (Paykit spec
+    // 7.1, No new attempt once paid).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.17", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    let PayOutcome::Failed {
+        attempt_id: first, ..
+    } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("failed");
+    };
+    let PayOutcome::Pending {
+        attempt_id: retry, ..
+    } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.rail.complete_after_failure(&first);
+    let refused = wallet.fund_staged_attempt(retry).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&retry), 0);
+    assert_eq!(w.rail.executions(&first), 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_kept_cancellation_not_yet_recorded_written_failed() {
+    // The cancellation reached the wallet during the wait, but its placement in the record
+    // was refused, and the record no longer reads: the kept stop ends the wait as the
+    // record would (Paykit spec 8.1).
+    let w = World::new();
+    let (mut wallet, mut shop, request, attempt_id) =
+        waiting(&w, draft("0.19", w.clock.now_ms())).await;
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    // Another own app writes a value over the record that doesn't read: the kept stop
+    // still ends the wait.
+    let mut phone = w.wallet("phone").await;
+    crate::outcome_record::phone_writes(&mut phone, &request, Some(crate::outcome_record::INVALID))
+        .await;
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::Cancelled),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+/// The next `n` batches alice's Dispatch is sent are refused.
+fn refuse_batches(w: &World, n: usize) {
+    for _ in 0..n {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
+                current: Value::Null,
+            });
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_window_deadline_passed_by_service_time_alone_written_failed() {
+    // The device clock stands before the payment deadline; the service time read with the
+    // claim is past it.
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let store = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&store)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("0.20", now).with_payment_deadline_ms(now + 60_000),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    drop(wallet);
+    w.clock.advance_ms(60_001);
+    let mut wallet = w
+        .load_on_clock(&w.alice, store, app_id, w.device_clock(now))
+        .await;
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_wait_ended_at_the_deadline_millisecond_hands_off() {
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, _, _, attempt_id) = waiting(
+        &w,
+        draft("0.21", now).with_payment_deadline_ms(now + 30 * 60_000),
+    )
+    .await;
+    w.clock.advance_ms(30 * 60_000);
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.executions(&attempt_id), 1);
+}
+
+/// An automatic payment of `amount` under the Allowance, waiting on a staged commit.
+async fn waiting_under_allowance(
+    payer: &mut paykit_sdk::Paykit,
+    shop: &mut paykit_sdk::Paykit,
+    key: &[u8; 32],
+    draft: RequestDraft,
+) -> (paykit_sdk::RequestRef, AttemptId) {
+    let request = request_from(shop, payer.identity(), draft).await;
+    payer.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = payer
+        .pay_under_allowance_staged(
+            &request,
+            key,
+            |_ctx| async {
+                ExecutorDecision::Allow(
+                    ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                )
+            },
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    (request, attempt_id)
+}
+
+#[tokio::test]
+async fn test_handoff_window_allowance_ended_by_another_app_fails_the_waiting_attempt() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (_, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("60", w.clock.now_ms())).await;
+    let mut phone = Box::pin(w.join(
+        &w.alice,
+        "phone",
+        AppScopes::new().allowance().build().unwrap(),
+    ))
+    .await;
+    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    phone.end_allowance(&record).await.unwrap();
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::AllowanceEnded),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_manual_only_mark_fails_the_waiting_automatic_attempt() {
+    // Another own app marks the request manual only while the automatic payment waits: no
+    // automatic handoff can end the wait any more (Paykit spec 8.3).
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (request, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("60", w.clock.now_ms())).await;
+    let mut phone = w.wallet("phone").await;
+    phone.receive(None).await.unwrap();
+    let mut value = crate::outcome_record::record_value(&mut phone, &request)
+        .await
+        .unwrap();
+    value["manual_only"] = Value::Bool(true);
+    let marked = serde_json::to_vec(&value).unwrap();
+    crate::outcome_record::phone_writes(&mut phone, &request, Some(&marked)).await;
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_automatic_window_passed_fails_the_waiting_period_payment() {
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let request = request_from(
+        &mut shop,
+        payer.identity(),
+        draft("20", start).with_recurrence(schedule),
+    )
+    .await;
+    payer.receive(None).await.unwrap();
+    payer
+        .accept_subscription_under_allowance(&request, &key)
+        .await
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = payer
+        .pay_period_under_allowance_staged(
+            &request,
+            &period,
+            |_ctx| async {
+                ExecutorDecision::Allow(
+                    ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                )
+            },
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.clock.advance_ms(HOUR_MS);
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{resumed:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+/// A first attempt the method failed, then a retry by hand waiting on a staged commit,
+/// under a payment deadline a minute away; the method's history of the first then can't be
+/// read, and the deadline passes.
+async fn retry_past_its_deadline_unanswered(w: &World) -> (paykit_sdk::Paykit, AttemptId) {
+    let now = w.clock.now_ms();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let draft = draft("0.22", now).with_payment_deadline_ms(now + 60_000);
+    let request = request_from(&mut shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    let first = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    w.rail.set_lookup_unavailable(&first, true);
+    w.clock.advance_ms(60_001);
+    (wallet, attempt_id)
+}
+
+#[tokio::test]
+async fn test_handoff_window_unanswered_history_doesnt_keep_a_wait_past_its_deadline() {
+    // A stop that needs no answer from the method is judged before it is asked.
+    let w = World::new();
+    let (mut wallet, attempt_id) = retry_past_its_deadline_unanswered(&w).await;
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_unanswered_history_doesnt_keep_a_wait_past_its_deadline_at_resume() {
+    let w = World::new();
+    let (mut wallet, attempt_id) = retry_past_its_deadline_unanswered(&w).await;
+    let resumed = wallet.resume_payments().await;
+    let failed = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(failed.stage, Stage::Finished, "{resumed:?}");
+    assert!(!failed.commit_pending);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_resume_asks_the_method_once_about_an_earlier_failure() {
+    // A failed attempt beside its waiting retry: the resume asks the method about it once
+    // (Paykit spec 7.2).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0.24", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Fail);
+    let first = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let before = w.rail.lookups_asked(&first);
+    wallet.resume_payments().await.unwrap();
+    assert!(w.rail.lookups_asked(&first) - before <= 1);
+}
+
+#[tokio::test]
+async fn test_handoff_window_kept_period_cancellation_ends_the_wait_over_an_unreadable_record() {
+    // A Billing Period's payment waits; the seller's cancellation is kept but can't be
+    // placed, and another own app leaves the subscription record unreadable: the kept stop
+    // still ends the wait (Paykit spec 8.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let start = w.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("0.23", start).with_recurrence(schedule),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&request).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_period_staged(
+            &request,
+            &period,
+            PayOptions::default().with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("pending");
+    };
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    shop.cancel_sent_request(&record, None).await.unwrap();
+    refuse_batches(&w, 1);
+    wallet.receive(None).await.unwrap();
+    let mut phone = w.wallet("phone").await;
+    crate::outcome_record::phone_writes(&mut phone, &request, Some(crate::outcome_record::INVALID))
+        .await;
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::Cancelled),
+        "{refused:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_handoff_window_floor_kept_past_the_request_ends_the_automatic_wait() {
+    // An automatic payment waits; another own app unblocks a sender, raising the block floor
+    // past the request's creation, and the paying app keeps that floor: the floor never comes
+    // down, so the wait ends and the attempt is written `failed` (Paykit wire 5.6).
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (_, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("61", w.clock.now_ms())).await;
+    let mut contacts = Box::pin(w.join(
+        &w.alice,
+        "contacts",
+        AppScopes::new().pay().manage_contacts().build().unwrap(),
+    ))
+    .await;
+    contacts.app_mut().invite(&w.bob_id()).await.unwrap();
+    contacts.app_mut().deny(&w.bob_id()).await.unwrap();
+    contacts.receive(None).await.unwrap();
+    request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    contacts.receive(None).await.unwrap();
+    w.clock.advance_ms(11 * 60_000);
+    contacts.unblock(&w.bob_id()).await.unwrap();
+    contacts.receive(None).await.unwrap();
+    payer.receive(None).await.unwrap();
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(
+            &refused,
+            &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_allowance_conflicted_by_another_app_fails_the_waiting_attempt() {
+    // While the payment waits, another own app receives a conflicting response from the
+    // shop and records the Allowance conflicted: the executor's read when the wait ends
+    // finds it, and the wait ends as for an end (Paykit spec 8.3, "Conflicted").
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (_, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("62", w.clock.now_ms())).await;
+    let mut phone = Box::pin(w.join(
+        &w.alice,
+        "phone",
+        AppScopes::new().allowance().build().unwrap(),
+    ))
+    .await;
+    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    let held = phone.app().shared_record(&record).await.unwrap().unwrap();
+    let allowance = paykit_lib::records::AllowanceRecord::read(
+        held.content.value().unwrap(),
+        &phone.identity(),
+    )
+    .unwrap();
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[phone.app_id()],
+        "paykit.allowance_rejection",
+        vec![allowance.proposal.hash()],
+        serde_json::json!({ "allowance_id": allowance.allowance_id.as_str() })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    phone.receive(None).await.unwrap();
+    assert_eq!(
+        phone.allowance(&record).await.unwrap().status,
+        paykit_sdk::AllowanceStatus::Conflicted
+    );
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::AllowanceConflicted),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_handoff_window_allowance_ended_by_another_app_closes_the_wait_at_the_next_resume() {
+    // Another own app ends the Allowance while the payment waits. Once this app receives
+    // the end, the first resume writes the waiting attempt failed (Paykit spec 8.3).
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (_, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("63", w.clock.now_ms())).await;
+    let mut phone = Box::pin(w.join(
+        &w.alice,
+        "phone",
+        AppScopes::new().allowance().build().unwrap(),
+    ))
+    .await;
+    let record = phone.allowances().await.unwrap().pop().unwrap().record;
+    phone.end_allowance(&record).await.unwrap();
+    payer.receive(None).await.unwrap();
+    let resumed = payer.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+/// Whether `outcome` answers `attempt_id` resolved.
+fn resolved(outcome: &PayOutcome, attempt_id: AttemptId) -> bool {
+    matches!(outcome, PayOutcome::Resolved { attempt_id: id, .. } if *id == attempt_id)
+}
+
+/// Both staged calls answer `attempt_id`, whose wait ended before its handoff, resolved.
+async fn both_answer_resolved(wallet: &mut paykit_sdk::Paykit, attempt_id: AttemptId) {
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(resolved(&funded, attempt_id), "{funded:?}");
+    let failed = wallet
+        .fail_staged_attempt(attempt_id, "again".into())
+        .await
+        .unwrap();
+    assert!(resolved(&failed, attempt_id), "{failed:?}");
+}
+
+/// Whether `error` refuses a staged call as a usage error.
+fn usage_error(error: &paykit_sdk::PaykitError) -> bool {
+    matches!(error.refusal(), Some(Refusal::Usage(_)))
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_the_first_funding_ended_the_wait() {
+    // The call that ends the wait says why; every staged call after it answers that the
+    // attempt is resolved, nothing having been funded (Paykit spec 7.2).
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, _shop, _request, attempt_id) = waiting(
+        &w,
+        draft("0.27", now).with_payment_deadline_ms(now + 60_000),
+    )
+    .await;
+    w.clock.advance_ms(60_001);
+    let refused = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(&refused, &Refusal::DeadlinePassed),
+        "{refused:?}"
+    );
+    both_answer_resolved(&mut wallet, attempt_id).await;
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_a_resume_ended_the_wait() {
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let (mut wallet, _shop, _request, attempt_id) = waiting(
+        &w,
+        draft("0.28", now).with_payment_deadline_ms(now + 60_000),
+    )
+    .await;
+    w.clock.advance_ms(60_001);
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        resumed
+            .iter()
+            .any(|o| matches!(o, PayOutcome::Failed { attempt_id: a, .. } if *a == attempt_id)),
+        "{resumed:?}"
+    );
+    both_answer_resolved(&mut wallet, attempt_id).await;
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_another_app_resolved_the_attempt() {
+    // Another own app resolved the waiting attempt on its claim, and this app learns it from
+    // the first staged call, or from a resume (Paykit spec 7.2).
+    for resume_first in [false, true] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.31", w.clock.now_ms())).await;
+        let mut phone = w.wallet("phone").await;
+        phone.receive(None).await.unwrap();
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        phone
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                paykit_sdk::Resolution::Done,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        if resume_first {
+            wallet.resume_payments().await.unwrap();
+        }
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_its_own_user_resolved_the_attempt() {
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.32", w.clock.now_ms())).await;
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        wallet
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                resolution,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_while_the_failed_is_still_being_written() {
+    // `fail_staged_attempt` journals the failure, and the batch that writes `failed` is
+    // refused, as a crash before it would leave it: the entry still writes its `failed`, and
+    // both calls answer it resolved.
+    let w = World::new();
+    let (mut wallet, _shop, _request, attempt_id) =
+        waiting(&w, draft("0.29", w.clock.now_ms())).await;
+    refuse_batches(&w, 1);
+    assert!(wallet
+        .fail_staged_attempt(attempt_id, "not_found".into())
+        .await
+        .is_err());
+    let entry = wallet
+        .payments()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.attempt_id == attempt_id)
+        .unwrap();
+    assert_eq!(entry.stage, Stage::RailFailed);
+    both_answer_resolved(&mut wallet, attempt_id).await;
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_after_the_commit_stage_refused() {
+    // The commit stage refused the swap, so the attempt ended before its handoff: both
+    // staged calls answer it resolved, once its `failed` is written and while it is still
+    // being written (Paykit spec 7.2).
+    for refuse_the_failed in [false, true] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("0.33", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let outcome = wallet
+            .pay_request_staged(&request, PayOptions::default(), |_staged| {
+                if refuse_the_failed {
+                    refuse_batches(&w, 1);
+                }
+                async { CommitOutcome::Refused("liquidity_unavailable".into()) }
+            })
+            .await
+            .outcome;
+        let attempt_id = wallet.payments().await.unwrap().remove(0).attempt_id;
+        if refuse_the_failed {
+            assert!(outcome.is_err(), "{outcome:?}");
+            let entry = wallet.payments().await.unwrap().remove(0);
+            assert_eq!(entry.stage, Stage::RailFailed);
+        } else {
+            assert!(
+                matches!(outcome, Ok(PayOutcome::Failed { .. })),
+                "{outcome:?}"
+            );
+        }
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_while_a_kept_failed_batch_waits() {
+    // The wait ends past the payment deadline, by a funding call or by a resume, and the
+    // batch that writes `failed` can't connect, so it is kept. The journal shows the wait
+    // ended before that batch is built: the entry is never left fundable beside it, and both
+    // staged calls answer it resolved (Paykit spec 7.2).
+    for by_resume in [false, true] {
+        let w = World::new();
+        let now = w.clock.now_ms();
+        let (mut wallet, _shop, _request, attempt_id) = waiting(
+            &w,
+            draft("0.34", now).with_payment_deadline_ms(now + 60_000),
+        )
+        .await;
+        w.clock.advance_ms(60_001);
+        // A resume submits the kept batch again before it returns: it can't connect then
+        // either.
+        for _ in 0..if by_resume { 4 } else { 1 } {
+            w.alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: "/ops".into(),
+                    after: 0,
+                });
+        }
+        if by_resume {
+            let _ = wallet.resume_payments().await;
+        } else {
+            let kept = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+            assert!(kept.kept_batch().is_some(), "{kept:?}");
+        }
+        let entry = wallet
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == attempt_id)
+            .unwrap();
+        assert_eq!(entry.stage, Stage::RailFailed, "by resume: {by_resume}");
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+    }
+}
+
+/// A user's payment of a fresh request, handed off and then reported failed by the method,
+/// as a resume writes it. Returns the wallet, the request and the failed attempt.
+async fn manual_payment_failed(
+    w: &World,
+    amount: &str,
+) -> (paykit_sdk::Paykit, paykit_sdk::RequestRef, AttemptId) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft(amount, w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let first = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    w.rail.settle(&first, false);
+    wallet.resume_payments().await.unwrap();
+    (wallet, request, first)
+}
+
+#[tokio::test]
+async fn test_staged_manual_retry_ends_on_a_doubt_found_during_its_wait() {
+    // The user's retry is staged while the earlier attempt reads failed, so no doubt was
+    // confirmed. The method then reports that payment pending: funding the retry ends it
+    // unpaid, held for the user, and the user's next payment shows the doubt for
+    // confirmation (Paykit spec 7.1, 7.2 step 1).
+    for ends in [CommitOutcome::Proceed, CommitOutcome::Pending] {
+        let w = World::new();
+        let (mut wallet, request, first) = manual_payment_failed(&w, "0.35").await;
+        let rail = Arc::clone(&w.rail);
+        let proceed = matches!(ends, CommitOutcome::Proceed);
+        let staged = wallet
+            .pay_request_staged(&request, PayOptions::default(), move |_staged| {
+                rail.report_lookup_pending(&first);
+                async move { ends }
+            })
+            .await
+            .outcome;
+        let retry = wallet
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.attempt_id)
+            .find(|id| *id != first)
+            .unwrap();
+        let ended = if proceed {
+            staged.unwrap_err()
+        } else {
+            assert!(
+                matches!(staged, Ok(PayOutcome::Pending { .. })),
+                "{staged:?}"
+            );
+            wallet.fund_staged_attempt(retry).await.unwrap_err()
+        };
+        assert!(
+            attempt_failed_for(
+                &ended,
+                &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AttemptCheck(
+                    "Paykit spec 7.1: an earlier attempt's payment became doubtful while the payment waited",
+                )),
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(w.rail.pay_calls(&retry), 0);
+        both_answer_resolved(&mut wallet, retry).await;
+        let doubt = match wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome
+            .unwrap_err()
+            .refusal()
+        {
+            Some(Refusal::MayBePaid {
+                doubt: Some(doubt), ..
+            }) => *doubt.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(doubt.pending_at_method, vec![first]);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_manual_retry_pays_over_the_doubt_confirmed_when_staged() {
+    // The user confirmed the earlier attempt's pending payment when the retry was staged:
+    // the same doubt, found again when the wait ends, doesn't stop it (Paykit spec 7.1).
+    let w = World::new();
+    let (mut wallet, request, first) = manual_payment_failed(&w, "0.36").await;
+    w.rail.report_lookup_pending(&first);
+    let doubt = match wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap_err()
+        .refusal()
+    {
+        Some(Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) => *doubt.clone(),
+        other => panic!("{other:?}"),
+    };
+    let staged = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default().with_may_be_paid_confirmed(doubt),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = staged else {
+        panic!("{staged:?}");
+    };
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_staged_calls_answer_resolved_while_a_kept_resolution_waits() {
+    // The user resolves a waiting attempt and the batch that writes the resolution can't
+    // connect, so it is kept. The journal shows the wait ended before that batch went:
+    // funding it meanwhile hands nothing off, and both staged calls answer it resolved
+    // (Paykit spec 7.2).
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.37", w.clock.now_ms())).await;
+        let payment = wallet.payments().await.unwrap().remove(0);
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+        let kept = wallet
+            .resolve_attempt(
+                &payment.obligation,
+                attempt_id,
+                resolution,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(kept.kept_batch().is_some(), "{kept:?}");
+        let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+        assert!(resolved(&funded, attempt_id), "{resolution:?}: {funded:?}");
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{resolution:?}");
+        both_answer_resolved(&mut wallet, attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{resolution:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_staged_manual_retry_pays_over_a_confirmed_unknown_that_reads_failed() {
+    // The user confirmed an earlier attempt the claim showed `unknown` when the retry was
+    // staged. During the wait the user resolves it failed, and the method still reports it
+    // pending: that is the doubt already confirmed, so the retry is paid (Paykit spec 7.1).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let now = w.clock.now_ms();
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("0.38", now).with_proposal_expires_at_ms(now + 10 * 24 * HOUR_MS),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let first = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let obligation = wallet.payments().await.unwrap().remove(0).obligation;
+    w.clock.advance_ms(2 * 86_400_000 + 60_000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Unknown,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let doubt = match wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap_err()
+        .refusal()
+    {
+        Some(Refusal::MayBePaid {
+            doubt: Some(doubt), ..
+        }) => *doubt.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(doubt.unknown, vec![first]);
+    assert!(doubt.pending_at_method.is_empty(), "{doubt:?}");
+    let staged = wallet
+        .pay_request_staged(
+            &request,
+            PayOptions::default()
+                .with_may_be_paid_confirmed(doubt)
+                .with_orphan_after_s(2 * 86_400),
+            |_staged| async { CommitOutcome::Pending },
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = staged else {
+        panic!("{staged:?}");
+    };
+    wallet
+        .resolve_attempt(
+            &obligation,
+            first,
+            paykit_sdk::Resolution::Failed,
+            UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap();
+    assert!(matches!(funded, PayOutcome::Paid { .. }), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
+#[tokio::test]
+async fn test_staged_calls_refuse_an_attempt_that_went_to_its_handoff() {
+    // Handed to the method, which refused it, so nothing started; and one in flight. The
+    // journal shows the handoff, so neither is answered resolved (Paykit spec 7.2).
+    for behaviour in [
+        paykit_sdk::rail::Behaviour::Refuse,
+        paykit_sdk::rail::Behaviour::Hang,
+    ] {
+        let w = World::new();
+        let (mut wallet, _shop, _request, attempt_id) =
+            waiting(&w, draft("0.30", w.clock.now_ms())).await;
+        w.rail.next(behaviour);
+        let _ = wallet.fund_staged_attempt(attempt_id).await;
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+        let funded = wallet.fund_staged_attempt(attempt_id).await.unwrap_err();
+        assert!(usage_error(&funded), "{funded:?}");
+        let failed = wallet
+            .fail_staged_attempt(attempt_id, "again".into())
+            .await
+            .unwrap_err();
+        assert!(usage_error(&failed), "{failed:?}");
+    }
+}
+
+/// The commit stage of a staged executor payment whose host records its own funding before
+/// it asks for the handoff, as a swap does: the method's account inventory lists the
+/// waiting attempt pending. The wait then ends in the commit when `proceed`, or stays for
+/// `fund_staged_attempt`.
+fn funding_recorded_first(
+    rail: Arc<paykit_sdk::rail::FakeRail>,
+    proceed: bool,
+) -> impl FnOnce(StagedAttempt) -> std::future::Ready<CommitOutcome> + Send {
+    move |staged| {
+        rail.report_history_funding(&staged.attempt_id, staged.amount.clone());
+        std::future::ready(if proceed {
+            CommitOutcome::Proceed
+        } else {
+            CommitOutcome::Pending
+        })
+    }
+}
+
+/// What a staged executor payment ended with: its commit's answer when `proceed`, else
+/// `fund_staged_attempt`'s.
+async fn funded_unless_proceeded(
+    payer: &mut paykit_sdk::Paykit,
+    staged: Result<PayOutcome, PaykitError>,
+    proceed: bool,
+) -> Result<PayOutcome, PaykitError> {
+    match staged {
+        Ok(PayOutcome::Pending { attempt_id, .. }) if !proceed => {
+            payer.fund_staged_attempt(attempt_id).await
+        }
+        other => other,
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_window_executor_pays_once_over_its_own_funding_record() {
+    // The method's account inventory lists the waiting attempt itself pending, from the
+    // host's own funding record: that is the attempt being handed off, not an earlier one,
+    // so the payment goes, once (Paykit spec 7.1, 8.3).
+    for proceed in [true, false] {
+        let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+        let request = request_from(&mut shop, payer.identity(), draft("7", w.clock.now_ms())).await;
+        payer.receive(None).await.unwrap();
+        let staged = payer
+            .pay_under_allowance_staged(
+                &request,
+                &key,
+                |_ctx| async {
+                    ExecutorDecision::Allow(
+                        ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                    )
+                },
+                funding_recorded_first(Arc::clone(&w.rail), proceed),
+            )
+            .await
+            .outcome;
+        let paid = funded_unless_proceeded(&mut payer, staged, proceed).await;
+        let Ok(PayOutcome::Paid { attempt_id, .. }) = paid else {
+            panic!("{proceed}: {paid:?}");
+        };
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{proceed}");
+        assert_eq!(w.rail.all_pay_calls().len(), 1, "{proceed}");
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_window_executor_pays_a_period_once_over_its_own_funding_record() {
+    // As for a request, a Billing Period's waiting attempt the inventory lists pending from
+    // the host's own funding record is handed off, once (Paykit spec 7.1, 8.3).
+    for proceed in [true, false] {
+        let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+        let start = w.clock.now_ms() / 1_000 * 1_000;
+        let schedule = Recurrence::new(
+            AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+            start,
+            None,
+        )
+        .unwrap();
+        let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+        let request = request_from(
+            &mut shop,
+            payer.identity(),
+            draft("20", start).with_recurrence(schedule),
+        )
+        .await;
+        payer.receive(None).await.unwrap();
+        payer
+            .accept_subscription_under_allowance(&request, &key)
+            .await
+            .unwrap();
+        let staged = payer
+            .pay_period_under_allowance_staged(
+                &request,
+                &period,
+                |_ctx| async {
+                    ExecutorDecision::Allow(
+                        ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+                    )
+                },
+                funding_recorded_first(Arc::clone(&w.rail), proceed),
+            )
+            .await
+            .outcome;
+        let paid = funded_unless_proceeded(&mut payer, staged, proceed).await;
+        let Ok(PayOutcome::Paid { attempt_id, .. }) = paid else {
+            panic!("{proceed}: {paid:?}");
+        };
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{proceed}");
+        assert_eq!(w.rail.all_pay_calls().len(), 1, "{proceed}");
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_window_floor_kept_ends_the_automatic_wait_over_an_unreadable_record() {
+    // As above, the paying app keeps a block floor past the request's creation; then another
+    // own app leaves the request's record unreadable. The floor is judged on the signed
+    // request kept with the attempt, so the unreadable record can't hide it: the wait ends,
+    // on a resume or when funded (Paykit spec 7.2; wire 5.6).
+    for resume in [true, false] {
+        let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+        let (request, attempt_id) =
+            waiting_under_allowance(&mut payer, &mut shop, &key, draft("63", w.clock.now_ms()))
+                .await;
+        let mut contacts = Box::pin(w.join(
+            &w.alice,
+            "contacts",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        ))
+        .await;
+        contacts.app_mut().invite(&w.bob_id()).await.unwrap();
+        contacts.app_mut().deny(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        contacts.receive(None).await.unwrap();
+        w.clock.advance_ms(11 * 60_000);
+        contacts.unblock(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        payer.receive(None).await.unwrap();
+        let mut phone = w.wallet("phone").await;
+        crate::outcome_record::phone_writes(
+            &mut phone,
+            &request,
+            Some(crate::outcome_record::INVALID),
+        )
+        .await;
+        if resume {
+            let resumed = payer.resume_payments().await.unwrap();
+            assert!(
+                matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+                "{resumed:?}"
+            );
+        } else {
+            let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+            assert!(
+                attempt_failed_for(
+                    &refused,
+                    &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+                ),
+                "{refused:?}"
+            );
+        }
+        assert!(w.rail.all_executions().is_empty(), "{resume}");
+    }
+}
+
+#[tokio::test]
+async fn test_handoff_window_floor_kept_ends_the_automatic_wait_while_the_record_cant_be_read() {
+    // As above, but the request's record can't be reached when the wait ends: a read that
+    // fails can't lift the floor kept past the request, so the wait still ends, on a resume
+    // or when funded, and the Allowance's reservation is freed (Paykit spec 7.2; wire 5.6).
+    for resume in [true, false] {
+        let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+        let (request, attempt_id) =
+            waiting_under_allowance(&mut payer, &mut shop, &key, draft("64", w.clock.now_ms()))
+                .await;
+        let mut contacts = Box::pin(w.join(
+            &w.alice,
+            "contacts",
+            AppScopes::new().pay().manage_contacts().build().unwrap(),
+        ))
+        .await;
+        contacts.app_mut().invite(&w.bob_id()).await.unwrap();
+        contacts.app_mut().deny(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        contacts.receive(None).await.unwrap();
+        w.clock.advance_ms(11 * 60_000);
+        contacts.unblock(&w.bob_id()).await.unwrap();
+        contacts.receive(None).await.unwrap();
+        payer.receive(None).await.unwrap();
+        let record = payer
+            .app()
+            .record_key(&crate::outcome_record::payer_record(&request))
+            .unwrap();
+        for _ in 0..4 {
+            w.alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: format!("records/{}", pubky_dispatch_core::enc::b64(&record)),
+                    after: 0,
+                });
+        }
+        if resume {
+            let resumed = payer.resume_payments().await.unwrap();
+            assert!(
+                matches!(resumed.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+                "{resumed:?}"
+            );
+        } else {
+            let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+            assert!(
+                attempt_failed_for(
+                    &refused,
+                    &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+                ),
+                "{refused:?}"
+            );
+        }
+        assert!(w.rail.all_executions().is_empty(), "{resume}");
+    }
 }
