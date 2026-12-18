@@ -790,7 +790,14 @@ const AROUND_THE_END: [(u64, bool); 3] = [
 
 #[tokio::test]
 async fn test_recovery_empty_history_proves_nothing_from_the_retention_end() {
-    for (age, kept) in AROUND_THE_END {
+    // Within the history's retention, an idempotent method too: the empty history is read once
+    // and the handoff written failed, never handed to the method again (Paykit spec 7.2, No
+    // second execution). From the retention's end on, only the method without one is resumed.
+    let cases = AROUND_THE_END
+        .iter()
+        .map(|&(age, kept)| (age, kept, false))
+        .chain(std::iter::once((RETENTION_MS - 1, true, true)));
+    for (age, kept, idempotent) in cases {
         let w = World::new();
         let base = store();
         let journaled = w.clock.now_ms();
@@ -802,7 +809,9 @@ async fn test_recovery_empty_history_proves_nothing_from_the_retention_end() {
             )
             .with_history(true)
             .with_history_retention_ms(RETENTION_MS)
-            .with_history_survives_restore(true),
+            .with_history_survives_restore(true)
+            .with_idempotent(idempotent)
+            .with_idempotency_retention_ms(RETENTION_MS),
         );
         w.rail.forget_history(&attempt_id);
         let mut wallet = w
@@ -819,8 +828,10 @@ async fn test_recovery_empty_history_proves_nothing_from_the_retention_end() {
         if kept {
             assert!(
                 matches!(resumed.as_slice(), [PayOutcome::Failed { .. }]),
-                "age {age}: {resumed:?}"
+                "age {age} idempotent {idempotent}: {resumed:?}"
             );
+            assert_eq!(w.rail.lookups_asked(&attempt_id), 1, "age {age}");
+            assert_eq!(w.rail.pay_calls(&attempt_id), 1, "age {age}");
         } else {
             assert!(
                 matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),

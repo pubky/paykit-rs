@@ -31,6 +31,17 @@ pub(crate) struct ConflictEvidence {
 }
 
 impl ConflictEvidence {
+    /// The message held as evidence, read for the recipient `own`.
+    pub(crate) fn message(&self, own: &[u8; 32]) -> Result<StoredMessage> {
+        self.message.stored(own)
+    }
+
+    /// Whether the evidence stands for inputs not kept beside its message, which keep the
+    /// record held whatever its message proves to be.
+    pub(crate) fn additional(&self) -> bool {
+        self.additional
+    }
+
     pub(crate) fn bind(&self, record: &[u8; 32], binder: &Binder<'_>) -> Result<()> {
         let message = self.message.stored(binder.identity())?;
         self.message.received_at()?;
@@ -262,10 +273,7 @@ impl Paykit {
             // A matching answer without the original response still cannot be compared.
             if bound.conflicted.is_none()
                 && (evidence.additional
-                    || (super::is_allowance_response(message.body())
-                        && message.sender() == bound.proposal.message().to
-                        && !super::misreferenced(&bound, &message)
-                        && bound.response.is_none()))
+                    || (super::answers_proposal(&bound, &message) && bound.response.is_none()))
             {
                 continue;
             }

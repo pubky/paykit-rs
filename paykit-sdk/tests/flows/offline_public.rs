@@ -990,3 +990,30 @@ async fn test_offline_public_restored_kept_failed_answer_reads_paid_history() {
 async fn test_offline_public_restored_kept_failed_answer_reads_pending_history() {
     restored_kept_failed_answer(false).await;
 }
+
+/// The method's own `Failed` for a restored offline handoff whose history showed it running,
+/// then no longer lists it: the own answer the running payment already stood over is no
+/// evidence it wasn't made, nor is the history's silence, so the entry stays open and "may be
+/// paid", never finished failed (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_kept_failed_answer_after_running_history_passes_stays_open() {
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world
+        .rail
+        .keep_handoff_answer(&id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id, .. }] if *attempt_id == id),
+        "{outcomes:?}"
+    );
+    world.rail.forget_history(&id);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == id),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}

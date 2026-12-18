@@ -1111,6 +1111,39 @@ async fn test_certificate_reduced_scope_restored_open_attempt_uses_pending_histo
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// Without `paykit_pay`, the method's own `Failed` for a restored handoff whose history
+/// showed it running, then no longer lists it: nothing is journaled failed, so no app holding
+/// `paykit_pay` later writes `failed` on the open claim from it (Paykit spec 7.2).
+#[tokio::test]
+async fn test_certificate_reduced_scope_kept_failed_answer_after_running_history_passes_journals_nothing(
+) {
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(true).await;
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    w.rail.forget_history(&attempt_id);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [paykit_sdk::PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id
+        ),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
+
 #[tokio::test]
 async fn test_certificate_acceptance_kept_under_an_expired_certificate_backs_up() {
     // Paid under the first certificate; renewed (still `paykit_pay`); the clock passes the first

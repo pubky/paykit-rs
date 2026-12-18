@@ -386,12 +386,34 @@ pub(crate) struct JournalEntry {
     /// (Paykit spec 8.1); retained only while `commit_pending` is true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) staged_blocked_confirmed: bool,
-    /// The user explicitly confirmed paying over an unconfirmed payee identity for this
-    /// staged attempt (Paykit spec 7.2); retained only while `commit_pending` is true.
+    /// The payee `identity.json` version, by its hash in base64, over whose unconfirmed
+    /// lookup the user explicitly confirmed paying this staged attempt: the confirmation
+    /// covers that exact version only (Paykit spec 7.2 step 1). Retained only while
+    /// `commit_pending` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged_unconfirmed_identity: Option<String>,
+    /// The earlier attempts of the obligation, by their IDs, whose payment the user confirmed
+    /// may still be made when this staged attempt was opened: those still pending at the
+    /// payment method, other own apps' failures and those the claim showed `unknown` (Paykit
+    /// spec 7.1). A doubt the renewed
+    /// view finds beyond them was never confirmed. Retained only while `commit_pending` is
+    /// true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged_doubt_confirmed: Vec<String>,
+    /// The attempt waited before its handoff (`commit_pending`) and ended there, with no
+    /// call to the payment method: written `failed`, or found ended on its claim. Set with
+    /// the stage that leaves the wait, so an entry holding it was never handed off (Paykit
+    /// spec 7.2, "Waiting before the handoff"). An entry without it shows nothing of this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) staged_unconfirmed_identity: bool,
+    pub(crate) ended_unfunded: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
+    /// A reconcile rebuilt this entry, which stays `restored` (never handed off again), for an
+    /// attempt no restore left in doubt: the method's history vouches for it as for an entry
+    /// not restored ([`JournalEntry::restored_for_history`]). Only with `restored`; a restore
+    /// clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) history_vouched: bool,
     /// Device time when journaled: the earliest a handoff could start.
     pub(crate) journaled_at_ms: u64,
     /// The verified message carrying the destination, for the destination check before a
@@ -575,6 +597,8 @@ impl PaidSeen {
 /// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
 /// at that attempt's key. It also keeps where the payment was first seen made, which an
 /// attempt this installation didn't journal can hold too, and which outlives the entry.
+/// Facts holding only a running payment's doubt, of an attempt no entry holds, go
+/// [`MAX_CLAIM_AGE_MS`] after it was kept ([`AttemptFacts::running_seen_at_ms`]).
 /// Deleted with its entry; holding a strong sighting, once the entry is gone, the
 /// Allowance ledger no longer lists the attempt and no record of its obligation seen paid
 /// names it (Paykit spec 7.1, 7.2, 8.3).
@@ -582,6 +606,7 @@ impl PaidSeen {
 /// [`Paykit::learn`]: crate::Paykit
 /// [`Paykit::saw_paid`]: crate::Paykit
 /// [`Paykit::ledger_dropped`]: crate::Paykit
+/// [`MAX_CLAIM_AGE_MS`]: pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttemptFacts {
@@ -624,6 +649,14 @@ pub(crate) struct AttemptFacts {
     /// the doubt already stood over (Paykit spec 7.2, 7.3). Never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) running_seen: bool,
+    /// When this installation first kept `running_seen`, on its clock. Facts that hold nothing
+    /// else, of an attempt no journal entry holds, go once the claim that could list the
+    /// attempt can no longer exist, [`MAX_CLAIM_AGE_MS`] after it (`Paykit::prune_journal`).
+    /// Never changed once set.
+    ///
+    /// [`MAX_CLAIM_AGE_MS`]: pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) running_seen_at_ms: Option<u64>,
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -643,6 +676,18 @@ impl AttemptFacts {
             attempt_id: attempt.to_text(),
             ..Self::default()
         }
+    }
+
+    /// Whether these facts hold nothing but the doubt a running payment left
+    /// ([`AttemptFacts::running_seen`]).
+    pub(crate) fn only_doubt(&self) -> bool {
+        self.proof.is_none()
+            && self.proof_msg_id.is_none()
+            && !self.method_failed
+            && !self.failed_on_claim
+            && !self.ask_again
+            && self.paid_seen.is_none()
+            && !self.ledger_dropped
     }
 
     /// Whether these facts outlive their journal entry: they hold a strong sighting of the
@@ -678,6 +723,8 @@ impl AttemptFacts {
             }
             && (!self.ledger_dropped || next.ledger_dropped)
             && (!self.running_seen || next.running_seen)
+            && (self.running_seen_at_ms.is_none()
+                || next.running_seen_at_ms == self.running_seen_at_ms)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
@@ -724,6 +771,10 @@ impl AttemptFacts {
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
             running_seen: self.running_seen || other.running_seen,
+            running_seen_at_ms: match (self.running_seen_at_ms, other.running_seen_at_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
         })
     }
 
@@ -735,6 +786,7 @@ impl AttemptFacts {
             || (self.proof_msg_id.is_some() && self.proof.is_none())
             || (self.failed_on_claim && self.proof.is_none())
             || (self.ask_again && self.proof.is_some())
+            || (self.running_seen_at_ms.is_some() && !self.running_seen)
         {
             return Err(PaykitError::corrupt());
         }
@@ -756,8 +808,12 @@ impl JournalEntry {
     /// that failure only where no proof answers it and the entry can hold it: never over one
     /// abandoned before its attempt reached the claim, which stays abandoned, nothing paid.
     /// A payment the method's word says reached the method is never one that ended before
-    /// its call. Whatever the copy, the entry read holds the journal's member rules
-    /// ([`members_hold`]).
+    /// its call. An entry that ended its wait unfunded ([`JournalEntry::ended_unfunded`])
+    /// was handed off by no copy, since only the journal that ended it could have funded it
+    /// and a restored copy never funds a wait: facts that only ask the method again, such as
+    /// a restored copy's, leave that end standing and ask nothing, while the method's proof
+    /// or failure clears it. Whatever the entry and the facts, the entry read holds the
+    /// journal's state rules ([`JournalEntry::state_holds`]).
     ///
     /// Returns a corrupt store if `facts` is malformed, names another attempt, or disagrees
     /// with a proof or payment time already present on the entry; compatible missing metadata
@@ -809,13 +865,15 @@ impl JournalEntry {
         if facts.proof.is_some() || facts.method_failed {
             self.never_dispatched = false;
             self.failed_before_call = false;
+            self.ended_unfunded = false;
         }
         self.ask_method = !facts.method_failed
             && facts.ask_again
             && self.stage == Stage::Finished
             && self.rail_proof.is_none()
             && !self.failed_before_call
-            && !self.never_dispatched;
+            && !self.never_dispatched
+            && !self.ended_unfunded;
         if self.stage != Stage::Attempted {
             self.clear_staged_commit();
         }
@@ -969,7 +1027,112 @@ impl JournalEntry {
     pub(crate) fn clear_staged_commit(&mut self) {
         self.commit_pending = false;
         self.staged_blocked_confirmed = false;
-        self.staged_unconfirmed_identity = false;
+        self.staged_unconfirmed_identity = None;
+        self.staged_doubt_confirmed = Vec::new();
+    }
+
+    /// Whether the entry's stage and flags hold together as the journal's writers leave
+    /// them: the part of [`JournalEntry::check`] that a read's overlay of the method's word
+    /// ([`JournalEntry::with_facts`]) can change, so it is checked on its own as well.
+    ///
+    /// - an acceptance's message and plaintext go together, only when owed; a released one
+    ///   has its message; a withdrawn one is released and restored;
+    /// - a payment time or a proof message only with the proof; `AcceptanceOwed` only when
+    ///   owed;
+    /// - `never_dispatched`, `commit_pending` and `ended_unfunded` only as their writers leave
+    ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
+    ///   waiting payment;
+    /// - the member rules ([`members_hold`]);
+    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
+    /// - `history_vouched` only on a restored entry.
+    pub(crate) fn state_holds(&self) -> bool {
+        let acceptance = self.acceptance_msg_id.is_some() == self.acceptance_plaintext.is_some()
+            && (self.acceptance_msg_id.is_none() || self.acceptance_owed)
+            && (!self.acceptance_released || self.acceptance_msg_id.is_some())
+            && (!self.acceptance_withdrawn || self.acceptance_released && self.restored);
+        let paid_members = self.paid_at_ms.is_some() || self.proof_msg_id.is_some();
+        let never_dispatched = !self.never_dispatched
+            || self.allowance.is_some()
+                && !self.restored
+                && matches!(self.stage, Stage::Finished | Stage::Abandoned)
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && !self.ask_method
+                && self.rail_proof.is_none();
+        let waiting = !self.commit_pending
+            || self.stage == Stage::Attempted
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && !self.failed_before_call
+                && self.rail_proof.is_none();
+        let staged = !(self.staged_blocked_confirmed
+            || self.staged_unconfirmed_identity.is_some()
+            || !self.staged_doubt_confirmed.is_empty())
+            || self.commit_pending && self.user_started;
+        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
+        let bound = self.transfer_bound.is_some()
+            || self.restored
+                && matches!(
+                    self.stage,
+                    Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
+                );
+        acceptance
+            && !(paid_members && self.rail_proof.is_none())
+            && (self.stage != Stage::AcceptanceOwed || self.acceptance_owed)
+            && never_dispatched
+            && waiting
+            && self.ended_unfunded_holds()
+            && staged
+            && members_hold(&self.members())
+            && bound
+            && (!self.history_vouched || self.restored)
+    }
+
+    /// Whether [`JournalEntry::ended_unfunded`] holds with the rest of the entry, as its
+    /// writers leave it. An attempt that ended its wait before the handoff was never handed
+    /// off: it no longer waits (`commit_pending`), stands ended (`RailFailed`, `Finished` or
+    /// `Abandoned`), and holds nothing a handoff leaves: no proof, no failure by the method,
+    /// no question to the method and no released acceptance. Anything else would let a
+    /// staged call read a handed-off attempt unfunded, or fund one marked ended (Paykit spec
+    /// 7.2, "Waiting before the handoff").
+    /// Whether a restore left this entry's handoff in doubt for the method's history (Paykit
+    /// spec 7.2; Dispatch spec 12.4): a restored entry, unless a reconcile rebuilt it for an
+    /// attempt no restore left in doubt ([`JournalEntry::history_vouched`]). The verdict on the
+    /// method's answer judges by this; everything else by `restored`.
+    pub(crate) fn restored_for_history(&self) -> bool {
+        self.restored && !self.history_vouched
+    }
+
+    pub(crate) fn ended_unfunded_holds(&self) -> bool {
+        !self.ended_unfunded
+            || !self.commit_pending
+                && matches!(
+                    self.stage,
+                    Stage::RailFailed | Stage::Finished | Stage::Abandoned
+                )
+                && !self.ask_method
+                && !self.acceptance_released
+                && !self.failed_by_method
+                && self.rail_proof.is_none()
+    }
+
+    /// Mark an entry that still waits before its handoff as ended there
+    /// ([`JournalEntry::ended_unfunded`]); any other entry is left as it is.
+    pub(crate) fn end_unfunded(&mut self) {
+        if self.stage == Stage::Attempted && self.commit_pending && !self.restored {
+            self.ended_unfunded = true;
+        }
+    }
+
+    /// The payee `identity.json` version the user's staged confirmation was given for
+    /// ([`JournalEntry::staged_unconfirmed_identity`]).
+    pub(crate) fn staged_identity_confirmed(&self) -> Result<Option<[u8; 32]>> {
+        self.staged_unconfirmed_identity
+            .as_deref()
+            .map(|h| {
+                pubky_dispatch_core::enc::unb64_array::<32>(h).map_err(|_| PaykitError::corrupt())
+            })
+            .transpose()
     }
 
     /// Keep the original device's evidence when ending a reservation (Paykit spec 8.3).
@@ -1192,6 +1355,9 @@ impl JournalEntry {
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
     /// - at most one carrier, which reads; the attempt's proof, when kept, reads;
+    /// - an entry that ended its wait before the handoff no longer waits, stands at
+    ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
+    ///   method, no question to the method and no released acceptance;
     /// - a kept request only in a payment of a request, and it reads; an outcome held for
     ///   its record, and a payment made after `failed` was written, only once paid by the
     ///   method.
@@ -1242,13 +1408,6 @@ impl JournalEntry {
             }
             _ => return bad(),
         }
-        if self.acceptance_msg_id.is_some() != self.acceptance_plaintext.is_some()
-            || (self.acceptance_msg_id.is_some() && !self.acceptance_owed)
-            || (self.acceptance_released && self.acceptance_msg_id.is_none())
-            || (self.acceptance_withdrawn && !(self.acceptance_released && self.restored))
-        {
-            return bad();
-        }
         if let Some(bytes) = &self.acceptance_plaintext {
             MessagePlaintext::decode(bytes).map_err(|_| PaykitError::corrupt())?;
         }
@@ -1257,36 +1416,8 @@ impl JournalEntry {
         if self.acceptance_cert.is_some() != self.acceptance_plaintext.is_some() {
             return bad();
         }
-        let paid_members = self.paid_at_ms.is_some() || self.proof_msg_id.is_some();
-        if paid_members && self.rail_proof.is_none() {
-            return bad();
-        }
-        if self.never_dispatched
-            && (self.allowance.is_none()
-                || self.restored
-                || !matches!(self.stage, Stage::Finished | Stage::Abandoned)
-                || self.acceptance_released
-                || self.failed_by_method
-                || self.ask_method
-                || self.rail_proof.is_some())
-        {
-            return bad();
-        }
-        if self.commit_pending
-            && (self.stage != Stage::Attempted
-                || self.acceptance_released
-                || self.failed_by_method
-                || self.failed_before_call
-                || self.rail_proof.is_some())
-        {
-            return bad();
-        }
-        if (self.staged_blocked_confirmed || self.staged_unconfirmed_identity)
-            && (!self.commit_pending || !self.user_started)
-        {
-            return bad();
-        }
-        if !members_hold(&self.members()) {
+        self.staged_identity_confirmed()?;
+        if !self.state_holds() {
             return bad();
         }
         // A payment of a request keeps the request, and only such a payment does.
@@ -1294,16 +1425,6 @@ impl JournalEntry {
             (Some(kept), Some(_)) => kept.check_shape()?,
             (None, None) => {}
             _ => return bad(),
-        }
-        // Only a reconcile's rebuilt entry, never handed off again, has no transfer bound.
-        if self.transfer_bound.is_none()
-            && (!self.restored
-                || !matches!(
-                    self.stage,
-                    Stage::RailPaid | Stage::RailFailed | Stage::AcceptanceOwed | Stage::Finished
-                ))
-        {
-            return bad();
         }
         // The call amount is the amount asked, but for a payment of a request: one priced by
         // a rate, planned with a transfer bound, to an endpoint of the paid asset that the
@@ -1334,12 +1455,6 @@ impl JournalEntry {
             {
                 return bad();
             }
-        }
-        // Owed: an acceptance to queue or to place, beside the proof ([`members_hold`]). One queued and not yet
-        // placed is released and still owed here, as `finish_owed_acceptance` saves it
-        // between the queueing and the record's batch.
-        if self.stage == Stage::AcceptanceOwed && !self.acceptance_owed {
-            return bad();
         }
         match (&self.carrier, &self.carrier_record) {
             (Some(_), Some(_)) => return bad(),
@@ -1677,8 +1792,17 @@ pub(crate) fn handed_off(stage: Stage, restored: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An entry paying the request `hash` of `payee`, as a payment journals it.
+    pub(crate) fn paying(payee: [u8; 32], hash: [u8; 32]) -> JournalEntry {
+        JournalEntry {
+            payee,
+            request_hash: Some(pubky_dispatch_core::enc::b64(&hash)),
+            ..an_entry(Stage::Paying)
+        }
+    }
 
     /// An entry at `stage`, as a payment journals it, holding nothing the method said.
     fn an_entry(stage: Stage) -> JournalEntry {
@@ -1721,7 +1845,10 @@ mod tests {
             offline: None,
             commit_pending: false,
             staged_blocked_confirmed: false,
-            staged_unconfirmed_identity: false,
+            staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
+            ended_unfunded: false,
+            history_vouched: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,
@@ -1741,6 +1868,101 @@ mod tests {
             user_resolved: None,
             billing_period: None,
         }
+    }
+
+    /// A named change to an entry.
+    type Change = (&'static str, fn(&mut JournalEntry));
+
+    /// An entry that ended its wait before the handoff, as `end_wait_unfunded` leaves it.
+    fn ended_unfunded() -> JournalEntry {
+        let mut entry = an_entry(Stage::RailFailed);
+        entry.ended_unfunded = true;
+        entry.failed_before_call = true;
+        entry
+    }
+
+    #[test]
+    fn test_journal_ended_unfunded_holds_only_as_its_writers_leave_it() {
+        // Each refused combination on its own (Paykit spec 7.2, "Waiting before the
+        // handoff").
+        let refused: [Change; 10] = [
+            ("still waiting", |e| {
+                e.stage = Stage::Attempted;
+                e.failed_before_call = false;
+                e.commit_pending = true;
+            }),
+            ("waiting flag at an end", |e| e.commit_pending = true),
+            ("recorded", |e| e.stage = Stage::Recorded),
+            ("attempted", |e| e.stage = Stage::Attempted),
+            ("paying", |e| e.stage = Stage::Paying),
+            ("paid by the method", |e| e.stage = Stage::RailPaid),
+            ("acceptance owed", |e| e.stage = Stage::AcceptanceOwed),
+            ("asks the method", |e| {
+                e.stage = Stage::Finished;
+                e.failed_before_call = false;
+                e.ask_method = true;
+            }),
+            ("acceptance released", |e| e.acceptance_released = true),
+            ("failed by the method", |e| {
+                e.failed_before_call = false;
+                e.failed_by_method = true;
+            }),
+        ];
+        for (case, change) in refused {
+            let mut entry = ended_unfunded();
+            change(&mut entry);
+            assert!(!entry.ended_unfunded_holds(), "{case}");
+            entry.ended_unfunded = false;
+            assert!(entry.ended_unfunded_holds(), "{case}");
+        }
+        let mut proof = ended_unfunded();
+        proof.stage = Stage::Finished;
+        proof.rail_proof = Some(Map::new());
+        assert!(!proof.ended_unfunded_holds());
+        // Each legal combination.
+        let legal: [Change; 6] = [
+            ("written failed", |_| {}),
+            ("reported", |e| e.stage = Stage::Finished),
+            ("abandoned", |e| {
+                e.stage = Stage::Abandoned;
+                e.failed_before_call = false;
+            }),
+            ("found ended on its claim", |e| {
+                e.stage = Stage::Finished;
+                e.failed_before_call = false;
+            }),
+            ("resolved by the user", |e| {
+                e.stage = Stage::Finished;
+                e.user_resolved = Some(UserResolution::Failed);
+            }),
+            ("restored from a backup taken after", |e| {
+                e.stage = Stage::Finished;
+                e.restored = true;
+            }),
+        ];
+        for (case, change) in legal {
+            let mut entry = ended_unfunded();
+            change(&mut entry);
+            assert!(entry.ended_unfunded_holds(), "{case}");
+        }
+    }
+
+    #[test]
+    fn test_journal_facts_of_a_call_clear_ended_unfunded() {
+        // The method's word that the attempt reached it outweighs the mark that it ended
+        // before its call: the entry read holds the method's word (Paykit spec 7.2).
+        let attempt = ended_unfunded().attempt().unwrap();
+        let mut facts = AttemptFacts::of(&attempt);
+        facts.method_failed = true;
+        let entry = ended_unfunded().with_facts(Some(&facts)).unwrap();
+        assert!(!entry.ended_unfunded);
+        assert!(entry.ended_unfunded_holds());
+        assert!(
+            ended_unfunded()
+                .with_facts(Some(&AttemptFacts::of(&attempt)))
+                .unwrap()
+                .ended_unfunded
+        );
     }
 
     #[test]
@@ -2085,6 +2307,25 @@ mod tests {
                         continue;
                     }
                     entry.step = Some(4);
+                    entry.transfer_bound = Some(TransferBound::Asked {});
+                    if entry.never_dispatched {
+                        entry.allowance = Some(
+                            serde_json::from_value(serde_json::json!({
+                                "id": "a",
+                                "generation": 1,
+                                "seq": 1,
+                                "item_hash": pubky_dispatch_core::enc::b64(&[4; 32]),
+                            }))
+                            .unwrap(),
+                        );
+                    }
+                    // The same copy marked ended before its handoff, on every stage and
+                    // member set that mark is legal beside.
+                    let mut ended = entry.clone();
+                    ended.ended_unfunded = true;
+                    if ended.ended_unfunded_holds() {
+                        entries.push(ended);
+                    }
                     entries.push(entry);
                 }
             }
@@ -2115,10 +2356,30 @@ mod tests {
             entries.len(),
             records.len()
         );
-        assert!(entries.iter().any(|e| e.never_dispatched));
+        assert!(entries
+            .iter()
+            .any(|e| e.never_dispatched && e.state_holds()));
+        for stage in [Stage::RailFailed, Stage::Finished, Stage::Abandoned] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.ended_unfunded && e.stage == stage && e.state_holds()),
+                "{stage:?}"
+            );
+        }
+        assert!(entries
+            .iter()
+            .any(|e| e.ended_unfunded && e.restored && e.state_holds()));
+        assert!(entries.iter().filter(|e| e.state_holds()).count() > 100);
         for entry in &entries {
             for facts in &records {
                 let read = entry.clone().with_facts(Some(facts)).unwrap();
+                // A copy the journal's state rules accept reads as one they accept, whatever
+                // the facts: the overlay never makes the store refuse its own journal.
+                assert!(
+                    !entry.state_holds() || read.state_holds(),
+                    "{entry:?} under {facts:?}: {read:?}"
+                );
                 assert!(
                     members_hold(&read.members()),
                     "{:?} under {facts:?}: {:?}",
@@ -2443,5 +2704,92 @@ mod tests {
             asset: "btc".into(),
         };
         assert!(bad.amount().is_err());
+    }
+
+    /// The doubt a running payment leaves ([`AttemptFacts::running_seen`]) only grows: a
+    /// write that would clear it is refused, and one that sets it is a growth.
+    #[test]
+    fn test_journal_facts_running_seen_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.grows_to(&seen));
+        assert!(!seen.grows_to(&none));
+        assert!(seen.grows_to(&seen));
+        // Its time, once kept, never changes, and is held only with the doubt.
+        let at = |ms| AttemptFacts {
+            running_seen_at_ms: Some(ms),
+            ..seen.clone()
+        };
+        assert!(seen.grows_to(&at(5)));
+        assert!(!at(5).grows_to(&at(6)));
+        assert!(!at(5).grows_to(&seen));
+        at(5).check().unwrap();
+        assert!(AttemptFacts {
+            running_seen_at_ms: Some(5),
+            ..none.clone()
+        }
+        .check()
+        .is_err());
+        // Merged, the earlier time stands.
+        assert_eq!(at(5).merged(at(3)).unwrap().running_seen_at_ms, Some(3));
+        assert_eq!(
+            seen.clone().merged(at(3)).unwrap().running_seen_at_ms,
+            Some(3)
+        );
+    }
+
+    /// An in-place restore keeps the doubt where either copy holds it.
+    #[test]
+    fn test_journal_facts_running_seen_merged_from_either_copy() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.clone().merged(seen.clone()).unwrap().running_seen);
+        assert!(seen.clone().merged(none.clone()).unwrap().running_seen);
+        assert!(!none.clone().merged(none).unwrap().running_seen);
+    }
+
+    /// The doubt is written only where held, so facts without it read and write as before
+    /// it existed, and facts holding it survive a backup's bytes and a restore's read.
+    #[test]
+    fn test_journal_facts_running_seen_survives_serialization() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let written = serde_json::to_value(&none).unwrap();
+        assert!(written.get("running_seen").is_none(), "{written}");
+        let read: AttemptFacts = serde_json::from_value(written).unwrap();
+        assert!(!read.running_seen);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        let bytes = serde_json::to_vec(&seen).unwrap();
+        let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, seen);
+        read.check().unwrap();
+    }
+
+    /// A rebuilt entry vouched for by the method's history stays restored for everything but
+    /// the verdict, and only a restored entry holds the mark.
+    #[test]
+    fn test_journal_history_vouched_only_on_a_restored_entry() {
+        let mut entry = an_entry(Stage::Finished);
+        entry.restored = true;
+        let restored_holds = entry.state_holds();
+        assert!(entry.restored_for_history());
+        entry.history_vouched = true;
+        assert!(!entry.restored_for_history());
+        assert!(entry.restored);
+        assert_eq!(entry.state_holds(), restored_holds);
+        entry.restored = false;
+        assert!(!entry.state_holds());
+        assert!(!entry.restored_for_history());
     }
 }

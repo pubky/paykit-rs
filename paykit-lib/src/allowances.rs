@@ -1133,6 +1133,53 @@ impl Usage {
     pub fn released(&self) -> u64 {
         self.released
     }
+
+    /// This usage, computed at `t`, without `entry`, an entry of the ledger it counts as
+    /// reserved: the usage a payment is checked against again when its own attempt, already
+    /// reserved, goes on after a wait, so its reservation counts once (Paykit spec 7.2 step
+    /// 1, 8.3).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] when this usage can't hold `entry` reserved, such as an entry with
+    /// an outcome or more than it counts: the check fails closed rather than free room.
+    pub fn without_reserved(&self, entry: &LedgerEntry, t: u64) -> Result<Usage> {
+        let not_held = || {
+            Error::Invalid(
+                "Paykit spec 8.3: the usage doesn't hold the attempt's entry reserved".into(),
+            )
+        };
+        let value = entry.value.scaled();
+        let less = |held: &Decimal| {
+            held.scaled()
+                .checked_sub(value)
+                .map(Decimal::from_scaled)
+                .ok_or_else(not_held)
+        };
+        if entry.outcome.is_some() {
+            return Err(not_held());
+        }
+        let mut periods = Vec::with_capacity(self.periods.len());
+        for (limit, used) in self.limits.iter().zip(&self.periods) {
+            periods.push(if in_limit(&limit.period, entry.at, t)? {
+                PeriodUsage {
+                    amount: less(&used.amount)?,
+                    count: used.count.checked_sub(1).ok_or_else(not_held)?,
+                }
+            } else {
+                used.clone()
+            });
+        }
+        Ok(Usage {
+            lifetime: less(&self.lifetime)?,
+            periods,
+            reserved: self.reserved.checked_sub(1).ok_or_else(not_held)?,
+            reserved_amount: less(&self.reserved_amount)?,
+            spent: self.spent,
+            released: self.released,
+            limits: self.limits.clone(),
+        })
+    }
 }
 
 fn overflow() -> Error {
@@ -2480,6 +2527,46 @@ mod tests {
             check_limits(&terms, &spent, &d("0.01")),
             Err(LimitKind::Lifetime)
         );
+    }
+
+    #[test]
+    fn test_usage_without_reserved_counts_the_entry_out_once() {
+        // The entry reserved is taken out of every limit that counts it, and nothing else.
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let at = t("2026-03-01T00:00:00.000Z");
+        let done = entry(
+            1,
+            "0.01",
+            "2026-02-28T00:00:00.000Z",
+            Some(EntryOutcome::Done),
+        );
+        let open = entry(2, "0.005", "2026-02-28T12:00:00.000Z", None);
+        let both = usage(
+            &terms,
+            &ledger(vec![done.clone(), open.clone()]),
+            &HashMap::from([(open.attempt_id, ClaimState::Open)]),
+            at,
+        )
+        .unwrap();
+        let alone = usage(&terms, &ledger(vec![done]), &HashMap::new(), at).unwrap();
+        assert_eq!(both.without_reserved(&open, at).unwrap(), alone);
+    }
+
+    #[test]
+    fn test_usage_without_reserved_refuses_an_entry_it_doesnt_hold_reserved() {
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let at = t("2026-03-01T00:00:00.000Z");
+        let done = entry(
+            1,
+            "0.01",
+            "2026-02-28T00:00:00.000Z",
+            Some(EntryOutcome::Done),
+        );
+        let used = usage(&terms, &ledger(vec![done.clone()]), &HashMap::new(), at).unwrap();
+        // An entry with an outcome, and one the usage holds no reservation for.
+        assert!(used.without_reserved(&done, at).is_err());
+        let open = entry(2, "0.005", "2026-02-28T12:00:00.000Z", None);
+        assert!(used.without_reserved(&open, at).is_err());
     }
 
     #[test]
