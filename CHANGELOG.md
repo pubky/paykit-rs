@@ -32,7 +32,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `list_app` and `endpoint` set), and is refused with `public_endpoint_changed` when the
   payee replaced it since, before any attempt is made, or as `attempt_failed` for
   `destination` when a later check finds the replacement (Paykit spec 7.2, 8.4).
-- A request that requires one payee app refuses a `list_app` naming another, as `usage`.
+- A request that requires one payee app refuses a `list_app` naming another, as `usage`,
+  on every Billing Period too, including those paid to their own period details.
+- A public endpoint whose record expires after the payment gate fails the unsubmitted
+  first attempt (`attempt_failed` for `destination`) instead of leaving it pending, and a
+  public endpoint replaced or withdrawn before any attempt is refused with
+  `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
 
 - A payment checks its request's payment deadline, by device clock and the
   highest verified service time, right before every handoff, a repeat
