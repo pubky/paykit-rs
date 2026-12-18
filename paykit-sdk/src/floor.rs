@@ -585,6 +585,17 @@ impl FloorKept {
 /// | a divergent record | the record | no | a write that may be lost |
 /// | a value sealed under a key it doesn't hold | the record | no | a floor not read yet |
 /// | a delete, authenticated or not | the record | no | a delete |
+///
+/// Its inputs, and what each decides:
+///
+/// | Input | From | Decides |
+/// |---|---|---|
+/// | the held content | the client's held record | the floor the app trusts, read by [`shared_floor_of`] and [`needs_rewriting`] |
+/// | gone | the condition at version none (a `404` the client took as current) | no record |
+/// | the revision and its generation | the condition `RecordCurrent`, with the lost generation and the payer listing | no record, for a write at or before the lost generation once the payer records are listed |
+/// | the kept reason | [`Paykit::floor_read_now`]'s answer | `NotFound`: alarm or no record as above; `Refused` with a refused lower write: the held record; any other: nothing read |
+/// | the flagged write and its version | `App::flagged_writes`, the newest for the key | `refused_lower` when its reason is [`crate::protocol::LOWER_FLOOR`] at the condition's version. The client keeps no value of a refused write: with a loss bound, a refused lower write counts as below it |
+/// | the loss and its bound | the newest own `identity.json`, [`FloorKept::loss_bound_ms`] | with the view, in [`needs_rewriting`]: a loss since the floor seen, or a floor below the bound, is rewritten |
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FloorView<'a> {
     /// The record the service holds, as the app holds it: `None` for no record there.
