@@ -38,8 +38,8 @@
 //!   deletes it and the service refuses a delete in every generation. A delete the app can
 //!   authenticate is the client's refusal or rollback alarm (Dispatch spec 10.1, 10.3.1); one it
 //!   can't is the service's word, ignored, keeping the floor seen.
-//! - **Rewriting:** while the floor is below the app's loss bound, the highest end of the
-//!   provider losses it followed plus the clock tolerance, whoever wrote it and the record
+//! - **Rewriting:** while the floor is below the app's loss bound
+//!   ([`crate::loss::LossBoundary::bound_ms`], never lowered), whoever wrote it and the record
 //!   absent included, over a divergent view and over a value that doesn't read, the floor
 //!   *needs rewriting* ([`needs_rewriting`], Paykit wire 5.6, Rewriting the floor): a higher
 //!   floor may hide at the lost provider, in an upload, or in that value. Until it is
@@ -268,6 +268,11 @@ impl FloorReadiness {
     }
 }
 
+/// The loss bound while the declaration time of the loss isn't known: above every floor, so
+/// the floor needs rewriting and nothing is paid automatically, and no rewrite is written,
+/// until it is known (Paykit wire 5.6, Rewriting the floor).
+pub(crate) const BOUND_UNKNOWN: u64 = u64::MAX;
+
 /// The most raises a retry record names; one naming more doesn't read, so the raise is tried
 /// at each read of the lists rather than paced.
 const MAX_RAISES_TRIED: usize = 1024;
@@ -404,9 +409,11 @@ pub(crate) struct FloorKept {
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) seen_in: Option<u64>,
     /// The app's loss bound, in Unix milliseconds, once it followed a provider loss: the
-    /// window it keeps then plus the clock tolerance ([`LossBoundary::bound_ms`]), never
+    /// later of the window it keeps then plus the clock tolerance and the declaration plus
+    /// the residual window with the largest offset between two services' times
+    /// ([`LossBoundary::bound_ms`]), never
     /// lowered; the floor needs rewriting while it is below it (Paykit wire 5.6, Rewriting
-    /// the floor). An app added after a loss has none for it.
+    /// the floor). An app added after a loss has none for it until it follows a later one.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) loss_bound_ms: Option<u64>,
     /// The newest generation the app followed while it saw the record live: an absence in
@@ -673,24 +680,26 @@ impl Paykit {
     /// This app's loss bound (Paykit wire 5.6, Rewriting the floor): the higher of the one it
     /// keeps (`kept`) and the one the loss its client follows now gives, over the window kept
     /// ([`LossBoundary::bound_ms`]). `None` with neither, as at an app added after the loss,
-    /// whose own window covers what the loss may hide (Paykit spec 7.3).
+    /// whose own window covers what the loss may hide (Paykit spec 7.3). [`BOUND_UNKNOWN`]
+    /// while the declaration time of the loss kept or followed isn't known.
     pub(crate) async fn loss_bound(&self, kept: &FloorKept) -> Result<Option<u64>> {
         if self.app.own_identity().body().recovery_from.is_none() && kept.loss_bound_ms.is_none() {
             return Ok(None);
         }
+        let window = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
         let following = self
             .app
             .recovery_info()
             .await?
-            .map(|info| LossBoundary::of(&info.loss));
-        let following = match following {
-            Some(loss) => {
-                let window = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
-                Some(loss.over(window.as_ref()).bound_ms())
-            }
-            None => None,
-        };
-        Ok(kept.loss_bound_ms.max(following))
+            .map(|info| LossBoundary::of(&info.loss).over(window.as_ref()));
+        if crate::loss::bound_unknown(window.as_ref())
+            || crate::loss::bound_unknown(following.as_ref())
+        {
+            return Ok(Some(BOUND_UNKNOWN));
+        }
+        Ok(kept
+            .loss_bound_ms
+            .max(following.and_then(|loss| loss.bound_ms())))
     }
 
     /// What this app keeps of the floor ([`FloorKept`]).
@@ -1170,6 +1179,11 @@ impl Paykit {
     async fn rewrite_to(&self) -> Result<u64> {
         let read = self.service_time().ok_or_else(unreadable_floor)?;
         let bound = self.loss_bound(&self.floor_kept().await?).await?;
+        // No rewrite goes before the bound is known: the floor needs rewriting until then,
+        // and holds what it holds (Paykit wire 5.6, Rewriting the floor).
+        if bound == Some(BOUND_UNKNOWN) {
+            return Err(unreadable_floor());
+        }
         Ok(read
             .saturating_add(CLOCK_TOLERANCE_MS)
             .max(bound.unwrap_or(0)))

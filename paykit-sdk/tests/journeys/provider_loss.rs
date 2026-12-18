@@ -109,8 +109,9 @@ async fn rewritten_after_loss(world: &World) -> TestResult {
     }
     assert!(rail.all_pay_calls().is_empty());
 
-    // Past the rewritten floor, a new request goes automatically.
-    world.advance_ms(until.saturating_sub(world.now_ms()) + 3 * CLOCK_TOLERANCE_MS);
+    // Past the rewritten floor, a new request goes automatically: the floor is at most the
+    // loss bound, the declaration plus 120 s and five tolerances (Paykit wire 5.6).
+    world.advance_ms(until.saturating_sub(world.now_ms()) + 60_000 + 6 * CLOCK_TOLERANCE_MS);
     let after = Box::pin(shop.send_request(
         wallet.identity(),
         invoice("0.00025", "order-after-loss", "lnbc-order-after-loss")?,

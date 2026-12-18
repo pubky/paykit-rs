@@ -308,6 +308,97 @@ async fn test_floor_rewrite_corrects_a_low_floor_written_after_the_loss() {
     assert!(corrected >= rewritten, "{corrected} {rewritten}");
 }
 
+#[tokio::test]
+async fn test_floor_rewrite_bound_over_a_floor_raised_at_the_lost_service() {
+    // Paykit wire 5.6, Rewriting the floor, with the numbers of the conformance case, in
+    // seconds after a tolerance of 300: a loss declared at 9710, a window ending at 10070 with
+    // no clock offset measured, so a loss bound of 11330, and a floor of 10580 another app
+    // raised at the lost service, written again at the new one. The wallet rewrites it to at
+    // least 11330, though its window plus the tolerance is below 10580, and a request created
+    // at 10700 opens `manual_only`.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    // A request before the loss makes the seller a counterparty the loss carries.
+    request_from(&mut shop, w.alice_id(), draft("9", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    follow_loss(&mut phone).await;
+    let declared = kept_loss(&phone).await.declared_at_ms();
+    let at = |seconds: u64| declared + (seconds - 9_710) * 1_000;
+    assert_eq!(CLOCK_TOLERANCE_MS, 300_000);
+    assert_eq!(kept_loss(&phone).await.uncertain_until_ms(), at(10_070));
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(at(10_580))
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let raised = floor_revision(&w, &phone, &next);
+    follow_loss(&mut wallet).await;
+    assert_eq!(kept_loss(&wallet).await.uncertain_until_ms(), at(10_070));
+    assert!(at(10_070) + CLOCK_TOLERANCE_MS < at(10_580));
+    assert_ne!(floor_revision(&w, &wallet, &next), raised);
+    let floor = shared_floor(&wallet).await.expect("the floor, rewritten");
+    assert!(floor >= at(11_330), "{floor}");
+    w.clock.advance_ms(at(10_700) - w.clock.now_ms());
+    let request = request_from(&mut shop, w.alice_id(), draft("0", at(10_700))).await;
+    wallet.receive(None).await.unwrap();
+    let outcome = wallet
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(held(&outcome), "{outcome:?}");
+    assert_eq!(executions(&w), 0);
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_request_past_the_bound_pays_automatically() {
+    // Paykit wire 5.6, Rewriting the floor, the conformance numbers in seconds after a
+    // tolerance of 300: a loss declared at 10000 with no clock offset measured, rewritten to
+    // 11620. A request created at 11900, below 11920, opens `manual_only`; one created and
+    // accepted at 12000 isn't held by the floor and is paid automatically.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    // A request before the loss makes the seller a counterparty the loss carries.
+    request_from(&mut shop, w.alice_id(), draft("9", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let declared = kept_loss(&wallet).await.declared_at_ms();
+    let at = |seconds: u64| declared + (seconds - 10_000) * 1_000;
+    assert_eq!(CLOCK_TOLERANCE_MS, 300_000);
+    assert_eq!(shared_floor(&wallet).await, Some(at(11_620)));
+    w.clock.advance_ms(at(11_900) - w.clock.now_ms());
+    let below = request_from(&mut shop, w.alice_id(), draft("0", at(11_900))).await;
+    wallet.receive(None).await.unwrap();
+    let outcome = wallet
+        .pay_request_automatically(&below, PayOptions::default())
+        .await
+        .outcome;
+    assert!(held(&outcome), "{outcome:?}");
+    w.clock.advance_ms(at(12_000) - w.clock.now_ms());
+    let after = request_from(&mut shop, w.alice_id(), draft("1", at(12_000))).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request_automatically(&after, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(executions(&w), 1);
+}
+
 /// A transport over [`crate::common::ReadHook`] that counts the `409 conflict` answers to
 /// operation batches.
 struct Conflicts {
@@ -384,7 +475,9 @@ async fn test_floor_rewrite_app_that_loses_the_race_writes_nothing_more() {
         })
         .join()
         .unwrap();
-        assert!(wrote.send(at.record(&floor_key).map(|held| held.revision)).is_ok());
+        assert!(wrote
+            .send(at.record(&floor_key).map(|held| held.revision))
+            .is_ok());
     });
     follow_loss(&mut phone).await;
     assert!(reads.fired());
@@ -429,7 +522,7 @@ async fn test_floor_rewrite_app_added_after_the_loss_keeps_its_own_window() {
         .identity_of(&w.alice_id(), true)
         .await
         .unwrap();
-    let window = pubky_dispatch_client::app::RESIDUAL_WINDOW_MS + 4 * CLOCK_TOLERANCE_MS;
+    let window = 120_000 + 5 * CLOCK_TOLERANCE_MS;
     let until = added_until(&laptop).await;
     assert!(
         (joined_from + window..=joined_to + window).contains(&until),
@@ -508,12 +601,7 @@ async fn test_floor_rewrite_app_added_before_any_rewrite_writes_nothing() {
     let mut laptop = joined_after_loss(&w, &next, "laptop").await;
     laptop.receive(None).await.unwrap();
     assert_eq!(floor_revision(&w, &laptop, &next), None);
-    assert!(
-        added_until(&laptop).await
-            >= joined_from
-                + pubky_dispatch_client::app::RESIDUAL_WINDOW_MS
-                + 4 * CLOCK_TOLERANCE_MS
-    );
+    assert!(added_until(&laptop).await >= joined_from + 120_000 + 5 * CLOCK_TOLERANCE_MS);
 }
 
 #[tokio::test]
