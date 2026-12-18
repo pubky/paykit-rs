@@ -715,6 +715,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
             restored: true,
             journaled_at_ms: self.now(),
@@ -965,6 +966,7 @@ impl Paykit {
                     && !entry.never_dispatched;
                 entry.user_resolved = Some(resolved);
                 entry.ask_method = ask;
+                entry.end_unfunded();
                 entry.clear_staged_commit();
                 entry.stage = Stage::Finished;
                 if ask {
@@ -998,6 +1000,7 @@ impl Paykit {
             }
             entry.user_resolved = Some(resolved);
             entry.ask_method = ask;
+            entry.end_unfunded();
             entry.clear_staged_commit();
             entry.stage = Stage::Finished;
             batch = batch.local(self.journal_write(entry)?);

@@ -65,16 +65,28 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - A confirmation of an unconfirmed payee identity is kept with a staged
   payment for the identity version it was given for. A journal written by an
   earlier development build with the older shape of that field is refused.
-- After a provider loss, or once the block floor is seen divergent, lower than
-  a floor seen before the loss, unreadable or refused, a wallet holding
-  `paykit_pay` rewrites the floor at its next receive, folded into a raise it
-  owes, past the loss's window (Paykit wire 5.6, Rewriting the floor). One-time
-  requests created after the rewritten floor are paid automatically again. A
-  wallet added after a loss takes the loss's time from the first floor it
-  reads proved after it, and keeps it in its backup (Paykit spec 7.3). Removed:
-  `Refusal::FloorHeld`, `HeldForUserReason::FloorRecordUnreadable`,
+- After a provider loss, a wallet holding `paykit_pay` that followed it
+  rewrites the block floor at its next receive while the floor is below its
+  loss bound (the end of the loss's window plus the clock tolerance), or below
+  a floor it saw before the loss, whoever wrote it; also once the floor is seen
+  divergent, unreadable or refused (Paykit wire 5.6, Rewriting the floor).
+  One-time requests created after the rewritten floor are paid automatically
+  again. A wallet keeps one loss window, never moved earlier; a wallet added
+  after a loss takes it from the first service time it verified, keeps it in
+  its backup, and never rewrites the floor for that loss (Paykit spec 7.3).
+  Removed: `Refusal::FloorHeld`, `HeldForUserReason::FloorRecordUnreadable`,
   `NoticeKind::BlockFloorHeld` and `NoticeKind::AutomaticPaymentsHeld`, with
   their binding codes `floor_held` and `floor_record_unreadable`.
+- A staged payment whose wait ends without a handoff is journaled as ended
+  before the batch that writes its `failed` goes, so a batch kept for a later
+  submit never sits beside an attempt that could still be funded.
+- An executor's staged payment waits while the account inventory shows an
+  earlier attempt of its obligation still pending, whatever a lookup of that
+  attempt answers (Paykit spec 7.1, 8.3).
+- A user's staged payment keeps the earlier attempts whose doubt the user
+  confirmed when it was opened. A doubt found when its wait ends beyond those
+  writes it `failed`, held for the user, so the next payment asks for the
+  confirmation (Paykit spec 7.1, 7.2).
 
 ## [0.2.0-rc1] - 2026-12-14
 

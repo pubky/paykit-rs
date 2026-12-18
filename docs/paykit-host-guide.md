@@ -468,9 +468,13 @@ before the attempt's orphan age. The payment method is asked about earlier
 attempts only after these checks, and an executor reads the account inventory
 and checks the Allowance's limits again before the handoff, counting the
 attempt's own reservation once; a lookup that fails, an earlier payment still in
-doubt for an automatic one, or a limit whose room can come back leaves the
-attempt waiting, while a limit no outcome frees, or a destination past its
-expiry, writes it `failed`. A hold placed during
+doubt for an automatic one (by a lookup or by the account inventory), or a limit
+whose room can come back leaves the attempt waiting, while a limit no outcome
+frees, or a destination past its expiry, writes it `failed`. A user's payment
+goes on over only the doubt the user confirmed when it was staged
+(`PayOptions::with_may_be_paid_confirmed`); a doubt found since writes it
+`failed` with `Refusal::HeldForUser`, and the user's next payment returns
+`Refusal::MayBePaid` with that doubt to confirm. A hold placed during
 the wait, such as a `missed` feed item, returns `Refusal::HeldAfterRestore`,
 and a record that doesn't read returns `Refusal::NotNow`; both leave the
 attempt waiting: show the hold, and

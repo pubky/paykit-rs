@@ -917,6 +917,51 @@ async fn test_allowances_received_acceptance_kept_unplaced_then_given_up_with_a_
 }
 
 #[tokio::test]
+async fn test_allowances_record_at_another_allowances_key_refused_without_seen_mark() {
+    let w = World::new();
+    let (mut shop, _wallet, records) = Box::pin(several_accepted(&w, 2)).await;
+    let mut held = Vec::new();
+    for record in &records {
+        let value = shop
+            .app()
+            .shared_record(record)
+            .await
+            .unwrap()
+            .unwrap()
+            .content
+            .value()
+            .unwrap()
+            .to_vec();
+        let read = AllowanceRecord::read(&value, &w.bob_id()).unwrap();
+        let target = pubky_dispatch_client::app::RecordTarget::new(
+            pubky_dispatch_client::app::Collection::new(
+                paykit_lib::Collection::Allowances.name(),
+                paykit_lib::Collection::Allowances.fixed_policy(),
+            ),
+            &paykit_lib::derive::natural_key::allowance(&read.counterparty, &read.allowance_id),
+        );
+        assert_eq!(shop.app().record_key(&target).unwrap(), *record);
+        held.push((target, value));
+    }
+    let (natural, foreign) = held[0].clone();
+    let (wrong, legitimate) = held[1].clone();
+
+    let scopes = || AppScopes::new().request().allowance().build().unwrap();
+    let mut writer = w.join(&w.bob, "writer", scopes()).await;
+    crate::common::inject_raw_value(&w.bob, "writer", &mut writer, &wrong, &foreign).await;
+    let mut reader = w.join(&w.bob, "reader", scopes()).await;
+    reader.receive(None).await.unwrap();
+    crate::protected_records::assert_wrong_key_refused(&reader, &wrong).await;
+    crate::protected_records::assert_value_accepted(&reader, &natural, &foreign).await;
+
+    crate::common::inject_raw_value(&w.bob, "writer", &mut writer, &wrong, &legitimate).await;
+    reader.receive(None).await.unwrap();
+    crate::protected_records::assert_value_accepted(&reader, &wrong, &legitimate).await;
+    crate::protected_records::assert_local_write_refused(&w, &w.bob, &mut shop, &wrong, &foreign)
+        .await;
+}
+
+#[tokio::test]
 async fn test_allowances_accepted_record_written_elsewhere_reports_no_authority() {
     // Alice's record already holds the acceptance. Her wallet shows the Allowance as
     // accepted, with no executor or consent, and makes no write to the record
