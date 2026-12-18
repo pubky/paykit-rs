@@ -273,10 +273,7 @@ impl Paykit {
             // A matching answer without the original response still cannot be compared.
             if bound.conflicted.is_none()
                 && (evidence.additional
-                    || (super::is_allowance_response(message.body())
-                        && message.sender() == bound.proposal.message().to
-                        && !super::misreferenced(&bound, &message)
-                        && bound.response.is_none()))
+                    || (super::answers_proposal(&bound, &message) && bound.response.is_none()))
             {
                 continue;
             }

@@ -583,8 +583,7 @@ pub(crate) fn conflicts(record: &AllowanceRecord, stored: &StoredMessage) -> boo
         // the proposal's recipient, to its sender, naming the proposal alone, and an
         // `executor_app_id` only in an acceptance from the Allower (Paykit wire 4.16).
         Body::AllowanceAcceptance(_) | Body::AllowanceRejection(_) => {
-            replies::answers(&record.proposal, stored)
-                && !misreferenced(record, stored)
+            answers_proposal(record, stored)
                 && record
                     .response
                     .as_ref()
@@ -594,14 +593,19 @@ pub(crate) fn conflicts(record: &AllowanceRecord, stored: &StoredMessage) -> boo
     }
 }
 
-/// Whether `stored`, an acceptance or a rejection, refers to anything but `record`'s
-/// proposal alone (Paykit wire 4.16): it answers no proposal of this Allowance, so it is
-/// dropped, writing nothing and keeping no stop.
+/// Whether `stored` is a valid answer to `record`'s proposal (Paykit wire 4.16): an
+/// acceptance or a rejection of its Allowance, from the proposal's recipient to its sender,
+/// naming the proposal alone, and naming an executor app only in an acceptance from the
+/// Allower. Every check of a response against an Allowance record's proposal uses this one.
+pub(crate) fn answers_proposal(record: &AllowanceRecord, stored: &StoredMessage) -> bool {
+    replies::answers(&record.proposal, stored)
+}
+
+/// Whether `stored`, an acceptance or a rejection, is no valid answer to `record`'s
+/// proposal ([`answers_proposal`]): it answers no proposal of this Allowance, so it is
+/// dropped, writing nothing and keeping no stop (Paykit wire 4.16).
 pub(crate) fn misreferenced(record: &AllowanceRecord, stored: &StoredMessage) -> bool {
-    matches!(
-        stored.body(),
-        Body::AllowanceAcceptance(_) | Body::AllowanceRejection(_)
-    ) && stored.message().refs != [record.proposal.hash()]
+    is_allowance_response(stored.body()) && !answers_proposal(record, stored)
 }
 
 /// Whether `record` reflects the message `msg_id`: holds it, or names it among the others.
@@ -645,11 +649,7 @@ fn answered_before(
     order: AnswerOrder,
     kept: &[HeldAnswer],
 ) -> bool {
-    let response = |m: &StoredMessage| {
-        is_allowance_response(m.body())
-            && m.sender() == record.proposal.message().to
-            && !misreferenced(record, m)
-    };
+    let response = |m: &StoredMessage| answers_proposal(record, m);
     response(stored)
         && kept.iter().any(|other| {
             other.order < order && other.message.hash() != stored.hash() && response(&other.message)
@@ -1217,7 +1217,7 @@ fn put_placed(
     let seq = position.seq;
     if misreferenced(&record, stored) && !reflects(&record, &stored.message().msg_id) {
         return Err(Fail::Drop(
-            "Paykit wire 4.16: a response refers to its Allowance's proposal alone".into(),
+            "Paykit wire 4.16: a response is a valid answer to its Allowance's proposal".into(),
         ));
     }
     if record.conflicted.is_none()
@@ -1251,8 +1251,7 @@ fn put_placed(
     // rejection's stop acts at once: an app holding `paykit_allowance_execute` removes the
     // Allowance from its consent list for good in this commit, and [`Paykit::consents`]
     // refuses payment while the rejection is kept.
-    if is_allowance_response(stored.body())
-        && stored.sender() == record.proposal.message().to
+    if answers_proposal(&record, stored)
         && record.response.is_none()
         && !reflects(&record, &stored.message().msg_id)
     {
@@ -4551,6 +4550,42 @@ mod kept_stop_tests {
                 stops,
                 "{role}"
             );
+        }
+    }
+
+    #[test]
+    fn test_allowances_kept_answer_meets_a_later_one_naming_an_executor_only_from_the_allower() {
+        let (alice, bob) = parties();
+        for (role, valid) in [("allower", false), ("allowee", true)] {
+            // Alice proposes; bob's valid acceptance is kept to place (`pr/`), the record's
+            // response still empty, and a different acceptance from bob names an executor.
+            let mut held = accepted_as(proposal_as(&alice, &bob, "0.10", role), &alice, &bob, &bob);
+            let first = held.response.take().unwrap();
+            let naming = bob.message(
+                &alice,
+                "paykit.allowance_acceptance",
+                vec![held.proposal.hash()],
+                object(json!({
+                    "allowance_id": ID,
+                    "executor_app_id": "cw5ahtdkixcafna9zh1y5y5o1w"
+                })),
+            );
+            let kept = [HeldAnswer {
+                message: first,
+                order: (1, 1),
+                position: None,
+                source: None,
+            }];
+            // Bob is the Allower only where alice proposed as the Allowee: anywhere else his
+            // acceptance can't name one, answers nothing, and is dropped rather than kept
+            // as the stop.
+            assert_eq!(misreferenced(&held, &naming), !valid, "{role}");
+            assert_eq!(
+                answered_before(&held, &naming, (2, 2), &kept),
+                valid,
+                "{role}"
+            );
+            assert!(!conflicts(&held, &naming), "{role}");
         }
     }
 
