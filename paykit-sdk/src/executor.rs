@@ -53,7 +53,9 @@ struct Accounting {
 
 /// The payer's complete history: `Some(Some(_))` when the method gives it, `Some(None)` when
 /// it gives none, and `None` when reading it failed. A failed read is no answer (Paykit spec
-/// 8.3), never a reason to take own lookups instead.
+/// 8.3), never a reason to take own lookups instead. A method that declares no history, or
+/// one that doesn't survive a restore, gives none without being asked
+/// ([`Rail::allowance_history`]).
 async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<AllowanceHandoff>>> {
     let declaration = rail.declaration();
     if !declaration.history || !declaration.history_survives_restore {
@@ -158,7 +160,11 @@ impl crate::Paykit {
     /// Each paid answer is kept with its proof as soon as it comes ([`Self::keep_own_paid`]),
     /// before a later lookup can fail, and an attempt a resume already asked about takes the
     /// answer it got, a failed lookup included: at most one lookup per attempt per resume
-    /// (Paykit spec 7.2).
+    /// (Paykit spec 7.2). A paid answer for an attempt this installation's journal doesn't
+    /// hold, such as another installation's of the same App ID, is returned beside the
+    /// answers, also when a lookup fails, for the caller to keep as seen with the claim's
+    /// deadline: a verified payment is never dropped (Paykit spec 7.1, No new attempt once
+    /// paid; 7.2, "Failed means definitively not paid").
     ///
     /// A handoff the ledger doesn't list can't be found this way, as it can in an account-wide
     /// history. Outside a restore none exists without a rollback: the executor journals the
@@ -169,10 +175,10 @@ impl crate::Paykit {
         &mut self,
         asset: &paykit_lib::Asset,
         ledger: &Ledger,
-    ) -> crate::Result<Option<Vec<AllowanceHandoff>>> {
+    ) -> crate::Result<(Option<Vec<AllowanceHandoff>>, Vec<(AttemptId, [u8; 32])>)> {
         let declaration = self.rail.declaration();
         if !declaration.history || declaration.history_retention_ms.is_some() {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
         let open = ledger
             .entries
@@ -191,6 +197,7 @@ impl crate::Paykit {
             .iter()
             .map(|item| (item.attempt_id, item.obligation, asset, &item.value));
         let mut handoffs = Vec::new();
+        let mut unjournaled = Vec::new();
         let mut answered = true;
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
             let answer = match self.resume_lookups.get(&attempt_id) {
@@ -206,8 +213,12 @@ impl crate::Paykit {
                 continue;
             };
             if let Some(RailOutcome::Paid(paid)) = &answer {
-                self.keep_own_paid(attempt_id, obligation, paid.clone())
-                    .await?;
+                if !self
+                    .keep_own_paid(attempt_id, obligation, paid.clone())
+                    .await?
+                {
+                    unjournaled.push((attempt_id, obligation));
+                }
             }
             if let Some(outcome) = answer {
                 handoffs.push(AllowanceHandoff {
@@ -220,25 +231,24 @@ impl crate::Paykit {
                 });
             }
         }
-        Ok(answered.then_some(handoffs))
+        Ok((answered.then_some(handoffs), unjournaled))
     }
 
     /// Keep the own method's paid answer for an attempt of this app's journal, with its
     /// proof, as the recheck of a failed entry keeps it (Paykit spec 7.2): the proof then
     /// goes to the payee, and a backup carries it in the attempt's facts. Every paid answer
     /// for an attempt the journal holds also leaves a sighting of the payment, one whose
-    /// payment the pay flow still finishes included.
+    /// payment the pay flow still finishes included. Returns whether the journal holds the
+    /// attempt: the caller keeps the sighting of one it doesn't, another installation's or one
+    /// pruned, with its claim's deadline ([`Self::own_attempts_inventory`]).
     async fn keep_own_paid(
         &mut self,
         attempt: AttemptId,
         obligation: [u8; 32],
         paid: crate::rail::RailPaid,
-    ) -> crate::Result<()> {
-        // An attempt the journal no longer holds is past its obligation's deadline and 30
-        // days: its sighting comes from the reconciliation's own read, with the claim's
-        // deadline, and isn't named again here (Paykit spec 7.1).
+    ) -> crate::Result<bool> {
         let Some(mut entry) = self.journal_entry_on(&attempt, &obligation).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let source = crate::journal::PaidSource::PaidHistory;
         if !self
@@ -262,7 +272,7 @@ impl crate::Paykit {
             self.learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
                 .await?;
             self.resume_lookups.learn(attempt);
-            return Ok(());
+            return Ok(true);
         }
         // A finished entry learns the proof now ([`Self::keep_paid_answer`]), its claim
         // showing `failed` as the recheck reads it, so a backup carries it whenever the resume
@@ -279,7 +289,7 @@ impl crate::Paykit {
         if finished {
             self.resume_lookups.learn(attempt);
         }
-        Ok(())
+        Ok(true)
     }
 }
 

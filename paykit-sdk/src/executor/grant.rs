@@ -85,8 +85,10 @@ impl Paykit {
     /// for an Allowance the user confirmed before it, this writes its grant again at the
     /// current generation; automatic payments under it don't resume in this version, which
     /// doesn't repair its usage (Paykit spec 8.3, "After provider loss").
-    /// This app can renew held consent against its own already incorporated ledger. A
-    /// restored or unrecognized later ledger requires complete wallet history.
+    /// This app can renew held consent against its own already incorporated ledger. A later
+    /// ledger needs verified usage: the payer's complete wallet history, or, for an executor
+    /// never restored, its own method's lookups; a restored executor needs the complete
+    /// history (Paykit spec 8.3, Own lookups outside a restore).
     ///
     /// # Errors
     ///
