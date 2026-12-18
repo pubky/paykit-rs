@@ -2444,4 +2444,53 @@ mod tests {
         };
         assert!(bad.amount().is_err());
     }
+
+    /// The doubt a running payment leaves ([`AttemptFacts::running_seen`]) only grows: a
+    /// write that would clear it is refused, and one that sets it is a growth.
+    #[test]
+    fn test_journal_facts_running_seen_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.grows_to(&seen));
+        assert!(!seen.grows_to(&none));
+        assert!(seen.grows_to(&seen));
+    }
+
+    /// An in-place restore keeps the doubt where either copy holds it.
+    #[test]
+    fn test_journal_facts_running_seen_merged_from_either_copy() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.clone().merged(seen.clone()).unwrap().running_seen);
+        assert!(seen.clone().merged(none.clone()).unwrap().running_seen);
+        assert!(!none.clone().merged(none).unwrap().running_seen);
+    }
+
+    /// The doubt is written only where held, so facts without it read and write as before
+    /// it existed, and facts holding it survive a backup's bytes and a restore's read.
+    #[test]
+    fn test_journal_facts_running_seen_survives_serialization() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let written = serde_json::to_value(&none).unwrap();
+        assert!(written.get("running_seen").is_none(), "{written}");
+        let read: AttemptFacts = serde_json::from_value(written).unwrap();
+        assert!(!read.running_seen);
+        let seen = AttemptFacts {
+            running_seen: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        let bytes = serde_json::to_vec(&seen).unwrap();
+        let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, seen);
+        read.check().unwrap();
+    }
 }

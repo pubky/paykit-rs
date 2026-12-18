@@ -1853,7 +1853,7 @@ pub(crate) enum Written {
     PaidSeen,
     /// A failure over an attempt the claim shows `unknown`, while the method's history shows
     /// the payment still running, or paid where it can't vouch for that after a restore
-    /// ([`MethodAnswer::settles`]): nothing was written, and the attempt stays in doubt
+    /// ([`Paykit::verdict`]): nothing was written, and the attempt stays in doubt
     /// until the method or the user settles it (Paykit spec 7.2, 7.3).
     Unsettled,
 }
@@ -2026,23 +2026,91 @@ pub(crate) fn history_vouches(declaration: &RailDeclaration, restored: bool) -> 
 /// The method's answer about a handoff ([`Paykit::method_answer`]): the outcome
 /// the method gave, and whether it was its own answer to the handoff
 /// ([`crate::Rail::handoff_answer`]) or one read from its history ([`crate::Rail::payment_by`]).
-pub(crate) struct MethodAnswer {
+/// Only [`judge`] reads it.
+struct MethodAnswer {
     /// What the method answered; `None` when it shows nothing.
-    pub(crate) outcome: Option<RailOutcome>,
+    outcome: Option<RailOutcome>,
     /// The outcome is the method's own answer to the handoff, not its history.
     own: bool,
     /// The method's history was read and shows the handoff failed, whichever answer stands.
     history_failed: bool,
 }
 
-impl MethodAnswer {
-    /// Whether this answer may finish the attempt, `restored` when a restore left it in doubt
-    /// (Paykit spec 7.2; Dispatch spec 12.4): the method's own answer to the handoff always
-    /// may, and one from its history when [`history_vouches`]. This is the one rule every
-    /// reader of a handoff's outcome applies: the resume, the payer's own lookups without
-    /// `paykit_pay`, an offline payment's and the reconcile's.
-    pub(crate) fn settles(&self, declaration: &RailDeclaration, restored: bool) -> bool {
-        self.own || history_vouches(declaration, restored)
+/// What the method's answer about a handoff means for the attempt ([`judge`]). Every reader
+/// of a handoff's outcome acts on this and on nothing else of the answer: the resume's journal
+/// step and its own step, an offline payment's, the reduced-scope step, the recheck of
+/// failures, the check before a `failed` over `unknown`, the reconcile, and the check of
+/// doubtful attempts before a new payment (Paykit spec 7.1, 7.2, 7.3).
+pub(crate) enum Verdict {
+    /// The payment was made, on an answer that may finish the attempt.
+    Paid(RailPaid),
+    /// The method shows the payment still running.
+    Running,
+    /// The payment may have been made: shown made on a record that can't vouch for it after
+    /// a restore, or shown running before ([`AttemptFacts::running_seen`]) with no
+    /// authoritative word since. Nothing is written `failed`, and no repeat is made.
+    Doubt,
+    /// Authoritative evidence that the payment wasn't made.
+    NotMade,
+    /// No word that decides, and no doubt kept: the attempt's own step decides, a repeat
+    /// included where it may go.
+    NoWord,
+}
+
+/// The one rule that turns the method's `answer` into a [`Verdict`], for an attempt a restore
+/// left in doubt or not (`restored`), whose payment the method showed running before or not
+/// (`running_seen`, [`AttemptFacts::running_seen`]), journaled at `journaled_at_ms`, judged at
+/// `now_ms`. It is pure: the answer may be one read earlier, and each use judges it with its
+/// own time. The history still covers the handoff (*retained*) while `now_ms` is within
+/// [`RailDeclaration::history_retention_ms`] of the journaling ([`retained`]); an attempt
+/// with no journaling time here (`None`: one this installation never journaled) is never
+/// retained, so the history's silence about it is no evidence, as past the retention. An answer *settles* when it is the method's own
+/// answer to the handoff, or one from a history that vouches for it ([`history_vouches`]); a
+/// history *vouches* when the method declares one ([`RailDeclaration::history`]) and it
+/// vouches for the handoff.
+///
+/// | Answer | Without the doubt | With the doubt (`running_seen`) |
+/// |---|---|---|
+/// | `Paid`, settles | `Paid` | `Paid` |
+/// | `Paid`, doesn't settle | `Doubt` | `Doubt` |
+/// | `Pending` | `Running` | `Running` |
+/// | `Failed`, settles | `NotMade` | `NotMade` only from a history that vouches and shows it failed, else `Doubt` |
+/// | `Failed`, doesn't settle | `NoWord` | `Doubt` |
+/// | none, a history that vouches, retained | `NotMade` | `Doubt` |
+/// | none, otherwise | `NoWord` | `Doubt` |
+///
+/// A history that was to be read and couldn't be gives no verdict: the error is returned
+/// ([`combined`]). `Running` and `Doubt` are kept as the doubt ([`Paykit::verdict`]), so a
+/// later silence, or the method's own `Failed` the doubt already stood over, never fails the
+/// payment (Paykit spec 7.2: silence after the history's retention can't prove nonpayment).
+fn judge(
+    answer: MethodAnswer,
+    declaration: &RailDeclaration,
+    restored: bool,
+    running_seen: bool,
+    journaled_at_ms: Option<u64>,
+    now_ms: u64,
+) -> Verdict {
+    let within =
+        journaled_at_ms.is_some_and(|at| retained(declaration.history_retention_ms, at, now_ms));
+    let settles = answer.own || history_vouches(declaration, restored);
+    let vouches = declaration.history && history_vouches(declaration, restored);
+    match answer.outcome {
+        Some(RailOutcome::Paid(paid)) if settles => Verdict::Paid(paid),
+        Some(RailOutcome::Paid(_)) => Verdict::Doubt,
+        Some(RailOutcome::Pending) => Verdict::Running,
+        Some(RailOutcome::Failed) if running_seen => {
+            if vouches && answer.history_failed {
+                Verdict::NotMade
+            } else {
+                Verdict::Doubt
+            }
+        }
+        Some(RailOutcome::Failed) if settles => Verdict::NotMade,
+        Some(RailOutcome::Failed) => Verdict::NoWord,
+        None if running_seen => Verdict::Doubt,
+        None if vouches && within => Verdict::NotMade,
+        None => Verdict::NoWord,
     }
 }
 
@@ -2081,7 +2149,7 @@ pub(crate) enum History {
 /// The method's answer from its own answer to the handoff, `own`, and what its history gave,
 /// `history` ([`Paykit::method_answer`]): the stronger of the two ([`strength`]), the own
 /// answer on a tie. A `Paid` from the history is history, with the restore checks that apply
-/// to it ([`MethodAnswer::settles`]). A history that was to be read and couldn't be is no
+/// to it ([`Paykit::verdict`]). A history that was to be read and couldn't be is no
 /// answer, whatever the own answer: it may show the payment made or running, so the read's
 /// error is returned and the payment stays open for the caller, nothing weaker written in
 /// its place (Paykit spec 7.2).
@@ -4137,8 +4205,10 @@ impl Paykit {
     /// shows `unknown`, which any other answer leaves doubtful as it is (Paykit spec 7.1,
     /// No new attempt once paid). For this app's restored journal entry, or its entry-less
     /// attempt after a restore, a Paid answer counts only when the method declares that its
-    /// history survives a restore. Another own app's Paid answer always counts. A suppressed
-    /// Paid answer for a failed attempt leaves it doubtful.
+    /// history survives a restore. Another own app's Paid answer always counts. The answer is
+    /// judged as every reader judges it ([`Paykit::verdict`]): a failed attempt its payment
+    /// may still be running for, a Paid answer that can't vouch for it or the doubt kept from
+    /// a payment shown running before, is held as pending.
     ///
     /// An obligation one of whose failed attempts is known paid is paid: no new attempt is
     /// made for it, automatically or by hand, whatever the user confirms
@@ -4185,42 +4255,40 @@ impl Paykit {
                 return Err(Refusal::AlreadyPaid.into());
             }
         }
-        let declaration = self.rail.declaration();
         let mut pending = Vec::new();
         let mut other_apps = Vec::new();
         for (attempt, failed, other_app, maker) in asked {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
-            let mut answer = self.method_answer(attempt, maker).await?;
-            let mut stale_paid = false;
-            if let Some(RailOutcome::Paid(paid)) = &answer.outcome {
-                let entry = self.journal_entry_on(&attempt, obligation).await?;
-                let restored = !other_app
-                    && match entry.as_ref() {
-                        Some(entry) => entry.restored,
-                        None => self
-                            .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
-                            .await?
-                            .is_some(),
-                    };
-                if answer.settles(&declaration, restored) {
+            let entry = self.journal_entry_on(&attempt, obligation).await?;
+            let restored = !other_app
+                && match entry.as_ref() {
+                    Some(entry) => entry.restored,
+                    None => self
+                        .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
+                        .await?
+                        .is_some(),
+                };
+            // Judged with the journaling time where this installation journaled the attempt;
+            // only a payment made or one that may be stops or holds a new attempt here.
+            let journaled_at = entry.as_ref().map(|entry| entry.journaled_at_ms);
+            let now = self.now();
+            let verdict = self
+                .verdict(attempt, maker, restored, journaled_at, now)
+                .await?;
+            match verdict {
+                Verdict::Paid(paid) => {
                     let deadline = view.and_then(|view| view.deadline);
-                    let paid = paid.clone();
                     self.keep_paid_answer(obligation, attempt, entry, paid, deadline, failed)
                         .await?;
                     return Err(Refusal::AlreadyPaid.into());
                 }
-                answer.outcome = None;
-                stale_paid = true;
-            }
-            match answer.outcome {
                 // An `unknown` attempt keeps its doubt, whatever else the method says.
                 _ if !failed => {}
                 // Only the maker's history answers for a failed attempt.
                 _ if other_app => other_apps.push(attempt),
-                Some(RailOutcome::Pending) => pending.push(attempt),
-                None if stale_paid => pending.push(attempt),
-                Some(RailOutcome::Paid(_)) | Some(RailOutcome::Failed) | None => {}
+                Verdict::Running | Verdict::Doubt => pending.push(attempt),
+                Verdict::NotMade | Verdict::NoWord => {}
             }
         }
         pending.sort();
@@ -6710,7 +6778,7 @@ impl Paykit {
     /// The method's outcome of `entry`'s handoff, journaled and reported. `acceptance` is
     /// the one this handoff signed, released once a payment made is journaled. A caller that
     /// read the outcome from the method's history passes only one that may finish the entry
-    /// ([`MethodAnswer::settles`]).
+    /// ([`Paykit::verdict`]).
     async fn take_outcome(
         &mut self,
         entry: &mut JournalEntry,
@@ -7114,25 +7182,10 @@ impl Paykit {
 
     /// Whether a failure may go over `entry`'s attempt, which the claim shows `unknown`
     /// ([`Paykit::write_outcome`]). An attempt known never handed to the method, of which
-    /// nothing was submitted, fails as it is. Otherwise the method is asked again
-    /// ([`Paykit::method_answer`]); a lookup that fails is returned, nothing written. A
-    /// payment it shows made, on an answer that settles the entry
-    /// ([`MethodAnswer::settles`]), is journaled with its proof and goes the paid way. Only
-    /// authoritative evidence, as the method declares it ([`RailDeclaration`]), that the
-    /// payment wasn't made lets `failed` go (Paykit spec 7.2, 7.3):
-    ///
-    /// - a `Failed`, the method's own answer to the handoff or its history's: whoever journaled
-    ///   the failure judged already whether that answer settles the entry
-    ///   ([`MethodAnswer::settles`]);
-    /// - the silence of a history the method declares ([`RailDeclaration::history`]), that
-    ///   vouches for the handoff and still covers it: within its retention
-    ///   ([`RailDeclaration::history_retention_ms`]) from the journaling ([`retained`]).
-    ///
-    /// Once the method showed the payment running, or made on a record that can't vouch for
-    /// it after a restore ([`AttemptFacts::running_seen`]), only its history's `Failed` is
-    /// such evidence: neither silence, which may be the history's retention passing, nor the
-    /// own `Failed` that showing already stood over. Anything else holds, and a payment shown
-    /// running, or made on such a record, keeps that beside the entry.
+    /// nothing was submitted, fails as it is: no answer about it can exist. Otherwise the
+    /// method's answer is judged ([`Paykit::verdict`]): `failed` goes only on `NotMade`; a
+    /// payment made goes the paid way, journaled with its proof; anything else holds, and a
+    /// lookup that fails is returned, nothing written (Paykit spec 7.2, 7.3).
     async fn failed_over_unknown(&mut self, entry: &mut JournalEntry) -> Result<OverUnknown> {
         let unsubmitted = entry.failed_before_call
             || entry.never_dispatched
@@ -7140,53 +7193,24 @@ impl Paykit {
         if unsubmitted {
             return Ok(OverUnknown::Fail);
         }
-        let declaration = self.rail.declaration();
         let attempt = entry.attempt()?;
-        let answer = self.method_answer(attempt, self.app_id()).await?;
-        let settles = answer.settles(&declaration, entry.restored);
-        let vouches = declaration.history && history_vouches(&declaration, entry.restored);
-        let running_seen = self
-            .attempt_facts(&attempt)
-            .await?
-            .is_some_and(|facts| facts.running_seen);
-        let not_made = match &answer.outcome {
-            Some(RailOutcome::Paid(_) | RailOutcome::Pending) => false,
-            Some(RailOutcome::Failed) => !running_seen || answer.history_failed,
-            None => {
-                !running_seen
-                    && vouches
-                    && retained(
-                        declaration.history_retention_ms,
-                        entry.journaled_at_ms,
-                        self.now(),
-                    )
-            }
-        };
-        match answer.outcome {
-            Some(RailOutcome::Paid(RailPaid {
-                proof, paid_at_ms, ..
-            })) if settles => {
-                self.learn_paid(entry, proof, paid_at_ms).await?;
+        let verdict = self
+            .verdict(
+                attempt,
+                self.app_id(),
+                entry.restored,
+                Some(entry.journaled_at_ms),
+                self.now(),
+            )
+            .await?;
+        match verdict {
+            Verdict::Paid(paid) => {
+                self.learn_paid(entry, paid.proof, paid.paid_at_ms).await?;
                 Ok(OverUnknown::Paid)
             }
-            Some(RailOutcome::Paid(_) | RailOutcome::Pending) => {
-                self.keep_running_seen(entry).await?;
-                Ok(OverUnknown::Hold)
-            }
-            _ if not_made => Ok(OverUnknown::Fail),
-            _ => Ok(OverUnknown::Hold),
+            Verdict::NotMade => Ok(OverUnknown::Fail),
+            Verdict::Running | Verdict::Doubt | Verdict::NoWord => Ok(OverUnknown::Hold),
         }
-    }
-
-    /// Keep, beside `entry`, that the method showed its payment running, or made on a record
-    /// that can't vouch for it after a restore ([`AttemptFacts::running_seen`]), unless the
-    /// facts hold it already or the method's proof answers it.
-    async fn keep_running_seen(&mut self, entry: &mut JournalEntry) -> Result<()> {
-        let held = self.attempt_facts(&entry.attempt()?).await?;
-        if held.is_some_and(|facts| facts.running_seen || facts.proof.is_some()) {
-            return Ok(());
-        }
-        self.learn(entry, |facts| facts.running_seen = true).await
     }
 
     /// The payer's activity record after the payment (Paykit spec 7.2 step 3): the
@@ -7987,36 +8011,37 @@ impl Paykit {
         })
     }
 
-    /// Ask the method's history about `entry`'s handoff and journal what it says, writing
-    /// nothing else: a payment made with its proof (`RailPaid`), and one that failed as such
-    /// (`RailFailed`), each for the entry's report to write; a payment still running, none
-    /// in the history, or an answer that can't finish a restored entry
-    /// ([`MethodAnswer::settles`]) leaves the entry as it is. `RailPaid` is the state the proof's journal
+    /// Ask the method about `entry`'s handoff and journal what its verdict says
+    /// ([`Paykit::verdict`]), writing nothing else: a payment made with its proof (`RailPaid`),
+    /// and one not made as such (`RailFailed`), each for the entry's report to write; any
+    /// other verdict leaves the entry as it is. `RailPaid` is the state the proof's journal
     /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
-    /// spec 7.2).
-    ///
-    /// The method's own `Failed` is journaled only once its history, when it keeps one,
-    /// shows the payment neither made nor running ([`Paykit::method_answer`]): the entry may be one
-    /// whose claim another own app or the user left `unknown`, which this step doesn't read,
-    /// and a `RailFailed` entry is reported `failed` (Paykit spec 7.2, 7.3).
+    /// spec 7.2). The answer is judged with the entry's journaling time and this step's own
+    /// time, as every step judges it, so a vouching history silent within its retention
+    /// journals the failure here, and the entry's own step makes no repeat of it. The entry
+    /// may be one whose claim
+    /// another own app or the user left `unknown`, which this step doesn't read: a
+    /// `RailFailed` entry's write is judged again at the writer ([`Paykit::write_outcome`]).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
-        let answer = self.method_answer(entry.attempt()?, self.app_id()).await?;
-        let settles = answer.settles(&self.rail.declaration(), entry.restored);
-        match answer.outcome {
-            Some(RailOutcome::Paid(RailPaid {
-                proof, paid_at_ms, ..
-            })) if settles => self.learn_paid(entry, proof, paid_at_ms).await,
-            Some(RailOutcome::Paid(_) | RailOutcome::Pending) => {
-                self.keep_running_seen(entry).await
-            }
-            Some(RailOutcome::Failed) if settles => self.learn_failed(entry, true).await,
-            Some(RailOutcome::Failed) | None => Ok(()),
+        let verdict = self
+            .verdict(
+                entry.attempt()?,
+                self.app_id(),
+                entry.restored,
+                Some(entry.journaled_at_ms),
+                self.now(),
+            )
+            .await?;
+        match verdict {
+            Verdict::Paid(paid) => self.learn_paid(entry, paid.proof, paid.paid_at_ms).await,
+            Verdict::NotMade => self.learn_failed(entry, true).await,
+            Verdict::Running | Verdict::Doubt | Verdict::NoWord => Ok(()),
         }
     }
 
     /// The method's answer about the handoff of `attempt_id`, which the own app `maker` made,
-    /// and whether it is the method's own answer to that handoff ([`MethodAnswer::settles`]).
-    /// Every lookup of a handoff's outcome goes through here, whatever it is for. The method's
+    /// and whether it is the method's own answer to that handoff, for [`Paykit::verdict`]
+    /// alone: every lookup of a handoff's outcome goes through there, whatever it is for. The method's
     /// own answer ([`crate::Rail::handoff_answer`]) comes first, with no lookup; its history
     /// ([`crate::Rail::payment_by`]) is read where the method declares one, unless the own
     /// answer is `Paid` ([`reads_history`]). The answer is
@@ -8029,7 +8054,7 @@ impl Paykit {
     /// # Errors
     ///
     /// The method's error from [`crate::Rail::payment_by`].
-    pub(crate) async fn method_answer(
+    async fn method_answer(
         &self,
         attempt_id: AttemptId,
         maker: [u8; 16],
@@ -8044,6 +8069,73 @@ impl Paykit {
             History::Unread
         };
         combined(own, history)
+    }
+
+    /// The [`Verdict`] on the handoff of `attempt_id`, which the own app `maker` made: the
+    /// method is asked ([`Paykit::method_answer`]) and its answer judged by the one rule
+    /// ([`judge`]), for an attempt a restore left in doubt or not (`restored`), journaled at
+    /// `journaled_at_ms` (`None` for one this installation never journaled), at the caller's
+    /// `now_ms`. Only the answer is ever worth keeping between uses, never the verdict: the
+    /// time it is judged at decides the history's silence. The doubt kept beside the attempt
+    /// is read
+    /// ([`AttemptFacts::running_seen`]), and a verdict of `Running` or `Doubt` keeps it, so
+    /// every reader, with a journal entry or without one, meets it later.
+    ///
+    /// # Errors
+    ///
+    /// The method's error when its history was to be read and couldn't be: no verdict, and the
+    /// payment stays open. A store failure.
+    pub(crate) async fn verdict(
+        &mut self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+        restored: bool,
+        journaled_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Verdict> {
+        let declaration = self.rail.declaration();
+        let answer = self.method_answer(attempt_id, maker).await?;
+        let held = self.attempt_facts(&attempt_id).await?;
+        let running_seen = held.as_ref().is_some_and(|facts| facts.running_seen);
+        let verdict = judge(
+            answer,
+            &declaration,
+            restored,
+            running_seen,
+            journaled_at_ms,
+            now_ms,
+        );
+        if matches!(verdict, Verdict::Running | Verdict::Doubt) && !running_seen {
+            self.keep_running_seen(&attempt_id, held).await?;
+        }
+        Ok(verdict)
+    }
+
+    /// Keep that the method showed `attempt`'s payment running, or made on a record that
+    /// can't vouch for it after a restore ([`AttemptFacts::running_seen`]): one local commit
+    /// of its facts alone, whether or not the attempt is journaled, so the reconcile and the
+    /// recheck keep it as the resume does. Facts that hold the method's proof are left as
+    /// they are: the proof decides.
+    async fn keep_running_seen(
+        &mut self,
+        attempt: &AttemptId,
+        held: Option<AttemptFacts>,
+    ) -> Result<()> {
+        let held = held.unwrap_or_else(|| AttemptFacts::of(attempt));
+        if held.proof.is_some() || held.running_seen {
+            return Ok(());
+        }
+        let next = AttemptFacts {
+            running_seen: true,
+            ..held.clone()
+        };
+        next.check()?;
+        if !held.grows_to(&next) {
+            return Err(PaykitError::corrupt());
+        }
+        let mut tx = state::Tx::default();
+        tx.put(&key::attempt_facts(attempt), &next)?;
+        self.local_commit(tx).await
     }
 
     /// Keep the `msg_id` the outcome sent `entry`'s proof under, beside the proof
@@ -8287,10 +8379,18 @@ impl Paykit {
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
-            let answer = match self.rail.payment_by(attempt_id, self.app_id()).await {
-                Ok(answer) => answer,
+            let verdict = match self
+                .verdict(
+                    attempt_id,
+                    self.app_id(),
+                    entry.restored,
+                    Some(entry.journaled_at_ms),
+                    self.now(),
+                )
+                .await
+            {
+                Ok(verdict) => verdict,
                 Err(error) => {
-                    let error = PaykitError::from(error);
                     if stops_resume(&error) {
                         return Err(error);
                     }
@@ -8304,10 +8404,10 @@ impl Paykit {
                     continue;
                 }
             };
-            match answer {
-                Some(RailOutcome::Paid(RailPaid {
+            match verdict {
+                Verdict::Paid(RailPaid {
                     proof, paid_at_ms, ..
-                })) => {
+                }) => {
                     let was_method_failed = entry.failed_by_method;
                     // The attempt is `failed` on the claim: no claim entry is written, and the
                     // payee's receipt settles it by evidence (Dispatch spec 10.2 row 3), or,
@@ -8339,22 +8439,20 @@ impl Paykit {
                 // window is open (Paykit spec 7.2, "What a payment method declares"); leaving
                 // an `ask_method` entry unconverted ensures a later proof still checks the
                 // claim's actual resolution before setting `failed_on_claim`.
-                Some(RailOutcome::Pending | RailOutcome::Failed) | None => {}
+                Verdict::Running | Verdict::Doubt | Verdict::NotMade | Verdict::NoWord => {}
             }
         }
         Ok((out, failures))
     }
 
     /// Resolve an attempt whose payment may have been handed off (Paykit spec 7.2, "What a
-    /// payment method declares"): an authoritative history record resolves it; an empty history
-    /// means it never started only within the history's retention. For a restored entry, a Paid
-    /// or Failed answer or an empty history is authoritative only when the method declares that
-    /// its history survives a restore, or the answer is the method's own answer to the handoff
-    /// ([`MethodAnswer::settles`]); a stale answer alone leaves the entry doubtful. Without an
-    /// authoritative answer, an idempotent method is asked again within its retention, while the
-    /// claim still shows this app's attempt open, and anything else stays "may be paid". `None`
-    /// when the claim shows the attempt resolved already, by the user or by evidence: the entry is
-    /// finished, with no outcome of its own.
+    /// payment method declares"), on the method's verdict ([`Paykit::verdict`]): a payment
+    /// made or not made resolves it, one still running is reported so, and a doubt stays "may
+    /// be paid". Only with no word and no doubt is an idempotent method asked again, within
+    /// its retention, for an entry no restore left in doubt, while the claim still shows this
+    /// app's attempt open; anything else stays "may be paid" (Paykit spec 7.2, No second
+    /// execution). `None` when the claim shows the attempt resolved already, by the user or by
+    /// evidence: the entry is finished, with no outcome of its own.
     pub(crate) async fn resolve_handed_off(
         &mut self,
         mut entry: JournalEntry,
@@ -8363,39 +8461,41 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
-        let history = declaration.history && history_vouches(&declaration, entry.restored);
-        let answer = self.method_answer(attempt_id, self.app_id()).await?;
-        let settles = answer.settles(&declaration, entry.restored);
-        if let Some(outcome) = answer.outcome {
-            // A payment still running, or made on a record that can't vouch for it, is kept
-            // beside the entry: the history's silence later never fails it
-            // ([`Paykit::failed_over_unknown`]).
-            if !settles && matches!(outcome, RailOutcome::Paid(_))
-                || outcome == RailOutcome::Pending
-            {
-                self.keep_running_seen(&mut entry).await?;
+        let verdict = self
+            .verdict(
+                attempt_id,
+                self.app_id(),
+                entry.restored,
+                Some(entry.journaled_at_ms),
+                self.now(),
+            )
+            .await?;
+        let outcome = match verdict {
+            Verdict::Paid(paid) => RailOutcome::Paid(paid),
+            Verdict::Running => RailOutcome::Pending,
+            Verdict::NotMade => {
+                entry.stage = Stage::Paying;
+                RailOutcome::Failed
             }
-            // A Paid or Failed answer the history can't vouch for leaves the restored entry
-            // doubtful; a payment still running is reported as such.
-            if settles || outcome == RailOutcome::Pending {
-                return self.take_outcome(&mut entry, outcome, None).await.map(Some);
-            }
-        }
+            // No second execution of a payment that may have been made (Paykit spec 7.2).
+            Verdict::Doubt => return Ok(Some(PayOutcome::Uncertain { attempt_id })),
+            Verdict::NoWord => return self.repeat_or_wait(entry, &declaration).await,
+        };
+        self.take_outcome(&mut entry, outcome, None).await.map(Some)
+    }
+
+    /// An attempt the method gave no word about and no doubt is kept for
+    /// ([`Verdict::NoWord`]): an idempotent method is asked again within its retention, for
+    /// an entry no restore left in doubt, while the claim still shows this app's attempt open;
+    /// anything else stays "may be paid" (Paykit spec 7.2).
+    async fn repeat_or_wait(
+        &mut self,
+        mut entry: JournalEntry,
+        declaration: &RailDeclaration,
+    ) -> Result<Option<PayOutcome>> {
+        let attempt_id = entry.attempt()?;
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
-        // The history's silence is no failure of a payment it showed running before: nothing
-        // weaker than what was seen is written (Paykit spec 7.2).
-        let running_seen = self
-            .attempt_facts(&attempt_id)
-            .await?
-            .is_some_and(|facts| facts.running_seen);
-        if history && !running_seen && within(declaration.history_retention_ms) {
-            entry.stage = Stage::Paying;
-            return self
-                .take_outcome(&mut entry, RailOutcome::Failed, None)
-                .await
-                .map(Some);
-        }
         if !entry.restored && declaration.idempotent && within(declaration.idempotency_retention_ms)
         {
             // A repeat may execute money: only while the claim still shows this app's own
@@ -11066,5 +11166,223 @@ mod method_answer_table {
                 }
             }
         }
+    }
+
+    fn named(verdict: &Verdict) -> &'static str {
+        match verdict {
+            Verdict::Paid(_) => "Paid",
+            Verdict::Running => "Running",
+            Verdict::Doubt => "Doubt",
+            Verdict::NotMade => "NotMade",
+            Verdict::NoWord => "NoWord",
+        }
+    }
+
+    fn declared(history: bool, survives: bool) -> RailDeclaration {
+        RailDeclaration::new(1, 1)
+            .with_history(history)
+            .with_history_retention_ms(RETENTION)
+            .with_history_survives_restore(survives)
+    }
+
+    /// The verdict on one cell: the own answer, the history's (`unread` where it isn't
+    /// read), the declaration, and the attempt's state.
+    fn verdict_of(
+        own: &str,
+        history: Option<&str>,
+        declaration: &RailDeclaration,
+        restored: bool,
+        running_seen: bool,
+        time: Time,
+    ) -> Option<&'static str> {
+        let history = match history {
+            None => History::Unread,
+            Some("unreadable") => History::Unreadable(RailError::Unavailable("down".into())),
+            Some(name) => History::Read(answer(name)),
+        };
+        let answer = combined(answer(own), history).ok()?;
+        let (journaled_at_ms, now_ms) = match time {
+            Time::Within => (Some(0), RETENTION - 1),
+            Time::Past => (Some(0), RETENTION),
+            Time::NotJournaled => (None, 0),
+        };
+        Some(named(&judge(
+            answer,
+            declaration,
+            restored,
+            running_seen,
+            journaled_at_ms,
+            now_ms,
+        )))
+    }
+
+    /// The history's retention the table declares.
+    const RETENTION: u64 = 10;
+
+    /// When an attempt is judged against its journaling.
+    #[derive(Clone, Copy, Debug)]
+    enum Time {
+        /// Journaled, judged within the history's retention.
+        Within,
+        /// Journaled, judged at the retention's end.
+        Past,
+        /// Never journaled here: no journaling time.
+        NotJournaled,
+    }
+
+    /// Every cell of [`judge`]'s table: the own answer {none, Failed, Pending, Paid} x the
+    /// history {unread, none, Failed, Pending, Paid, unreadable} x a history that vouches or
+    /// not (declared, surviving a restore) x restored x the doubt kept x within the history's
+    /// retention. The expected verdict is the rule in words: `Paid` only on an answer that
+    /// settles; `Running` for `Pending`; with the doubt, `NotMade` only on the history's own
+    /// `Failed` where it vouches; without it, `NotMade` on a `Failed` that settles or the
+    /// silence of a vouching history within its retention; the doubt for a `Paid` that
+    /// doesn't settle and for anything else once kept; `NoWord` otherwise; no verdict where
+    /// the history was to be read and couldn't be.
+    #[test]
+    fn test_verdict_table_every_cell() {
+        let owns = ["none", "Failed", "Pending", "Paid"];
+        let histories = [
+            None,
+            Some("none"),
+            Some("Failed"),
+            Some("Pending"),
+            Some("Paid"),
+            Some("unreadable"),
+        ];
+        let mut cells = 0;
+        for own in owns {
+            for history in histories {
+                for (declared_history, survives) in
+                    [(true, true), (true, false), (false, false), (false, true)]
+                {
+                    let declaration = declared(declared_history, survives);
+                    // The history is read only where declared and the own answer isn't Paid.
+                    let reads = declared_history && own != "Paid";
+                    if reads != history.is_some() {
+                        continue;
+                    }
+                    for restored in [false, true] {
+                        for running_seen in [false, true] {
+                            for time in [Time::Within, Time::Past, Time::NotJournaled] {
+                                let retained = matches!(time, Time::Within);
+                                cells += 1;
+                                let got = verdict_of(
+                                    own,
+                                    history,
+                                    &declaration,
+                                    restored,
+                                    running_seen,
+                                    time,
+                                );
+                                let case = format!(
+                                    "own {own} history {history:?} declared {declared_history} \
+                                     survives {survives} restored {restored} running_seen \
+                                     {running_seen} time {time:?}"
+                                );
+                                if history == Some("unreadable") {
+                                    assert_eq!(got, None, "{case}");
+                                    continue;
+                                }
+                                let rank = |name: &str| owns.iter().position(|n| *n == name);
+                                let history_stands = history.is_some_and(|h| rank(h) > rank(own));
+                                let stands = if history_stands {
+                                    history.unwrap_or("none")
+                                } else {
+                                    own
+                                };
+                                let is_own = !history_stands && own != "none";
+                                let vouches = !restored || survives;
+                                let settles = is_own || vouches;
+                                let history_failed = history == Some("Failed");
+                                let expected = match stands {
+                                    "Paid" if settles => "Paid",
+                                    "Paid" => "Doubt",
+                                    "Pending" => "Running",
+                                    "Failed" if running_seen => {
+                                        if declared_history && vouches && history_failed {
+                                            "NotMade"
+                                        } else {
+                                            "Doubt"
+                                        }
+                                    }
+                                    "Failed" if settles => "NotMade",
+                                    "Failed" => "NoWord",
+                                    _ if running_seen => "Doubt",
+                                    _ if declared_history && vouches && retained => "NotMade",
+                                    _ => "NoWord",
+                                };
+                                assert_eq!(got, Some(expected), "{case}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Under the two declarations with a history, the three own answers that read it x
+        // the five histories read, and the Paid own answer unread; under the two without,
+        // the four own answers unread: (3 x 5 + 1) x 2 + 4 x 2 = 40 combinations, each x 4
+        // attempt states x 3 times.
+        assert_eq!(cells, 40 * 4 * 3);
+    }
+
+    /// The cells the payment flows meet, named: each is a row of [`judge`]'s table.
+    #[test]
+    fn test_verdict_named_cells() {
+        let survives = declared(true, true);
+        let local = declared(true, false);
+        // The own Failed under a doubt kept, the history silent past its retention: no
+        // `failed`, whatever the declaration.
+        assert_eq!(
+            verdict_of("Failed", Some("none"), &survives, false, true, Time::Past),
+            Some("Doubt")
+        );
+        // The same own Failed, the history unvouched after a restore and pending: running.
+        assert_eq!(
+            verdict_of("Failed", Some("Pending"), &local, true, false, Time::Within),
+            Some("Running")
+        );
+        // A restored device-local history's Failed, with the doubt kept: no `failed`.
+        assert_eq!(
+            verdict_of("none", Some("Failed"), &local, true, true, Time::Within),
+            Some("Doubt")
+        );
+        // Without the doubt, the same unvouched Failed decides nothing.
+        assert_eq!(
+            verdict_of("none", Some("Failed"), &local, true, false, Time::Within),
+            Some("NoWord")
+        );
+        // A vouching history's Failed ends the doubt.
+        assert_eq!(
+            verdict_of("Failed", Some("Failed"), &survives, true, true, Time::Past),
+            Some("NotMade")
+        );
+        // Silence after a doubt: no repeat, no `failed`.
+        assert_eq!(
+            verdict_of("none", Some("none"), &survives, false, true, Time::Within),
+            Some("Doubt")
+        );
+        // Silence of a vouching history within its retention, no doubt: not made.
+        assert_eq!(
+            verdict_of("none", Some("none"), &survives, false, false, Time::Within),
+            Some("NotMade")
+        );
+        // An unvouched Paid: the doubt.
+        assert_eq!(
+            verdict_of("none", Some("Paid"), &local, true, false, Time::Within),
+            Some("Doubt")
+        );
+        // Silence about an attempt never journaled here: no evidence, as past the retention.
+        assert_eq!(
+            verdict_of(
+                "none",
+                Some("none"),
+                &survives,
+                false,
+                false,
+                Time::NotJournaled
+            ),
+            Some("NoWord")
+        );
     }
 }

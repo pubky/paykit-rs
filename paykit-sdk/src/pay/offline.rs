@@ -178,41 +178,24 @@ impl Paykit {
         entry: &mut JournalEntry,
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
-        // Silence on the claim or in a device-local wallet is no evidence of nonpayment.
-        let declaration = self.rail.declaration();
-        let answer = self.method_answer(attempt_id, self.app_id()).await?;
-        let settles = answer.settles(&declaration, entry.restored);
-        // The history's silence is no failure of a payment shown running before
-        // ([`Paykit::failed_over_unknown`]).
-        let running_seen = self
-            .attempt_facts(&attempt_id)
-            .await?
-            .is_some_and(|facts| facts.running_seen);
-        if matches!(answer.outcome, Some(RailOutcome::Paid(_)) if !settles)
-            || answer.outcome == Some(RailOutcome::Pending)
-        {
-            self.keep_running_seen(entry).await?;
-        }
-        match answer.outcome {
-            // A Paid or Failed answer the history can't vouch for leaves a restored entry
-            // doubtful (Paykit spec 7.2; Dispatch spec 12.4).
-            Some(RailOutcome::Paid(_) | RailOutcome::Failed) if !settles => {
-                Ok(PayOutcome::Uncertain { attempt_id })
-            }
-            Some(outcome) => self.take_outcome(entry, outcome, None).await,
-            None if declaration.history
-                && !running_seen
-                && history_vouches(&declaration, entry.restored)
-                && retained(
-                    declaration.history_retention_ms,
-                    entry.journaled_at_ms,
-                    self.now(),
-                ) =>
-            {
-                self.take_outcome(entry, RailOutcome::Failed, None).await
-            }
-            None => Ok(PayOutcome::Uncertain { attempt_id }),
-        }
+        // Silence on the claim or in a device-local wallet is no evidence of nonpayment: only
+        // the method's verdict decides (Paykit spec 7.2; Dispatch spec 12.4).
+        let verdict = self
+            .verdict(
+                attempt_id,
+                self.app_id(),
+                entry.restored,
+                Some(entry.journaled_at_ms),
+                self.now(),
+            )
+            .await?;
+        let outcome = match verdict {
+            Verdict::Paid(paid) => RailOutcome::Paid(paid),
+            Verdict::Running => RailOutcome::Pending,
+            Verdict::NotMade => RailOutcome::Failed,
+            Verdict::Doubt | Verdict::NoWord => return Ok(PayOutcome::Uncertain { attempt_id }),
+        };
+        self.take_outcome(entry, outcome, None).await
     }
 
     pub(super) async fn record_offline_attempt(

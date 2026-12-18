@@ -205,6 +205,12 @@ impl FakeRail {
         self.lock().handoff_answers.insert(*key, outcome);
     }
 
+    /// Lose the method's own answer to the handoff of `key`, as a restart of a binding that
+    /// keeps it in memory does: [`Rail::handoff_answer`] gives nothing for it from then on.
+    pub fn forget_handoff_answer(&self, key: &AttemptId) {
+        self.lock().handoff_answers.remove(key);
+    }
+
     /// Queue what the next new payment does.
     pub fn next(&self, behaviour: Behaviour) {
         self.lock().next.push_back(behaviour);

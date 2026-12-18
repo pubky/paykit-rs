@@ -51,10 +51,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Every lookup of a handoff's outcome follows one rule: the method's history is
   read wherever the method declares one, unless its own answer is `Paid`, and
   the stronger answer stands, `Paid` over `Pending` over `Failed` over none. A
-  history that can't be read is no answer: the payment stays open. A `failed`
-  over an attempt the claim shows `unknown` reads the claim first and needs a
-  `Failed`, or a history's silence within its retention; once the method showed
-  the payment running, only its history's `Failed` (Paykit spec 7.2, 7.3).
+  history that can't be read is no answer: the payment stays open. Every reader
+  of the answer (the resume, the offline and reduced-scope steps, the recheck,
+  the reconcile, the check before a new payment and a `failed` over `unknown`)
+  then judges it by one rule: only authoritative evidence lets `failed` go,
+  and once the method showed the payment running, or made on a record that
+  can't vouch for it after a restore, only its history's own `Failed` does.
+  That doubt is kept beside the attempt, journaled or not, and an idempotent
+  method is never asked to repeat a payment under it (Paykit spec 7.2, 7.3).
 
 ## [0.2.0-rc1] - 2026-12-14
 

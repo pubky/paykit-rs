@@ -1363,6 +1363,97 @@ async fn test_resume_reconcile_failed_history_after_a_past_restore_resolves_unkn
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// An open attempt the user marked `unknown`, with the method's own `Failed` kept and a
+/// history that shows the payment running: the reconcile leaves it doubtful and keeps that
+/// the payment was seen running, though its entry is finished. Once the history no longer
+/// lists it, the own `Failed` the running payment stood over writes no `failed` over the
+/// `unknown` (Paykit spec 7.2, 7.3).
+#[tokio::test]
+async fn test_resume_reconcile_running_then_silent_history_keeps_unknown() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    wallet.reconcile().await.unwrap();
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Unknown);
+    w.rail.forget_history(&attempt_id);
+    wallet.reconcile().await.unwrap();
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Unknown);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// An own open attempt the journal doesn't hold, made after the backup a restore came from,
+/// with the method's own `Failed` kept and a history that shows the payment running: the
+/// reconcile keeps that it was seen running, with no entry to keep it beside. Once the history
+/// no longer lists it, the own `Failed` writes no `failed` on the open claim, which would free
+/// it for a second payment (Paykit spec 7.1, 7.2).
+#[tokio::test]
+async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_open() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    restored.reconcile().await.unwrap();
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+    w.rail.forget_history(&attempt_id);
+    restored.reconcile().await.unwrap();
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 /// A request payment whose open attempt the user resolved `resolution`, on a method that
 /// keeps a history or not, and the method's `Paid` answer for it, read before the history
 /// was set.
@@ -1634,6 +1725,14 @@ async fn test_resume_reconcile_kept_failed_answer_with_failed_history_finishes_t
 /// backed up, then restored: its claim left `unknown` by the user after the backup when
 /// `unknown`, open otherwise. Returns the restored wallet, the obligation and the attempt.
 async fn restored_handoff(unknown: bool) -> (World, Paykit, [u8; 32], AttemptId) {
+    restored_handoff_with(unknown, true).await
+}
+
+/// [`restored_handoff`] under a method whose history survives a restore or not (`survives`).
+async fn restored_handoff_with(
+    unknown: bool,
+    survives: bool,
+) -> (World, Paykit, [u8; 32], AttemptId) {
     let w = World::new();
     w.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(
@@ -1641,7 +1740,7 @@ async fn restored_handoff(unknown: bool) -> (World, Paykit, [u8; 32], AttemptId)
             paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
         )
         .with_history(true)
-        .with_history_survives_restore(true),
+        .with_history_survives_restore(survives),
     );
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -1748,6 +1847,67 @@ async fn test_resume_journaled_failure_over_unknown_reads_the_claim_again() {
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// A restored entry whose claim shows the attempt `unknown`, its failure journaled from the
+/// method's own `Failed` and its write refused. The own answer is then lost, as a restart of
+/// the binding that kept it loses it, and the history, which doesn't survive the restore,
+/// shows the handoff failed: that device-local record can't vouch for a handoff made after
+/// the backup, so no `failed` goes over the `unknown` (Paykit spec 7.2, 7.3; Dispatch spec
+/// 12.4).
+#[tokio::test]
+async fn test_resume_journaled_failure_over_unknown_ignores_a_restored_local_failed_history() {
+    let (w, mut restored, obligation, attempt_id) = restored_handoff_with(true, false).await;
+    w.rail.forget_history(&attempt_id);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    let _ = restored.resume_payments().await;
+    assert_eq!(stage(&restored, &attempt_id).await, Stage::RailFailed);
+    w.rail.forget_handoff_answer(&attempt_id);
+    w.rail.remember_history(&attempt_id);
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Unknown);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The same restored entry, whose history, which doesn't survive the restore, showed the
+/// payment running and then shows the handoff failed: with that doubt kept, only a history
+/// that vouches for the handoff ends it, so no `failed` goes over the `unknown` (Paykit spec
+/// 7.2, 7.3).
+#[tokio::test]
+async fn test_resume_running_then_restored_local_failed_history_not_written_over_unknown() {
+    let (w, mut restored, obligation, attempt_id) = restored_handoff_with(true, false).await;
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    w.rail.settle(&attempt_id, false);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Unknown);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 /// A restored entry whose claim shows the attempt open, with the method's own `Failed`: its
 /// history, which survives the restore, is read all the same, and a payment it shows made or
 /// still running is never written `failed` (Paykit spec 7.1, No new attempt once paid; 7.2).
@@ -1817,6 +1977,84 @@ async fn test_resume_own_failed_answer_with_pending_history_stays_open() {
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
     assert_eq!(stage(&wallet, &attempt_id).await, Stage::Paying);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The same entry, once the history that showed the payment running no longer lists it: the
+/// method's own `Failed`, which the running payment already stood over, is no evidence it
+/// wasn't made, so nothing is journaled and the open claim isn't written `failed` (Paykit spec
+/// 7.2).
+#[tokio::test]
+async fn test_resume_own_failed_answer_after_running_history_passes_stays_open() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    w.rail.forget_history(&attempt_id);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+    assert_eq!(stage(&wallet, &attempt_id).await, Stage::Paying);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// An idempotent method with a history showed the payment running, then no longer lists it
+/// while both its retentions are still open: the payment may have been made, so it is never
+/// handed to the method again (Paykit spec 7.2, No second execution).
+#[tokio::test]
+async fn test_resume_running_then_silent_history_makes_no_repeat() {
+    let w = World::new();
+    w.rail.set_idempotent(true);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    w.rail.forget_history(&attempt_id);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
 }
 
 #[tokio::test]
