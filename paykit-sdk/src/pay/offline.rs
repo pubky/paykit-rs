@@ -184,6 +184,7 @@ impl Paykit {
             .verdict(
                 attempt_id,
                 self.app_id(),
+                &entry.obligation,
                 entry.restored_for_history(),
                 entry.handoff_journaled_at(),
             )

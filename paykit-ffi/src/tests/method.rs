@@ -36,6 +36,9 @@ pub(super) struct Account {
     pub throw_callbacks: AtomicBool,
     /// A payment lookup answers that the payment hasn't settled yet.
     pub lookup_pending: AtomicBool,
+    /// A payment lookup answers nothing, as a history that doesn't hold the payment, such as
+    /// one another app made.
+    pub lookup_silent: AtomicBool,
     /// `pay` waits for `finish` before it answers. Set from the start on an account opened
     /// with [`Account::open_held`].
     pub park: AtomicBool,
@@ -75,6 +78,7 @@ impl Account {
             throw_after_charge: AtomicBool::new(false),
             throw_callbacks: AtomicBool::new(false),
             lookup_pending: AtomicBool::new(false),
+            lookup_silent: AtomicBool::new(false),
             park: AtomicBool::new(false),
             fail_pay: AtomicBool::new(false),
             entered: Notify::new(),
@@ -242,6 +246,9 @@ impl PaymentMethod for Account {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         if self.lookup_pending.load(Ordering::SeqCst) {
             return Ok(Some(MethodOutcome::Pending));
+        }
+        if self.lookup_silent.load(Ordering::SeqCst) {
+            return Ok(None);
         }
         let paid = super::storage::connect(&self.file)
             .query_row("SELECT attempt FROM payments WHERE attempt=?1", [id], |r| {
