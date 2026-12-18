@@ -18,7 +18,7 @@ use pubky_dispatch_core::json::check_uuid_v4;
 use serde::{Deserialize, Serialize};
 
 use crate::app_records::PublicAppFailure;
-use crate::error::{PaykitError, Result};
+use crate::error::{PaykitError, Refusal, Result};
 use crate::pay::{PayOutcome, PayResult};
 use crate::paykit::Paykit;
 use crate::state::{self, key, StoredEntry, Tx};
@@ -462,6 +462,19 @@ impl Paykit {
                     Err(_) if already_written => Ok(outcome),
                     Err(error) => Err(error),
                 }
+            }
+            // A payment that found no destination names every app the call couldn't use, as
+            // its public endpoints read does, also when a later check found the selected
+            // endpoint withdrawn (Paykit spec 4, 8.4).
+            Err(PaykitError::Refused(Refusal::NoDestination(mut text))) => {
+                for failure in &public_failures {
+                    let failure = failure.to_string();
+                    if !text.contains(&failure) {
+                        text.push_str("; ");
+                        text.push_str(&failure);
+                    }
+                }
+                Err(PaykitError::Refused(Refusal::NoDestination(text)))
             }
             Err(error) => Err(error),
         };

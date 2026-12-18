@@ -44,6 +44,8 @@ impl Paykit {
                 true,
             )
             .await??;
+        // A newer record the check read, offering the same payload, governs from here on.
+        let carrier = self.governing(&entry.payee, &entry.destination, carrier);
         entry.offline = Some(OfflineRecording::AwaitingRecording);
         entry.keep_carrier(&carrier);
         self.save(&entry).await?;

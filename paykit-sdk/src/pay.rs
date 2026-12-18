@@ -5473,6 +5473,10 @@ impl Paykit {
             )
         })
         .await??;
+        // A newer record the check read, offering the same payload, is the one kept, so its
+        // limits govern every check after the attempt (Paykit spec 4, 7.2).
+        let carrier = self.governing(&entry.payee, &entry.destination, carrier);
+        entry.keep_carrier(&carrier);
         self.current_rate_details(&entry, &identity)??;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
@@ -5855,7 +5859,7 @@ impl Paykit {
         entry.step = Some(claim.step);
         let opened_at_ms = attempt.opened_at;
         let orphan_after_s = attempt.orphan_after;
-        let carrier = entry.kept_carrier(&self.identity())?;
+        let carrier = self.governing_carrier(&entry)?;
         let blocked_confirmed = entry.staged_blocked_confirmed;
         let unconfirmed = entry.staged_unconfirmed_identity.then(UserConfirmed::new);
         // Keep `commit_pending` and staged confirmations on disk through `pay_gate` and
@@ -6345,7 +6349,19 @@ impl Paykit {
                         entry.staged_blocked_confirmed,
                         entry.staged_unconfirmed_identity,
                     );
-                    if matches!(kind, Handoff::First { .. }) {
+                    // A newer record a check read, with the same payload and a sooner
+                    // deadline, is journaled with the entry, so a resume judges it too
+                    // (Paykit spec 4, 7.2).
+                    let first = matches!(kind, Handoff::First { .. });
+                    if let Carrier::Record(record) = self.governing_carrier(&entry)? {
+                        if entry.carrier_record.as_ref() != Some(record.signed()) {
+                            entry.keep_carrier(&Carrier::Record(record));
+                            if !first {
+                                self.save(&entry).await?;
+                            }
+                        }
+                    }
+                    if first {
                         self.set_stage(&mut entry, Stage::Paying).await?;
                     }
                     match on_heap(|| self.payment_fence(&entry, judged, by, confirmed, kind)).await
@@ -6412,7 +6428,7 @@ impl Paykit {
             //   is under 5 minutes old (the budget less the clock tolerance), so a copy read
             //   again now stays under its 10 minutes until then, and one retry is enough.
             // A refusal at the gate is taken as on the first pass.
-            let carrier = entry.kept_carrier(&self.identity())?;
+            let carrier = self.governing_carrier(&entry)?;
             payee = match on_heap(|| self.pay_gate(&entry, &carrier, claim, by, confirmed, false))
                 .await?
             {
@@ -8395,7 +8411,7 @@ impl Paykit {
         let now = self.now();
         // Paid only while the payee app records kept still use the record selected, judged
         // at this check (Paykit spec 4): otherwise the record is read again.
-        let still_used = match entry.kept_carrier(&self.identity())? {
+        let still_used = match self.governing_carrier(entry)? {
             Carrier::Record(record) => self.seen_still_uses(&entry.payee, &record).await?,
             _ => true,
         };
@@ -8413,7 +8429,7 @@ impl Paykit {
                 self.check_destination(
                     &entry.payee,
                     &entry.destination,
-                    &entry.kept_carrier(&self.identity())?,
+                    &self.governing_carrier(entry)?,
                     entry.request_hash()?.as_ref(),
                     by,
                     confirmed,
@@ -9011,7 +9027,7 @@ impl Paykit {
                 }
             }
         }
-        let carrier = entry.kept_carrier(&self.identity())?;
+        let carrier = self.governing_carrier(entry)?;
         let destination = match self.destination_valid(
             &entry.payee,
             &entry.destination,
@@ -9071,7 +9087,7 @@ impl Paykit {
         claim: &ClaimView,
     ) -> Result<std::result::Result<PeerIdentity, PayOutcome>> {
         let attempt_id = entry.attempt()?;
-        let carrier = entry.kept_carrier(&self.identity())?;
+        let carrier = self.governing_carrier(entry)?;
         let gate = self
             .pay_gate(entry, &carrier, claim, Initiator::Automatic, None, true)
             .await?;
@@ -9151,11 +9167,13 @@ impl Paykit {
             return Ok(Err(Held::OwnIdentity(refusal)));
         }
         // Nothing time-bound is judged before an await and trusted after it: the own
-        // identity.json's read may have taken the destination past its expiry.
+        // identity.json's read may have taken the destination past its expiry. It is judged on
+        // the newest record a check read that carries the endpoint.
+        let governing = self.governing(&entry.payee, &entry.destination, carrier.clone());
         if let Err(refusal) = self.destination_valid(
             &entry.payee,
             &entry.destination,
-            carrier,
+            &governing,
             request_hash.as_ref(),
             &doc.doc,
             self.now(),

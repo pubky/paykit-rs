@@ -380,7 +380,18 @@ impl Paykit {
                 }
                 match checked {
                     Ok((checked, records)) if records.iter().any(|r|
-                        record_carries(payee, destination, &r.record, None, self.clocks()).is_ok()) => identity = checked,
+                        record_carries(payee, destination, &r.record, None, self.clocks()).is_ok()) => {
+                        // The newest record read carrying the endpoint is kept: a sooner
+                        // deadline it signs governs every later check.
+                        if let Some(fresh) = records
+                            .iter()
+                            .filter(|r| record_carries(payee, destination, &r.record, None, self.clocks()).is_ok())
+                            .max_by_key(|r| r.record.updated_at())
+                        {
+                            self.keep_refreshed(payee, destination, &fresh.record);
+                        }
+                        identity = checked
+                    }
                     // A record the read found expired keeps its reason, a device clock behind
                     // the service's time included (Paykit spec 7.2).
                     Ok(_) => return Ok(Err(Refusal::Destination(
@@ -398,17 +409,68 @@ impl Paykit {
             }
             _ => {}
         }
-        // The lookup awaited the network: the destination is judged again on the clock now.
+        // The lookup awaited the network: the destination is judged again on the clock now,
+        // on the newest record read that carries it.
+        let governing = self.governing(payee, destination, carrier.clone());
         Ok(self
             .destination_valid(
                 payee,
                 destination,
-                carrier,
+                &governing,
                 request_hash,
                 &identity.doc,
                 self.now(),
             )
             .map(|()| identity))
+    }
+
+    /// Keep `record`, read again and carrying the public endpoint `destination` selected, as
+    /// the payee app's governing record, unless one kept is as new.
+    fn keep_refreshed(&mut self, payee: &[u8; 32], destination: &Destination, record: &AppRecord) {
+        let key = (*payee, destination.app_id);
+        let newer = self
+            .refreshed_records
+            .get(&key)
+            .is_none_or(|kept| kept.updated_at() < record.updated_at());
+        if newer {
+            self.refreshed_records.insert(key, record.clone());
+        }
+    }
+
+    /// The carrier whose limits govern a check of `destination`: for a public endpoint, a
+    /// newer record of its app that a check read again, that still offers the same payload
+    /// and whose deadline is sooner replaces `kept`, so that deadline is never missed
+    /// (Paykit spec 4, 7.2); a later one never extends `kept`'s. Any other carrier is `kept`.
+    pub(crate) fn governing(
+        &self,
+        payee: &[u8; 32],
+        destination: &Destination,
+        kept: Carrier,
+    ) -> Carrier {
+        let Carrier::Record(record) = &kept else {
+            return kept;
+        };
+        match self.refreshed_records.get(&(*payee, destination.app_id)) {
+            Some(fresh)
+                if fresh.updated_at() > record.updated_at()
+                    && fresh.expires_at().is_some_and(|sooner| {
+                        record.expires_at().is_none_or(|kept| sooner < kept)
+                    })
+                    && offers_payload(destination, fresh) =>
+            {
+                Carrier::Record(Box::new(fresh.clone()))
+            }
+            _ => kept,
+        }
+    }
+
+    /// [`Paykit::governing`] for a journal entry's kept carrier.
+    pub(crate) fn governing_carrier(
+        &self,
+        entry: &crate::journal::JournalEntry,
+    ) -> Result<Carrier> {
+        let kept = entry.kept_carrier(&self.identity())?;
+        Ok(self.governing(&entry.payee, &entry.destination, kept))
     }
 
     /// The payee's Dispatch lookup kept from an earlier check, taken if its answer has come,
@@ -817,6 +879,20 @@ fn public_change(
             "Paykit spec 8.4: the payee app no longer offers the selected public endpoint".into(),
         )
     }))
+}
+
+/// Whether `record` is the destination app's and offers its identifier with its payload,
+/// whatever its time limits (Paykit wire 3.2).
+fn offers_payload(destination: &Destination, record: &AppRecord) -> bool {
+    record.body().app_id == destination.app_id
+        && destination.endpoint_id().is_ok_and(|id| {
+            PaykitMember::read(record).is_ok_and(|member| {
+                member
+                    .public_endpoints
+                    .get(&id)
+                    .is_some_and(|payload| payload.as_str() == destination.payload)
+            })
+        })
 }
 
 /// A public endpoint's record carries it (Paykit spec 4, Paykit wire 3.2): the payee's
