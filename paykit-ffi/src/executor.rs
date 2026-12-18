@@ -61,6 +61,9 @@ pub enum ResumeUnavailable {
     LedgerNotAccepted,
     /// The wallet's complete history can't be read now: try again later.
     HistoryUnreadable,
+    /// The payment method keeps no lasting history, so the Allowance can't pay
+    /// automatically with it, restored or not: the user pays by hand.
+    NoLastingLookups,
     /// A reason this version of the bindings doesn't know.
     Other,
 }
@@ -79,6 +82,7 @@ impl From<paykit_sdk::ResumeUnavailable> for ResumeUnavailable {
             R::LedgerBehind => Self::LedgerBehind,
             R::LedgerNotAccepted => Self::LedgerNotAccepted,
             R::HistoryUnreadable => Self::HistoryUnreadable,
+            R::NoLastingLookups => Self::NoLastingLookups,
             _ => Self::Other,
         }
     }

@@ -129,6 +129,14 @@ impl Account {
         HostRail::new(self.clone(), Self::declaration(true), Self::endpoints())
             .with_pay_limit(self.pay_limit)
     }
+    /// A rail over this account whose lookups last for good but whose history doesn't
+    /// survive a restore: the method an Allowance resume after a restore serves (Paykit spec
+    /// 8.3, Resuming on confirmation).
+    pub fn rail_without_restored_history(self: &Arc<Self>) -> HostRail {
+        let mut declaration = Self::declaration(true);
+        declaration.history_survives_restore = false;
+        HostRail::new(self.clone(), declaration, Self::endpoints()).with_pay_limit(self.pay_limit)
+    }
     /// A rail over this account declared without a history.
     pub fn rail_without_history(self: &Arc<Self>) -> HostRail {
         HostRail::new(self.clone(), Self::declaration(false), Self::endpoints())

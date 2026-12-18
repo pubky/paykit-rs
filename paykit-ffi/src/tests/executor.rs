@@ -366,9 +366,9 @@ async fn resume(world: &World) -> TestResult {
     let id = p.payer.app_id().await?;
     let backup = p.payer.backup().await?;
 
-    // The service cursor moves past the backup, so the restore isn't clean; the method keeps
-    // no history across it, so the user confirms a resume (Paykit spec 8.3, Resuming on
-    // confirmation).
+    // The service cursor moves past the backup, so the restore isn't clean; the method's
+    // lookups last, but its history doesn't survive the restore, so the user confirms a
+    // resume (Paykit spec 8.3, Resuming on confirmation).
     Box::pin(p.checkout("1")).await?;
     p.payer
         .lend(async |app| app.app_mut().flush_cursor().await)
@@ -376,7 +376,7 @@ async fn resume(world: &World) -> TestResult {
     p.payer.shutdown().await?;
     let directory = tempfile::tempdir()?;
     let mut restoring = (*host(world, directory.path(), p.account.clone())).clone();
-    restoring.rail = Arc::new(p.account.rail_without_history());
+    restoring.rail = Arc::new(p.account.rail_without_restored_history());
     let restored = restoring
         .restore(id, backup, BackupDevice::InPossession)
         .await?;
@@ -767,4 +767,28 @@ async fn unknown_alarm(world: &World) -> TestResult {
 fn test_ledger_alarm_reloads_an_unknown_commit_on_the_open_wallet() {
     run(Backend::Scripted, unknown_alarm);
     run(Backend::Service, unknown_alarm);
+}
+
+#[test]
+fn test_resume_unavailable_maps_each_sdk_reason_to_its_own() {
+    // Each reason the SDK gives keeps its meaning across the bindings, the reasons that send
+    // the user elsewhere included (Paykit spec 8.3, Resuming on confirmation).
+    use crate::executor::ResumeUnavailable as Ffi;
+    use paykit_sdk::ResumeUnavailable as Sdk;
+    for (sdk, ffi) in [
+        (Sdk::NotHeld, Ffi::NotHeld),
+        (Sdk::NoExecutorState, Ffi::NoExecutorState),
+        (Sdk::Inactive, Ffi::Inactive),
+        (Sdk::GrantChanged, Ffi::GrantChanged),
+        (Sdk::ProviderLoss, Ffi::ProviderLoss),
+        (Sdk::RecoveryNotice, Ffi::RecoveryNotice),
+        (Sdk::RollbackAlarm, Ffi::RollbackAlarm),
+        (Sdk::LedgerBehind, Ffi::LedgerBehind),
+        (Sdk::LedgerNotAccepted, Ffi::LedgerNotAccepted),
+        (Sdk::HistoryUnreadable, Ffi::HistoryUnreadable),
+        (Sdk::NoLastingLookups, Ffi::NoLastingLookups),
+    ] {
+        assert_eq!(Ffi::from(sdk), ffi);
+    }
+    assert_ne!(Ffi::from(Sdk::NoLastingLookups), Ffi::Other);
 }
