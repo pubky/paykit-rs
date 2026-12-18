@@ -3573,6 +3573,17 @@ impl Paykit {
     /// [`Paykit::journal`], each entry with the facts laid over it ([`AttemptFacts`]): the
     /// one read of the whole journal.
     pub(crate) async fn journal_with_facts(&self) -> Result<Vec<(JournalEntry, AttemptFacts)>> {
+        Ok(self.journal_and_loose_facts().await?.0)
+    }
+
+    /// [`Paykit::journal_with_facts`], with the facts no journal entry holds, by attempt ID,
+    /// from the same scan.
+    async fn journal_and_loose_facts(
+        &self,
+    ) -> Result<(
+        Vec<(JournalEntry, AttemptFacts)>,
+        HashMap<String, state::StoredFacts>,
+    )> {
         let mut facts: HashMap<String, state::StoredFacts> = self
             .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
             .await?
@@ -3593,7 +3604,8 @@ impl Paykit {
                     ),
                 ))
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()
+            .map(|journal| (journal, facts))
     }
 
     /// Every journal entry of `obligation`, each read with the facts laid over it
@@ -8468,18 +8480,12 @@ impl Paykit {
                 named.extend(record.attempt_ids()?);
             }
         }
-        let journal = self.journal_with_facts().await?;
-        let journaled: std::collections::HashSet<AttemptId> = journal
-            .iter()
-            .filter_map(|(entry, _)| entry.attempt().ok())
-            .collect();
+        let (journal, loose) = self.journal_and_loose_facts().await?;
         // Facts that hold only the doubt a running payment left, of an attempt no journal
         // entry holds and no `ps/` record names, go once no claim can list the attempt any
-        // more: `MAX_CLAIM_AGE_MS` after the doubt was first kept.
-        for (rest, stored) in self
-            .local_scan::<state::StoredFacts>(key::ATTEMPT_FACTS)
-            .await?
-        {
+        // more: `MAX_CLAIM_AGE_MS` after the doubt was first kept. They come from the
+        // journal's own scan.
+        for (rest, stored) in loose {
             let facts = stored.facts();
             let attempt =
                 AttemptId::parse(&facts.attempt_id).map_err(|_| PaykitError::corrupt())?;
@@ -8487,7 +8493,7 @@ impl Paykit {
                 && facts.running_seen_at_ms.is_some_and(|at| {
                     bound_passed(at.saturating_add(MAX_CLAIM_AGE_MS), service, now)
                 });
-            if gone && !journaled.contains(&attempt) && !named.contains(&attempt) {
+            if gone && !named.contains(&attempt) {
                 tx.delete(&format!("{}{rest}", key::ATTEMPT_FACTS));
             }
         }
