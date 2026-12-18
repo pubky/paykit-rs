@@ -587,8 +587,11 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
 /// backup taken while it ran. Its history lives only on the device, so no record in it can
 /// finish the restored entry, but this answer is the method's own answer to the handoff: it
 /// finishes the entry as failed, and the wallet's worker lets the answer go instead of
-/// retrying (Paykit spec 7.2; Dispatch spec 12.4).
-async fn late_answer_after_restore(world: &World) -> TestResult {
+/// retrying (Paykit spec 7.2; Dispatch spec 12.4). The reconcile runs while the `pay` still
+/// counts as in flight (`in_flight`), where the bindings answer `pending` without asking the
+/// host, or after that window, where the host's lookup answers; the window is set by the test,
+/// not by how long the steps take.
+async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult {
     use crate::{BackupDevice, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentStage};
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
     use std::sync::atomic::Ordering;
@@ -625,18 +628,28 @@ async fn late_answer_after_restore(world: &World) -> TestResult {
     else {
         return Err("expected the payment pending past the wallet's wait".into());
     };
+    let flights = crate::flights::Flights::process();
+    flights.set_in_flight(&attempt_id, in_flight);
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
     let restored = host
         .restore(id.clone(), backup, BackupDevice::InPossession)
         .await?;
+    let lookups_before = account.lookups.load(Ordering::SeqCst);
     reconcile(&restored).await?;
+    let lookups = account.lookups.load(Ordering::SeqCst) - lookups_before;
+    eprintln!("late answer after restore: in flight {in_flight}, host lookups {lookups}");
+    if in_flight {
+        // The bindings answered for the running `pay`: the host was not asked.
+        assert_eq!(lookups, 0);
+    } else {
+        assert!(lookups > 0);
+    }
 
     // The method answers now: nothing was paid.
     account.park.store(false, Ordering::SeqCst);
     account.finish.notify_one();
     let app: crate::flights::AppId = crate::fixed(id, "app id")?;
-    let flights = crate::flights::Flights::process();
     let mut finished = false;
     for _ in 0..1000 {
         let entries = restored.payments().await?;
@@ -668,10 +681,24 @@ async fn late_answer_after_restore(world: &World) -> TestResult {
     Ok(())
 }
 
+async fn late_answer_after_restore_in_flight(world: &World) -> TestResult {
+    late_answer_after_restore(world, true).await
+}
+
+async fn late_answer_after_restore_past_the_window(world: &World) -> TestResult {
+    late_answer_after_restore(world, false).await
+}
+
 #[test]
 fn test_doubtful_attempt_restored_in_process_finished_by_the_late_answer() {
-    run(Backend::Scripted, late_answer_after_restore);
-    run(Backend::Service, late_answer_after_restore);
+    run(Backend::Scripted, late_answer_after_restore_in_flight);
+    run(Backend::Service, late_answer_after_restore_in_flight);
+}
+
+#[test]
+fn test_doubtful_attempt_restored_in_process_finished_by_the_late_answer_past_the_window() {
+    run(Backend::Scripted, late_answer_after_restore_past_the_window);
+    run(Backend::Service, late_answer_after_restore_past_the_window);
 }
 
 async fn restored_paid(world: &World) -> TestResult {
