@@ -579,8 +579,11 @@ fn stored_ids(record: &AllowanceRecord) -> Vec<String> {
 pub(crate) fn conflicts(record: &AllowanceRecord, stored: &StoredMessage) -> bool {
     match stored.body() {
         Body::AllowanceProposal(_) => stored.hash() != record.proposal.hash(),
+        // Only a valid answer to the record's proposal conflicts with its response: from
+        // the proposal's recipient, to its sender, naming the proposal alone, and an
+        // `executor_app_id` only in an acceptance from the Allower (Paykit wire 4.16).
         Body::AllowanceAcceptance(_) | Body::AllowanceRejection(_) => {
-            stored.sender() == record.proposal.message().to
+            replies::answers(&record.proposal, stored)
                 && !misreferenced(record, stored)
                 && record
                     .response
@@ -4454,12 +4457,17 @@ mod kept_stop_tests {
     }
 
     fn proposal(from: &Party, to: &Party, amount: &str) -> StoredMessage {
+        proposal_as(from, to, amount, "allowee")
+    }
+
+    /// `from`'s proposal to `to`, `from` proposing as `role` ("allower" or "allowee").
+    fn proposal_as(from: &Party, to: &Party, amount: &str, role: &str) -> StoredMessage {
         from.message(
             to,
             "paykit.allowance_proposal",
             vec![],
             object(json!({
-                "allowance_id": ID, "proposer_role": "allowee", "allower_generation": 1,
+                "allowance_id": ID, "proposer_role": role, "allower_generation": 1,
                 "terms": {
                     "asset": "btc", "per_payment_amount": null, "period_limits": [],
                     "lifetime_amount_limit": amount, "active_from": null, "expires_at": null,
@@ -4476,7 +4484,22 @@ mod kept_stop_tests {
 
     /// `proposer`'s proposal to `recipient`, accepted, as alice holds it with `counterparty`.
     fn accepted_by(proposer: &Party, recipient: &Party, counterparty: &Party) -> AllowanceRecord {
-        let proposal = proposal(proposer, recipient, "0.10");
+        accepted_as(
+            proposal(proposer, recipient, "0.10"),
+            proposer,
+            recipient,
+            counterparty,
+        )
+    }
+
+    /// `proposal`, from `proposer` to `recipient`, accepted, as alice holds it with
+    /// `counterparty`.
+    fn accepted_as(
+        proposal: StoredMessage,
+        proposer: &Party,
+        recipient: &Party,
+        counterparty: &Party,
+    ) -> AllowanceRecord {
         let acceptance = reply(
             recipient,
             proposer,
@@ -4501,6 +4524,34 @@ mod kept_stop_tests {
 
     fn reply(from: &Party, to: &Party, kind: &str, refs: Vec<[u8; 32]>) -> StoredMessage {
         from.message(to, kind, refs, object(json!({ "allowance_id": ID })))
+    }
+
+    #[test]
+    fn test_allowances_kept_acceptance_naming_an_executor_stops_only_from_the_allower() {
+        let (alice, bob) = parties();
+        let record = [7; 32];
+        let own = alice.id();
+        // Alice proposes, bob accepts; a second acceptance from bob names an executor app.
+        for (role, stops) in [("allower", false), ("allowee", true)] {
+            let held = accepted_as(proposal_as(&alice, &bob, "0.10", role), &alice, &bob, &bob);
+            let naming = bob.message(
+                &alice,
+                "paykit.allowance_acceptance",
+                vec![held.proposal.hash()],
+                object(json!({
+                    "allowance_id": ID,
+                    "executor_app_id": "cw5ahtdkixcafna9zh1y5y5o1w"
+                })),
+            );
+            // Bob is the Allower only where alice proposed as the Allowee: anywhere else his
+            // acceptance can't name one, is dropped, and stops nothing.
+            let kept = kept(Vec::new(), Vec::new(), vec![naming]);
+            assert_eq!(
+                stop_kept(&kept, Some(&held), &own, &record, &bob.id(), key_of),
+                stops,
+                "{role}"
+            );
+        }
     }
 
     fn kept(
