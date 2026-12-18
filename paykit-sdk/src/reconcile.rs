@@ -1088,6 +1088,11 @@ impl Paykit {
         {
             batch = on_heap(|| self.executor_outcome(own, resolution == Resolution::Done, batch))
                 .await?;
+            // The ledger's read may have seen the payment made: it is never confirmed
+            // `failed` (Paykit spec 7.2, "Failed means definitively not paid").
+            if resolution == Resolution::Failed && self.paid_seen(&attempt).await?.is_some() {
+                return Err(Refusal::AlreadyPaid.into());
+            }
         }
         // With no claim entry, the journal keeps the user's `done` on the entry itself: no
         // payment of its obligation goes again while it is journaled (Paykit spec 8.4).

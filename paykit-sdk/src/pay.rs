@@ -7311,6 +7311,10 @@ impl Paykit {
             }
             if step.is_some() {
                 batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
+                // The ledger's read may have seen the payment made: no failure goes over it.
+                if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
+                    return Ok(Written::PaidSeen);
+                }
             }
             let mut finished = entry.clone();
             if paid {
@@ -7834,6 +7838,9 @@ impl Paykit {
     /// [`Paykit::payments`] lists every payment with [`crate::PaymentView::paid_by_method`].
     pub async fn resume_payments(&mut self) -> Result<Vec<PayOutcome>> {
         let _delivery = self.delivery_operation();
+        // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
+        // are kept for this call only, whatever it returns.
+        let _lookups = self.resume_lookups.start();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.resume_payments_inner()).await
     }
@@ -8005,7 +8012,8 @@ impl Paykit {
     /// acceptance of a payment made released with it, unless the payer's side waits for its
     /// keys (`payer_waits`), when the report releases it later; a restored entry, which reads
     /// its claim first, and an offline one wait for their own step. A lookup the method
-    /// can't answer leaves that entry as it is, for its own step to ask again; a wallet-wide
+    /// can't answer leaves that entry as it is, and its own step takes that same answer, kept
+    /// for the rest of the resume, without asking again (Paykit spec 7.2); a wallet-wide
     /// stop, such as a store failure, is returned. What it learns is kept beside the entry
     /// ([`Paykit::learn`]), where no batch kept from before can take it back.
     async fn journal_method_answers(
@@ -8346,7 +8354,25 @@ impl Paykit {
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
         let history = if reads_history(own.as_ref(), self.rail.declaration().history) {
-            match self.rail.payment_by(attempt_id, maker).await {
+            // This app's attempt asked about once already in this resume, by any step or by
+            // the Allowance ledger's own lookups, takes that answer, a failed lookup's error
+            // included, and isn't asked again (Paykit spec 7.2).
+            let cached = if maker == self.app_id() {
+                self.resume_lookups.get(&attempt_id)
+            } else {
+                None
+            };
+            let read = match cached {
+                Some(read) => read,
+                None => {
+                    let read = self.rail.payment_by(attempt_id, maker).await;
+                    if maker == self.app_id() {
+                        self.resume_lookups.note(attempt_id, read.clone());
+                    }
+                    read
+                }
+            };
+            match read {
                 Ok(read) => History::Read(read),
                 Err(error) => History::Unreadable(error),
             }
@@ -8386,6 +8412,42 @@ impl Paykit {
             journaled_at_ms,
         )
         .await
+    }
+
+    /// The [`Verdict`] on this app's attempt `attempt_id` on the claim `obligation`, for a
+    /// reader with no journal step of its own, the Allowance executor's own lookups
+    /// ([`Paykit::verdict`]), and the outcome the method gave beside it: its entry's restore
+    /// and journaling marks where this installation journaled it, none otherwise. `Err` inside
+    /// is the method's error, when its history was to be read and couldn't be.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn own_verdict(
+        &mut self,
+        attempt_id: AttemptId,
+        obligation: &[u8; 32],
+    ) -> Result<std::result::Result<(Verdict, Option<RailOutcome>), RailError>> {
+        let entry = self.journal_entry_on(&attempt_id, obligation).await?;
+        let restored = entry
+            .as_ref()
+            .is_some_and(JournalEntry::restored_for_history);
+        let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
+        let answer = match self.method_answer(attempt_id, self.app_id()).await {
+            Ok(answer) => answer,
+            Err(error) => return Ok(Err(error)),
+        };
+        let shown = answer.outcome.clone();
+        let verdict = self
+            .verdict_on(
+                attempt_id,
+                Ok(answer),
+                Some(obligation),
+                restored,
+                journaled_at,
+            )
+            .await?;
+        Ok(Ok((verdict, shown)))
     }
 
     /// The [`Verdict`] on `answer`, the method's answer about the handoff of `attempt_id` or
@@ -8695,6 +8757,15 @@ impl Paykit {
             let Some(mut entry) = on_heap(|| self.at_its_turn(listed)).await? else {
                 continue;
             };
+            // An entry the ledger's own lookups learned paid in this resume has its proof
+            // journaled: its outcome is written and the proof sent here (Paykit spec 7.2).
+            let attempt_id = entry.attempt()?;
+            if self.resume_lookups.learned_paid(&attempt_id) {
+                if entry.stage == Stage::RailPaid && asked.insert(attempt_id) {
+                    out.push(self.report(&mut entry).await?);
+                }
+                continue;
+            }
             if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
                 continue;
             }
@@ -8713,7 +8784,6 @@ impl Paykit {
                     .await?;
                 continue;
             }
-            let attempt_id = entry.attempt()?;
             if !asked.insert(attempt_id) {
                 continue;
             }
@@ -8749,25 +8819,7 @@ impl Paykit {
                 Verdict::Paid(RailPaid {
                     proof, paid_at_ms, ..
                 }) => {
-                    let was_method_failed = entry.failed_by_method;
-                    // The attempt is `failed` on the claim: no claim entry is written, and the
-                    // payee's receipt settles it by evidence (Dispatch spec 10.2 row 3), or,
-                    // once the claim is gone, tells the user it was paid. Unless the user's
-                    // `done` or `unknown` resolved the claim instead, which no receipt finds
-                    // failed.
-                    entry.failed_on_claim = if was_method_failed {
-                        (entry.offline.is_none() || entry.step.is_some())
-                            && !matches!(
-                                entry.user_resolved,
-                                Some(
-                                    crate::journal::UserResolution::Done
-                                        | crate::journal::UserResolution::Unknown
-                                )
-                            )
-                    } else {
-                        entry.user_resolved == Some(crate::journal::UserResolution::Failed)
-                            && (entry.offline.is_none() || entry.step.is_some())
-                    };
+                    entry.failed_on_claim = failed_on_claim_when_paid(&entry);
                     entry.step = None;
                     // Opened again, so the outcome's batch is built afresh rather than taken
                     // as done.
@@ -10409,6 +10461,25 @@ struct SharedState {
     record: Option<WriteStamp>,
     floor: Option<Option<WriteStamp>>,
     period: Option<Box<[crate::periods::AutomaticPeriodWrite; 2]>>,
+}
+
+/// Whether a finished entry the method now reports paid is `failed` on its claim: no claim
+/// entry is written, and the payee's receipt settles it by evidence (Dispatch spec 10.2 row
+/// 3), or, once the claim is gone, tells the user it was paid. Unless the user's `done` or
+/// `unknown` resolved the claim instead, which no receipt finds failed.
+pub(crate) fn failed_on_claim_when_paid(entry: &JournalEntry) -> bool {
+    let written = entry.offline.is_none() || entry.step.is_some();
+    if entry.failed_by_method {
+        written
+            && !matches!(
+                entry.user_resolved,
+                Some(
+                    crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown
+                )
+            )
+    } else {
+        entry.user_resolved == Some(crate::journal::UserResolution::Failed) && written
+    }
 }
 
 #[cfg(test)]

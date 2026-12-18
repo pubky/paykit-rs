@@ -158,3 +158,89 @@ async fn test_doubtful_retry_a_method_without_history_is_not_asked() {
     assert_ne!(paid.attempt_id(), attempt);
     assert_eq!(w.rail.all_pay_calls().len(), 2);
 }
+
+#[tokio::test]
+async fn test_doubtful_retry_attempting_claim_deleted_unseen_makes_no_automatic_attempt() {
+    // Another own app attempted the request under a pinned deadline earlier than the
+    // request's, which this wallet saw open (`ATTEMPTING`); the other app alone recorded it
+    // `done`, and the service deleted the claim past its reconciliation window. This wallet
+    // never saw the outcome. An automatic payment, made with no read in between, reaches
+    // neither the method nor an execution: the claim read's `404` on a claim the wallet saw
+    // open, and never saw finish, stops the app (Dispatch spec 6.3, 10.2; Paykit spec 7.1).
+    use pubky_dispatch_client::app::{Alarm, AppError, ClaimOp, OpBatch};
+    use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+
+    let w = World::new();
+    let now = w.clock.now_ms();
+    let hour_ms = 60 * 60 * 1_000;
+    let mut shop = w.shop().await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let request = request_from(
+        &mut shop,
+        w.alice_id(),
+        draft("3", now).with_proposal_expires_at_ms(now + 90 * 24 * hour_ms),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&request.payee),
+        &wallet.app().blind(&request.request_hash),
+        0,
+    );
+    let pinned = now + hour_ms;
+    let attempt = [7u8; 16];
+    phone
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(ClaimOp::attempt(obligation, 0, attempt, 300, Some(pinned)).kind()),
+        )
+        .await
+        .unwrap();
+    let seen = wallet
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .expect("the claim with the phone's attempt open");
+    assert_eq!(seen.view.status, ClaimStatus::Attempting);
+    phone
+        .app_mut()
+        .submit_batch(
+            OpBatch::new().op(
+                ClaimOp::done(obligation, 1, attempt, Basis::Owner, Some([3; 32]))
+                    .unwrap()
+                    .kind(),
+            ),
+        )
+        .await
+        .unwrap();
+    w.clock.set_ms(pinned + RECONCILIATION_MS + 1_000);
+    let outcome = wallet
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        w.rail.all_pay_calls().is_empty(),
+        "a pay call: {:?}",
+        w.rail.all_pay_calls()
+    );
+    assert!(
+        w.rail.all_executions().is_empty(),
+        "an execution: {:?}",
+        w.rail.all_executions()
+    );
+    let error = outcome.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            paykit_sdk::PaykitError::Client(AppError::Alarm(Alarm::Rollback { .. }))
+        ),
+        "{error:?}"
+    );
+    // The claim really is gone at the service: an own app that never read it finds none.
+    let mut tablet = w.wallet("tablet").await;
+    let read = tablet.app_mut().read_claim(&obligation).await;
+    assert!(read.unwrap().is_none());
+}

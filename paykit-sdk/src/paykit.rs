@@ -275,6 +275,9 @@ mod backup_bytes {
         Ok((app, taken_service_ms))
     }
 
+    /// The member of the client's `AppBackup` that holds the service time the backup verified.
+    const TAKEN_SERVICE_MS: &str = "taken_service_ms";
+
     fn unread() -> AppError {
         AppError::InvalidData("the backup doesn't read".into())
     }
@@ -299,6 +302,7 @@ mod backup_bytes {
                 inner: visitor,
                 version: self.version,
                 taken_service_ms: self.taken_service_ms,
+                taken_service_position: None,
             })
         }
 
@@ -311,6 +315,9 @@ mod backup_bytes {
         where
             V: Visitor<'de>,
         {
+            // The positional form lists the members in the order the client's `AppBackup`
+            // declares them, which a new member can change: take the position from that list.
+            let taken_service_position = fields.iter().position(|field| *field == TAKEN_SERVICE_MS);
             self.inner.deserialize_struct(
                 name,
                 fields,
@@ -318,6 +325,7 @@ mod backup_bytes {
                     inner: visitor,
                     version: self.version,
                     taken_service_ms: self.taken_service_ms,
+                    taken_service_position,
                 },
             )
         }
@@ -333,6 +341,7 @@ mod backup_bytes {
         inner: V,
         version: &'a mut Option<u32>,
         taken_service_ms: &'a mut Option<u64>,
+        taken_service_position: Option<usize>,
     }
 
     impl<'de, V> Visitor<'de> for CaptureVisitor<'_, V>
@@ -365,6 +374,7 @@ mod backup_bytes {
                 inner: seq,
                 version: self.version,
                 taken_service_ms: self.taken_service_ms,
+                taken_service_position: self.taken_service_position,
                 position: 0,
             })
         }
@@ -374,6 +384,7 @@ mod backup_bytes {
         inner: A,
         version: &'a mut Option<u32>,
         taken_service_ms: &'a mut Option<u64>,
+        taken_service_position: Option<usize>,
         position: usize,
     }
 
@@ -399,7 +410,7 @@ mod backup_bytes {
                         .map(Some)
                         .map_err(de::Error::custom)
                 }
-                33 => {
+                position if Some(position) == self.taken_service_position => {
                     let Some(time) = self.inner.next_element::<Option<u64>>()? else {
                         return Ok(None);
                     };
@@ -447,7 +458,7 @@ mod backup_bytes {
             };
             self.field = match key.as_str() {
                 "v" => Field::Version,
-                "taken_service_ms" => Field::TakenServiceMs,
+                TAKEN_SERVICE_MS => Field::TakenServiceMs,
                 _ => Field::Other,
             };
             seed.deserialize(de::value::StringDeserializer::new(key))
@@ -765,6 +776,9 @@ pub struct Paykit {
     /// The payees' Dispatch lookups still running after their grace: an answer that arrives
     /// before money moves is still used (Paykit spec 4).
     pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
+    /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
+    /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
+    pub(crate) resume_lookups: crate::executor::ResumeLookups,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
@@ -890,6 +904,7 @@ impl Paykit {
             rail,
             timer,
             lookups: HashMap::new(),
+            resume_lookups: Default::default(),
             last_public_read: None,
             config,
             first_read_done: false,

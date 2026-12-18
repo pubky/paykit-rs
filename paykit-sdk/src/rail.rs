@@ -622,6 +622,27 @@ pub trait Rail: Send + Sync {
     /// of that history cannot be accounted for. Only a complete scan may return `Some`,
     /// including `Some(vec![])` for an account that has never submitted a payment.
     ///
+    /// While it answers `None`, an executor can still pay automatically from its own method's
+    /// lookups instead (Paykit spec 8.3, Own lookups outside a restore): it asks
+    /// [`Rail::payment_by`] about each attempt its Allowance ledger lists that isn't `done`,
+    /// and reads an attempt the lookup doesn't know as never handed off. It does so only when
+    /// all of these hold; otherwise `None` holds automatic payment, and this history is what
+    /// lets it pay:
+    /// - its state for the Allowance was never restored from a backup;
+    /// - its app has held every grant of the Allowance, and it has written no repair;
+    /// - the method keeps its history for good (no [`RailDeclaration::history_retention_ms`]);
+    /// - the lookup answers for every installation that uses its App ID: a wallet that shares
+    ///   its App ID across installations answers it for all of them, or supplies this history
+    ///   (Paykit spec 11, App IDs across installations).
+    ///
+    /// An `Err` is no answer: it holds automatic payment and never falls back to those lookups,
+    /// so return one when the history exists but can't be read now, and `None` only when the
+    /// wallet keeps no complete history.
+    ///
+    /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
+    /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete
+    /// history without being asked, which reads as `None` here.
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the wallet cannot read its payment history.
