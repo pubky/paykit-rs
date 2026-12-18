@@ -1322,12 +1322,21 @@ impl Paykit {
         if bound.receipt.is_none() {
             // Who the settlement is credited to, the one answer of it, for the retained
             // receipts of other occurrences beside this one's own.
+            // The retained receipts are read once, for the standing and for this occurrence's
+            // own.
+            let index = self.retained_index().await?;
             let standing = match settlement_id.as_deref() {
-                Some(settlement) => self.settlement_standing(settlement).await?,
+                Some(settlement) => self.standing_with(settlement, &index).await?,
                 None => crate::waiting::Standing::default(),
             };
             match on_heap(|| {
-                self.retained_credit(record, bound.receipt.as_ref().map(|r| r.hash()), &standing)
+                self.retained_credit(
+                    record,
+                    bound.receipt.as_ref().map(|r| r.hash()),
+                    &index,
+                    &standing,
+                    crate::waiting::says_nothing,
+                )
             })
             .await?
             {
@@ -1497,9 +1506,13 @@ impl Paykit {
 
     /// Whether another `payee_activity` record than `record` credits `settlement` from
     /// any payer, held live or by a retained receipt: the settlement's one answer of who it
-    /// is credited to ([`Paykit::settlement_standing`], Paykit spec 6 and 8.1 step 4). When
-    /// the app cannot open a held value or its copy may lack records, it cannot tell whether
-    /// another occurrence was credited. A record holding a different write at its held
+    /// is credited to ([`Paykit::settlement_standing`], Paykit spec 6 and 8.1 step 4), by its
+    /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
+    /// its copy may lack records, it cannot tell whether another occurrence was credited. A
+    /// record of the settlement open for another sender, not credited, leaves the credit to
+    /// the user, shown both senders (Paykit spec 8.4, "Who paid": an app that can read both
+    /// "shows its user both senders, and which one is credited, before the user credits
+    /// either"). A record holding a different write at its held
     /// version refuses the credit, unless its key fixes it to another payer or settlement.
     async fn other_credit(
         &self,
@@ -1508,10 +1521,11 @@ impl Paykit {
         settlement: &[u8],
         standing: &crate::waiting::Standing,
     ) -> Result<OtherCredit> {
-        if standing.credited.iter().any(|(other, _)| other != record) {
+        let verdict = standing.verdict(record, payer);
+        if verdict.credited_elsewhere {
             return Ok(OtherCredit::Credited);
         }
-        for key in standing.disputed.iter().filter(|other| *other != record) {
+        for key in &verdict.disputed {
             // A failure to read it is the call's error, never "no other credit".
             let other = match self.app.shared_record(key).await? {
                 Some(held) if held.content.value().is_some() => {
@@ -1538,7 +1552,8 @@ impl Paykit {
         // records can't tell.
         Ok(
             if self.side_unlisted(crate::hold::RecordSide::Payee).await?
-                || standing.unknown.iter().any(|other| other != record)
+                || verdict.uncertain
+                || verdict.open_for_other_sender
             {
                 OtherCredit::CantTell
             } else {

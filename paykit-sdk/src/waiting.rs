@@ -164,6 +164,52 @@ pub(crate) struct Standing {
     pub(crate) open: Vec<([u8; 32], [u8; 32])>,
 }
 
+/// What a settlement's standing says to one candidate, a proof of `sender` for `record`, or
+/// a credit of `record` naming `sender`: the one predicate the judgement of a proof
+/// ([`Paykit::judge`]), a pick ([`Paykit::pick_payer`]) and a credit
+/// ([`Paykit::confirm_payment`]) take, each by its own rule below (Paykit spec 6,
+/// "Verified receipts"; 8.1 step 4; 8.4, "Who paid").
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Verdict {
+    /// A record, held live or by a retained receipt, credits the settlement to another
+    /// sender, whatever its key: a copy at the same endpoint as the credited record
+    /// included. Who paid is decided for good: no judgement or pick opens a record for
+    /// `sender`.
+    pub(crate) credited_to_other_sender: bool,
+    /// Another record credits the settlement, whoever it names: one credit per settlement,
+    /// so `record`'s own credit is refused as credited elsewhere.
+    pub(crate) credited_elsewhere: bool,
+    /// A record of the settlement is open for another sender, not credited yet. A pick of
+    /// `sender` is refused, and a proof of `sender` is taken as paid by another unless the
+    /// method states `sender` paid, as what the method states comes before a pick. A credit
+    /// of either record then waits for the user, shown both senders.
+    pub(crate) open_for_other_sender: bool,
+    /// Another record whose credit this app can't tell: a credit waits for the user.
+    pub(crate) uncertain: bool,
+    /// Another record holding a different write at its held version, for the credit's own
+    /// check ([`Paykit::confirm_payment`]).
+    pub(crate) disputed: Vec<[u8; 32]>,
+}
+
+impl Standing {
+    /// The one predicate over the standing ([`Verdict`]): "another" sender is always a
+    /// sender, never a record key, and "elsewhere" is always another record.
+    pub(crate) fn verdict(&self, record: &[u8; 32], sender: &[u8; 32]) -> Verdict {
+        Verdict {
+            credited_to_other_sender: self.credited.iter().any(|(_, by)| by != sender),
+            credited_elsewhere: self.credited.iter().any(|(at, _)| at != record),
+            open_for_other_sender: self.open.iter().any(|(_, by)| by != sender),
+            uncertain: self.unknown.iter().any(|at| at != record),
+            disputed: self
+                .disputed
+                .iter()
+                .filter(|at| *at != record)
+                .copied()
+                .collect(),
+        }
+    }
+}
+
 /// One proof waiting for its record: kept before it (`pr/`), or a stored entry's
 /// (`se/`) that isn't placed.
 #[derive(Clone, Debug)]
@@ -284,7 +330,7 @@ enum StandingEntry {
 /// who is credited, and its credit, where it is of the settlement, can't be told; any
 /// other error, a store failure or an alarm among them, ends the read
 /// ([`Paykit::settlement_standing`]).
-fn says_nothing(error: &PaykitError) -> bool {
+pub(crate) fn says_nothing(error: &PaykitError) -> bool {
     matches!(error, PaykitError::Refused(_) | PaykitError::Lib(_))
 }
 
@@ -303,7 +349,8 @@ fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEnt
 /// ([`Paykit::settle_pick_notices`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PickChoice {
-    /// Every proof judged leaves nothing to pick: paid by another.
+    /// Every proof judged asks for no pick: paid by another, not confirmed, or its sender
+    /// held.
     NoneAsked,
     /// A proof asks the user, the first such sender named.
     Asked([u8; 32]),
@@ -524,7 +571,20 @@ impl Paykit {
         if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
             return Ok(known);
         }
-        let mark = self.known_settlement_mark(settlement).await?;
+        let index = self.retained_index().await?;
+        self.standing_with(settlement, &index).await
+    }
+
+    /// [`Paykit::settlement_standing`] on `index`, the retained receipts already read, so a
+    /// credit that reads them for its own occurrence too reads them once.
+    pub(crate) async fn standing_with(
+        &self,
+        settlement: &[u8],
+        index: &[crate::deletions::RetainedEntry],
+    ) -> Result<Standing> {
+        if let Some(Some(known)) = self.with_answers(|a| a.standing.get(settlement).cloned()) {
+            return Ok(known);
+        }
         let names = |bound: &paykit_lib::records::ActivityRecord| {
             bound
                 .proof
@@ -542,6 +602,9 @@ impl Paykit {
                     _ => false,
                 })
         };
+        // The settlement's mark is read only for a record with a receipt its proof doesn't
+        // already match.
+        let mut mark = None;
         let mut standing = Standing::default();
         for held in self
             .app
@@ -574,17 +637,23 @@ impl Paykit {
                 }
                 Err(error) => return Err(error),
             };
-            let marked = mark.as_ref().is_some_and(|m| {
-                m.occurrence
-                    == paykit_lib::derive::occurrence_tag(
-                        self.app.naming_key(),
-                        &target.natural_key,
-                    )
-            });
             // The settlement is matched first: a record of another settlement is never
             // checked for a credit, so nothing of its own, such as a parent request held
             // flagged, reaches this settlement's answer.
-            if bound.receipt.is_some() && (marked || names(&bound)) {
+            let matched = bound.receipt.is_some()
+                && (names(&bound) || {
+                    if mark.is_none() {
+                        mark = Some(self.known_settlement_mark(settlement).await?);
+                    }
+                    mark.as_ref().and_then(Option::as_ref).is_some_and(|m| {
+                        m.occurrence
+                            == paykit_lib::derive::occurrence_tag(
+                                self.app.naming_key(),
+                                &target.natural_key,
+                            )
+                    })
+                });
+            if matched {
                 match self.verified_credit(&target, &bound).await {
                     Ok(crate::receipts::ReceiptBinding::Verified) => {
                         standing.credited.push((held.key, bound.counterparty));
@@ -612,14 +681,18 @@ impl Paykit {
                 }
             }
         }
-        for (record, activity, status) in self.retained_credits(says_nothing).await? {
-            if !names(&activity) {
+        // A retained receipt is matched to the settlement by its proof before it is
+        // checked; one whose own check is refused says nothing, as a live record.
+        for entry in index.iter().filter(|entry| names(&entry.activity)) {
+            let Some((record, status)) = self.retained_status(entry, says_nothing).await? else {
                 continue;
-            }
+            };
             match status {
                 crate::receipts::ReceiptBinding::Verified => {
                     if !standing.credited.iter().any(|(r, _)| *r == record) {
-                        standing.credited.push((record, activity.counterparty));
+                        standing
+                            .credited
+                            .push((record, entry.activity.counterparty));
                     }
                 }
                 crate::receipts::ReceiptBinding::MissingRequest => {
@@ -642,8 +715,9 @@ impl Paykit {
         self.with_answers(|a| a.standing.clear());
     }
 
-    /// Whether `one`'s settlement is credited already to another sender, for good: the record
-    /// that credits it names another sender ([`Paykit::settlement_standing`]). Credited to
+    /// Whether `one`'s settlement is credited already to another sender, for good: a record,
+    /// held live or by a retained receipt, credits it naming another sender, whatever its key
+    /// ([`Verdict::credited_to_other_sender`]). Credited to
     /// `one`'s sender on another record, or to a record this app can't read, `one` is judged
     /// as any proof, and its own record's credit is refused as credited elsewhere, as for any
     /// second proof of a settlement. Read first by every judgement of a proof
@@ -653,16 +727,15 @@ impl Paykit {
         Ok(self
             .settlement_standing(&one.settlement)
             .await?
-            .credited
-            .iter()
-            .any(|(record, sender)| *record != one.record && *sender != one.stored.sender()))
+            .verdict(&one.record, &one.stored.sender())
+            .credited_to_other_sender)
     }
 
     /// Whether another sender is who paid `one`'s settlement: a record of it is open for
     /// another sender ([`Paykit::settlement_standing`]), or the method states, of another
     /// kept proof of it, that its sender paid. `None` when the method can't answer
     /// now.
-    async fn stated_other(&self, one: &Waiting, all: &[Waiting]) -> Result<Option<bool>> {
+    async fn stated_other(&mut self, one: &Waiting, all: &[Waiting]) -> Result<Option<bool>> {
         if self.opened_for_other(one).await? {
             return Ok(Some(true));
         }
@@ -689,7 +762,12 @@ impl Paykit {
                 Err(_) => return Ok(None),
             }
             match self.states_paid(other, check, other.stored.sender()).await {
-                Ok(true) => return Ok(Some(true)),
+                // Learnt here, whichever path asks: every pick of another sender than the
+                // one stated ends, for good, there (`Paykit::end_overruled_picks`).
+                Ok(true) => {
+                    self.end_overruled_picks(other, all).await?;
+                    return Ok(Some(true));
+                }
                 Ok(false) => {}
                 Err(_) => return Ok(None),
             }
@@ -765,9 +843,8 @@ impl Paykit {
         Ok(self
             .settlement_standing(&one.settlement)
             .await?
-            .open
-            .iter()
-            .any(|(record, sender)| *record != one.record && *sender != one.stored.sender()))
+            .verdict(&one.record, &one.stored.sender())
+            .open_for_other_sender)
     }
 
     /// Whether `one` is past its 30 days with the copy of the payee side listed: it is given
@@ -831,7 +908,12 @@ impl Paykit {
         // Who paid: the method's statement comes before a pick (Paykit spec 8.4).
         if self.rail.declaration().states_payer {
             match self.states_paid(one, check, sender).await {
-                Ok(true) => return Ok(ProofWait::Opens { picked: false }),
+                // The method states this sender paid: every pick of another sender ends,
+                // for good, there, whichever path judges (`Paykit::end_overruled_picks`).
+                Ok(true) => {
+                    self.end_overruled_picks(one, all).await?;
+                    return Ok(ProofWait::Opens { picked: false });
+                }
                 Ok(false) => {}
                 Err(_) => return Ok(ProofWait::MethodUnavailable),
             }
@@ -909,25 +991,28 @@ impl Paykit {
                 continue;
             }
             match self.judge(one, &all).await? {
-                ProofWait::Opens { picked } => {
+                ProofWait::Opens { .. } => {
                     // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                     if self.past_its_window(one).await? {
                         continue;
                     }
-                    decided.insert(one.settlement.clone());
-                    // Once a record of the settlement opens, no record of it asks for a
-                    // pick. The method states this sender paid: a pick of another sender
-                    // ends too, before the opening is sent.
+                    // Once a record of the settlement may open, no record of it asks for a
+                    // pick. A pick the method overrules ended when the judgement learnt it
+                    // (`Paykit::end_overruled_picks`).
                     for other in all.iter().filter(|o| o.settlement == one.settlement) {
                         choices.insert(other.record, PickChoice::Stated);
                     }
-                    if !picked {
-                        self.end_overruled_picks(one, &all).await?;
-                    }
+                    // A stored entry's proof is opened by its own placement: nothing is
+                    // sent here, so another record of the settlement may still open.
                     let Some(kept_key) = &one.kept_key else {
                         continue;
                     };
-                    self.open_alone(one, kept_key).await?;
+                    // The settlement is decided for this pass only once an opening of it
+                    // is sent and not refused: a refused one leaves the next record of the
+                    // settlement to be judged.
+                    if self.open_alone(one, kept_key).await? != crate::stored::Placed::Not {
+                        decided.insert(one.settlement.clone());
+                    }
                 }
                 ProofWait::OpeningPending => {
                     decided.insert(one.settlement.clone());
@@ -945,7 +1030,13 @@ impl Paykit {
                         *choice = PickChoice::Asked(one.stored.sender());
                     }
                 }
-                ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld => {}
+                // A proof the method doesn't confirm, or whose sender is held, asks for no
+                // pick; one the method can't answer for now leaves the record's notice as it
+                // is.
+                ProofWait::NotConfirmed | ProofWait::SenderHeld => {
+                    choices.entry(one.record).or_insert(PickChoice::NoneAsked);
+                }
+                ProofWait::MethodUnavailable => {}
             }
         }
         self.settle_pick_notices(choices).await
@@ -1068,14 +1159,17 @@ impl Paykit {
         .await
     }
 
-    /// The one place a pick the method overrules ends: `one` may open its record as the
-    /// sender the method states paid, so, durably and before any batch that opens a record
-    /// of the settlement is sent, every record of the settlement stops asking for a pick,
-    /// and a pick of another sender on any of them ends, the host told
-    /// ([`crate::NoticeKind::PayerPickEnded`], Paykit spec 8.4, "Who paid"). A batch that
-    /// is then refused leaves nothing of the overruled pick to credit later. Called by every
-    /// path that opens on the method's statement: the pass ([`Paykit::open_waiting_proofs`])
-    /// and a credit ([`Paykit::opening_for`]).
+    /// The one place a pick the method overrules ends: the method states that `one`'s
+    /// sender paid its settlement, so, durably and before any batch that opens a record of
+    /// the settlement is sent, every record of the settlement stops asking for a pick, and
+    /// a pick of another sender on any of them ends, the host told
+    /// ([`crate::NoticeKind::PayerPickEnded`], Paykit spec 8.4, "Who paid": "a pick of
+    /// another sender ends, the user told"). Called where the statement is learnt, whichever
+    /// path asks: the judgement of `one` itself ([`Paykit::judge`]) and of another proof of
+    /// the settlement ([`Paykit::stated_other`]), so the pass, a pick, a credit and a
+    /// confirmation of any record of the settlement all end it. A batch that is then
+    /// refused, or a statement the method later drops, leaves nothing of the overruled pick
+    /// to credit: the user picks again.
     pub(crate) async fn end_overruled_picks(
         &mut self,
         one: &Waiting,
@@ -1084,30 +1178,34 @@ impl Paykit {
         let mut tx = Tx::default();
         for other in all.iter().filter(|o| o.settlement == one.settlement) {
             tx.delete(&pick_needed(&other.record));
-        }
-        self.local_commit(tx).await?;
-        for other in all.iter().filter(|o| o.settlement == one.settlement) {
             if other.stored.sender() != one.stored.sender() {
-                self.end_pick_of(other).await?;
+                self.end_pick_of_in(&mut tx, other).await?;
             }
         }
-        Ok(())
+        // One commit: the notices, the picks and the host's notice of each end go together,
+        // so no stop between them leaves an overruled pick without what ends it.
+        self.local_commit(tx).await
     }
 
     /// End the pick of `one`'s record when it names `one`, telling the host (Paykit spec
     /// 8.4, "Who paid").
     async fn end_pick_of(&mut self, one: &Waiting) -> Result<()> {
+        let mut tx = Tx::default();
+        self.end_pick_of_in(&mut tx, one).await?;
+        self.local_commit(tx).await
+    }
+
+    /// [`Paykit::end_pick_of`], staged in `tx`.
+    async fn end_pick_of_in(&mut self, tx: &mut Tx, one: &Waiting) -> Result<()> {
         let at = key::payer_pick(&one.record);
         let Some(pick) = self.local_get::<PayerPick>(&at).await? else {
             return Ok(());
         };
-        if pick.sender != one.stored.sender() || pick.msg_id != one.stored.message().msg_id {
+        if !pick.names(one.stored.sender(), &one.stored.message().msg_id) {
             return Ok(());
         }
-        let mut tx = Tx::default();
         tx.delete(&at);
-        self.pick_ended(&mut tx, &one.record, &one.stored).await?;
-        self.local_commit(tx).await
+        self.pick_ended(tx, &one.record, &one.stored).await
     }
 
     /// End the picks of `record`'s settlement in `tx`, the commit or batch that opens
@@ -1203,12 +1301,7 @@ impl Paykit {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 ProofWait::Opens { .. } if self.past_its_window(one).await? => {}
-                ProofWait::Opens { picked } => {
-                    if !picked {
-                        self.end_overruled_picks(one, &all).await?;
-                    }
-                    return Ok(at == index);
-                }
+                ProofWait::Opens { .. } => return Ok(at == index),
                 ProofWait::OpeningPending => return Ok(false),
                 _ => {}
             }
@@ -1229,12 +1322,7 @@ impl Paykit {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 ProofWait::Opens { .. } if self.past_its_window(one).await? => {}
-                ProofWait::Opens { picked } => {
-                    if !picked {
-                        self.end_overruled_picks(one, &all).await?;
-                    }
-                    return Ok(Ok(one.clone()));
-                }
+                ProofWait::Opens { .. } => return Ok(Ok(one.clone())),
                 ProofWait::OpeningPending => return Ok(Err(ProofWait::OpeningPending)),
                 // The user's pick is what the record waits for, whatever an earlier proof
                 // that can't open it waits for.
@@ -1285,5 +1373,46 @@ mod tests {
             standing_entry(false, &RecordContent::Unreadable(Unopened::Refused)),
             StandingEntry::Unknown
         );
+    }
+
+    #[test]
+    fn test_settlement_standing_verdict_names_another_sender_whatever_the_key() {
+        let (record, other) = ([1; 32], [2; 32]);
+        let (alice, carol) = ([0xa; 32], [0xc; 32]);
+        // Credited to alice at carol's own key, as a retained receipt after a loss: carol's
+        // copy at the same endpoint is paid by another, and her record's credit refused.
+        let standing = super::Standing {
+            credited: vec![(record, alice)],
+            ..Default::default()
+        };
+        let verdict = standing.verdict(&record, &carol);
+        assert!(verdict.credited_to_other_sender);
+        assert!(!verdict.credited_elsewhere);
+        // Credited to carol herself on another record: not another sender, but elsewhere.
+        let standing = super::Standing {
+            credited: vec![(other, carol)],
+            ..Default::default()
+        };
+        let verdict = standing.verdict(&record, &carol);
+        assert!(!verdict.credited_to_other_sender);
+        assert!(verdict.credited_elsewhere);
+    }
+
+    #[test]
+    fn test_settlement_standing_verdict_open_for_another_sender_only() {
+        let (record, other) = ([1; 32], [2; 32]);
+        let (alice, carol) = ([0xa; 32], [0xc; 32]);
+        let standing = super::Standing {
+            open: vec![(other, carol), (record, alice)],
+            ..Default::default()
+        };
+        assert!(standing.verdict(&record, &alice).open_for_other_sender);
+        let standing = super::Standing {
+            open: vec![(other, alice)],
+            ..Default::default()
+        };
+        let verdict = standing.verdict(&record, &alice);
+        assert!(!verdict.open_for_other_sender);
+        assert!(!verdict.credited_to_other_sender && !verdict.uncertain);
     }
 }

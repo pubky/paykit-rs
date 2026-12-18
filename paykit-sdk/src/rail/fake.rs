@@ -137,6 +137,12 @@ impl FakeRail {
         self.lock().stated_once.insert(*key, payer);
     }
 
+    /// Stop stating who paid the payment of `key` ([`FakeRail::state_payer`]): it is
+    /// answered as if never told.
+    pub fn forget_payer(&self, key: &AttemptId) {
+        self.lock().stated_payers.remove(key);
+    }
+
     /// Whether the rail states no sender as who paid, for a payment no
     /// [`FakeRail::state_payer`] names. By default it states the sender of any proof of a
     /// payment it confirms.
