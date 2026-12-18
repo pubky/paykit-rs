@@ -3156,13 +3156,10 @@ pub(crate) fn make_room_for_reply(
             Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
             Err(error) => return Err(error.into()),
         }
-        let kept_key = &gone.key;
-        keep_local(
-            cx,
-            LocalWrite::Delete {
-                key: kept_key.as_bytes().to_vec(),
-            },
-        );
+        let pick = state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(&gone.record))?;
+        for write in evicted_reply_writes(gone, pick.as_ref()) {
+            keep_local(cx, write);
+        }
         marks.push((gone.sender, (gone.at.0, gone.at.0)));
     }
     if drops.arriving_dropped {
@@ -3171,6 +3168,28 @@ pub(crate) fn make_room_for_reply(
         return Err(Fail::Consume);
     }
     mark_dropped(cx, marks)
+}
+
+/// The local writes that evict `gone`, a kept reply dropped for the bounds, with what hangs
+/// on it: its copy (`pr/`), and the user's pick of who paid (`wp/<record>`) when `pick`, the
+/// record's, names it, so a re-sent copy of the same sender and message ID is never taken
+/// as picked (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid"; 9). The one
+/// eviction both the receive step's admission ([`make_room_for_reply`]) and the trim after a
+/// read (`Paykit::keep_replies_in_bounds`) commit with the processed pair forgotten.
+pub(crate) fn evicted_reply_writes(
+    gone: &PoolEntry,
+    pick: Option<&crate::waiting::PayerPick>,
+) -> Vec<LocalWrite> {
+    let kept_key = &gone.key;
+    let mut writes = vec![LocalWrite::Delete {
+        key: kept_key.as_bytes().to_vec(),
+    }];
+    if pick.is_some_and(|pick| pick.names(gone.sender, &gone.msg_id)) {
+        writes.push(LocalWrite::Delete {
+            key: key::payer_pick(&gone.record).into_bytes(),
+        });
+    }
+    writes
 }
 
 /// One kept reply as the bounds on kept replies count it ([`pool_drops`]), read by whichever
@@ -5267,6 +5286,41 @@ mod tests {
 
     /// A kept reply from `sender` accepted at `at`, for `record`, an Allowance answer of a
     /// held proposal when `answers`.
+    #[test]
+    fn test_kept_replies_eviction_takes_the_pick_naming_the_reply() {
+        // An evicted reply goes with the pick that names it, in the same writes, and leaves
+        // a pick of another proof of its record alone (Paykit spec 8.4, "Who paid").
+        let gone = entry(1, 10, 7, false);
+        let pick_key = key::payer_pick(&[7; 32]).into_bytes();
+        let deletes = |writes: Vec<LocalWrite>| -> Vec<Vec<u8>> {
+            writes
+                .into_iter()
+                .map(|w| match w {
+                    LocalWrite::Delete { key } => key,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let naming = crate::waiting::PayerPick {
+            sender: [1; 32],
+            msg_id: "1-10".into(),
+        };
+        assert_eq!(
+            deletes(evicted_reply_writes(&gone, Some(&naming))),
+            vec![gone.key.as_bytes().to_vec(), pick_key]
+        );
+        let other = crate::waiting::PayerPick {
+            sender: [2; 32],
+            msg_id: "1-10".into(),
+        };
+        for pick in [None, Some(&other)] {
+            assert_eq!(
+                deletes(evicted_reply_writes(&gone, pick)),
+                vec![gone.key.as_bytes().to_vec()]
+            );
+        }
+    }
+
     fn entry(sender: u8, at: u64, record: u8, answers: bool) -> PoolEntry {
         PoolEntry {
             key: format!("pr/{sender}/{at}"),

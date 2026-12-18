@@ -121,6 +121,13 @@ pub(crate) struct PayerPick {
     pub(crate) msg_id: String,
 }
 
+impl PayerPick {
+    /// Whether the pick names the proof `msg_id` of `sender`.
+    pub(crate) fn names(&self, sender: [u8; 32], msg_id: &str) -> bool {
+        self.sender == sender && self.msg_id == msg_id
+    }
+}
+
 /// The receipt batch the client keeps that opens a record with one waiting proof
 /// (`ob/<sender>/<msg_id>`, [`Paykit::confirm_payment`]): `at` is the key the client keeps
 /// the batch's ID at. Written before the batch is submitted and removed by it when it
@@ -271,6 +278,16 @@ enum StandingEntry {
     Read,
 }
 
+/// Whether `error`, met reading one record or retained receipt for a settlement's standing,
+/// is that record's own: a refusal of it or of what it names (a parent request held flagged,
+/// not taken or disputed), or a value that doesn't parse. Such a record says nothing of
+/// who is credited, and its credit, where it is of the settlement, can't be told; any
+/// other error, a store failure or an alarm among them, ends the read
+/// ([`Paykit::settlement_standing`]).
+fn says_nothing(error: &PaykitError) -> bool {
+    matches!(error, PaykitError::Refused(_) | PaykitError::Lib(_))
+}
+
 fn standing_entry(different_write: bool, content: &RecordContent) -> StandingEntry {
     if different_write {
         return StandingEntry::Disputed;
@@ -290,7 +307,8 @@ enum PickChoice {
     NoneAsked,
     /// A proof asks the user, the first such sender named.
     Asked([u8; 32]),
-    /// The method states who paid the settlement: no record of it asks, whatever its proofs.
+    /// A record of the settlement opens, on the method's statement or the user's pick: no
+    /// record of it asks, whatever its proofs.
     Stated,
 }
 
@@ -550,7 +568,7 @@ impl Paykit {
             }
             let (target, bound) = match self.bound_payee_record(&held) {
                 Ok(bound) => bound,
-                Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => {
+                Err(error) if says_nothing(&error) => {
                     standing.unknown.push(held.key);
                     continue;
                 }
@@ -563,15 +581,20 @@ impl Paykit {
                         &target.natural_key,
                     )
             });
+            // The settlement is matched first: a record of another settlement is never
+            // checked for a credit, so nothing of its own, such as a parent request held
+            // flagged, reaches this settlement's answer.
             if bound.receipt.is_some() && (marked || names(&bound)) {
-                match self.verified_credit(&target, &bound).await? {
-                    crate::receipts::ReceiptBinding::Verified => {
+                match self.verified_credit(&target, &bound).await {
+                    Ok(crate::receipts::ReceiptBinding::Verified) => {
                         standing.credited.push((held.key, bound.counterparty));
                     }
-                    crate::receipts::ReceiptBinding::MissingRequest => {
+                    Ok(crate::receipts::ReceiptBinding::MissingRequest) => {
                         standing.unknown.push(held.key);
                     }
-                    crate::receipts::ReceiptBinding::Invalid => {}
+                    Ok(crate::receipts::ReceiptBinding::Invalid) => {}
+                    Err(error) if says_nothing(&error) => standing.unknown.push(held.key),
+                    Err(error) => return Err(error),
                 }
             }
             if let Some(Body::PaymentProof(proof)) = bound.proof.as_ref().map(|p| p.body()) {
@@ -589,7 +612,7 @@ impl Paykit {
                 }
             }
         }
-        for (record, activity, status) in self.retained_credits().await? {
+        for (record, activity, status) in self.retained_credits(says_nothing).await? {
             if !names(&activity) {
                 continue;
             }
@@ -892,15 +915,14 @@ impl Paykit {
                         continue;
                     }
                     decided.insert(one.settlement.clone());
-                    // The method states this sender paid: a pick of another sender, on any
-                    // record of the settlement, ends, and no record of it asks for one.
+                    // Once a record of the settlement opens, no record of it asks for a
+                    // pick. The method states this sender paid: a pick of another sender
+                    // ends too, before the opening is sent.
+                    for other in all.iter().filter(|o| o.settlement == one.settlement) {
+                        choices.insert(other.record, PickChoice::Stated);
+                    }
                     if !picked {
-                        for other in all.iter().filter(|o| o.settlement == one.settlement) {
-                            choices.insert(other.record, PickChoice::Stated);
-                            if other.stored.sender() != one.stored.sender() {
-                                self.end_pick_of(other).await?;
-                            }
-                        }
+                        self.end_overruled_picks(one, &all).await?;
                     }
                     let Some(kept_key) = &one.kept_key else {
                         continue;
@@ -1046,6 +1068,32 @@ impl Paykit {
         .await
     }
 
+    /// The one place a pick the method overrules ends: `one` may open its record as the
+    /// sender the method states paid, so, durably and before any batch that opens a record
+    /// of the settlement is sent, every record of the settlement stops asking for a pick,
+    /// and a pick of another sender on any of them ends, the host told
+    /// ([`crate::NoticeKind::PayerPickEnded`], Paykit spec 8.4, "Who paid"). A batch that
+    /// is then refused leaves nothing of the overruled pick to credit later. Called by every
+    /// path that opens on the method's statement: the pass ([`Paykit::open_waiting_proofs`])
+    /// and a credit ([`Paykit::opening_for`]).
+    pub(crate) async fn end_overruled_picks(
+        &mut self,
+        one: &Waiting,
+        all: &[Waiting],
+    ) -> Result<()> {
+        let mut tx = Tx::default();
+        for other in all.iter().filter(|o| o.settlement == one.settlement) {
+            tx.delete(&pick_needed(&other.record));
+        }
+        self.local_commit(tx).await?;
+        for other in all.iter().filter(|o| o.settlement == one.settlement) {
+            if other.stored.sender() != one.stored.sender() {
+                self.end_pick_of(other).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// End the pick of `one`'s record when it names `one`, telling the host (Paykit spec
     /// 8.4, "Who paid").
     async fn end_pick_of(&mut self, one: &Waiting) -> Result<()> {
@@ -1155,7 +1203,12 @@ impl Paykit {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 ProofWait::Opens { .. } if self.past_its_window(one).await? => {}
-                ProofWait::Opens { .. } => return Ok(at == index),
+                ProofWait::Opens { picked } => {
+                    if !picked {
+                        self.end_overruled_picks(one, &all).await?;
+                    }
+                    return Ok(at == index);
+                }
                 ProofWait::OpeningPending => return Ok(false),
                 _ => {}
             }
@@ -1176,7 +1229,12 @@ impl Paykit {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 ProofWait::Opens { .. } if self.past_its_window(one).await? => {}
-                ProofWait::Opens { .. } => return Ok(Ok(one.clone())),
+                ProofWait::Opens { picked } => {
+                    if !picked {
+                        self.end_overruled_picks(one, &all).await?;
+                    }
+                    return Ok(Ok(one.clone()));
+                }
                 ProofWait::OpeningPending => return Ok(Err(ProofWait::OpeningPending)),
                 // The user's pick is what the record waits for, whatever an earlier proof
                 // that can't open it waits for.

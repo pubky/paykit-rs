@@ -744,7 +744,9 @@ impl NativeWallet {
 
     /// List the proofs of payments without a request kept because their record isn't open
     /// yet, with why each waits (Paykit spec 8.4). Show the `PayerToPick` ones to the user.
-    /// It asks the payment method about each proof and writes nothing.
+    /// It asks the payment method about each proof. It writes nothing shared and keeps no
+    /// proof, pick or note: locally it only drops the markers of a proof's later write whose
+    /// batch the client no longer keeps.
     pub async fn waiting_proofs(&self) -> Result<Vec<WaitingProof>, WalletError> {
         self.with_wallet(|app| {
             Box::pin(async move {

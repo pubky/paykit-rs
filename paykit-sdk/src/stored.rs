@@ -1643,10 +1643,10 @@ impl Paykit {
                 return Ok(trimmed);
             };
             writes.extend(retiring);
-            let kept_key = &gone.key;
-            writes.push(pubky_dispatch_client::app::LocalWrite::Delete {
-                key: kept_key.as_bytes().to_vec(),
-            });
+            let pick = self
+                .local_get::<crate::waiting::PayerPick>(&key::payer_pick(&gone.record))
+                .await?;
+            writes.extend(crate::receive::evicted_reply_writes(gone, pick.as_ref()));
             match self
                 .app
                 .forget_processed(
@@ -2219,13 +2219,12 @@ pub(crate) mod tests {
             (("divergent.rs", "keep_over_paused"), 2),
             // Dropped for a bound, as never processed: its pair forgotten in the same
             // commit, so its sender is asked again (Paykit spec 9, Messages dropped for a
-            // bound); not a give-up.
-            (("receive.rs", "make_room_for_reply"), 1),
+            // bound); not a give-up. One eviction, with the pick naming the reply, serves the
+            // receive step's admission (`make_room_for_reply`) and the trim outside it
+            // (`keep_replies_in_bounds`), whose delete, mark and forgetting go in one client
+            // commit (`forget_processed`).
+            (("receive.rs", "evicted_reply_writes"), 1),
             (("divergent.rs", "step_keep"), 1),
-            // The same drop outside the receive step, once the pool is over its bounds: the
-            // reply's delete, its mark and its pair's forgetting go in one client commit
-            // (`forget_processed`).
-            (("stored.rs", "keep_replies_in_bounds"), 1),
             // Cleanup of a note whose entry is done: placed, or released by the client as a
             // duplicate of one it processed.
             (("stored.rs", "place_stored"), 1),

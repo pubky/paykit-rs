@@ -530,17 +530,23 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, or a retained receipt that doesn't read.
+    /// A store failure, or a receipt's error that `says_nothing` doesn't take as its own.
     pub(crate) async fn retained_credits(
         &self,
+        says_nothing: fn(&PaykitError) -> bool,
     ) -> Result<Vec<([u8; 32], ActivityRecord, ReceiptBinding)>> {
         let mut out = Vec::new();
         for (_, mut evidence) in self
             .local_scan::<ReceiptEvidence>(key::RETAINED_RECEIPTS)
             .await?
         {
-            let Some((activity, status)) = self.receipt_status(&mut evidence).await? else {
-                continue;
+            // A receipt whose own check is refused says nothing, by the rule `says_nothing`
+            // states for every record of a standing.
+            let (activity, status) = match self.receipt_status(&mut evidence).await {
+                Ok(Some(checked)) => checked,
+                Ok(None) => continue,
+                Err(error) if says_nothing(&error) => continue,
+                Err(error) => return Err(error),
             };
             let Some(record) = evidence.source.bound() else {
                 continue;

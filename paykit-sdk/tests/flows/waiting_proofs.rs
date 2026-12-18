@@ -2717,7 +2717,8 @@ async fn test_waiting_proofs_proof_held_after_a_read_that_stops() {
             UserConfirmed::new(),
         )
         .await;
-    assert!(shop.confirm_payment(&alice.record).await.is_err());
+    let confirmed = shop.confirm_payment(&alice.record).await;
+    assert!(!matches!(confirmed, Ok(Some(_))), "{confirmed:?}");
     assert!(shop.payee_activity().await.unwrap().is_empty());
     shop.receive(None).await.unwrap();
     assert!(crate::stored::kept(&shop, "lf").await.is_empty());
@@ -3473,4 +3474,60 @@ async fn test_waiting_proofs_retained_credit_without_its_record_stays_paid_by_ot
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::Rejected));
     assert!(shop.payee_activity().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_overruled_pick_ends_before_a_refused_confirmation() {
+    // The user picks carol; the method then states alice paid, and the host confirms the
+    // record. The batch that opens it for alice is refused for good, so nothing opens. The
+    // pick of carol ended before the batch was sent, the host told: no later call credits
+    // carol on it (Paykit spec 8.4, "Who paid").
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    copied_by_carol(&w, &shop, attempt).await;
+    shop.receive(None).await.unwrap();
+    let waiting = shop.waiting_proofs().await.unwrap();
+    let carol = waiting
+        .iter()
+        .find(|p| p.sender == w.carol_id())
+        .unwrap()
+        .clone();
+    shop.pick_payer(
+        &carol.record,
+        &carol.sender,
+        &carol.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    w.rail.state_payer(&attempt, w.alice_id());
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
+            current: serde_json::Value::Null,
+        });
+    let confirmed = shop.confirm_payment(&carol.record).await;
+    assert!(!matches!(confirmed, Ok(Some(_))), "{confirmed:?}");
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+    assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
+    let notices = shop.notices().await.unwrap();
+    assert!(
+        notices.iter().any(|n| n.kind == NoticeKind::PayerPickEnded
+            && matches!(n.settlement,
+                Some(SettlementSubject::PickEnded { record, .. }) if record == carol.record)),
+        "{notices:?}"
+    );
+    // The method no longer says who paid: carol's proof isn't taken as picked.
+    w.rail.state_no_payer(true);
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(sales.iter().all(|s| s.payer != w.carol_id()), "{sales:?}");
 }
