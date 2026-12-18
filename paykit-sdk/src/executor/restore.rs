@@ -272,16 +272,17 @@ fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<
     }
 }
 
-/// Whether a restored executor's checkpoint is behind its own ledger for good: the current
-/// write, this executor's own under its grant (`own`), is built on a version after the one
-/// the backup accepted, so a write between them is missing. Once a later write supersedes
-/// it, that write reads only as a stub, so no later read brings back what it held, and this
-/// version makes no repair (Paykit spec 8.3, "Resuming the same executor": "If it cannot
-/// establish the current complete ledger, automatic payment waits for the missing evidence,
-/// a valid handoff or a complete-authority repair"). A write built on the accepted version
-/// itself is a single step the restore checks as usual; one this installation wasn't
-/// restored into is never behind this way.
-fn restored_behind(
+/// Whether a restored executor's checkpoint is behind its own ledger: the current write,
+/// this executor's own under its grant (`own`), is built on a version after the one the
+/// backup accepted, or the one a resume kept, so a write between them is missing. Once a
+/// later write supersedes it, that write reads only as a stub, so no later read brings back
+/// what it held, and this version makes no repair (Paykit spec 8.3, "Resuming the same
+/// executor": "If it cannot establish the current complete ledger, automatic payment waits
+/// for the missing evidence, a valid handoff or a complete-authority repair"). Its user's
+/// confirmed resume takes it on (Paykit spec 8.3, Resuming on confirmation). A write built on
+/// the accepted version itself is a single step the restore checks as usual; one this
+/// installation wasn't restored into is never behind this way.
+pub(super) fn restored_behind(
     restored: bool,
     current: &AppliedRecord,
     accepted: &AppliedRecord,
@@ -541,7 +542,7 @@ impl Paykit {
     }
 
     /// The executor's base for deciding a payment: as [`Self::executor_base`], but an
-    /// executor restored behind its own ledger refuses for good with
+    /// executor restored behind its own ledger refuses with
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] instead of reading as
     /// no base, so the user is told the ways forward.
     pub(super) async fn paying_base(

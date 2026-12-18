@@ -111,7 +111,7 @@ impl Paykit {
         Box::pin(self.apply_executor_grant(&hold.record(), Some(hold))).await
     }
 
-    async fn apply_executor_grant(
+    pub(super) async fn apply_executor_grant(
         &mut self,
         record: &[u8; 32],
         confirmed: Option<&crate::AllowanceHold>,

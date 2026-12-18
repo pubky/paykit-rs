@@ -166,6 +166,16 @@ pub struct AllowanceView {
     /// Allowance is confirmed under it too, with `confirmation_needed` false. Where
     /// `confirmation_needed` is true, the host shows the Allowance before passing it back.
     pub hold: crate::AllowanceHold,
+    /// Whether this app executes the Allowance and was restored without a resume confirmed
+    /// since: unless the wallet's complete payment history answers for it, nothing is paid
+    /// automatically under it until the user confirms a resume (Paykit spec 8.3, Resuming
+    /// on confirmation). Read from local state alone, so the host can show the step from the
+    /// list; [`Paykit::allowance_resume`] says whether a resume is offered and shows its
+    /// figures. A payment refused with
+    /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] leads there too, also
+    /// where this is false: after a resume, another installation of the App ID can move the
+    /// ledger past the version it kept.
+    pub resume_needed: bool,
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
@@ -2650,6 +2660,7 @@ impl Paykit {
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
+            resume_needed: false,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,
@@ -2722,6 +2733,7 @@ impl Paykit {
             crate::executor::standing(self, &view, consent),
             crate::executor::Standing::Confirm
         );
+        view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
         Ok(view)
     }
 
@@ -2757,6 +2769,7 @@ impl Paykit {
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
+            resume_needed: false,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,

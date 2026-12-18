@@ -7,6 +7,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The Allowance resume after a restore also covers a restore that isn't
+  clean: `AllowanceResumeOffer::confirms_allowance` tells the host to say the
+  backup may be older than an end, and the same confirmation lifts the
+  Allowance's hold (`AllowanceResumeOffer::hold`). `AllowanceView` gains
+  `resume_needed`. A restored executor whose ledger moved more than one own
+  write past the version it kept is offered a resume instead of being stopped
+  for good, also after an earlier resume. `ResumeUnavailable::GrantChanged`
+  covers any later write of the Allowance record in this release (Paykit
+  spec 8.3, Resuming on confirmation; Ends reach the executor).
 - An Allowance resumes after a phone restore on one confirmation by the
   user (Paykit spec 8.3, Resuming on confirmation). Without a complete
   payment history from the wallet, a restored executor now refuses with
