@@ -182,6 +182,17 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let answer = self.method_answer(attempt_id, self.app_id()).await?;
         let settles = answer.settles(&declaration, entry.restored);
+        // The history's silence is no failure of a payment shown running before
+        // ([`Paykit::failed_over_unknown`]).
+        let running_seen = self
+            .attempt_facts(&attempt_id)
+            .await?
+            .is_some_and(|facts| facts.running_seen);
+        if matches!(answer.outcome, Some(RailOutcome::Paid(_)) if !settles)
+            || answer.outcome == Some(RailOutcome::Pending)
+        {
+            self.keep_running_seen(entry).await?;
+        }
         match answer.outcome {
             // A Paid or Failed answer the history can't vouch for leaves a restored entry
             // doubtful (Paykit spec 7.2; Dispatch spec 12.4).
@@ -190,6 +201,7 @@ impl Paykit {
             }
             Some(outcome) => self.take_outcome(entry, outcome, None).await,
             None if declaration.history
+                && !running_seen
                 && history_vouches(&declaration, entry.restored)
                 && retained(
                     declaration.history_retention_ms,

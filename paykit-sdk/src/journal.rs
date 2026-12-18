@@ -617,6 +617,13 @@ pub(crate) struct AttemptFacts {
     /// sighting is needed no more once the entry goes. Set in the commit that accepts that
     /// read, never by a batch. Never cleared.
     pub(crate) ledger_dropped: bool,
+    /// The method showed the payment still running, or made on a record that couldn't vouch
+    /// for it after a restore, before any word that it failed: a doubt only the method's
+    /// history, showing the handoff failed, ends. A `failed` over an attempt the claim shows
+    /// `unknown` then needs that, never the history's silence, nor the method's own `Failed`
+    /// the doubt already stood over (Paykit spec 7.2, 7.3). Never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) running_seen: bool,
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -670,6 +677,7 @@ impl AttemptFacts {
                 (Some(_), None) => false,
             }
             && (!self.ledger_dropped || next.ledger_dropped)
+            && (!self.running_seen || next.running_seen)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
@@ -715,6 +723,7 @@ impl AttemptFacts {
             failed_on_claim: self.failed_on_claim || other.failed_on_claim,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
+            running_seen: self.running_seen || other.running_seen,
         })
     }
 

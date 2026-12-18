@@ -598,10 +598,10 @@ pub trait Rail: Send + Sync {
     ///
     /// The SDK asks this before any lookup of the attempt. `None` sends the SDK to
     /// [`Rail::payment_by`], whose answer it reads as history. `Some` is the method's own
-    /// answer: for the attempt's outcome no lookup follows, while before a second payment, or
-    /// over an attempt the claim already shows `unknown`, only a `Paid` ends the question and
-    /// the history is still read for a payment completed or running since (Paykit spec 7.1,
-    /// 7.2). A method's own answer to a handoff is definitive even for an attempt
+    /// answer: only a `Paid` ends the question; after a `Pending` or a `Failed`, a method that
+    /// declares a history ([`RailDeclaration::history`]) is still asked there, for a payment
+    /// completed or running since, and the stronger answer stands, `Paid` over `Pending` over
+    /// `Failed` (Paykit spec 7.1, 7.2). A method's own answer to a handoff is definitive even for an attempt
     /// a restore left in doubt, while its history is not when it doesn't survive a restore of
     /// the paying device ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4).
     /// The default, `None`, reads every answer as history, so a method that keeps no answer of
