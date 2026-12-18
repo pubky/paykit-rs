@@ -397,7 +397,8 @@ impl Paykit {
                     // It is kept: a sooner deadline it signs governs every later check.
                     (Ok((checked, _)), Some(fresh)) => {
                         if let Carrier::Record(kept) = carrier {
-                            self.keep_refreshed(destination, kept, &fresh);
+                            let max_age_s = checked.doc.record_max_age_ms() / 1000;
+                            self.keep_refreshed(destination, kept, &fresh, max_age_s);
                         }
                         identity = checked;
                     }
@@ -434,12 +435,17 @@ impl Paykit {
     }
 
     /// Keep `fresh`, read again and carrying the public endpoint `destination` selected, for
-    /// a payment kept on `kept`, when its deadline is sooner than `kept`'s: that deadline
-    /// governs, and a later one never extends `kept`'s.
-    fn keep_refreshed(&mut self, destination: &Destination, kept: &AppRecord, fresh: &AppRecord) {
-        let sooner = fresh
-            .expires_at()
-            .is_some_and(|sooner| kept.expires_at().is_none_or(|kept| sooner < kept));
+    /// a payment kept on `kept`, when it is trusted until sooner than `kept`, by its
+    /// `expires_at` or by the identity's record age limit `record_max_age_s` (Dispatch spec
+    /// 4.3): that deadline governs, and a later one never extends `kept`'s.
+    fn keep_refreshed(
+        &mut self,
+        destination: &Destination,
+        kept: &AppRecord,
+        fresh: &AppRecord,
+        record_max_age_s: u64,
+    ) {
+        let sooner = fresh.trusted_until(record_max_age_s) < kept.trusted_until(record_max_age_s);
         if let Some(key) = refreshed_key(destination, kept).filter(|_| sooner) {
             self.refreshed_record = Some((key, fresh.clone()));
         }
