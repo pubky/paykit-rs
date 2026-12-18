@@ -114,7 +114,7 @@ impl WalletHost {
         source_device: BackupDevice,
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             if matches!(source_device, BackupDevice::UnaccountedFor) {
                 return Err(WalletError::SourceDeviceUnaccountedFor);
             }

@@ -954,24 +954,33 @@ impl Paykit {
             .map(|(id, _)| id)
             .filter(|id| !listed.contains(id))
             .collect();
-        // A confirmed resume since the last restore: what it counted spent for good is spent
-        // whatever is read, and the executor's own lookups answer for the attempts this
-        // installation journaled after it (Paykit spec 8.3, Resuming on confirmation).
-        let resume = match checkpoint
+        // What every confirmed resume counted spent for good is spent whatever is read, on
+        // every path that counts, a complete history's included, and its obligation is never
+        // paid automatically again: a later restore keeps it (Paykit spec 8.3, Resuming on
+        // confirmation). Only a resume confirmed since the last restore lets the executor's own
+        // lookups answer, for the attempts this installation journaled after it, and stands
+        // for the compaction receipts it had none for.
+        let spent_for_good = match &checkpoint.resumed {
+            Some(resumed) => resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?,
+            None => Vec::new(),
+        };
+        let resume = checkpoint
             .resumed
             .as_ref()
             .filter(|resumed| resumed.current)
-        {
-            Some(resumed) => Some(resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?),
-            None => None,
-        };
-        let mut resume_held: std::collections::HashSet<[u8; 32]> = resume
+            .map(|resumed| {
+                resumed
+                    .uncovered
+                    .get()
+                    .ok_or_else(crate::PaykitError::corrupt)
+            })
+            .transpose()?;
+        let mut resume_held: std::collections::HashSet<[u8; 32]> = spent_for_good
             .iter()
-            .flatten()
             .map(|(_, obligation)| *obligation)
             .collect();
         let resume_spent: std::collections::HashSet<_> =
-            resume.iter().flatten().map(|(id, _)| *id).collect();
+            spent_for_good.iter().map(|(id, _)| *id).collect();
         let result = |usage, ledger, grant, compaction, facts, pending_at_method, resume_held| {
             ReconciledLedger {
                 resume_held,
@@ -1001,6 +1010,7 @@ impl Paykit {
                 .sighted_of(&ledger, asks_without_reads)
                 .await?
                 .into_iter()
+                .chain(resume_spent.iter().copied())
                 .map(|id| {
                     let paid = paykit_lib::allowances::AttemptEvidence {
                         paid: true,
@@ -1151,7 +1161,14 @@ impl Paykit {
                         || handed_off.contains_key(&entry.attempt_id))
             })
             .collect();
-        let failed = &ledger.failed;
+        // A compacted failure a confirmed resume counted spent needs no claim read: it spends
+        // whatever the claim shows, or whether it can be read (Paykit spec 8.3, Resuming on
+        // confirmation).
+        let failed: Vec<_> = ledger
+            .failed
+            .iter()
+            .filter(|item| !settled.contains(&item.attempt_id))
+            .collect();
         for obligation in entries
             .iter()
             .map(|e| e.obligation)
@@ -1389,7 +1406,8 @@ impl Paykit {
                 current: &current,
                 ledger: &ledger,
             };
-            let Some(retired) = read.payments(&self.app, &compactions) else {
+            let Some(retired) = read.payments(&self.app, &compactions, resume.unwrap_or_default())
+            else {
                 return Ok(None);
             };
             retired

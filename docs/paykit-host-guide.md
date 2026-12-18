@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/40bae79fa479a7aafd2ecd2e21f3c90571771f4a/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/de85a1f3da1438e8ffa9027d288c789ae12a8497/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -905,9 +905,9 @@ A restored app that executes an Allowance pays nothing automatically under it un
 Call `allowance_resume(record)`. It reads the own `identity.json`, the Allowance record and its ledger afresh, and answers:
 
 - `AllowanceResume::Offered(offer)`: show `offer.usage`, the lifetime amount and the current period of each period limit. Every attempt the ledger lists that isn't `done` is counted spent there, and once confirmed it stays spent and its obligation is never paid automatically again, even if the payment method later reports it failed: the user can still pay it by hand. Where `offer.confirms_allowance` is set, the restore wasn't clean: say also that the backup may be older than an end of the Allowance. This one confirmation covers both. Once the user confirms, pass the offer unchanged to `confirm_allowance_resume(offer, UserConfirmed)`.
-- `AllowanceResume::NotOffered(reason)`: show the reason. `NotHeld` means nothing waits for the user. `HistoryUnreadable` means the payment method's complete history can't be read now: try again later. For the other reasons the user ends the Allowance and authorizes a new one, or pays by hand. A recovery notice or rollback alarm is resolved in the signer first.
+- `AllowanceResume::NotOffered(reason)`: show the reason. `NotHeld` means nothing waits for the user. `HistoryUnreadable` means the payment method's complete history can't be read now: try again later. `NoLastingLookups` means the payment method keeps no lasting history, so the Allowance can't pay automatically with it, restored or not: the user pays by hand. For the other reasons the user ends the Allowance and authorizes a new one, or pays by hand. A recovery notice or rollback alarm is resolved in the signer first.
 
-`confirm_allowance_resume` reads everything again. If either write changed, the hold changed or a condition no longer holds, it answers `ResumeOutcome::Changed` with what stands now, and keeps nothing: show the new figures and ask again. It answers `ResumeOutcome::Resumed` once the resume is kept; where the offer also confirmed the Allowance, that hold is lifted too. If that second part is refused, the resume stays kept and the view still shows `confirmation_needed`: follow `confirm_allowance_executor` as usual.
+`confirm_allowance_resume` reads everything again, the own `identity.json` included: a Homeserver that can't be read then refuses with `Refusal::IdentityUnavailable`, nothing kept, and the host tries again. If either write changed, the hold changed, the figures differ from those shown (a period passed, or an entry left a rolling window) or a condition no longer holds, it answers `ResumeOutcome::Changed` with what stands now, and keeps nothing: show the new figures and ask again. It answers `ResumeOutcome::Resumed` once the resume is kept; where the offer also confirmed the Allowance, that hold is lifted too. If that second part is refused, the resume stays kept and the view still shows `confirmation_needed`: follow `confirm_allowance_executor` as usual.
 
 In the wallet bindings, `allowanceResume(record)` answers `AllowanceResume.Offered` with an `offer` (its `usage`, `confirmsAllowance` and an opaque `token`) or `AllowanceResume.NotOffered` with a `ResumeUnavailable` reason. Pass `offer.token` unchanged to `confirmAllowanceResume(token, true)` once the user confirms; it answers `ResumeOutcome.Resumed` or `ResumeOutcome.Changed` with what stands now. `AllowanceView.resumeNeeded` is the view's flag.
 

@@ -51,6 +51,42 @@ pub(crate) struct ConfirmedResume {
     /// only for the attempts this installation journals after the confirmation. A restore
     /// clears it, and the user is asked again.
     pub(crate) current: bool,
+    /// What the last confirmation's ledger had compacted into its totals that no compaction
+    /// receipt this installation held then accounts for, such as a compaction the
+    /// installation a backup came from wrote after it: the totals the user confirmed stand in
+    /// for those receipts (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
+    pub(super) uncovered: ConfirmedTotals,
+}
+
+/// Compacted totals a confirmation stands for: the entry count and the paid amount, as a
+/// scaled integer in decimal digits.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ConfirmedTotals {
+    count: u64,
+    spent: String,
+}
+
+impl Default for ConfirmedTotals {
+    fn default() -> Self {
+        Self::new(0, 0)
+    }
+}
+
+impl ConfirmedTotals {
+    /// Totals of `count` entries paying `spent`, scaled.
+    pub(super) fn new(count: u64, spent: u128) -> Self {
+        Self {
+            count,
+            spent: spent.to_string(),
+        }
+    }
+
+    /// The entry count and scaled amount; `None` for a stored amount that doesn't parse.
+    pub(super) fn get(&self) -> Option<(u64, u128)> {
+        let spent: u128 = self.spent.parse().ok()?;
+        (spent.to_string() == self.spent).then_some((self.count, spent))
+    }
 }
 
 /// One attempt a confirmed resume counted spent for good.
@@ -97,7 +133,9 @@ impl ConfirmedResume {
 
     /// Sorted by attempt, each once, and every attempt in its wire form.
     fn bound(&self) -> bool {
-        self.attempts().is_some() && self.spent.windows(2).all(|p| p[0].attempt < p[1].attempt)
+        self.attempts().is_some()
+            && self.uncovered.get().is_some()
+            && self.spent.windows(2).all(|p| p[0].attempt < p[1].attempt)
     }
 }
 
@@ -538,6 +576,14 @@ mod tests {
         let mut repeated = resumed.clone();
         repeated.spent.push(resumed.spent[2].clone());
         assert!(!repeated.bound());
+        let mut totals = resumed.clone();
+        totals.uncovered = ConfirmedTotals::new(2, 1_500_000_000);
+        assert!(totals.bound());
+        assert_eq!(totals.uncovered.get(), Some((2, 1_500_000_000)));
+        for spent in ["", "01", "-1", "1.5", "x"] {
+            totals.uncovered.spent = spent.into();
+            assert!(!totals.bound(), "{spent}");
+        }
         let mut garbled = resumed;
         garbled.spent[0].attempt = "not an attempt".into();
         assert!(!garbled.bound());

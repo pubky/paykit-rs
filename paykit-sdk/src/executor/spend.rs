@@ -174,6 +174,26 @@ fn terms_not_active() -> crate::PaykitError {
     ))
 }
 
+/// Why the Allowance's terms pay nothing at service time `at`: ended once `expires_at` is
+/// reached, and not active before `active_from` (Paykit spec 8.3). Every automatic payment
+/// and every resume after a restore ([`crate::Paykit::allowance_resume`]) asks this one rule.
+pub(crate) fn outside_window(
+    terms: &paykit_lib::allowances::AllowanceTerms,
+    at: u64,
+) -> Option<crate::PaykitError> {
+    if terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
+        return Some(Refusal::AllowanceEnded.into());
+    }
+    if terms
+        .active_from
+        .as_ref()
+        .is_some_and(|from| at < from.ms())
+    {
+        return Some(terms_not_active());
+    }
+    None
+}
+
 /// A payment that waits: a later read, an earlier attempt's answer or room in a limit
 /// clears it (Paykit spec 8.3).
 fn waits(reason: crate::NotNowReason) -> crate::PaykitError {
@@ -682,17 +702,10 @@ impl AllowanceReservation {
                 "the transfer does not satisfy the Allowance terms",
             ));
         }
-        if self.expired() || terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
-            return Err(Refusal::AllowanceEnded.into());
+        match outside_window(terms, at) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
-        if terms
-            .active_from
-            .as_ref()
-            .is_some_and(|from| at < from.ms())
-        {
-            return Err(terms_not_active());
-        }
-        Ok(())
     }
 
     /// Check whether a candidate rounded transfer `amount` satisfies the Allowance's asset

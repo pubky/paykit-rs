@@ -59,9 +59,9 @@ pub struct AllowanceResumeOffer {
     pub token: AllowanceResumeToken,
 }
 
-/// What a confirmation binds: the authenticated writes of the Allowance record and of its
-/// ledger, each by version and item hash, the last grant entry and the generation of the
-/// own `identity.json` read fresh. A confirmation is taken only while all of them are the
+/// What a confirmation binds, beside the figures shown: the authenticated writes of the
+/// Allowance record and of its ledger, each by version and item hash, the last grant entry,
+/// the generation of the own `identity.json` read fresh, and the period each figure is for. A confirmation is taken only while all of them are the
 /// same (Paykit spec 8.3, Resuming on confirmation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllowanceResumeToken {
@@ -69,6 +69,9 @@ pub struct AllowanceResumeToken {
     ledger: ApplicationRef,
     grant_entry: [u8; 32],
     generation: u64,
+    /// The start of the period each anchored period limit's figure is for, in order; `None`
+    /// for a rolling one, whose figure changes as its entries leave the window.
+    periods: Vec<Option<u64>>,
 }
 
 /// Why no resume is offered (Paykit spec 8.3, Resuming on confirmation). The user can
@@ -88,8 +91,10 @@ pub enum ResumeUnavailable {
          and authorize a new one"
     )]
     NoExecutorState,
-    /// The Allowance isn't active: ended, or not accepted with this app as the Allower's
-    /// executor. A new Allowance can be authorized.
+    /// The Allowance isn't active: ended, not accepted with this app as the Allower's
+    /// executor, or outside its terms' active window, as every automatic payment judges it
+    /// (past `expires_at`, or before `active_from`, when it is offered once that comes). A
+    /// new Allowance can be authorized.
     #[error("Paykit spec 8.3: the Allowance isn't active: authorize a new one")]
     Inactive,
     /// The Allowance record changed since the write the backup kept, or its last grant entry
@@ -140,6 +145,16 @@ pub enum ResumeUnavailable {
          Allowance and authorize a new one"
     )]
     LedgerNotAccepted,
+    /// The payment method keeps no history of its handoffs, or keeps it only for a time, so
+    /// it gives no own lookups: an executor pays nothing automatically with it unless the
+    /// wallet supplies a complete history, restored or not, and a confirmation would change
+    /// nothing. The user pays by hand, or uses a method or wallet that keeps its history
+    /// (Paykit spec 8.3, Own lookups outside a restore).
+    #[error(
+        "Paykit spec 8.3: the payment method keeps no lasting history, so the Allowance can't \
+         pay automatically with it: pay by hand"
+    )]
+    NoLastingLookups,
     /// The wallet keeps a complete history but can't read it now: the resume waits for it,
     /// and needs no confirmation once it reads; the user can end the Allowance and
     /// authorize a new one meanwhile.
@@ -186,7 +201,7 @@ impl Paykit {
     /// Take the user's confirmation of `offer` (Paykit spec 8.3, Resuming on confirmation):
     /// every condition is checked again on fresh reads of the own `identity.json`, the
     /// Allowance record and its ledger, and the confirmation is taken only while everything
-    /// `offer.token` binds is the same. Then this app keeps that ledger write as its kept
+    /// `offer` shows and binds is the same: its figures, for the same periods, included. Then this app keeps that ledger write as its kept
     /// version and counts every attempt it lists that isn't `done`, and every `totals.failed`
     /// item, spent for good; their obligations are never paid automatically again. It
     /// writes no ledger and settles no attempt.
@@ -214,10 +229,9 @@ impl Paykit {
         let (AllowanceResume::Offered(shown), Some(prepared)) = (&now, prepared) else {
             return Ok(ResumeOutcome::Changed(now));
         };
-        if shown.token != offer.token
-            || shown.hold != offer.hold
-            || shown.confirms_allowance != offer.confirms_allowance
-        {
+        // The user confirmed the figures shown, for their periods: any difference, the
+        // figures included, refuses it with what stands now.
+        if **shown != *offer {
             return Ok(ResumeOutcome::Changed(now));
         }
         let mut tx = Tx::default();
@@ -272,7 +286,7 @@ impl Paykit {
             return no(Why::RecoveryNotice);
         }
         self.refresh_own()?;
-        if let Err(refusal) = Box::pin(self.own_identity_confirmed(true)).await? {
+        if let Err(refusal) = Box::pin(self.own_identity_read_now()).await? {
             return Err(refusal.into());
         }
         let Some(history) = self
@@ -314,6 +328,12 @@ impl Paykit {
             None => return no(Why::HistoryUnreadable),
             Some(None) => {}
         }
+        // Without lasting own lookups nothing would pay after a confirmation, as for an
+        // executor never restored (Paykit spec 8.3, Own lookups outside a restore).
+        let declaration = self.rail.declaration();
+        if !declaration.history || declaration.history_retention_ms.is_some() {
+            return no(Why::NoLastingLookups);
+        }
         let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
             return no(Why::NoExecutorState);
         };
@@ -343,6 +363,15 @@ impl Paykit {
             return no(Why::NoExecutorState);
         };
         let terms = proposed.terms.clone();
+        let at = self
+            .service_time()
+            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
+                "Paykit spec 8.3: the resume's figures",
+            )))?;
+        // Active as every automatic payment judges it, at the offer and at the confirmation.
+        if super::spend::outside_window(&terms, at).is_some() {
+            return no(Why::Inactive);
+        }
         let exact_grant = Condition::RecordCurrent {
             key: *record,
             revision: accepted.grant.revision,
@@ -398,17 +427,35 @@ impl Paykit {
         let resumed = kept_checkpoint.resumed.get_or_insert_with(Default::default);
         resumed.add(unsettled_attempts(&ledger));
         resumed.current = true;
+        // The compacted totals no receipt held here accounts for, such as a compaction the
+        // installation the backup came from wrote after it: the confirmed totals stand for
+        // them (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
+        let receipts: Vec<_> = self
+            .local_scan::<super::compaction::LedgerCompaction>(&key::ledger_compactions(
+                &ledger_key,
+            ))
+            .await?
+            .into_iter()
+            .map(|(_, row)| (row, super::evidence::Purpose::Established))
+            .collect();
+        let read = super::compaction::CompactionRead {
+            target: &led,
+            key: ledger_key,
+            accepted: &accepted,
+            grant: exact_grant,
+            current: &current,
+            ledger: &ledger,
+        };
+        let Some((count, spent)) = read.uncovered(&self.app, &receipts) else {
+            return no(Why::LedgerNotAccepted);
+        };
+        resumed.uncovered = super::checkpoint::ConfirmedTotals::new(count, spent);
         if kept_checkpoint
             .accepted(&self.app, record, &opening)
             .is_none_or(|kept| kept.application.revision != current.revision)
         {
             return no(Why::LedgerNotAccepted);
         }
-        let at = self
-            .service_time()
-            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
-                "Paykit spec 8.3: the resume's figures",
-            )))?;
         let Ok(usage) = resume_usage(&terms, &ledger, at) else {
             return no(Why::LedgerNotAccepted);
         };
@@ -422,6 +469,16 @@ impl Paykit {
                 ledger: current.revision,
                 grant_entry: hash(&grant_entry),
                 generation: self.app.own_identity().generation(),
+                periods: terms
+                    .period_limits
+                    .iter()
+                    .map(|limit| match &limit.period {
+                        paykit_lib::allowances::LimitPeriod::Anchored(anchored) => {
+                            anchored.rule().containing(at).ok().map(|p| p.starts_at)
+                        }
+                        paykit_lib::allowances::LimitPeriod::Rolling { .. } => None,
+                    })
+                    .collect(),
             },
         };
         Ok((

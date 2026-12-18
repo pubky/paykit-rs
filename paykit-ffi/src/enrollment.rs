@@ -131,7 +131,7 @@ impl WalletEnrollment {
         reference: Vec<u8>,
     ) -> Result<EnrollmentInfo, WalletError> {
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             this.with_store(reference, async |store| {
                 let state = match EnrollmentState::read(store).await? {
                     Some(state) => state,
@@ -167,7 +167,7 @@ impl WalletEnrollment {
         scopes: WalletScopes,
     ) -> Result<EnrollmentRequest, WalletError> {
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             this.with_store(reference, async |store| {
                 let (keys, request) = match EnrollmentState::read(store).await? {
                     Some(EnrollmentState::Pending { keys, request }) => (keys, request),
@@ -240,7 +240,7 @@ impl WalletEnrollment {
         claim: Vec<u8>,
     ) -> Result<(), WalletError> {
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let identity = fixed(identity, "identity")?;
             this.with_store(reference, async |store| {
                 match EnrollmentState::read(store).await? {
@@ -391,7 +391,7 @@ impl WalletHost {
         reference: Vec<u8>,
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             use paykit_sdk::{JoinRequest, Paykit, PaykitError};
             use pubky_dispatch_client::app::{AppError, Refusal};
 

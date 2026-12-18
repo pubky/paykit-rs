@@ -156,7 +156,7 @@ impl NativeWallet {
         // A host that stops waiting (a cancelled Kotlin coroutine) ends the long poll and the
         // pause, so a restarted feed loop never holds two reads at once. A cancelled Swift task
         // keeps waiting for the answer.
-        crate::runtime::run_while_waited(async move {
+        crate::runtime::run_while_waited(move || async move {
             let requested = wait.seconds();
             let started = std::time::Instant::now();
             let wake = wait.wait().await;

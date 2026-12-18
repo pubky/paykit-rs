@@ -6121,6 +6121,29 @@ impl Paykit {
         )))
     }
 
+    /// The own `identity.json` read afresh now, and confirmed by this read: unlike
+    /// [`Self::own_identity_confirmed`], an earlier confirmation, however recent, doesn't
+    /// stand in for a read that confirms nothing, so a Homeserver that can't be read now
+    /// refuses, to be tried again (Paykit spec 8.3, Resuming on confirmation: "read fresh").
+    pub(crate) async fn own_identity_read_now(
+        &mut self,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        let refreshed = self.app.refresh_identity().await;
+        self.note_own_record_write(&refreshed);
+        match refreshed {
+            Ok(read) if read.confirmed_at().is_some() && self.own_identity_fresh() => Ok(Ok(())),
+            Ok(_) => Ok(Err(Refusal::IdentityUnavailable(
+                "Paykit spec 8.3: the own identity.json can't be confirmed afresh now".into(),
+            ))),
+            Err(error) => {
+                let why =
+                    format!("Paykit spec 4: the own identity.json can't be read again: {error}");
+                unless_stop(error)?;
+                Ok(Err(Refusal::IdentityUnavailable(why)))
+            }
+        }
+    }
+
     /// Whether the own `identity.json` was confirmed less than [`REVALIDATION_MS`] before the
     /// device clock now. A confirmation the clock puts in the future is no evidence of a
     /// recent one: the clock went back.
