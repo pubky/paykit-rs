@@ -330,6 +330,7 @@ impl Paykit {
                 clocks,
             )
         };
+        let mut expired = None;
         if let Err(why) = judged(clocks) {
             // A record whose expiry only the service's time shows is judged below with the
             // identity's age limit too, which may show it expired on the device clock: the
@@ -343,6 +344,7 @@ impl Paykit {
             if !by_service_alone {
                 return Ok(Err(Refusal::Destination(why)));
             }
+            expired = Some(why);
         }
         // Dispatch spec 4.3 asks for the Dispatch's confirmation for public endpoints only; a
         // request's or a list's endpoint is the payee's verified message (Paykit spec 7.2).
@@ -351,7 +353,8 @@ impl Paykit {
             .await?
         {
             Ok(identity) => identity,
-            Err(refusal) => return Ok(Err(refusal)),
+            // An expiry the service's time already showed stays the refusal.
+            Err(refusal) => return Ok(Err(expired.map_or(refusal, Refusal::Destination))),
         };
         // A read is reused only while the payee app records kept still use the record it
         // selected, judged now (Paykit spec 4).
@@ -434,6 +437,7 @@ impl Paykit {
                             .into_iter()
                             .find_map(|failure| match failure.reason {
                                 PublicAppFailureReason::Expired(why)
+                                | PublicAppFailureReason::Refused(why)
                                     if failure.app_id == destination.app_id => Some(why),
                                 _ => None,
                             })
@@ -1091,10 +1095,19 @@ pub(crate) struct ReadBind<'a> {
 }
 
 impl ReadBind<'_> {
-    /// Tighten the entry's limits by `used`, the record the reader uses for the app, when it
-    /// names the endpoint: whether they changed.
-    pub(crate) fn tighten(&mut self, used: &AppRecord) -> bool {
-        if record_names(&self.entry.payee, &self.entry.destination, used).is_err() {
+    /// Tighten the entry's limits by `used`: whether they changed. A record binds a payment
+    /// only when both hold:
+    /// 1. this read confirmed it as the record the reader uses for the app, the record served
+    ///    and verified now, or one held that the read keeps using, never a copy held that the
+    ///    read didn't use: the caller passes only that record (`judge_public_records`);
+    /// 2. it passes every check of a record used but its time, which is what it binds: it
+    ///    may speak for the payee under `doc` at `now` ([`record_speaks`]), and names the
+    ///    endpoint with its payload ([`record_names`]).
+    pub(crate) fn tighten(&mut self, used: &AppRecord, doc: &IdentityDoc, now: u64) -> bool {
+        let app_id = self.entry.destination.app_id;
+        if record_names(&self.entry.payee, &self.entry.destination, used).is_err()
+            || record_speaks(doc, &app_id, used, now).is_err()
+        {
             return false;
         }
         let before = self.entry.read_limits;
@@ -1119,26 +1132,47 @@ pub(crate) fn current(
 ) -> std::result::Result<(), String> {
     let now = clocks.device;
     let cert = carrier.cert();
-    let allowed = match carrier {
-        Carrier::Message(message) => {
-            check_sender_scopes(message.message(), cert.scopes()).is_ok()
-                && acts_as_payee(cert.scopes())
+    let message = match carrier {
+        Carrier::Message(message) => message,
+        Carrier::Record(record) => {
+            record_speaks(doc, app_id, record, now)?;
+            // The record age limit is the identity's (Paykit spec 4): a record is used only
+            // until its `updated_at` plus `record_max_age`, whatever `expires_at` it signed.
+            let until = record.trusted_until(doc.record_max_age_ms() / 1000);
+            if clocks.past(until) {
+                return Err(format!(
+                    "Paykit spec 4: the record is past the identity's record age limit{}",
+                    clocks.note(until)
+                ));
+            }
+            return Ok(());
         }
-        Carrier::Record(_) => holds(cert.scopes(), &PaykitScope::Request),
     };
-    current_app(doc, app_id, cert, allowed, carrier.counts_at(now), now)?;
-    // The record age limit is the identity's (Paykit spec 4): a record is used only until
-    // its `updated_at` plus `record_max_age`, whatever `expires_at` it signed.
-    if let Carrier::Record(record) = carrier {
-        let until = record.trusted_until(doc.record_max_age_ms() / 1000);
-        if clocks.past(until) {
-            return Err(format!(
-                "Paykit spec 4: the record is past the identity's record age limit{}",
-                clocks.note(until)
-            ));
-        }
-    }
-    Ok(())
+    let allowed = check_sender_scopes(message.message(), cert.scopes()).is_ok()
+        && acts_as_payee(cert.scopes());
+    current_app(doc, app_id, cert, allowed, carrier.counts_at(now), now)
+}
+
+/// `record`, of the app `app_id`, may speak for the payee whatever its time (Paykit spec 4,
+/// Paykit wire 3.1): its certificate passes Paykit's verifiers' checks, allows public
+/// endpoints (plain `paykit_request`), and is the app's in `doc` at `now`, listed and not
+/// expired or still within a renewal. Every check of a record used ([`current`]) but its
+/// time limits.
+pub(crate) fn record_speaks(
+    doc: &IdentityDoc,
+    app_id: &[u8; 16],
+    record: &AppRecord,
+    now: u64,
+) -> std::result::Result<(), String> {
+    let cert = record.cert();
+    current_app(
+        doc,
+        app_id,
+        cert,
+        holds(cert.scopes(), &PaykitScope::Request),
+        now,
+        now,
+    )
 }
 
 /// A rates-only Period Details message can be signed by a different payee app than
@@ -1269,6 +1303,27 @@ mod tests {
         let open = timed_record(&bob, NOW + 120_000, None);
         ReadLimits::tighten(&mut limits, &kept, &open);
         assert_eq!(limits, Some(expected));
+    }
+
+    #[test]
+    fn test_destination_record_speaks_whatever_its_time_never_under_a_certificate_refused() {
+        let (_, bob) = parties();
+        // Past its `expires_at` and its age limit, a record of the app listed with its
+        // certificate may still speak for the payee: its time is judged apart.
+        let past = timed_record(&bob, NOW - 3_600_000, Some(NOW - 60_000));
+        let doc = bob.doc(&[&bob]);
+        assert!(record_speaks(&doc, &bob.app_id(), &past, NOW).is_ok());
+        let carrier = Carrier::Record(Box::new(past.clone()));
+        assert!(current(&doc, &bob.app_id(), &carrier, NOW).is_err());
+        // Not listed in the payee's identity.json.
+        let refused = record_speaks(&bob.doc(&[]), &bob.app_id(), &past, NOW).unwrap_err();
+        assert!(refused.contains("isn't current"), "{refused}");
+        // A certificate without plain `paykit_request`.
+        let contacts = Party::new("bob", "shop", &["paykit_contacts"]);
+        let record = timed_record(&contacts, NOW, Some(NOW + 60_000));
+        let doc = contacts.doc(&[&contacts]);
+        let refused = record_speaks(&doc, &contacts.app_id(), &record, NOW).unwrap_err();
+        assert!(refused.contains("doesn't allow"), "{refused}");
     }
 
     #[test]

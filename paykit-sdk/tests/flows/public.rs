@@ -1408,6 +1408,77 @@ async fn test_public_record_read_again_before_handoff_keeps_the_clock_note() {
 }
 
 #[tokio::test]
+async fn test_public_record_expired_by_service_time_refused_when_the_identity_fails() {
+    // The device clock runs 10 s behind the service. Bob's record is read 10 minutes 20 s
+    // before its expires_at and the payment is planned 9 minutes later. Just after the
+    // attempt is recorded only the service's time reaches the deadline, and neither bob's
+    // Dispatch nor his Homeserver serves his identity.json: the expiry the service's time showed stays the
+    // refusal, not the identity lookup's (Paykit spec 4, 7.2).
+    let w = World::new();
+    let base = std::sync::Arc::new(crate::period_payments::StageStore::default());
+    let wallet = w
+        .wallet_on(
+            "wallet",
+            std::sync::Arc::clone(&base)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let _shop = w.shop().await;
+    let expires = w.clock.now_ms() + 90 * DAY_MS;
+    publish(&w, tip_jar(), Some(expires));
+    let read = expires - 10 * 60_000 - 20_000;
+    w.clock.set_ms(read);
+    let device = std::sync::Arc::new(pubky_dispatch_client::clock::TestClock::new(read - 10_000));
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            std::sync::Arc::clone(&base)
+                as std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+            app_id,
+            std::sync::Arc::clone(&device),
+        )
+        .await;
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.set_ms(read + 9 * 60_000);
+    device.set_ms(read + 9 * 60_000 - 10_000);
+    let service = std::sync::Arc::clone(&w.clock);
+    let moved = std::sync::Arc::clone(&device);
+    let homeserver = std::sync::Arc::clone(&w.homeserver);
+    let router = std::sync::Arc::clone(&w.router);
+    let bob = w.bob_id();
+    base.on_stage("recorded", move || {
+        service.set_ms(expires);
+        moved.set_ms(expires - 10_000);
+        router.remove(crate::common::BOB_ORIGIN);
+        homeserver.put(
+            bob,
+            pubky_dispatch_core::records::IDENTITY_PATH,
+            b"not a document".to_vec(),
+        );
+    });
+    let refused = wallet
+        .pay_without_request(public_to_bob(&w))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::AttemptFailed(inner)) if matches!(&**inner, Refusal::Destination(_))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        format!("{refused:?}").contains("the device clock is behind"),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
 async fn test_public_record_past_its_age_limit_at_handoff_names_no_clock_behind() {
     // The record's age limit falls 20 s before its expires_at, and the device clock runs
     // 10 s behind the service. Planned a minute before either, just after the attempt is

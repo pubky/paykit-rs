@@ -51,10 +51,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
 - A public payment keeps the time limits of every record of its payee app read again
   after it was planned that still offers the same payload, one past its deadline by then
-  included: the soonest `expires_at` and the earliest `updated_at`, journaled with the
-  attempt that read them in the commit that keeps the records seen. Every check, from the
-  one before any read to the last one before the payment method's call, judges them beside the planned record's own limits, so the payment is never made past a
-  deadline a verified record set, whatever a later record or `record_max_age` says. A
+  included: the soonest `expires_at` and the earliest `updated_at`. Only the record a
+  read uses for the app binds, and only under a certificate that may speak for the
+  payee, the checks of a record used but its time; a record the read refuses or doesn't
+  use binds nothing. Once the attempt is journaled they are written in the commit that
+  keeps the records seen; before that, they are carried in memory into its first journal
+  write. Every check, from the one before any read to the last one before the payment
+  method's call, judges them beside the planned record's own limits, so the payment is
+  never made past a deadline a verified record set, whatever a later record or
+  `record_max_age` says. A record only the service's time shows expired stays refused
+  with `destination` when the payee's `identity.json` then can't be confirmed. A
   `no_destination` refusal names every other payee app the call could not read, as the
   planning read's does (Paykit spec 4, 7.2).
 

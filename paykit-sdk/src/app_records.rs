@@ -827,7 +827,8 @@ impl Paykit {
                     let Some(kept) = seen.keep(&record, held, now) else {
                         // Kept before the failure is told: after a restart the records
                         // retained alone could make an earlier one look current.
-                        self.keep_seen(&seen_key, Some(&seen), view.used(), bind.as_deref_mut())
+                        // The app fails this read: no record of it binds a payment.
+                        self.keep_seen(&seen_key, Some(&seen), None, bind.as_deref_mut())
                             .await?;
                         // Report the read's bound for otherwise usable endpoints. Compare
                         // the record without retaining it or taking room from later apps.
@@ -860,91 +861,99 @@ impl Paykit {
                     keep = true;
                 }
             }
-            // The record used, whatever its time, before anything judges it.
+            // The record this read decides to use for the app, if any: the record served,
+            // verified and the newest, or one held that the read keeps using, a conflict's
+            // earlier record included (Dispatch spec 4.2). Only it may bind a payment's read
+            // limits, before its time is judged ([`ReadBind::tighten`]); a record held that
+            // the read doesn't use, as when the record served can't be read or is ahead of
+            // the clock, binds nothing.
+            let judged = 'judged: {
+                // A record at or before a group the reader couldn't keep is never used, nor an
+                // earlier one in its place, until a strictly later record is kept.
+                // A later record held and usable answers for it, as for any older copy.
+                let later_used = view
+                    .used()
+                    .is_some_and(|used| seen.unkept_at.is_some_and(|at| used.updated_at() > at));
+                if seen.before_unkept(served_at, now) && !later_used {
+                    // The history floor: never below the group's time, and after a merge it may be
+                    // later.
+                    let at = seen.dropped_at.max(seen.unkept_at).unwrap_or_default();
+                    failures.push(fail(PublicAppFailureReason::Refused(format!(
+                        "Paykit spec 4: a group of the app's records exceeded the history a reader \
+                         keeps ({SEEN_RECORDS} records, {SEEN_RECORDS_BYTES} bytes): its records up \
+                         to the history floor at {at} ms are not used, until a record of it after \
+                         that time can be used"
+                    ))));
+                    break 'judged None;
+                }
+                // A record at or before the floor, with nothing later held to answer for it: the
+                // app's public endpoints are unusable until it publishes a record after the floor
+                // and that record isn't ahead of the payer's clock (Paykit spec 4).
+                if let Some(floor) = seen.dropped_at.filter(|_| {
+                    served_at.is_some_and(|at| !seen.admits_at(at))
+                        && view.used().is_none()
+                        && !view.in_conflict()
+                }) {
+                    failures.push(fail(PublicAppFailureReason::Refused(format!(
+                        "Paykit spec 4: the record served is no later than one dropped from the \
+                         history a reader keeps; the app's public endpoints are unusable until a \
+                         record of it after {floor} ms can be used"
+                    ))));
+                    break 'judged None;
+                }
+                // The record served now is judged on its own: refused, made ahead of the payer's
+                // clock, or in conflict with one seen, it is reported as this app's failure.
+                let served_failure = if served_refused {
+                    Some(PublicAppFailureReason::Refused(
+                        "Dispatch wire 3.2: the record served doesn't verify as the app's".into(),
+                    ))
+                } else if served_ahead {
+                    Some(PublicAppFailureReason::Expired(
+                        "Paykit spec 4: the record was made ahead of the payer's clock".into(),
+                    ))
+                } else if view.in_conflict() {
+                    Some(PublicAppFailureReason::Refused(
+                        "Dispatch spec 4.2: the app's records conflict at one updated_at".into(),
+                    ))
+                } else if view.used().is_none() {
+                    // The view sets aside the records seen that are ahead of the clock, as after
+                    // the payer's clock went back; the record served is older than one of them,
+                    // so nothing is used until the clock passes them.
+                    Some(PublicAppFailureReason::Expired(
+                        "Paykit spec 4: the app's newest record seen was made ahead of the \
+                         payer's clock"
+                            .into(),
+                    ))
+                } else {
+                    None
+                };
+                // A conflict is told, and the reader "keeps using an earlier record of that app it
+                // already holds, if any" (Dispatch spec 4.2): that record, the one the view uses, is
+                // judged as any record used. Paykit spec 4 governs every other failure of the
+                // record served: "One app's failure, a record it can't read, or one it refuses or
+                // that has expired, is reported as that app's, and the other apps' usable
+                // endpoints stay available"; "a request with `required_app_id` reads only that
+                // app's record, so that app's failure leaves the request with no public
+                // destination". So such an app offers nothing in this read, not even an earlier
+                // record kept, which only the comparison uses; nor does an app in conflict with
+                // no earlier record.
+                let in_conflict = !served_refused && !served_ahead && view.in_conflict();
+                if let Some(reason) = served_failure {
+                    failures.push(fail(reason));
+                    if !(in_conflict && view.used().is_some()) {
+                        break 'judged None;
+                    }
+                }
+                view.used().cloned()
+            };
             self.keep_seen(
                 &seen_key,
                 keep.then_some(&seen),
-                view.used(),
+                judged.as_ref().map(|used| (used, doc, now)),
                 bind.as_deref_mut(),
             )
             .await?;
-            // A record at or before a group the reader couldn't keep is never used, nor an
-            // earlier one in its place, until a strictly later record is kept.
-            // A later record held and usable answers for it, as for any older copy.
-            let later_used = view
-                .used()
-                .is_some_and(|used| seen.unkept_at.is_some_and(|at| used.updated_at() > at));
-            if seen.before_unkept(served_at, now) && !later_used {
-                // The history floor: never below the group's time, and after a merge it may be
-                // later.
-                let at = seen.dropped_at.max(seen.unkept_at).unwrap_or_default();
-                failures.push(fail(PublicAppFailureReason::Refused(format!(
-                    "Paykit spec 4: a group of the app's records exceeded the history a reader \
-                     keeps ({SEEN_RECORDS} records, {SEEN_RECORDS_BYTES} bytes): its records up \
-                     to the history floor at {at} ms are not used, until a record of it after \
-                     that time can be used"
-                ))));
-                continue;
-            }
-            // A record at or before the floor, with nothing later held to answer for it: the
-            // app's public endpoints are unusable until it publishes a record after the floor
-            // and that record isn't ahead of the payer's clock (Paykit spec 4).
-            if let Some(floor) = seen.dropped_at.filter(|_| {
-                served_at.is_some_and(|at| !seen.admits_at(at))
-                    && view.used().is_none()
-                    && !view.in_conflict()
-            }) {
-                failures.push(fail(PublicAppFailureReason::Refused(format!(
-                    "Paykit spec 4: the record served is no later than one dropped from the \
-                     history a reader keeps; the app's public endpoints are unusable until a \
-                     record of it after {floor} ms can be used"
-                ))));
-                continue;
-            }
-            // The record served now is judged on its own: refused, made ahead of the payer's
-            // clock, or in conflict with one seen, it is reported as this app's failure.
-            let served_failure = if served_refused {
-                Some(PublicAppFailureReason::Refused(
-                    "Dispatch wire 3.2: the record served doesn't verify as the app's".into(),
-                ))
-            } else if served_ahead {
-                Some(PublicAppFailureReason::Expired(
-                    "Paykit spec 4: the record was made ahead of the payer's clock".into(),
-                ))
-            } else if view.in_conflict() {
-                Some(PublicAppFailureReason::Refused(
-                    "Dispatch spec 4.2: the app's records conflict at one updated_at".into(),
-                ))
-            } else if view.used().is_none() {
-                // The view sets aside the records seen that are ahead of the clock, as after
-                // the payer's clock went back; the record served is older than one of them,
-                // so nothing is used until the clock passes them.
-                Some(PublicAppFailureReason::Expired(
-                    "Paykit spec 4: the app's newest record seen was made ahead of the \
-                     payer's clock"
-                        .into(),
-                ))
-            } else {
-                None
-            };
-            // A conflict is told, and the reader "keeps using an earlier record of that app it
-            // already holds, if any" (Dispatch spec 4.2): that record, the one the view uses, is
-            // judged as any record used. Paykit spec 4 governs every other failure of the
-            // record served: "One app's failure, a record it can't read, or one it refuses or
-            // that has expired, is reported as that app's, and the other apps' usable
-            // endpoints stay available"; "a request with `required_app_id` reads only that
-            // app's record, so that app's failure leaves the request with no public
-            // destination". So such an app offers nothing in this read, not even an earlier
-            // record kept, which only the comparison uses; nor does an app in conflict with
-            // no earlier record.
-            let in_conflict = !served_refused && !served_ahead && view.in_conflict();
-            if let Some(reason) = served_failure {
-                failures.push(fail(reason));
-                if !(in_conflict && view.used().is_some()) {
-                    continue;
-                }
-            }
-            let Some(used) = view.used() else {
+            let Some(used) = judged.as_ref() else {
                 continue;
             };
             // A record without public endpoints offers none, and nothing of it fails.
@@ -963,22 +972,23 @@ impl Paykit {
 
     /// Commit `seen`, the records of one payee app kept for the comparison, when given,
     /// together with the entry in `bind` when `used`, the record the reader uses for that
-    /// app, tightens its read limits and the entry is journaled: a read's records are never
+    /// app judged under the payee's `identity.json` at a time, tightens its read limits
+    /// ([`ReadBind::tighten`]) and the entry is journaled: a read's records are never
     /// kept ahead of the limits it verified (Paykit spec 4, 7.2; Dispatch spec 4.2). Nothing
     /// is committed when neither changed.
     async fn keep_seen(
         &mut self,
         seen_key: &str,
         seen: Option<&SeenRecords>,
-        used: Option<&AppRecord>,
+        used: Option<(&AppRecord, &IdentityDoc, u64)>,
         bind: Option<&mut ReadBind<'_>>,
     ) -> Result<()> {
         let mut tx = Tx::default();
         if let Some(seen) = seen {
             tx.put(seen_key, seen)?;
         }
-        if let (Some(bind), Some(used)) = (bind, used) {
-            if bind.tighten(used) && bind.journaled {
+        if let (Some(bind), Some((used, doc, now))) = (bind, used) {
+            if bind.tighten(used, doc, now) && bind.journaled {
                 bind.entry.check_bound(|input| self.app.blind(input))?;
                 tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
             }
