@@ -87,11 +87,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   from the host's own funding record (a swap), is still handed off; any other
   attempt of the obligation listed pending holds it.
 - A block floor kept past an automatic payment's request ends its wait even
-  when the request's record is missing or doesn't read: the floor is judged on
-  the signed request kept with the attempt (Paykit spec 7.2, wire 5.6).
+  when the request's record is missing, doesn't read or can't be reached: the
+  floor is judged on the signed request kept with the attempt (Paykit spec
+  7.2, wire 5.6).
 - A journal entry marked ended before its handoff that still waits, or that
   holds anything a handoff leaves (a proof, the method's failure, a question
-  to the method, a released acceptance), is refused as a corrupt store.
+  to the method, a released acceptance), is refused as a corrupt store. The
+  method's facts never produce one: facts that only ask again, such as a
+  restored copy's, leave the end standing, and the method's proof or failure
+  clears it, so an in-place restore over such facts goes through.
+- `resolve_attempt` with `Resolution::Done` on a restored staged payment no
+  longer fails as a corrupt store: the restored copy's staged flags are
+  settled before its acceptance is released.
 - A user's staged payment keeps the earlier attempts whose doubt the user
   confirmed when it was opened, `unknown` ones included. A doubt found when its wait ends beyond those
   writes it `failed`, held for the user, so the next payment asks for the

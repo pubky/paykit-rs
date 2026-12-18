@@ -1920,7 +1920,14 @@ async fn test_restore_hold_restored_wait_stays_on_history_after_a_refused_resolu
         let refused = app
             .resolve_attempt(&obligation, attempt_id, resolution, UserConfirmed::new())
             .await;
-        assert!(refused.is_err(), "{resolution:?}: {refused:?}");
+        assert_eq!(
+            refused
+                .as_ref()
+                .err()
+                .and_then(paykit_sdk::PaykitError::code),
+            Some(pubky_dispatch_core::http::ErrorCode::Conflict),
+            "{resolution:?}: {refused:?}"
+        );
         let asked = w.rail.lookups_asked(&attempt_id);
         let _ = app.resume_payments().await;
         assert!(
@@ -1940,5 +1947,164 @@ async fn test_restore_hold_restored_wait_stays_on_history_after_a_refused_resolu
             "{resolution:?}"
         );
         assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_restore_hold_user_resolves_a_restored_wait() {
+    // As above with nothing refused: the user's resolution of the restored wait, `done`
+    // included, reaches the service and is written. The restored copy's staged flags are
+    // settled before its acceptance is released (Paykit spec 7.2, 7.3).
+    for resolution in [
+        paykit_sdk::Resolution::Failed,
+        paykit_sdk::Resolution::Unknown,
+        paykit_sdk::Resolution::Done,
+    ] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let PayOutcome::Pending { attempt_id, .. } = wallet
+            .pay_request_staged(
+                &request,
+                PayOptions::default().with_orphan_after_s(2 * 86_400),
+                |_staged| async { paykit_sdk::CommitOutcome::Pending },
+            )
+            .await
+            .outcome
+            .unwrap()
+        else {
+            panic!("pending");
+        };
+        let obligation = wallet.payments().await.unwrap().remove(0).obligation;
+        let backup = wallet.backup().await.unwrap();
+        let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+        w.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        wallet.fund_staged_attempt(attempt_id).await.unwrap();
+        drop(wallet);
+        // `unknown` goes only once the attempt is orphaned.
+        if resolution == paykit_sdk::Resolution::Unknown {
+            w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        }
+        let mut app = restored_read_first(&w, &backup, store()).await;
+        app.resolve_attempt(&obligation, attempt_id, resolution, UserConfirmed::new())
+            .await
+            .unwrap_or_else(|error| panic!("{resolution:?}: {error:?}"));
+        let entry = app
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == attempt_id)
+            .unwrap();
+        assert!(!entry.commit_pending, "{resolution:?}");
+        assert_eq!(entry.stage, paykit_sdk::Stage::Finished, "{resolution:?}");
+        assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{resolution:?}");
+    }
+}
+
+/// `backup` restored over `storage`, in place when it holds an installation, its restored
+/// registrations confirmed, out of reconcile.
+async fn restored_on(
+    w: &World,
+    backup: &PaykitBackup,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> Paykit {
+    let mut app = Paykit::restore(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the restore: {error:?}"));
+    app.receive(None).await.unwrap();
+    // The other own app joined after the backup: its registration is a question the user
+    // answers before the reconcile goes on.
+    if let Err(error) = app.reconcile().await {
+        assert!(
+            matches!(
+                error,
+                paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Refused(
+                    pubky_dispatch_client::app::Refusal::RestoreQuestionOpen
+                ))
+            ),
+            "{error:?}"
+        );
+        app.app_mut()
+            .confirm_restored_registrations(UserConfirmed::new())
+            .await
+            .unwrap();
+    }
+    reconciled(&mut app).await;
+    app
+}
+
+#[tokio::test]
+async fn test_restore_hold_in_place_over_a_restored_copy_of_a_wait_another_app_resolved() {
+    // A waiting payment is backed up; another own app marks it done once it is orphaned;
+    // the wallet's resume ends the wait unfunded, and a second backup is taken. One backup is
+    // restored and resumed, which keeps asking the method about the attempt its copy can't
+    // tell was handed off; then the other is restored in place over it, in both orders. The
+    // entry that ended unfunded was handed off by no copy, so the end stands beside those
+    // facts, and the restore goes through (Paykit spec 7.2).
+    for waiting_first in [true, false] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let PayOutcome::Pending { attempt_id, .. } = wallet
+            .pay_request_staged(
+                &request,
+                PayOptions::default().with_orphan_after_s(2 * 86_400),
+                |_staged| async { paykit_sdk::CommitOutcome::Pending },
+            )
+            .await
+            .outcome
+            .unwrap()
+        else {
+            panic!("pending");
+        };
+        let obligation = wallet.payments().await.unwrap().remove(0).obligation;
+        let backed_up =
+            |backup: PaykitBackup| PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+        let waiting = backed_up(wallet.backup().await.unwrap());
+        let mut phone = w.wallet("phone").await;
+        phone.receive(None).await.unwrap();
+        w.clock.advance_ms(2 * 86_400_000 + 60_000);
+        phone
+            .resolve_attempt(
+                &obligation,
+                attempt_id,
+                paykit_sdk::Resolution::Done,
+                UserConfirmed::new(),
+            )
+            .await
+            .unwrap();
+        wallet.resume_payments().await.unwrap();
+        let ended = backed_up(wallet.backup().await.unwrap());
+        drop(wallet);
+        let (earlier, later) = if waiting_first {
+            (&waiting, &ended)
+        } else {
+            (&ended, &waiting)
+        };
+        let storage: Arc<dyn pubky_dispatch_client::store::StateStore> = store();
+        let mut app = restored_on(&w, earlier, Arc::clone(&storage)).await;
+        app.resume_payments().await.unwrap();
+        drop(app);
+        let again = restored_on(&w, later, storage).await;
+        let entry = again
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == attempt_id)
+            .unwrap();
+        assert!(!entry.commit_pending, "{waiting_first}");
+        assert_eq!(w.rail.pay_calls(&attempt_id), 0, "{waiting_first}");
     }
 }
