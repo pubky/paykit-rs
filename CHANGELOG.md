@@ -47,6 +47,71 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   public endpoint replaced or withdrawn before any attempt is refused with
   `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
 
+- A payment checks its request's payment deadline, by device clock and the
+  highest verified service time, right before every handoff, a repeat
+  included: a first handoff past it is written `failed`, and no repeat is
+  made (Paykit spec 7.2).
+- A staged payment that waited before its handoff renews its view when it
+  goes on: the obligation found paid, a cancellation (also one only kept),
+  rejection, payment deadline passed, ended or conflicted Allowance,
+  manual-only mark, a block floor kept past an automatic payment's request,
+  passed automatic window or a closed orphan window writes it `failed`; a hold
+  placed during the wait or a record that doesn't read holds it; and
+  `resume_payments` writes `failed` for one that can no longer go on, giving
+  back its Allowance reservation. The payment method is asked last, once per
+  resume, and a lookup that fails only holds the attempt; an executor reads
+  the account inventory again before the handoff, as when it opened the
+  attempt, and checks its limits again with the attempt's own reservation
+  counted once: over a limit no outcome frees it is written `failed`, over one
+  whose room can come back it waits. A destination kept with the attempt that
+  has expired writes it `failed` at the resume as at funding. A claim showing
+  the waiting attempt `unknown` writes it `failed` on the claim.
+- `fund_staged_attempt` and `fail_staged_attempt` answer `PayOutcome::Resolved`
+  for a staged attempt whose wait already ended before its handoff (finished,
+  abandoned or still writing its `failed`, also after a resume), instead of
+  `Refusal::Usage`. A restored entry and one that went on to its handoff are
+  still refused as `Refusal::Usage`.
+- A first handoff by hand stops on a record that shows the request paid,
+  rejected or cancelled by anyone but the payee whose cancellation crosses it,
+  and a repeat judges the own certificate by the service time (Paykit spec
+  7.2, 8.1).
+- A confirmation of an unconfirmed payee identity is kept with a staged
+  payment for the identity version it was given for. A journal written by an
+  earlier development build with the older shape of that field is refused.
+- A staged payment whose wait ends without a handoff is journaled as ended
+  before the batch that writes its `failed` goes, so a batch kept for a later
+  submit never sits beside an attempt that could still be funded.
+- An executor opens no attempt, and a staged one's wait doesn't end in a
+  handoff, while the account inventory shows an earlier attempt of the same
+  obligation still pending, whatever a lookup of that attempt answers: the
+  payment is refused as `Refusal::MayBePaid` and goes once the method no longer
+  reports it pending (Paykit spec 7.1, 8.3).
+- `resolve_attempt` on a staged payment still waiting before its handoff ends
+  the wait in the journal before its batch goes, so a kept batch never sits
+  beside an attempt that could still be funded. A restored attempt is never
+  ended that way, by any call: the original device may have funded it after
+  the backup, so it stays on the payment method's history.
+- An executor's staged payment the account inventory lists pending itself,
+  from the host's own funding record (a swap), is still handed off; any other
+  attempt of the obligation listed pending holds it.
+- A block floor kept past an automatic payment's request ends its wait even
+  when the request's record is missing, doesn't read or can't be reached: the
+  floor is judged on the signed request kept with the attempt (Paykit spec
+  7.2, wire 5.6).
+- A journal entry marked ended before its handoff that still waits, or that
+  holds anything a handoff leaves (a proof, the method's failure, a question
+  to the method, a released acceptance), is refused as a corrupt store. The
+  method's facts never produce one: facts that only ask again, such as a
+  restored copy's, leave the end standing, and the method's proof or failure
+  clears it, so an in-place restore over such facts goes through.
+- `resolve_attempt` with `Resolution::Done` on a restored staged payment no
+  longer fails as a corrupt store: the restored copy's staged flags are
+  settled before its acceptance is released.
+- A user's staged payment keeps the earlier attempts whose doubt the user
+  confirmed when it was opened, `unknown` ones included. A doubt found when its wait ends beyond those
+  writes it `failed`, held for the user, so the next payment asks for the
+  confirmation (Paykit spec 7.1, 7.2).
+
 ## [0.2.0-rc1] - 2026-12-14
 
 First published build of Paykit v0.2, for integration work. It is not a
