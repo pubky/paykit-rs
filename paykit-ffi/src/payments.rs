@@ -427,8 +427,10 @@ pub struct AllowancePeriodUsage {
 
 #[uniffi::export]
 impl NativeWallet {
-    /// Reconcile an existing grant against the original wallet's current ledger and
-    /// complete account-wide method history. Null leaves usage unknown and spending held.
+    /// Reconcile an existing grant against the original wallet's current ledger and the
+    /// method's complete account-wide history, or, for an executor never restored that may
+    /// use them, the method's lookups of the ledger's attempts (`allowance_history`). Null
+    /// leaves usage unknown and spending held.
     pub async fn reconcile_allowance(
         &self,
         record: Vec<u8>,

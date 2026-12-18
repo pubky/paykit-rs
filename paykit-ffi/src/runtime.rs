@@ -53,21 +53,38 @@ where
     Ok(runtime()?.spawn(work))
 }
 
-/// Run `work` on the wallet runtime and wait for its answer. A host that stops waiting
-/// only stops this wait: `work` itself runs to its end.
-pub(crate) async fn run<F, T>(work: F) -> Result<T, WalletError>
+/// Start the work `start` makes on the wallet runtime. `start` is called there, and the
+/// work's future lives on the heap from then on: the host's thread, which polls the export,
+/// holds and moves only `start` and a small task, never the work's future. A debug build gives
+/// that future its full size in every frame that builds or moves it, and a host's thread may
+/// have as little as 512 KiB of stack, as a Swift concurrency worker has.
+fn start<S, F>(start: S) -> Result<tokio::task::JoinHandle<F::Output>, WalletError>
 where
+    S: FnOnce() -> F + Send + 'static,
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    spawn(async move { Box::pin(start()).await })
+}
+
+/// Run the work `start` makes on the wallet runtime ([`start`]) and wait for its answer. A
+/// host that stops waiting only stops this wait: the work itself runs to its end.
+pub(crate) async fn run<S, F, T>(start: S) -> Result<T, WalletError>
+where
+    S: FnOnce() -> F + Send + 'static,
     F: Future<Output = Result<T, WalletError>> + Send + 'static,
     T: Send + 'static,
 {
     refuse_reentry()?;
-    spawn(work)?.await.map_err(|_| WalletError::Closed)?
+    self::start(start)?.await.map_err(|_| WalletError::Closed)?
 }
 
-/// Run `work`, which has no effect of its own such as a wait, on the wallet runtime for as
-/// long as the caller waits: a caller that stops waiting stops `work` too.
-pub(crate) async fn run_while_waited<F, T>(work: F) -> Result<T, WalletError>
+/// Run the work `start` makes, which has no effect of its own such as a wait, on the wallet
+/// runtime ([`start`]) for as long as the caller waits: a caller that stops waiting stops the
+/// work too.
+pub(crate) async fn run_while_waited<S, F, T>(start: S) -> Result<T, WalletError>
 where
+    S: FnOnce() -> F + Send + 'static,
     F: Future<Output = Result<T, WalletError>> + Send + 'static,
     T: Send + 'static,
 {
@@ -78,7 +95,7 @@ where
         }
     }
     refuse_reentry()?;
-    let task = spawn(work)?;
+    let task = self::start(start)?;
     let _stop = Stop(task.abort_handle());
     task.await.map_err(|_| WalletError::Closed)?
 }
@@ -108,5 +125,108 @@ pub(crate) fn refuse_reentry() -> Result<(), WalletError> {
         Err(WalletError::Reentrant)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// The name of the thread this runs on.
+    fn here() -> Option<String> {
+        std::thread::current().name().map(str::to_owned)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_runtime_builds_and_runs_work_on_its_own_threads() {
+        let (built, ran) = run(|| {
+            let built = here();
+            async move { Ok((built, here())) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(built.as_deref(), Some("paykit-wallet"));
+        assert_eq!(ran.as_deref(), Some("paykit-wallet"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_runtime_work_runs_on_when_its_wait_is_dropped() {
+        let (go, gate) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let mut call = Box::pin(run(move || async move {
+            let _ = gate.await;
+            let _ = done.send(());
+            Ok(())
+        }));
+        let waker = std::task::Waker::noop();
+        let polled = call
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(polled.is_pending());
+        drop(call);
+        go.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), finished)
+            .await
+            .expect("the work ran to its end")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_runtime_waited_work_stops_with_its_wait() {
+        struct Dropped(Arc<AtomicBool>, Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                if let Some(told) = self.1.take() {
+                    let _ = told.send(());
+                }
+            }
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (told, dropped) = tokio::sync::oneshot::channel();
+        let held = Dropped(stopped.clone(), Some(told));
+        let mut call = Box::pin(run_while_waited(move || async move {
+            let _held = held;
+            let _ = started.send(());
+            std::future::pending::<Result<(), WalletError>>().await
+        }));
+        let waker = std::task::Waker::noop();
+        let polled = call
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker));
+        assert!(polled.is_pending());
+        tokio::time::timeout(Duration::from_secs(30), running)
+            .await
+            .expect("the work started")
+            .unwrap();
+        drop(call);
+        tokio::time::timeout(Duration::from_secs(30), dropped)
+            .await
+            .expect("the work stopped with its wait")
+            .unwrap();
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_runtime_refuses_work_from_inside_a_callback_before_it_is_built() {
+        let built = Arc::new(AtomicBool::new(false));
+        let building = built.clone();
+        let refused = in_callback(|| {
+            let mut call = Box::pin(run(move || {
+                building.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            }));
+            let waker = std::task::Waker::noop();
+            call.as_mut()
+                .poll(&mut std::task::Context::from_waker(waker))
+        });
+        assert!(matches!(
+            refused,
+            std::task::Poll::Ready(Err(WalletError::Reentrant))
+        ));
+        assert!(!built.load(Ordering::SeqCst));
     }
 }

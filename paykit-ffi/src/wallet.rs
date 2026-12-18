@@ -370,7 +370,7 @@ impl WalletHost {
     pub async fn load(&self, app_id: Vec<u8>) -> Result<Arc<NativeWallet>, WalletError> {
         let id = fixed(app_id, "app id")?;
         let this = self.clone();
-        runtime::run(async move {
+        runtime::run(move || async move {
             this.open_wallet(id, async |env| Ok(this.load_app(env, id).await?))
                 .await
         })
