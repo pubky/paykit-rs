@@ -1441,3 +1441,68 @@ async fn test_allowance_resume_covers_a_compaction_the_backup_missed() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn test_allowance_resume_reads_a_later_compaction_through_its_receipt() {
+    // After the confirmation, before this installation writes, the other installation of
+    // the App ID writes one reservation that compacts totals: its receipt is shared state,
+    // so this installation verifies the compaction and knows usage without asking again
+    // (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+        world.rail.set_history_payer(payer.identity());
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        world.rail.set_history_payer(shop.identity());
+        let mut restored = Box::pin(restored_from(&world, &backup)).await;
+        let offer = offered(&mut restored, &key).await;
+        assert_eq!(
+            Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+                .await
+                .unwrap(),
+            ResumeOutcome::Resumed
+        );
+        world.clock.advance_ms(60_001);
+        let (ledger, _) = super::only_ledger(&restored).await;
+        let compacted = ledger.count;
+        Box::pin(crate::common::finish_listing(&mut payer)).await;
+        // The other installation sees the restored one's writes as missed, so the request
+        // waits for the user there first (Paykit spec 7.2); its wallet keeps a complete
+        // history.
+        world.rail.set_history_payer(payer.identity());
+        let request = Box::pin(request_from(
+            &mut shop,
+            payer.identity(),
+            draft("5", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        if let Some(held) = payer.request(&request).await.unwrap().held {
+            Box::pin(payer.confirm_possibly_cancelled(&request, &held, UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        let shown = payer.allowance(&key).await.unwrap();
+        if shown.confirmation_needed {
+            Box::pin(payer.confirm_allowance_executor(&shown.hold, UserConfirmed::new()))
+                .await
+                .unwrap();
+        }
+        world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let pending = Box::pin(payer.pay_under_allowance(&request, &key)).await;
+        assert!(
+            matches!(pending.outcome, Ok(PayOutcome::Pending { .. })),
+            "{pending:?}"
+        );
+        world.rail.set_history_payer(shop.identity());
+        let (ledger, _) = super::only_ledger(&payer).await;
+        assert!(ledger.count > compacted, "{ledger:?}");
+        Box::pin(crate::common::finish_listing(&mut restored)).await;
+        assert_eq!(lifetime(&mut restored, &key).await, "12");
+        assert_eq!(
+            not_offered(&mut restored, &key).await,
+            ResumeUnavailable::NotHeld
+        );
+    }))
+    .await;
+}
