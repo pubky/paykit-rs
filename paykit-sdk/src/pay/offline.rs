@@ -33,12 +33,11 @@ impl Paykit {
                 .into());
             }
         }
+        // A record it reads again tightens the entry's read limits, journaled with the entry.
         let mut peer = self
             .check_destination(
-                &entry.payee,
-                &entry.destination,
+                &mut entry,
                 &carrier,
-                None,
                 Initiator::User,
                 options.unconfirmed_identity_confirmed,
                 true,
@@ -152,6 +151,7 @@ impl Paykit {
             &entry.payee,
             &entry.destination,
             carrier,
+            entry.read_limits,
             None,
             &peer.doc,
             now,
