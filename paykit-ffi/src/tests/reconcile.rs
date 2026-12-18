@@ -800,6 +800,116 @@ async fn late_failed_answer(world: &World, running_history: bool, charged: bool)
     Ok(())
 }
 
+/// A wallet's host `pay` answers late, paid, after that wallet closed. Another own app in
+/// the same process, whose own lookup of the method's history doesn't hold the payment, then
+/// checks the attempt before paying the same request: the late `Paid` is the method's own
+/// answer to its maker's handoff, so the other app refuses `AlreadyPaid`, and reading it
+/// leaves the answer kept for its maker (Paykit spec 7.1, No new attempt once paid; 7.2).
+async fn late_paid_for_a_closed_maker(world: &World) -> TestResult {
+    use paykit_sdk::{PayOptions, PaykitError, Refusal, Resolution, UserConfirmed};
+    use std::sync::atomic::Ordering;
+    let root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open_held(root.path(), world.clock().clone()));
+    let (_host, wallet, id, mut signer) =
+        Box::pin(enrolled_payer(world, root.path(), account.clone())).await?;
+    receive(&wallet, 0).await?;
+    let mut shop = Box::pin(shop(world, &wallet)).await?;
+    let draft = RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc")?,
+            value: Decimal::new("1")?,
+        },
+        PaymentReference::new("late-paid")?,
+        RequestDestination::Endpoints(std::collections::BTreeMap::from([(
+            paykit_lib::PaymentEndpointIdentifier::new("btc-lightning-bolt11")?,
+            paykit_lib::PaymentEndpointPayload::new("lnbc1latepaid")?,
+        )])),
+    );
+    let request = Box::pin(shop.send_request(world.identity("buyer")?.public(), draft))
+        .await?
+        .request
+        .ok_or("missing request")?;
+    let request_ref = RequestRef::try_from(request.clone())?;
+    receive(&wallet, 0).await?;
+    let paying =
+        Box::pin(wallet.pay_request(request.into(), crate::PaymentOptions::default())).await?;
+    let crate::PaymentDecision::Outcome {
+        outcome: crate::PaymentOutcome::Pending { attempt_id },
+    } = paying.decision
+    else {
+        return Err("expected the payment pending past the wallet's wait".into());
+    };
+    let attempt = AttemptId::parse(&attempt_id)?;
+    // The user marks the orphaned attempt `unknown`, and the maker closes.
+    world.advance_ms(DAY_MS);
+    wallet
+        .lend(async |app| -> TestResult {
+            let obligation = app.payments().await?[0].obligation;
+            app.resolve_attempt(
+                &obligation,
+                attempt,
+                Resolution::Unknown,
+                UserConfirmed::new(),
+            )
+            .await?;
+            Ok(())
+        })
+        .await??;
+    let rail = wallet.rail();
+    wallet.shutdown().await?;
+    // Another own app of the same identity, over the same host, in this process.
+    let buyer = world.identity("buyer")?;
+    let grant = AppScopes::new().pay().build()?;
+    let names = grant.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+    let asking = Asking::for_scopes(world.app_keys(&buyer, "laptop")?, &names)?;
+    let review = signer.review(asking.request.signed(), &asking.auth)?;
+    let approval = Box::pin(signer.approve(review)).await?;
+    let mut laptop = Box::pin(Paykit::join(
+        world.app_env(Arc::new(MemoryStore::new())),
+        Default::default(),
+        asking.join_request(buyer.public(), &approval)?,
+        rail,
+        Arc::new(RuntimeTimer),
+    ))
+    .await?;
+    signer.claim_delivered(&approval.request).await?;
+    // The maker's `pay` answers late: paid. Its wallet is closed, so the answer stays kept.
+    let flights = crate::flights::Flights::process();
+    let maker: crate::flights::AppId = crate::fixed(id, "app id")?;
+    account.park.store(false, Ordering::SeqCst);
+    account.finish.notify_one();
+    for _ in 0..1000 {
+        if flights.late_of(&maker).contains(&attempt_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        flights.late_of(&maker).contains(&attempt_id),
+        "the late answer was not kept"
+    );
+    // The other app's lookup doesn't hold the maker's payment.
+    account.lookup_silent.store(true, Ordering::SeqCst);
+    Box::pin(laptop.receive(None)).await?;
+    let paid = Box::pin(laptop.pay_request(&request_ref, PayOptions::default()))
+        .await
+        .outcome;
+    assert!(
+        matches!(paid, Err(PaykitError::Refused(Refusal::AlreadyPaid))),
+        "{paid:?}"
+    );
+    assert_eq!(account.calls.load(Ordering::SeqCst), 1);
+    // Reading it for another maker never removes it: it stays for its maker's journal.
+    assert!(flights.late_of(&maker).contains(&attempt_id));
+    Ok(())
+}
+
+#[test]
+fn test_doubtful_attempt_late_paid_for_a_closed_maker_stops_another_app() {
+    run(Backend::Scripted, late_paid_for_a_closed_maker);
+    run(Backend::Service, late_paid_for_a_closed_maker);
+}
+
 async fn late_failed_after_running_history(world: &World) -> TestResult {
     late_failed_answer(world, true, false).await
 }
