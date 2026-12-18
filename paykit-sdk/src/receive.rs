@@ -1915,7 +1915,10 @@ fn payer_reply(
             // A proof updating a held record is placed without asking admission, but it shows
             // which list version the payer held only from a sender admitted now: one blocked
             // or flagged, or whose standing isn't known yet, gives no evidence (Paykit spec
-            // 8.1, 9).
+            // 8.1, 9). A proof for a record the app holds nothing at opens no record by
+            // arriving: it is new state, kept as a reply before its record, and opens the
+            // record only once it may (Paykit spec 8.4, "Opened once verified";
+            // `Paykit::open_waiting_proofs`).
             let evidence = match held {
                 Some(_) => {
                     place(
@@ -1931,16 +1934,7 @@ fn payer_reply(
                     sender_admitted(cx, &sender, scopes)? == Some(true)
                 }
                 None if admits_new_state(cx, &sender, scopes, stored)? => {
-                    place(
-                        cx,
-                        &target,
-                        sender,
-                        role,
-                        stored,
-                        seq,
-                        recovery_from,
-                        settlement,
-                    )?;
+                    keep_reply(cx, &target, stored, position)?;
                     true
                 }
                 None => false,
@@ -3107,115 +3101,361 @@ pub(crate) fn make_room_for_reply(
     evidence: &KeptMessage,
     protected: Option<[u8; 32]>,
 ) -> Result<(), Fail> {
-    use std::collections::{BTreeMap, BTreeSet};
     let sender = incoming.sender();
     let existing = state::cx_scan::<KeptMessage>(cx, key::KEPT_REPLIES)?;
     if existing.len() < MAX_KEPT_REPLIES_PER_SENDER {
         return Ok(());
     }
-    struct Member {
-        key: String,
-        sender: [u8; 32],
-        msg_id: String,
-        at: (u64, FeedPosition),
-    }
-    let inbox_time =
-        |kept: &KeptMessage| -> Result<_, Fail> { kept.received_at().map_err(|_| Fail::corrupt()) };
-    let mut members = Vec::with_capacity(existing.len() + 1);
-    let mut groups = BTreeMap::<[u8; 32], Vec<usize>>::new();
-    let mut counts = BTreeMap::<[u8; 32], usize>::new();
+    let mut entries = Vec::with_capacity(existing.len());
     for (key, kept) in existing {
         let (reply, _) = kept_with_time(cx, &kept)?;
-        let from = reply.sender();
-        *counts.entry(from).or_default() += 1;
-        if crate::allowances::is_allowance_response(reply.body()) {
-            let Some(crate::state::StateKey::KeptReply { record, .. }) =
-                crate::state::StateKey::parse(key.as_bytes())
-            else {
-                return Err(Fail::corrupt());
-            };
-            if kept.pending_source.is_some()
-                || cx.record_at(&record)?.is_some()
-                || crate::allowances::holds_pending_answer(cx, &reply)?
-            {
-                let group = groups.entry(record).or_default();
-                if group.is_empty() {
-                    *counts.entry(from).or_default() -= 1;
-                }
-                group.push(members.len());
-            }
-        }
-        members.push(Member {
+        let Some(crate::state::StateKey::KeptReply { record, .. }) =
+            crate::state::StateKey::parse(key.as_bytes())
+        else {
+            return Err(Fail::corrupt());
+        };
+        let opens_now = opens_record_in_step(cx, &record, &reply)?;
+        let answers_held = if crate::allowances::is_allowance_response(reply.body()) {
+            Some(
+                kept.pending_source.is_some()
+                    || cx.record_at(&record)?.is_some()
+                    || crate::allowances::holds_pending_answer(cx, &reply)?,
+            )
+        } else {
+            None
+        };
+        entries.push(PoolEntry {
             key,
-            sender: from,
+            sender: reply.sender(),
             msg_id: reply.message().msg_id.clone(),
-            at: inbox_time(&kept)?,
+            at: kept.received_at().map_err(|_| Fail::corrupt())?,
+            record,
+            opens_now,
+            answers_held,
         });
     }
-    if let Some(record) = protected {
+    let arriving = Arriving {
+        sender,
+        at: evidence.received_at().map_err(|_| Fail::corrupt())?,
+        protected,
+    };
+    let Some(drops) = pool_drops(&entries, Some(&arriving), |x, y| cx.received_order(x, y))? else {
+        return Ok(());
+    };
+    let mut marks = Vec::with_capacity(drops.dropped.len() + 1);
+    for index in drops.dropped {
+        let gone = &entries[index];
+        match cx.forget_processed(gone.sender, &gone.msg_id) {
+            Ok(_) => {}
+            // Its earlier effect is still owed, whoever's excess it is: it is protected, so
+            // the pair and the reply stay, and the incoming entry waits for admission (Paykit
+            // spec 8.1, "Replies before their record"), never admitted over a later drop.
+            Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Err(Fail::AwaitAdmission),
+            // Past the step's bound on local writes: the context marks the step, and the
+            // client stores the entry as too large, applying none of it (`keep_local`).
+            Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let kept_key = &gone.key;
+        keep_local(
+            cx,
+            LocalWrite::Delete {
+                key: kept_key.as_bytes().to_vec(),
+            },
+        );
+        marks.push((gone.sender, (gone.at.0, gone.at.0)));
+    }
+    if drops.arriving_dropped {
+        marks.push((sender, (arriving.at.0, arriving.at.0)));
+        mark_dropped(cx, marks)?;
+        return Err(Fail::Consume);
+    }
+    mark_dropped(cx, marks)
+}
+
+/// One kept reply as the bounds on kept replies count it ([`pool_drops`]), read by whichever
+/// view decides: a receive step's ([`make_room_for_reply`]) or the app's after a read
+/// (`Paykit::keep_replies_in_bounds`).
+pub(crate) struct PoolEntry {
+    /// Its key (`pr/`).
+    pub(crate) key: String,
+    pub(crate) sender: [u8; 32],
+    pub(crate) msg_id: String,
+    /// When its inbox accepted it, and its feed position.
+    pub(crate) at: (u64, FeedPosition),
+    /// The record it is kept for.
+    pub(crate) record: [u8; 32],
+    /// Whether it is the proof that opens its record now ([`opens_record_now`]).
+    pub(crate) opens_now: bool,
+    /// For an Allowance answer: whether it answers a proposal this app keeps or holds, so
+    /// the earliest such answer of its record counts out of the pool. `None` for any other
+    /// reply.
+    pub(crate) answers_held: Option<bool>,
+}
+
+/// A reply the admission is for ([`pool_drops`]).
+pub(crate) struct Arriving {
+    pub(crate) sender: [u8; 32],
+    pub(crate) at: (u64, FeedPosition),
+    /// The held record whose first answer it is, kept out of the pool unless that record
+    /// already has one.
+    pub(crate) protected: Option<[u8; 32]>,
+}
+
+/// Which kept replies go so the pool is within both bounds ([`pool_drops`]).
+pub(crate) struct PoolDrops {
+    /// Indexes into the entries, each its sender's earliest counted reply at its turn.
+    pub(crate) dropped: Vec<usize>,
+    /// Whether the arriving reply goes itself, as its sender's earliest.
+    pub(crate) arriving_dropped: bool,
+}
+
+/// The one rule of the bounds on kept replies, 64 per sender and 128 in all (Paykit spec
+/// 8.1, "Replies before their record"; Dispatch spec 8.2): which of `entries`, and whether
+/// `arriving`, go so the pool, `arriving` in it, is within both. The proof that opens its
+/// record now counts no more (Paykit spec 8.4, "Opened once verified"), and nor does the
+/// earliest answer of each Allowance proposal this app keeps or holds. Past a sender's bound
+/// its earliest counted reply goes; past the total, the earliest of the sender holding the
+/// most, a tie going against the lower identity; and as many go as bring the pool within
+/// both, so a pool left over them, as by an exemption that ended, comes back within them.
+/// `None` when nothing goes or `arriving` is a first answer outside the pool;
+/// [`Fail::AwaitAdmission`] when the reply that must go can't be told apart now. Admission
+/// applies it in a receive step, and the app after a read with no reply arriving.
+pub(crate) fn pool_drops(
+    entries: &[PoolEntry],
+    arriving: Option<&Arriving>,
+    order: impl Fn(FeedPosition, FeedPosition) -> Option<std::cmp::Ordering>,
+) -> Result<Option<PoolDrops>, Fail> {
+    use std::collections::{BTreeMap, BTreeSet};
+    // Members: the counted entries, by sender, time and index, then the arriving reply last.
+    type Member = ([u8; 32], (u64, FeedPosition), Option<usize>);
+    let mut members: Vec<Member> = Vec::new();
+    let mut groups = BTreeMap::<[u8; 32], Vec<usize>>::new();
+    let mut counts = BTreeMap::<[u8; 32], usize>::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.opens_now {
+            continue;
+        }
+        *counts.entry(entry.sender).or_default() += 1;
+        if entry.answers_held == Some(true) {
+            let group = groups.entry(entry.record).or_default();
+            if group.is_empty() {
+                *counts.entry(entry.sender).or_default() -= 1;
+            }
+            group.push(members.len());
+        }
+        members.push((entry.sender, entry.at, Some(index)));
+    }
+    if let Some(record) = arriving.and_then(|a| a.protected) {
         let Some(group) = groups.get_mut(&record) else {
             // One first answer for a held record is outside the pool.
-            return Ok(());
+            return Ok(None);
         };
         group.push(members.len());
     }
-    let Some(donor) = overflow_sender(&counts, &sender, 1) else {
-        return Ok(());
-    };
-    let arriving = members.len();
-    members.push(Member {
-        key: String::new(),
-        sender,
-        msg_id: incoming.message().msg_id.clone(),
-        at: inbox_time(evidence)?,
-    });
+    let arriving_at = members.len();
+    if let Some(arriving) = arriving {
+        members.push((arriving.sender, arriving.at, None));
+    }
     let compare = |a: &usize, b: &usize| {
-        crate::records::compare_received(members[*a].at, members[*b].at, |x, y| {
-            cx.received_order(x, y)
-        })
+        crate::records::compare_received(members[*a].1, members[*b].1, &order)
     };
-    let mut exempt = BTreeSet::new();
-    let mut uncertain = BTreeSet::<usize>::new();
-    for group in groups.values().filter(|g| members[g[0]].sender == donor) {
-        if let Some(first) = crate::records::first_received(group, compare) {
-            exempt.insert(group[first]);
-        } else {
-            uncertain.extend(group.iter().copied());
+    let mut dropped = Vec::new();
+    let mut arriving_dropped = false;
+    loop {
+        // The arriving reply's own bounds first; then a sender left over its bound, then
+        // over the total, as by an exemption that ended, comes back within them.
+        let first = arriving
+            .and_then(|a| overflow_sender(&counts, &a.sender, usize::from(!arriving_dropped)));
+        let donor = match first.or_else(|| {
+            counts
+                .iter()
+                .find(|(_, count)| **count > MAX_KEPT_REPLIES_PER_SENDER)
+                .map(|(from, _)| *from)
+                .or_else(|| {
+                    (counts.values().sum::<usize>() > MAX_KEPT_REPLIES)
+                        .then(|| {
+                            counts
+                                .iter()
+                                .max_by_key(|(from, count)| (**count, std::cmp::Reverse(**from)))
+                                .map(|(from, _)| *from)
+                        })
+                        .flatten()
+                })
+        }) {
+            Some(donor) => donor,
+            None => break,
+        };
+        let mut exempt = BTreeSet::new();
+        let mut uncertain = BTreeSet::<usize>::new();
+        for group in groups.values().filter(|g| members[g[0]].0 == donor) {
+            let live: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|i| !dropped.contains(i))
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            if let Some(first) = crate::records::first_received(&live, compare) {
+                exempt.insert(live[first]);
+            } else {
+                uncertain.extend(live.iter().copied());
+            }
         }
+        let candidates: Vec<_> = (0..members.len())
+            .filter(|i| {
+                members[*i].0 == donor
+                    && !exempt.contains(i)
+                    && !dropped.contains(i)
+                    && !(arriving_dropped && *i == arriving_at)
+            })
+            .collect();
+        // The reply that must go can't be told apart now: the admission waits, whoever's
+        // excess it is (Paykit spec 8.1, "Replies before their record").
+        let index = match crate::records::first_received(&candidates, compare) {
+            Some(first) if !uncertain.contains(&candidates[first]) => candidates[first],
+            _ => return Err(Fail::AwaitAdmission),
+        };
+        // The arriving reply counts in `overflow_sender`'s `additional` while it is to be
+        // kept, never in `counts`.
+        if arriving.is_some() && index == arriving_at {
+            arriving_dropped = true;
+            continue;
+        }
+        if let Some(count) = counts.get_mut(&donor) {
+            *count = count.saturating_sub(1);
+        }
+        dropped.push(index);
     }
-    let candidates: Vec<_> = (0..members.len())
-        .filter(|i| members[*i].sender == donor && !exempt.contains(i))
-        .collect();
-    let index = candidates
-        [crate::records::first_received(&candidates, compare).ok_or(Fail::AwaitAdmission)?];
-    if uncertain.contains(&index) {
-        return Err(Fail::AwaitAdmission);
+    if dropped.is_empty() && !arriving_dropped {
+        return Ok(None);
     }
-    let dropped = &members[index];
-    let from = dropped.sender;
-    let at = dropped.at.0;
-    if index == arriving {
-        mark_dropped(cx, [(from, (at, at))])?;
-        return Err(Fail::Consume);
+    Ok(Some(PoolDrops {
+        dropped: dropped
+            .into_iter()
+            .filter_map(|member| members[member].2)
+            .collect(),
+        arriving_dropped,
+    }))
+}
+
+/// The key of a marker that a batch the client keeps opens a record with a proof
+/// ([`opens_record_now`]).
+pub(crate) enum OpeningMarker {
+    /// The proof's own later write (`hw/`): the kept batch ID.
+    HeldWrite(String),
+    /// A receipt's batch naming the proof (`ob/`, [`crate::waiting::OpeningBatch`]).
+    OpeningBatch(String),
+}
+
+/// Whether `reply` is the proof that opens its record now, so is outside the bounds on kept
+/// replies, 64 per sender and 128 in all (Paykit spec 8.1, "Replies before their record";
+/// 8.4, "Opened once verified"): a proof of a payment without a request whose opening batch
+/// the client keeps, by its own later write or a receipt's naming it, while its record holds
+/// nothing. `record_holds` tells whether the record holds a value; `marked` whether a marker
+/// is present. Every count of the bounds decides by this one function, in a receive step
+/// ([`opens_record_in_step`]) or outside one (`Paykit::opens_record_now`), each reading its
+/// own view of the same state.
+///
+/// Which proof can open a record is the judgement of the pass over the waiting proofs
+/// ([`Paykit::open_waiting_proofs`]), which runs before each read: every proof it finds able
+/// to open its record opens then, so the only one still kept is the proof whose opening batch
+/// the client keeps. A picked proof the method doesn't confirm counts like any reply, and so
+/// does a later write to a record already open, which updates it. Neither view asks the
+/// method, nor the client about the batch, so a marker that names one counts as kept.
+pub(crate) fn opens_record_now<E>(
+    reply: &StoredMessage,
+    record_holds: impl FnOnce() -> Result<bool, E>,
+    mut marked: impl FnMut(OpeningMarker) -> Result<bool, E>,
+) -> Result<bool, E> {
+    if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+        return Ok(false);
     }
-    match cx.forget_processed(from, &dropped.msg_id) {
-        Ok(_) => {}
-        // Its earlier effect is still owed. Keep both the pair and the reply
-        // while the incoming entry waits for admission.
-        Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Err(Fail::AwaitAdmission),
-        // Past the step's bound on local writes: the context marks the step, and the
-        // client stores the entry as too large, applying none of it (`keep_local`).
-        Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
-        Err(error) => return Err(error.into()),
+    if record_holds()? {
+        return Ok(false);
     }
-    let kept_key = &dropped.key;
-    keep_local(
-        cx,
-        LocalWrite::Delete {
-            key: kept_key.as_bytes().to_vec(),
+    let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+    Ok(
+        marked(OpeningMarker::HeldWrite(key::held_write(&sender, msg_id)))?
+            || marked(OpeningMarker::OpeningBatch(key::opening_batch(
+                &sender, msg_id,
+            )))?,
+    )
+}
+
+/// [`opens_record_now`] in a receive step, on the step's view of the record and markers.
+fn opens_record_in_step(
+    cx: &mut ReceiveContext<'_>,
+    record: &[u8; 32],
+    reply: &StoredMessage,
+) -> Result<bool, Fail> {
+    let holds = holds_activity(cx.record_at(record)?.as_ref());
+    opens_record_now(
+        reply,
+        || Ok(holds),
+        |marker| {
+            Ok(match marker {
+                OpeningMarker::HeldWrite(at) => state::cx_get::<[u8; 16]>(cx, &at)?.is_some(),
+                OpeningMarker::OpeningBatch(at) => {
+                    state::cx_get::<crate::waiting::OpeningBatch>(cx, &at)?.is_some()
+                }
+            })
         },
-    );
-    mark_dropped(cx, [(from, (at, at))])
+    )
+}
+
+/// The rule for the pass that opens waiting proofs before a receive reads the feed: nothing
+/// it meets keeps the read from running, but what would stop the read itself, an alarm or
+/// a failed store, which the receive's answer is. Anything else is left to the read, which
+/// meets the same Dispatch and follows it, a recovery, a move or an erasure included, as it
+/// does without the pass (Dispatch spec 12.4 to 12.7): the opening waits for the next pass,
+/// its proof kept, neither dropped nor marked, and a batch the client keeps goes again with
+/// the read.
+pub(crate) fn before_read(result: crate::error::Result<()>) -> crate::error::Result<()> {
+    match result {
+        Err(error) if stops_the_read(&error) => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `error` would stop the read too: an alarm or a store failure, also one met by a
+/// call whose batch the client keeps ([`AppError::unkept`]).
+fn stops_the_read(error: &crate::PaykitError) -> bool {
+    use crate::PaykitError;
+    match error {
+        PaykitError::Client(error) | PaykitError::PublicEndpointChangePending(error) => {
+            client_stops_the_read(error)
+        }
+        PaykitError::SettlementNoticeUnavailable {
+            submission,
+            storage,
+            ..
+        } => client_stops_the_read(submission) || stops_the_read(storage),
+        PaykitError::Lib(_)
+        | PaykitError::Rail(_)
+        | PaykitError::Homeserver(_)
+        | PaykitError::Refused(_)
+        | PaykitError::Conflict(_) => false,
+    }
+}
+
+fn client_stops_the_read(error: &AppError) -> bool {
+    match error.unkept() {
+        AppError::Alarm(_) | AppError::Store(_) => true,
+        AppError::ExpiredUnsent
+        | AppError::Dispatch(_)
+        | AppError::Transport(_)
+        | AppError::PushRelay(_)
+        | AppError::Protocol(_)
+        | AppError::InvalidData(_)
+        | AppError::Refused(_)
+        | AppError::NotAnsweringAsAccount { .. }
+        | AppError::Kept { .. }
+        | AppError::Ahead { .. } => false,
+        // A kind the client adds later is left to the read, which meets it as its own.
+        _ => false,
+    }
 }
 
 /// Count the drops from one receive effect together. Each victim is selected against the
@@ -3229,12 +3469,35 @@ pub(crate) fn mark_dropped(
     if dropped.peek().is_none() {
         return Ok(());
     }
+    let held = state::cx_scan::<crate::marks::DropMark>(cx, MarkFamily::Replies.prefix())?
+        .into_iter()
+        .map(|(_, mark)| mark)
+        .collect();
+    let (writes, retired) = drop_marks(held, dropped)?;
+    crate::reply_asks::retire_in_receive(cx, &retired)?;
+    for write in writes {
+        keep_local(cx, write);
+    }
+    Ok(())
+}
+
+/// A window of a sender's drops the bound on marks retires: sender, earliest and latest
+/// acceptance time.
+pub(crate) type RetiredWindow = ([u8; 32], u64, u64);
+
+/// The one count of replies dropped for the bounds on kept replies, in their marks
+/// (`pd/<sender>`, Paykit spec 9), from the marks `held`: the writes of the marks that
+/// change, and the windows the bound on marks retires, each of which ends the recovery its
+/// re-send would have made and is told to the host (`DroppedMessagesLost`,
+/// `reply_asks::retire_in_receive`, `Paykit::retire_windows`). Used by a receive step
+/// ([`mark_dropped`]) and by the app after a read (`Paykit::keep_replies_in_bounds`).
+pub(crate) fn drop_marks(
+    held: Vec<crate::marks::DropMark>,
+    dropped: impl IntoIterator<Item = ([u8; 32], (u64, u64))>,
+) -> Result<(Vec<LocalWrite>, Vec<RetiredWindow>), Fail> {
     let family = MarkFamily::Replies;
     let mut held: std::collections::BTreeMap<_, _> =
-        state::cx_scan::<crate::marks::DropMark>(cx, family.prefix())?
-            .into_iter()
-            .map(|(_, mark)| (mark.sender, mark))
-            .collect();
+        held.into_iter().map(|mark| (mark.sender, mark)).collect();
     let mut changed = std::collections::BTreeSet::new();
     let mut retired = Vec::new();
     for (sender, (earliest, latest)) in dropped {
@@ -3258,18 +3521,17 @@ pub(crate) fn mark_dropped(
             changed.insert(sender);
         }
     }
-    crate::reply_asks::retire_in_receive(cx, &retired)?;
+    let mut writes = Vec::with_capacity(changed.len());
     for sender in changed {
         let key = family.key(&sender);
-        let write = match held.get(&sender) {
+        writes.push(match held.get(&sender) {
             Some(mark) => local(&key, mark)?,
             None => LocalWrite::Delete {
                 key: key.into_bytes(),
             },
-        };
-        keep_local(cx, write);
+        });
     }
-    Ok(())
+    Ok((writes, retired))
 }
 
 /// How long a message kept to be written into its record later is tried: 30 days from its
@@ -3685,6 +3947,9 @@ impl Paykit {
     /// order, never in the order of their `msg_id`s.
     pub(crate) async fn place_kept_replies(&mut self) -> crate::error::Result<()> {
         use crate::stored::{PeriodPlace, Placed};
+        // Proofs of payments without a request open their records first, once they may, so
+        // the later proofs kept for a record opened here are placed below (Paykit spec 8.4).
+        Box::pin(self.open_waiting_proofs()).await?;
         let own = self.identity();
         // Every kept reply in the order its inbox accepted it (`records::KeptOrder`), never
         // in the order of the keys, which end in a `msg_id` its sender chooses: the replies
@@ -3695,6 +3960,9 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // A proof of a payment without a request given up below may leave its record waiting
+        // for nothing: its pick and the notice asking for one go then (Paykit spec 8.4).
+        let mut gave_up_proof = false;
         for (order, rest, kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
@@ -3763,16 +4031,22 @@ impl Paykit {
             let present = holds_activity(held.as_ref());
             // No record yet: the message waits for it within its window, and past it is
             // dropped with no notice, its sender keeping it no longer either, but never while
-            // the copy of its side may lack records.
+            // the copy of its side may lack records. A proof of a payment without a request
+            // whose record never opened is given up, the host told (Paykit spec 8.4).
             if !present {
                 if crate::stored::past_window(accepted_at, self.service_time())
                     && !self
                         .side_unlisted(crate::stored::record_side(&target))
                         .await?
                 {
+                    let end = if unrequested {
+                        gave_up_proof = true;
+                        crate::stored::KeptEnd::GivenUp(crate::notices::GivenUpOrigin::KeptReply)
+                    } else {
+                        crate::stored::KeptEnd::Retired
+                    };
                     // Never while a batch of its write may still land (`end_kept_copy`).
-                    self.end_kept_copy(&kept_key, &reply, crate::stored::KeptEnd::Retired)
-                        .await?;
+                    self.end_kept_copy(&kept_key, &reply, end).await?;
                 }
                 continue;
             }
@@ -3889,6 +4163,10 @@ impl Paykit {
             {
                 self.give_up(&kept_key, &reply).await?;
             }
+        }
+        if gave_up_proof {
+            let waiting = self.waiting().await?;
+            self.clear_stale_picks(&waiting).await?;
         }
         Ok(())
     }
@@ -4986,6 +5264,140 @@ pub(crate) fn unrequested_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept reply from `sender` accepted at `at`, for `record`, an Allowance answer of a
+    /// held proposal when `answers`.
+    fn entry(sender: u8, at: u64, record: u8, answers: bool) -> PoolEntry {
+        PoolEntry {
+            key: format!("pr/{sender}/{at}"),
+            sender: [sender; 32],
+            msg_id: format!("{sender}-{at}"),
+            at: (
+                at,
+                FeedPosition {
+                    generation: 0,
+                    seq: at,
+                },
+            ),
+            record: [record; 32],
+            opens_now: false,
+            answers_held: answers.then_some(true),
+        }
+    }
+
+    fn by_seq(a: FeedPosition, b: FeedPosition) -> Option<std::cmp::Ordering> {
+        Some(a.seq.cmp(&b.seq))
+    }
+
+    /// What the rule drops from `entries` with no reply arriving, by key.
+    fn dropped(entries: &[PoolEntry]) -> Vec<String> {
+        match pool_drops(entries, None, by_seq) {
+            Ok(Some(drops)) => {
+                assert!(!drops.arriving_dropped);
+                drops
+                    .dropped
+                    .iter()
+                    .map(|i| entries[*i].key.clone())
+                    .collect()
+            }
+            Ok(None) => Vec::new(),
+            Err(_) => panic!("the rule waits"),
+        }
+    }
+
+    #[test]
+    fn test_pool_drops_sender_over_its_bound_loses_its_earliest() {
+        let n = MAX_KEPT_REPLIES_PER_SENDER;
+        let mut entries: Vec<_> = (1..=n as u64).map(|at| entry(1, at, 9, false)).collect();
+        assert!(dropped(&entries).is_empty());
+        entries.push(entry(1, 1_000, 9, false));
+        assert_eq!(dropped(&entries), vec!["pr/1/1".to_owned()]);
+        // The proof that opens its record now counts no more.
+        entries[5].opens_now = true;
+        assert!(dropped(&entries).is_empty());
+    }
+
+    #[test]
+    fn test_pool_drops_total_over_its_bound_loses_the_largest_senders_earliest() {
+        // 129 kept, 64 from one sender and 65 spread over others below their bound.
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        let mut entries: Vec<_> = (1..=n).map(|at| entry(1, 100 + at, 9, false)).collect();
+        for at in 1..=n {
+            entries.push(entry(2, at, 9, false));
+        }
+        entries.push(entry(3, 1, 9, false));
+        assert_eq!(entries.len(), MAX_KEPT_REPLIES + 1);
+        // Sender 1 and 2 hold 64 each: the tie goes against the lower identity.
+        assert_eq!(dropped(&entries), vec!["pr/1/101".to_owned()]);
+        entries.pop();
+        assert!(dropped(&entries).is_empty());
+    }
+
+    #[test]
+    fn test_pool_drops_allowance_answers_count_as_admission_counts_them() {
+        // 64 plain replies and two answers of one held proposal: the earliest answer is
+        // outside the pool, the later counts, so one goes, the sender's earliest counted.
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        let mut entries: Vec<_> = (1..=n).map(|at| entry(1, 10 + at, 9, false)).collect();
+        entries.push(entry(1, 1, 7, true));
+        assert!(dropped(&entries).is_empty());
+        entries.push(entry(1, 2, 7, true));
+        assert_eq!(dropped(&entries), vec!["pr/1/2".to_owned()]);
+        // An answer of no held proposal counts as any reply.
+        let mut plain: Vec<_> = (1..=n).map(|at| entry(1, 10 + at, 9, false)).collect();
+        let mut unheld = entry(1, 1, 7, true);
+        unheld.answers_held = Some(false);
+        plain.push(unheld);
+        assert_eq!(dropped(&plain), vec!["pr/1/1".to_owned()]);
+    }
+
+    #[test]
+    fn test_pool_drops_arriving_reply_goes_when_it_is_the_earliest() {
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        let entries: Vec<_> = (1..=n).map(|at| entry(1, 10 + at, 9, false)).collect();
+        let arriving = Arriving {
+            sender: [1; 32],
+            at: (
+                1,
+                FeedPosition {
+                    generation: 0,
+                    seq: 1,
+                },
+            ),
+            protected: None,
+        };
+        let Ok(Some(drops)) = pool_drops(&entries, Some(&arriving), by_seq) else {
+            panic!("one goes")
+        };
+        assert!(drops.arriving_dropped && drops.dropped.is_empty());
+        let later = Arriving {
+            at: (
+                1_000,
+                FeedPosition {
+                    generation: 0,
+                    seq: 1_000,
+                },
+            ),
+            ..arriving
+        };
+        let Ok(Some(drops)) = pool_drops(&entries, Some(&later), by_seq) else {
+            panic!("one goes")
+        };
+        assert!(!drops.arriving_dropped);
+        assert_eq!(drops.dropped, vec![0]);
+    }
+
+    #[test]
+    fn test_pool_drops_waits_when_the_order_is_unknown() {
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        // The two earliest share their millisecond, and the feed can't order them now.
+        let mut entries: Vec<_> = (1..=n + 1).map(|at| entry(1, at, 9, false)).collect();
+        entries[1].at.0 = 1;
+        assert!(matches!(
+            pool_drops(&entries, None, |_, _| None),
+            Err(Fail::AwaitAdmission)
+        ));
+    }
 
     /// Every answer of the Dispatch to a receipt's claim read, each classified here by name:
     /// refused for good only where no later read by this app passes without its user.

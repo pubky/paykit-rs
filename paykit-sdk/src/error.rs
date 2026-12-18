@@ -41,6 +41,17 @@ pub enum Refusal {
         /// The request and current hold to show before asking the user to confirm.
         held: Box<crate::HeldRequest>,
     },
+    /// The record a credit was to open for one sender's proof was opened meanwhile by another
+    /// own app, naming `payer`, another sender: of two own apps whose users pick different
+    /// senders for proofs that name one endpoint, one write applies, and the other app shows
+    /// its user the sender the record names, never crediting that sender by itself (Paykit
+    /// spec 8.4, "Who paid"). Nothing was written; the host shows `payer`, and the user may
+    /// confirm the record again, now open for `payer`.
+    #[error("Paykit spec 8.4: the record opened for another sender")]
+    OpenedForOther {
+        /// The sender the record names.
+        payer: [u8; 32],
+    },
     /// The request was cancelled by either side (Paykit spec 8.1).
     #[error("the request was cancelled")]
     Cancelled,

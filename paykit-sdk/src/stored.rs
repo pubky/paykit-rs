@@ -174,6 +174,16 @@ fn claim_read_for_write(
     }
 }
 
+/// Every marker of a batch the client keeps that writes `stored` into its record: its own
+/// later write's ([`held_write`]) and, for a proof of a payment without a request, a receipt
+/// batch's that opens the record with it (`ob/`, [`crate::waiting::OpeningBatch`]).
+pub(crate) fn held_markers(stored: &StoredMessage) -> [String; 2] {
+    [
+        held_write(stored),
+        key::opening_batch(&stored.sender(), &stored.message().msg_id),
+    ]
+}
+
 /// The local key at which the client saves the ID of the batch it keeps of `stored`'s later
 /// write ([`OpBatch::keep_id_at`]); the batch removes it when it applies.
 pub(crate) fn held_write(stored: &StoredMessage) -> String {
@@ -830,7 +840,7 @@ impl Paykit {
     /// Where `stored` goes for this app: a request into the payer's request record; a
     /// payer's reply into the payee's record of the request it names, under its label; a
     /// proof of a payment without a request into the payee's record of its settlement,
-    /// which it may open (Paykit spec 8.4); a receipt into the payer's record; a list held
+    /// which it opens only once it may (`Paykit::may_open`, Paykit spec 8.4); a receipt into the payer's record; a list held
     /// over its record, unless a list as new is held. `None` for a kind no record of this
     /// app's holds, or one its scopes don't write.
     async fn place_of(&self, stored: &StoredMessage, seq: u64) -> Result<Option<Place>> {
@@ -1100,27 +1110,15 @@ impl Paykit {
             notes.push((note.message.order()?, note_key, note, message));
         }
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        // A deny list gap told since the read the copy of the flagged senders is from leaves
-        // that copy behind the lists (`lf`), and a stored request isn't judged by the spam
-        // rule on it: with one waiting, the lists are read once now, so the deny list, the
-        // flagged senders and the read's time come from one read. Lists too large for one
-        // commit (`receive::lists_not_kept`), or a read that fails, leave the request
-        // waiting, given up at its days (Paykit spec 8.1, "When it is judged"; Paykit wire
-        // 4.1).
-        if notes.iter().any(|(_, _, note, stored)| {
-            !note.placed && matches!(stored.body(), Body::PaymentRequest(_))
-        }) && self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some()
-            && !self.protocol.delivery.has_failed()
-        {
-            match Box::pin(self.read_lists_now()).await {
-                Err(PaykitError::Client(error))
-                    if matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
-                {
-                    return Err(error.into());
+        let judged_on_lists = notes.iter().any(|(_, _, note, stored)| {
+            !note.placed
+                && match stored.body() {
+                    Body::PaymentRequest(_) => true,
+                    Body::PaymentProof(_) => stored.message().refs.is_empty(),
+                    _ => false,
                 }
-                _ => {}
-            }
-        }
+        });
+        self.read_lists_if_behind(judged_on_lists).await?;
         for (order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
@@ -1149,15 +1147,26 @@ impl Paykit {
                         // An error isn't a refusal: the write wasn't evaluated, so the note stays,
                         // neither counted nor given up, and the receive returns the error.
                     }) => {
-                        self.place_note(
-                            &target,
-                            role,
-                            creates,
-                            stored.clone(),
-                            order,
-                            Tx::default(),
-                        )
-                        .await?
+                        // A proof of a payment without a request opens its record only once
+                        // it may (Paykit spec 8.1, "Stored entries"; 8.4). It is told by the
+                        // message itself, a proof naming no request, never by asking the
+                        // method again: a lookup that fails now must not let it open unjudged.
+                        let unrequested = matches!(stored.body(), Body::PaymentProof(_))
+                            && stored.message().refs.is_empty();
+                        let creates = if creates && unrequested {
+                            Box::pin(self.may_open(&stored)).await?
+                        } else {
+                            creates
+                        };
+                        // The write that opens the record ends its pick, telling the host
+                        // when it named another proof (Paykit spec 8.4, "Who paid").
+                        let mut locals = Tx::default();
+                        if creates && unrequested {
+                            let record = self.activity_key(&target)?;
+                            Box::pin(self.end_pick(&mut locals, &record, &stored)).await?;
+                        }
+                        self.place_note(&target, role, creates, stored.clone(), order, locals)
+                            .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -1214,6 +1223,36 @@ impl Paykit {
             }
         }
         Ok(())
+    }
+
+    /// Read the lists once when `waiting`, an item this app judges by the spam rule on its
+    /// copy of them is waiting, and that copy is behind the lists
+    /// ([`Paykit::lists_copy_behind`]): a stored request, or a proof of a payment without a
+    /// request, stored or kept. Nothing is judged on such a copy: the deny list, the flagged
+    /// senders and the read's time then come from one read. Lists too large for one commit
+    /// (`receive::lists_not_kept`), a read that fails, in this operation or before in it, or
+    /// a receive whose read stopped early, leave the item waiting for the next receive, given
+    /// up at its days (Paykit spec 8.1, "When it is judged"; 8.4; Paykit wire 4.1).
+    ///
+    /// # Errors
+    ///
+    /// A store failure or an alarm.
+    pub(crate) async fn read_lists_if_behind(&mut self, waiting: bool) -> Result<()> {
+        if !waiting
+            || !self.lists_copy_behind().await?
+            || self.protocol.delivery.has_failed()
+            || self.read_stopped
+        {
+            return Ok(());
+        }
+        match Box::pin(self.read_lists_now()).await {
+            Err(PaykitError::Client(error))
+                if matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_)) =>
+            {
+                Err(error.into())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Drop the left-out marks (`lo/`) that no stored entry stands behind: neither a note nor
@@ -1343,7 +1382,9 @@ impl Paykit {
             Some(Ended::GivenUp | Ended::Retired) | None => {}
         }
         tx.delete(kept_key);
-        tx.delete(&held_write(stored));
+        for at in held_markers(stored) {
+            tx.delete(&at);
+        }
         let notice = key::message_notice(&stored.sender(), &stored.message().msg_id);
         match end {
             KeptEnd::Retired => {
@@ -1390,22 +1431,39 @@ impl Paykit {
         Ok(Ended::GivenUp)
     }
 
-    /// Forget every marker of a batch the client no longer keeps ([`held_write`]): applied,
-    /// dropped, or one it holds nothing of. A marker goes with its batch's apply, and with a
-    /// given-up message; this takes the rest, as of a message written another way, taken or
-    /// retired while its batch was dropped. It is safe: the client writes a marker in the
-    /// commit that keeps its batch, so a marker whose batch the client doesn't hold, read in
-    /// this same pass, is always stale. A marker that doesn't read goes too: it names no
-    /// batch. Run at the end of each receive, so the scan is bounded: no more markers than
-    /// the batches the client keeps plus the messages ended since the last receive.
+    /// Forget every marker of a batch the client no longer keeps, of both families: a kept
+    /// message's later write (`hw/`, [`held_write`]) and a receipt's batch that opens a record
+    /// with a proof (`ob/`, [`crate::waiting::OpeningBatch`]): applied, dropped, or one it
+    /// holds nothing of. A marker goes with its batch's apply, and with a given-up message;
+    /// this takes the rest, as of a message written another way, taken or retired while its
+    /// batch was dropped, so no marker of a dropped batch keeps its proof outside the bounds
+    /// on kept replies ([`crate::receive::opens_record_now`]). It is safe: a marker's batch is
+    /// kept by the client in the same call that writes the marker, so a marker whose batch the
+    /// client doesn't hold, read in this same pass, is always stale. A marker that doesn't
+    /// read goes too: it names no batch. Run at the end of each receive, so the scan is
+    /// bounded: no more markers than the batches the client keeps plus the messages ended
+    /// since the last receive.
     ///
     /// # Errors
     ///
     /// A store failure, or a kept batch that doesn't read.
-    pub(crate) async fn sweep_held_writes(&mut self) -> Result<()> {
+    pub(crate) async fn sweep_batch_markers(&mut self) -> Result<()> {
+        let mut markers = self.held_write_markers().await?;
+        for (rest, opening) in self
+            .local_scan::<crate::waiting::OpeningBatch>(key::OPENING_BATCHES)
+            .await?
+        {
+            let batch = self
+                .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
+                .await?;
+            markers.push((
+                format!("{}{rest}", key::OPENING_BATCHES),
+                batch.map(|batch| batch.id()),
+            ));
+        }
         let mut gone = Tx::default();
         let mut any = false;
-        for (marker, batch_id) in self.held_write_markers().await? {
+        for (marker, batch_id) in markers {
             let kept = match batch_id {
                 Some(batch_id) => matches!(
                     self.app.kept_batch(batch_id).await?,
@@ -1443,7 +1501,11 @@ impl Paykit {
         match self.held_write(stored).await? {
             HeldWrite::Kept => Ok(true),
             HeldWrite::Applied => {
-                self.local_delete(&held_write(stored)).await?;
+                let mut tx = Tx::default();
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
+                self.local_commit(tx).await?;
                 Ok(false)
             }
             HeldWrite::None => Ok(false),
@@ -1464,7 +1526,11 @@ impl Paykit {
     /// A store failure, or a marker or kept batch that doesn't read.
     async fn held_write(&mut self, stored: &StoredMessage) -> Result<HeldWrite> {
         let marker = held_write(stored);
-        let Some(batch_id) = self.local_get::<[u8; 16]>(&marker).await? else {
+        let batch_id = match self.local_get::<[u8; 16]>(&marker).await? {
+            Some(id) => Some(id),
+            None => self.opening_batch_id(stored).await?,
+        };
+        let Some(batch_id) = batch_id else {
             return Ok(HeldWrite::None);
         };
         match self.app.kept_batch(batch_id).await? {
@@ -1475,8 +1541,167 @@ impl Paykit {
             // Dropped, whatever the reason (one dropped as uncertain may have been
             // applied), or no status any more: nothing established.
             _ => {
-                self.local_delete(&marker).await?;
+                let mut tx = Tx::default();
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
+                self.local_commit(tx).await?;
                 Ok(HeldWrite::None)
+            }
+        }
+    }
+
+    /// Bring the kept replies back within both bounds, 64 per sender and 128 in all, when the
+    /// pool stands over them: as after a proof of a payment without a request, kept outside
+    /// them while a batch was to open its record with it, comes back under them, or after a
+    /// restore brought a pool over them (Paykit spec 8.1, "Replies before their record").
+    /// Read from the pool's state, never from a note of what changed, so a restart between
+    /// an exemption's end and this leaves nothing over the bounds for good. It applies
+    /// admission's own rule ([`crate::receive::pool_drops`]) with no reply arriving, one drop
+    /// at a time: the reply goes as one never processed, its pair forgotten, and counts in
+    /// its sender's mark by admission's one count ([`crate::receive::drop_marks`]), a window
+    /// the bound on marks retires told to the host, all in one commit. A reply whose pair
+    /// the client won't forget now, or a drop whose recovery state wouldn't fit, stops it
+    /// there: the next admission waits on it as the step does.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept reply that doesn't read.
+    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
+        loop {
+            let own = self.identity();
+            let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
+            // No pool this small stands over either bound.
+            if pool.len() <= crate::receive::MAX_KEPT_REPLIES_PER_SENDER {
+                return Ok(());
+            }
+            let mut entries = Vec::with_capacity(pool.len());
+            for (rest, kept) in pool {
+                let at = format!("{}{rest}", key::KEPT_REPLIES);
+                let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(at.as_bytes())
+                else {
+                    return Err(PaykitError::corrupt());
+                };
+                let reply = kept.stored(&own)?;
+                let answers_held = if crate::allowances::is_allowance_response(reply.body()) {
+                    Some(
+                        kept.pending_source.is_some()
+                            || self.app.shared_record(&record).await?.is_some()
+                            || self.holds_pending_answer_now(&reply).await?,
+                    )
+                } else {
+                    None
+                };
+                entries.push(crate::receive::PoolEntry {
+                    key: at,
+                    sender: reply.sender(),
+                    msg_id: reply.message().msg_id.clone(),
+                    at: kept.received_at()?,
+                    record,
+                    opens_now: self.opens_record_now(&record, &reply).await?,
+                    answers_held,
+                });
+            }
+            let drops = match crate::receive::pool_drops(&entries, None, |a, b| {
+                self.app.received_order(a, b)
+            }) {
+                Ok(Some(drops)) => drops,
+                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(()),
+                Err(_) => return Err(PaykitError::corrupt()),
+            };
+            let Some(gone) = drops.dropped.first().and_then(|index| entries.get(*index)) else {
+                return Ok(());
+            };
+            let marks = self
+                .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+                .await?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect();
+            let (mut writes, retired) =
+                crate::receive::drop_marks(marks, [(gone.sender, (gone.at.0, gone.at.0))])
+                    .map_err(|_| PaykitError::corrupt())?;
+            let Some(retiring) = crate::reply_asks::retire_outside_receive(
+                self.local_scan(key::REPLY_ASKS).await?,
+                self.local_scan(key::NOTICES).await?,
+                &retired,
+                self.service_time().unwrap_or(0),
+            )?
+            else {
+                return Ok(());
+            };
+            writes.extend(retiring);
+            let kept_key = &gone.key;
+            writes.push(pubky_dispatch_client::app::LocalWrite::Delete {
+                key: kept_key.as_bytes().to_vec(),
+            });
+            match self
+                .app
+                .forget_processed(
+                    crate::protocol::BACKUP_NAME,
+                    gone.sender,
+                    &gone.msg_id,
+                    &writes,
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Whether `reply`, kept for `record`, is the proof that opens it now, outside the bounds
+    /// on kept replies ([`crate::receive::opens_record_now`]), on this app's copy of the
+    /// record and markers. The record is read only for such a proof.
+    pub(crate) async fn opens_record_now(
+        &self,
+        record: &[u8; 32],
+        reply: &StoredMessage,
+    ) -> Result<bool> {
+        use crate::receive::OpeningMarker;
+        if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+            return Ok(false);
+        }
+        let holds = crate::receive::holds_activity(self.app.shared_record(record).await?.as_ref());
+        let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+        let held = self
+            .local_get::<[u8; 16]>(&key::held_write(&sender, msg_id))
+            .await?
+            .is_some();
+        let batch = self
+            .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
+            .await?
+            .is_some();
+        crate::receive::opens_record_now(
+            reply,
+            || Ok(holds),
+            |marker| {
+                Ok(match marker {
+                    OpeningMarker::HeldWrite(_) => held,
+                    OpeningMarker::OpeningBatch(_) => batch,
+                })
+            },
+        )
+    }
+
+    /// The ID of the receipt batch that opens a record with `stored`, a proof of a payment
+    /// without a request ([`crate::waiting::OpeningBatch`]): `None` without one, and for a
+    /// marker whose batch ID isn't kept, which then goes, the batch never kept.
+    async fn opening_batch_id(&mut self, stored: &StoredMessage) -> Result<Option<[u8; 16]>> {
+        let at = key::opening_batch(&stored.sender(), &stored.message().msg_id);
+        let Some(opening) = self.local_get::<crate::waiting::OpeningBatch>(&at).await? else {
+            return Ok(None);
+        };
+        match self
+            .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
+            .await?
+        {
+            Some(batch) => Ok(Some(batch.id())),
+            None => {
+                self.local_delete(&at).await?;
+                Ok(None)
             }
         }
     }
@@ -1496,7 +1721,9 @@ impl Paykit {
         match self.held_write(stored).await? {
             HeldWrite::Kept => Ok(Some(Ended::Waits)),
             HeldWrite::Applied => {
-                tx.delete(&held_write(stored));
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
                 Ok(Some(Ended::Placed))
             }
             HeldWrite::None => Ok(None),
@@ -1957,6 +2184,10 @@ pub(crate) mod tests {
             (("receive.rs", "place_kept_replies"), 3),
             (("allowances.rs", "place_kept_allowance_response"), 2),
             (("divergent.rs", "place_divergent_writes"), 1),
+            // A proof without a request: its record opened by a write at version 0, the
+            // proof alone or with its receipt (Paykit spec 8.4, "Opened once verified").
+            (("waiting.rs", "open_alone"), 1),
+            (("requests.rs", "confirm_payment_with_inner"), 1),
             (("allowances/pending.rs", "place_incoming_proposal"), 1),
             (("allowances/pending.rs", "remove_withdrawn_proposal"), 1),
             // Settled: the exact discard of the proposal it answers, committed with the
@@ -1970,6 +2201,10 @@ pub(crate) mod tests {
             // bound); not a give-up.
             (("receive.rs", "make_room_for_reply"), 1),
             (("divergent.rs", "step_keep"), 1),
+            // The same drop outside the receive step, once the pool is over its bounds: the
+            // reply's delete, its mark and its pair's forgetting go in one client commit
+            // (`forget_processed`).
+            (("stored.rs", "keep_replies_in_bounds"), 1),
             // Cleanup of a note whose entry is done: placed, or released by the client as a
             // duplicate of one it processed.
             (("stored.rs", "place_stored"), 1),

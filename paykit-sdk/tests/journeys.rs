@@ -88,6 +88,28 @@ fn on_backend(world: &World, transport: Arc<dyn Transport>) -> Arc<dyn Transport
     }
 }
 
+tokio::task_local! {
+    /// The declaration every rail of a journey makes, when its run sets one.
+    static DECLARATION: Option<paykit_sdk::rail::RailDeclaration>;
+}
+
+/// The fake rail of a journey on `world`, making the run's declaration when it sets one.
+fn journey_rail(world: &World) -> Arc<FakeRail> {
+    let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
+    if let Ok(Some(declared)) = DECLARATION.try_with(Clone::clone) {
+        rail.set_declaration(declared);
+    }
+    rail
+}
+
+/// A mobile wallet's payment method: it keeps a history of its payments, which a restore of
+/// the wallet doesn't bring back.
+fn mobile_declaration() -> paykit_sdk::rail::RailDeclaration {
+    paykit_sdk::rail::Rail::declaration(&FakeRail::new())
+        .with_history(true)
+        .with_history_survives_restore(false)
+}
+
 /// Run `journey` on a fresh world of each backend, closing each world after its run, and
 /// fail with every backend's failure, by name. A panic, as a failed assertion raises, is
 /// caught as that backend's failure, so the other backend still runs and reports.
@@ -96,30 +118,38 @@ where
     F: AsyncFn(&World) -> TestResult,
 {
     let mut failures = Vec::new();
-    for backend in [Backend::Scripted, Backend::Service] {
+    // The scripted backend runs twice: with the fake's own declaration, then with a mobile
+    // wallet's.
+    for (backend, declared) in [
+        (Backend::Scripted, None),
+        (Backend::Scripted, Some(mobile_declaration())),
+        (Backend::Service, None),
+    ] {
+        let run = if declared.is_some() {
+            format!("{backend:?} (mobile declaration)")
+        } else {
+            format!("{backend:?}")
+        };
         let world = match std::panic::catch_unwind(|| World::start(backend)) {
             Ok(Ok(Some(world))) => world,
             Ok(Ok(None)) => continue,
             Ok(Err(error)) => {
-                failures.push(format!("{backend:?}: starting the world: {error}"));
+                failures.push(format!("{run}: starting the world: {error}"));
                 continue;
             }
             Err(panic) => {
-                failures.push(format!(
-                    "{backend:?}: starting the world: {}",
-                    message(&*panic)
-                ));
+                failures.push(format!("{run}: starting the world: {}", message(&*panic)));
                 continue;
             }
         };
-        let result = Caught(Box::pin(journey(&world))).await;
+        let result = Caught(Box::pin(DECLARATION.scope(declared, journey(&world)))).await;
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => failures.push(format!("{backend:?}: {error}")),
-            Err(panic) => failures.push(format!("{backend:?}: panicked: {panic}")),
+            Ok(Err(error)) => failures.push(format!("{run}: {error}")),
+            Err(panic) => failures.push(format!("{run}: panicked: {panic}")),
         }
         if let Err(error) = world.close().await {
-            failures.push(format!("{backend:?}: closing the world: {error}"));
+            failures.push(format!("{run}: closing the world: {error}"));
         }
     }
     if failures.is_empty() {
@@ -139,13 +169,17 @@ async fn test_journeys_report_a_failed_assertion_on_each_backend() -> TestResult
     })
     .await;
     let failure = result.err().ok_or("a failing journey passed")?.to_string();
-    // Scripted fails its assertion, and the run goes on: the service backend, when it is
-    // configured, still runs and reports the failure it returned.
+    // Scripted fails its assertion, on each of its two runs, and the run goes on: the service
+    // backend, when it is configured, still runs and reports the failure it returned.
     assert!(failure.contains("Scripted: panicked: "), "{failure}");
+    assert!(
+        failure.contains("Scripted (mobile declaration): panicked: "),
+        "{failure}"
+    );
     assert!(failure.contains("a failed assertion"), "{failure}");
     match runs.load(Ordering::SeqCst) {
-        1 => assert!(!failure.contains("Service"), "{failure}"),
-        2 => assert!(
+        2 => assert!(!failure.contains("Service"), "{failure}"),
+        3 => assert!(
             failure.contains("Service: a failure the journey returned"),
             "{failure}"
         ),
@@ -288,7 +322,7 @@ struct Checkout {
 /// Enroll the payer and the seller, join the payer's wallet and the seller's shop, with
 /// the shop on `shop_config`, and connect them.
 async fn checkout(world: &World, shop_config: PaykitConfig) -> TestResult<Checkout> {
-    let rail = Arc::new(FakeRail::with_clock(world.clock().clone()));
+    let rail = journey_rail(world);
     let mut payer = Box::pin(Owner::enroll(world, "payer")).await?;
     let mut seller = Box::pin(Owner::enroll(world, "seller")).await?;
     let mut wallet = Box::pin(payer.join(

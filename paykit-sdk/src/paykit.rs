@@ -812,6 +812,17 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// Whether this handle's last receive read the feed and stopped early: what waits on a
+    /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
+    pub(crate) read_stopped: bool,
+    /// Whether the pass over the proofs of payments without a request found one waiting for
+    /// its record, since the last read of the feed and the last pick: `None` after either,
+    /// since a proof is kept only by a read and a pick may let one open. A receive judges
+    /// them before its read too unless none waited ([`Paykit::open_waiting_proofs`]).
+    pub(crate) proofs_waiting: Option<bool>,
+    /// The method's answers about the waiting proofs, kept while a receive is under way
+    /// ([`crate::waiting::MethodAnswers`]).
+    pub(crate) method_answers: crate::waiting::AnswersCell,
     /// Whether the read of the lists in progress already left a raise unwritten: one read
     /// counts one try, however many raises it leaves unwritten ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_tried_in_read: bool,
@@ -903,6 +914,9 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             lists_read_this_pass: false,
+            read_stopped: false,
+            proofs_waiting: None,
+            method_answers: crate::waiting::AnswersCell::default(),
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
@@ -1528,6 +1542,11 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
+        self.read_stopped = false;
+        // The method is asked once per proof in this receive, by the pass before the read
+        // and the one after it alike.
+        // They are forgotten when the receive ends, by the guard, even one dropped midway.
+        let _answers = self.begin_method_answers();
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         on_heap(|| self.after_read(read)).await
     }
@@ -1600,12 +1619,34 @@ impl Paykit {
         if self.certificate_refused().is_none() && !first_read {
             on_heap(|| self.send_own_blocks_again()).await?;
         }
+        // The proofs of payments without a request are judged before the read as well as
+        // after it: each that can open its record opens now, so none that could is held under
+        // the bounds on kept replies when the read's steps admit later replies (Paykit spec
+        // 8.1, "Replies before their record"; 8.4). Not while own writes are held, as after
+        // the read: a recovery notice, an alarm or a kept floor batch. Skipped when the last
+        // pass found none waiting and nothing was read or picked since.
+        if self.certificate_refused().is_none()
+            && !first_read
+            && self.proofs_waiting != Some(false)
+            && self.app.recovery_required().is_none()
+            && self.app.alarm().is_none()
+            && !self.floor_write_is_kept().await?
+        {
+            crate::receive::before_read(on_heap(|| self.open_proofs_before_read()).await)?;
+        }
         // The records paused before this read, for the summary's new ones.
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
         self.sync_continuity();
+        // A read may keep a proof: only this receive's own pass after it, if it gets there,
+        // says again that none waits. Forgotten before the read starts, so a receive dropped
+        // during it leaves no answer it may have overtaken.
+        self.proofs_waiting = None;
         let received = Box::pin(self.app.receive(wait)).await;
+        // The read imports the records other own apps wrote, and sends again the batches the
+        // client keeps: a credit may have changed (Paykit spec 8.4).
+        self.standing_changed();
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received
@@ -1711,6 +1752,7 @@ impl Paykit {
         let duties = Box::pin(self.app.unacknowledged_events()).await?;
         let account_gone =
             account_gone(&report.events) || (report.stopped && account_gone(&duties));
+        self.read_stopped = report.stopped;
         // The duty events about stored entries and divergent records are taken before
         // anything returns, so that once the host acknowledges what this report showed none
         // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
@@ -1856,6 +1898,11 @@ impl Paykit {
         // only this side of the read can make (`marks::LostOwed`).
         on_heap(|| self.settle_lost_owed()).await?;
         on_heap(|| self.forget_blocked_pairs()).await?;
+        // The markers of batches the client no longer keeps go (`stored.rs`), then a pool of
+        // kept replies over its bounds comes back within them, so what it drops is asked
+        // for below (Paykit spec 8.1, "Replies before their record").
+        on_heap(|| self.sweep_batch_markers()).await?;
+        on_heap(|| self.keep_replies_in_bounds()).await?;
         let mut resend_refused = None;
         let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
         // A higher floor or a divergence the reads showed is kept (`crate::floor`). The
@@ -1887,9 +1934,6 @@ impl Paykit {
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
         on_heap(|| self.sweep_notice_targets()).await?;
-        // The markers of batches of kept messages' writes the client no longer keeps
-        // (`stored.rs`).
-        on_heap(|| self.sweep_held_writes()).await?;
         let applied = report
             .events
             .iter()

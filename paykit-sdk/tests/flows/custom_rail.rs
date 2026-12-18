@@ -175,6 +175,16 @@ impl Rail for LedgerRail {
         Box::pin(async move { self.fake.verify(check).await })
     }
 
+    fn paid_by(
+        &self,
+        check: ProofCheck,
+        sender: [u8; 32],
+    ) -> BoxFuture<'_, Result<bool, RailError>> {
+        let mut check = check;
+        check.proof = self.to_fake(&check.proof);
+        Box::pin(async move { self.fake.paid_by(check, sender).await })
+    }
+
     /// The ledger's entry names its settlement, with its output when it has one, at the
     /// ledger's endpoints; elsewhere it names none.
     fn settlement_id(
@@ -308,7 +318,12 @@ async fn test_custom_rail_proof_credited_once_per_settlement() {
     // Another proof of that settlement, a replay, names the same record: still one.
     let proof = rail.last.lock().unwrap().clone().unwrap();
     let shop_id = shop.app_id();
+    // Each proof injected states a payment the method confirms, as one made outside it.
     let inject_at = |at: &str, proof: Value| {
+        let attempt = AttemptId::generate().unwrap();
+        let proof = proof.as_object().cloned().unwrap();
+        w.rail
+            .confirm_payment(&attempt, &endpoint(at), btc("0.0015"), rail.to_fake(&proof));
         w.inject(
             &w.alice,
             "wallet",
@@ -316,7 +331,7 @@ async fn test_custom_rail_proof_credited_once_per_settlement() {
             &[shop_id],
             "paykit.payment_proof",
             Vec::new(),
-            proof_body_at(shop_id, version, at, proof.as_object().cloned().unwrap()),
+            proof_body_of(shop_id, version, at, attempt, proof),
         );
     };
     let inject = |proof: Map<String, Value>| inject_at(LEDGER_ENDPOINT, Value::Object(proof));

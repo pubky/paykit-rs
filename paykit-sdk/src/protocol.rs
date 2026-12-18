@@ -1207,6 +1207,11 @@ pub(crate) fn restore_paykit_layer(
             | StateKey::ListsReadUnder
             | StateKey::ListsTold
             | StateKey::FlaggedBehind => continue,
+            // The user's pick of who paid belongs to the installation the user picked on: a
+            // restored app shows its kept proofs to its user again (Paykit spec 8.4).
+            StateKey::PayerPick(_) => continue,
+            // The client omits its kept batches on restore, the opening ones too.
+            StateKey::OpeningBatch { .. } => continue,
             // How a raise was last tried belongs to the installation that tried it.
             StateKey::RaiseRetry => continue,
             // Nor the service time the delivery hook judges by: the restore's first read

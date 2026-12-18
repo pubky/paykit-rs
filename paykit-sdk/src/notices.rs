@@ -124,6 +124,19 @@ pub enum NoticeKind {
     /// method checks this proof, so it doesn't say the proof is valid. Raised once per record
     /// and proof; an acknowledged one stays acknowledged.
     SettlementCreditedElsewhere,
+    /// A payment without a request waits for the user to pick who paid it: the payment
+    /// method confirms it but doesn't state who paid (Paykit spec 8.4, "Who paid").
+    /// [`SettlementSubject::PickNeeded`] names the record. Show the record's proofs from
+    /// [`crate::Paykit::waiting_proofs`] and let the user pick one with
+    /// [`crate::Paykit::pick_payer`]. Nothing is credited until then. Raised once per record.
+    PayerToPick,
+    /// The user's pick of who paid a payment without a request ended: the payment method
+    /// states that the sender of another kept proof of the same settlement is who paid, or a
+    /// record of that settlement, under any endpoint, opened for another sender (Paykit spec
+    /// 8.4, "Who paid").
+    /// [`SettlementSubject::PickEnded`] names the record and the picked proof. Raised once
+    /// per record and proof.
+    PayerPickEnded,
     /// A bounded recovery family discarded a window before a request covering it was
     /// delivered. Recovery of those messages is no longer tracked (Paykit spec 9).
     DroppedMessagesLost,
@@ -199,6 +212,8 @@ impl NoticeKind {
             Self::SettlementMarksChanged => "settlement_marks_changed",
             Self::SettlementCreditedTwice => "settlement_credited_twice",
             Self::SettlementCreditedElsewhere => "settlement_credited_elsewhere",
+            Self::PayerToPick => "payer_to_pick",
+            Self::PayerPickEnded => "payer_pick_ended",
             Self::DroppedMessagesLost => "dropped_lost",
             Self::BlockFloorHeld => "floor_held",
             Self::FloorRaiseWaiting => "raise_waiting",
@@ -272,6 +287,20 @@ pub enum SettlementSubject {
         /// The signed proof's hash.
         proof: [u8; 32],
     },
+    /// The payment without a request that waits for the user to pick who paid
+    /// ([`NoticeKind::PayerToPick`]).
+    PickNeeded {
+        /// The payee's activity record key the picked proof opens.
+        record: [u8; 32],
+    },
+    /// The payment without a request whose pick of who paid ended
+    /// ([`NoticeKind::PayerPickEnded`]).
+    PickEnded {
+        /// The payee's activity record key the picked proof would have opened.
+        record: [u8; 32],
+        /// The picked proof's hash.
+        proof: [u8; 32],
+    },
 }
 
 impl SettlementSubject {
@@ -299,6 +328,10 @@ impl SettlementSubject {
             Self::CreditedElsewhere { record, proof } => {
                 format!("elsewhere/{}/{}", b64(&record), b64(&proof))
             }
+            Self::PickEnded { record, proof } => {
+                format!("picked/{}/{}", b64(&record), b64(&proof))
+            }
+            Self::PickNeeded { record } => format!("pick/{}", b64(&record)),
         }
     }
 
@@ -344,14 +377,17 @@ impl SettlementSubject {
                 }
             }
             "tag" => Self::Tag(unb64_array(data).ok()?),
-            "proof" | "elsewhere" => {
+            "pick" => Self::PickNeeded {
+                record: unb64_array(data).ok()?,
+            },
+            "proof" | "elsewhere" | "picked" => {
                 let (record, proof) = data.split_once('/')?;
                 let record = unb64_array(record).ok()?;
                 let proof = unb64_array(proof).ok()?;
-                if family == "proof" {
-                    Self::RequestedProof { record, proof }
-                } else {
-                    Self::CreditedElsewhere { record, proof }
+                match family {
+                    "proof" => Self::RequestedProof { record, proof },
+                    "elsewhere" => Self::CreditedElsewhere { record, proof },
+                    _ => Self::PickEnded { record, proof },
                 }
             }
             _ => return None,
@@ -366,6 +402,8 @@ impl SettlementSubject {
             Self::Conflicting { .. } => NoticeKind::SettlementCreditedTwice,
             Self::Tag(_) | Self::RequestedProof { .. } => NoticeKind::CreditNeedsUser,
             Self::CreditedElsewhere { .. } => NoticeKind::SettlementCreditedElsewhere,
+            Self::PickEnded { .. } => NoticeKind::PayerPickEnded,
+            Self::PickNeeded { .. } => NoticeKind::PayerToPick,
         }
     }
 }
