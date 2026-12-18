@@ -619,6 +619,10 @@ pub trait Rail: Send + Sync {
     /// so return one when the history exists but can't be read now, and `None` only when the
     /// wallet keeps no complete history.
     ///
+    /// It is asked only of a method whose declaration has both [`RailDeclaration::history`]
+    /// and [`RailDeclaration::history_survives_restore`]; any other method supplies no complete
+    /// history without being asked, which reads as `None` here.
+    ///
     /// # Errors
     ///
     /// A [`RailError`] when the wallet cannot read its payment history.
