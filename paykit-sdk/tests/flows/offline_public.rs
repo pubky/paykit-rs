@@ -1017,3 +1017,36 @@ async fn test_offline_public_kept_failed_answer_after_running_history_passes_sta
     assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
+
+/// A restored offline handoff whose history's retention ends while the method looks it up:
+/// the empty history is judged when it answers, past the retention, so the entry stays open
+/// and "may be paid", never finished failed (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_retention_ending_during_the_lookup_stays_open() {
+    use std::sync::Arc;
+    const RETENTION_MS: u64 = 24 * crate::common::HOUR_MS;
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_history_survives_restore(true),
+    );
+    world.rail.forget_history(&id);
+    // Journaled before now: at now plus the retention, the retention has ended.
+    let ended = pubky_dispatch_client::clock::Clock::now_ms(&*world.clock) + RETENTION_MS;
+    let clock = Arc::clone(&world.clock);
+    world.rail.during_next_lookup(move || clock.set_ms(ended));
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id, .. }] if *attempt_id == id),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, Stage::Paying, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}

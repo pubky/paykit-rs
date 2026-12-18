@@ -151,6 +151,23 @@ impl Account {
         HostRail::new(self.clone(), Self::declaration(false), Self::endpoints())
             .with_pay_limit(self.pay_limit)
     }
+    /// Record a charge for `attempt` in the account, as a payment the host completed outside
+    /// the call that answers late: its lookup then shows it paid.
+    pub fn record_charge(&self, attempt: &str) {
+        super::storage::connect(&self.file)
+            .execute(
+                "INSERT INTO payments VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(attempt) DO NOTHING",
+                params![
+                    attempt,
+                    "btc",
+                    "1",
+                    "btc-lightning-bolt11",
+                    "lnbc1charged",
+                    i64::try_from(self.clock.now_ms()).unwrap()
+                ],
+            )
+            .unwrap();
+    }
     pub fn paid(&self, id: &str) -> MethodOutcome {
         let members = self.proof_members.lock().unwrap().clone();
         MethodOutcome::Paid {

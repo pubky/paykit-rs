@@ -185,8 +185,7 @@ impl Paykit {
                 attempt_id,
                 self.app_id(),
                 entry.restored_for_history(),
-                Some(entry.journaled_at_ms),
-                self.now(),
+                entry.handoff_journaled_at(),
             )
             .await?;
         let outcome = match verdict {

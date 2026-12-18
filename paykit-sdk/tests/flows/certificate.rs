@@ -4401,3 +4401,38 @@ async fn test_certificate_restored_kept_pending_answer_reads_paid_history_withou
     assert!(payments[0].paid_by_method, "{payments:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
+
+/// Without `paykit_pay`, a restored handoff whose history's retention ends while the method
+/// looks it up: the empty history is judged when it answers, past the retention, so nothing
+/// is journaled failed (Paykit spec 7.2).
+#[tokio::test]
+async fn test_certificate_reduced_scope_retention_ending_during_the_lookup_journals_nothing() {
+    const RETENTION_MS: u64 = 24 * crate::common::HOUR_MS;
+    let (w, mut restored, attempt_id) =
+        reduced_scope_restored_open_attempt_with_history(true).await;
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_history_survives_restore(true),
+    );
+    w.rail.forget_history(&attempt_id);
+    // Journaled before now: at now plus the retention, the retention has ended.
+    let ended = w.clock.now_ms() + RETENTION_MS;
+    let clock = Arc::clone(&w.clock);
+    w.rail.during_next_lookup(move || clock.set_ms(ended));
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, paykit_sdk::PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].stage, paykit_sdk::Stage::Paying, "{payments:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}

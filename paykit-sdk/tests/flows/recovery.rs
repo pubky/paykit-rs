@@ -1493,3 +1493,39 @@ async fn test_recovery_method_failure_over_a_signed_done_stays_uncertain() {
     );
     assert_eq!(w.rail.pay_calls(&attempt_id), 1);
 }
+
+/// The history's retention ends while the method looks the handoff up: the empty history it
+/// gives is judged when it answers, past the retention, so it proves nothing, and the
+/// payment stays open (Paykit spec 7.2: silence after the history's retention can't prove
+/// nonpayment).
+#[tokio::test]
+async fn test_recovery_retention_ending_during_the_lookup_proves_nothing() {
+    let w = World::new();
+    let base = store();
+    let journaled = w.clock.now_ms();
+    let (attempt_id, app_id) = in_flight(&w, &base).await;
+    w.rail.set_declaration(
+        RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_history_survives_restore(true),
+    );
+    w.rail.forget_history(&attempt_id);
+    w.clock.set_ms(journaled + RETENTION_MS - 1);
+    let clock = Arc::clone(&w.clock);
+    w.rail
+        .during_next_lookup(move || clock.set_ms(journaled + RETENTION_MS));
+    let mut wallet = w
+        .load_on_clock(&w.alice, Arc::clone(&base), app_id, Arc::clone(&w.clock))
+        .await;
+    let resumed = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(resumed.as_slice(), [PayOutcome::Uncertain { .. }]),
+        "{resumed:?}"
+    );
+    assert_eq!(resumed[0].attempt_id(), attempt_id);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+}
