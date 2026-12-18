@@ -895,6 +895,17 @@ impl Stored for crate::waiting::PayerPick {
     }
 }
 
+impl sealed::Sealed for crate::waiting::OpeningBatch {}
+
+impl Stored for crate::waiting::OpeningBatch {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::OpeningBatch { .. } => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
 impl sealed::Sealed for OwnBlockMark {}
 
 /// Every form a run writes; an unblock with no batch is no such form: an unblock is marked
@@ -2384,10 +2395,6 @@ pub(crate) mod key {
         let prefix = if imported { "ir" } else { "ri" };
         format!("{prefix}/{}/{}/{id}", b64(record), b64(hash))
     }
-    /// The prefix of this app's own receipt batch markers for `record` (`ri/<record key>/`).
-    pub(crate) fn receipt_batches_of(record: &[u8; 32]) -> String {
-        format!("ri/{}/", b64(record))
-    }
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
     }
@@ -2901,6 +2908,13 @@ pub(crate) mod key {
         format!("{OWN_BLOCKS}{}", b64(pubky))
     }
 
+    pub(crate) const OPENING_BATCHES: &str = "ob/";
+    /// The receipt batch the client keeps that opens a record with `sender`'s proof
+    /// `msg_id` ([`crate::waiting::OpeningBatch`]).
+    pub(crate) fn opening_batch(sender: &[u8; 32], msg_id: &str) -> String {
+        format!("{OPENING_BATCHES}{}/{msg_id}", b64(sender))
+    }
+
     pub(crate) const PAYER_PICKS: &str = "wp/";
     pub(crate) fn payer_pick(record: &[u8; 32]) -> String {
         format!("{PAYER_PICKS}{}", b64(record))
@@ -3137,6 +3151,11 @@ pub(crate) enum StateKey {
     OwnBlock([u8; 32]),
     /// `wp/<record key>`: the user's pick of who paid a payment without a request.
     PayerPick([u8; 32]),
+    /// `ob/<sender>/<msg_id>`: the receipt batch that opens a record with that proof.
+    OpeningBatch {
+        sender: [u8; 32],
+        msg_id: String,
+    },
     /// `dt/<event ID>`: a duty event taken.
     Taken(String),
     /// `pd/<sender>`: the mark of a sender's replies dropped for the bounds.
@@ -3444,6 +3463,13 @@ impl StateKey {
                     }
                     "bk" => Self::OwnBlock(b64_32(rest)?),
                     "wp" => Self::PayerPick(b64_32(rest)?),
+                    "ob" => {
+                        let (sender, id) = rest.split_once('/')?;
+                        Self::OpeningBatch {
+                            sender: b64_32(sender)?,
+                            msg_id: msg_id(id)?,
+                        }
+                    }
                     "hc" | "hb" => {
                         let (record, epoch) = rest.split_once('/')?;
                         let (record, epoch) = (b64_32(record)?, b64_16(epoch)?);
@@ -4635,6 +4661,13 @@ mod tests {
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
             (key::payer_pick(&pubky), StateKey::PayerPick(pubky)),
+            (
+                key::opening_batch(&pubky, id),
+                StateKey::OpeningBatch {
+                    sender: pubky,
+                    msg_id: id.into(),
+                },
+            ),
             (
                 format!("{}{}-7", key::TAKEN, "05".repeat(16)),
                 StateKey::Taken(format!("{}-7", "05".repeat(16))),

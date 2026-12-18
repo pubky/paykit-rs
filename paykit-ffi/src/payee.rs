@@ -450,9 +450,10 @@ pub struct WaitingProof {
     /// The key of the record the proof opens, which `verify_payment`, `confirm_payment` and
     /// `pick_payer` take.
     pub record: Vec<u8>,
-    /// The proof's message ID, which `pick_payer` takes.
+    /// The proof's message ID, which `pick_payer` takes with `sender`: each sender chooses its
+    /// own message IDs, so one names a proof only with its sender.
     pub msg_id: String,
-    /// The identity that sent the proof: the one claiming to have paid.
+    /// The identity that sent the proof: the one claiming to have paid. `pick_payer` takes it.
     pub sender: Vec<u8>,
     /// The Payment Endpoint Identifier the proof names (Paykit wire 1.4).
     pub endpoint: String,
@@ -756,18 +757,24 @@ impl NativeWallet {
         .await
     }
 
-    /// Record the user's pick of `msg_id`'s sender as who paid the payment without a request
+    /// Record the user's pick of `sender`, whose proof `msg_id` is kept, as who paid the payment without a request
     /// whose record `record` isn't open yet (Paykit spec 8.4, "Who paid"). The record opens
     /// only for that sender: at the next receive with the proof alone, or now with the
     /// receipt through `confirm_payment`. Call it only on the user's explicit choice. It fails
     /// with `not_found` for a proof not kept, and `rejected` while the method states that
     /// another sender paid. A later pick replaces it; a restore doesn't keep it.
-    pub async fn pick_payer(&self, record: Vec<u8>, msg_id: String) -> Result<(), WalletError> {
+    pub async fn pick_payer(
+        &self,
+        record: Vec<u8>,
+        sender: Vec<u8>,
+        msg_id: String,
+    ) -> Result<(), WalletError> {
         let record = fixed(record, "record")?;
+        let sender = fixed(sender, "sender")?;
         self.with_wallet(move |app| {
             Box::pin(async move {
                 Ok(app
-                    .pick_payer(&record, &msg_id, UserConfirmed::new())
+                    .pick_payer(&record, &sender, &msg_id, UserConfirmed::new())
                     .await?)
             })
         })

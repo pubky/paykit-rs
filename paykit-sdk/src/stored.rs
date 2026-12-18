@@ -173,6 +173,16 @@ fn claim_read_for_write(
     }
 }
 
+/// Every marker of a batch the client keeps that writes `stored` into its record: its own
+/// later write's ([`held_write`]) and, for a proof of a payment without a request, a receipt
+/// batch's that opens the record with it (`ob/`, [`crate::waiting::OpeningBatch`]).
+pub(crate) fn held_markers(stored: &StoredMessage) -> [String; 2] {
+    [
+        held_write(stored),
+        key::opening_batch(&stored.sender(), &stored.message().msg_id),
+    ]
+}
+
 /// The local key at which the client saves the ID of the batch it keeps of `stored`'s later
 /// write ([`OpBatch::keep_id_at`]); the batch removes it when it applies.
 pub(crate) fn held_write(stored: &StoredMessage) -> String {
@@ -1121,25 +1131,24 @@ impl Paykit {
                     }) => {
                         // A proof of a payment without a request opens its record only once
                         // it may (Paykit spec 8.1, "Stored entries"; 8.4).
-                        let creates = if creates
-                            && crate::waiting::unrequested_target(&stored, |e, p| {
-                                self.rail.settlement_id(e, p)
-                            })
-                            .is_some()
-                        {
+                        let unrequested = crate::waiting::unrequested_target(&stored, |e, p| {
+                            self.rail.settlement_id(e, p)
+                        })
+                        .is_some();
+                        let creates = if creates && unrequested {
                             Box::pin(self.may_open(&stored)).await?
                         } else {
                             creates
                         };
-                        self.place_note(
-                            &target,
-                            role,
-                            creates,
-                            stored.clone(),
-                            order,
-                            Tx::default(),
-                        )
-                        .await?
+                        // The write that opens the record ends its pick, telling the host
+                        // when it named another proof (Paykit spec 8.4, "Who paid").
+                        let mut locals = Tx::default();
+                        if creates && unrequested {
+                            let record = self.activity_key(&target)?;
+                            Box::pin(self.end_pick(&mut locals, &record, &stored)).await?;
+                        }
+                        self.place_note(&target, role, creates, stored.clone(), order, locals)
+                            .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -1291,7 +1300,9 @@ impl Paykit {
             Some(Ended::GivenUp | Ended::Retired) | None => {}
         }
         tx.delete(kept_key);
-        tx.delete(&held_write(stored));
+        for at in held_markers(stored) {
+            tx.delete(&at);
+        }
         let notice = key::message_notice(&stored.sender(), &stored.message().msg_id);
         match end {
             KeptEnd::Retired => {
@@ -1391,7 +1402,11 @@ impl Paykit {
         match self.held_write(stored).await? {
             HeldWrite::Kept => Ok(true),
             HeldWrite::Applied => {
-                self.local_delete(&held_write(stored)).await?;
+                let mut tx = Tx::default();
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
+                self.local_commit(tx).await?;
                 Ok(false)
             }
             HeldWrite::None => Ok(false),
@@ -1412,7 +1427,11 @@ impl Paykit {
     /// A store failure, or a marker or kept batch that doesn't read.
     async fn held_write(&mut self, stored: &StoredMessage) -> Result<HeldWrite> {
         let marker = held_write(stored);
-        let Some(batch_id) = self.local_get::<[u8; 16]>(&marker).await? else {
+        let batch_id = match self.local_get::<[u8; 16]>(&marker).await? {
+            Some(id) => Some(id),
+            None => self.opening_batch_id(stored).await?,
+        };
+        let Some(batch_id) = batch_id else {
             return Ok(HeldWrite::None);
         };
         match self.app.kept_batch(batch_id).await? {
@@ -1423,8 +1442,32 @@ impl Paykit {
             // Dropped, whatever the reason (one dropped as uncertain may have been
             // applied), or no status any more: nothing established.
             _ => {
-                self.local_delete(&marker).await?;
+                let mut tx = Tx::default();
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
+                self.local_commit(tx).await?;
                 Ok(HeldWrite::None)
+            }
+        }
+    }
+
+    /// The ID of the receipt batch that opens a record with `stored`, a proof of a payment
+    /// without a request ([`crate::waiting::OpeningBatch`]): `None` without one, and for a
+    /// marker whose batch ID isn't kept, which then goes, the batch never kept.
+    async fn opening_batch_id(&mut self, stored: &StoredMessage) -> Result<Option<[u8; 16]>> {
+        let at = key::opening_batch(&stored.sender(), &stored.message().msg_id);
+        let Some(opening) = self.local_get::<crate::waiting::OpeningBatch>(&at).await? else {
+            return Ok(None);
+        };
+        match self
+            .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
+            .await?
+        {
+            Some(batch) => Ok(Some(batch.id())),
+            None => {
+                self.local_delete(&at).await?;
+                Ok(None)
             }
         }
     }
@@ -1444,7 +1487,9 @@ impl Paykit {
         match self.held_write(stored).await? {
             HeldWrite::Kept => Ok(Some(Ended::Waits)),
             HeldWrite::Applied => {
-                tx.delete(&held_write(stored));
+                for at in held_markers(stored) {
+                    tx.delete(&at);
+                }
                 Ok(Some(Ended::Placed))
             }
             HeldWrite::None => Ok(None),

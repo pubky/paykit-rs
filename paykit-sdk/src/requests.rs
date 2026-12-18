@@ -1704,22 +1704,44 @@ impl Paykit {
                 .record_op(&target, Some(&activity.to_json()?), conditions)
                 .await?;
             let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(entry);
-            // The write that opens the record takes its kept proof, and the record's pick,
-            // with it (Paykit spec 8.4).
+            let delivery_marker = (!details.store_only)
+                .then(|| key::receipt_batch(record, &signed.plaintext().hash(), &msg_id, false));
+            // The write that opens the record takes its kept proof, and ends the record's
+            // pick, with it (Paykit spec 8.4). Which proof a kept batch of it opens the record
+            // with is marked exactly, for the bounds, the give-up and the other proofs of the
+            // record: the batch's own ID at the proof's later-write marker when it delivers
+            // nothing, otherwise a marker naming where its ID is kept, written before the batch
+            // and removed by it.
+            let mut opening_marker = None;
             if let Some(one) = &opening {
                 let Some(kept_key) = &one.kept_key else {
                     return Ok(None);
                 };
-                batch = batch
-                    .local(pubky_dispatch_client::app::LocalWrite::Delete {
-                        key: kept_key.as_bytes().to_vec(),
-                    })
-                    .local(pubky_dispatch_client::app::LocalWrite::Delete {
-                        key: key::payer_pick(record).into_bytes(),
-                    });
+                let mut tx = Tx::default();
+                tx.delete(kept_key);
+                self.end_pick(&mut tx, record, &one.stored).await?;
+                batch = batch.locals(tx.into_writes());
+                let held = crate::stored::held_write(&one.stored);
+                match &delivery_marker {
+                    None => {
+                        batch = batch.keep_id_at(held.as_bytes().to_vec()).local(
+                            pubky_dispatch_client::app::LocalWrite::Delete {
+                                key: held.into_bytes(),
+                            },
+                        );
+                    }
+                    Some(marker) => {
+                        let at =
+                            key::opening_batch(&one.stored.sender(), &one.stored.message().msg_id);
+                        self.local_put(&at, &crate::waiting::OpeningBatch { at: marker.clone() })
+                            .await?;
+                        batch = batch.local(pubky_dispatch_client::app::LocalWrite::Delete {
+                            key: at.clone().into_bytes(),
+                        });
+                        opening_marker = Some(at);
+                    }
+                }
             }
-            let delivery_marker = (!details.store_only)
-                .then(|| key::receipt_batch(record, &signed.plaintext().hash(), &msg_id, false));
             if let Some(marker) = &delivery_marker {
                 batch = batch.keep_id_at(marker.as_bytes().to_vec()).local(
                     pubky_dispatch_client::app::LocalWrite::Delete {
@@ -1742,6 +1764,12 @@ impl Paykit {
                 }
                 None => self.submit(batch).await.map_err(PaykitError::from),
             };
+            // A batch refused for good opens nothing: its marker goes.
+            if let (Err(error), Some(at)) = (&submitted, &opening_marker) {
+                if error.kept_batch().is_none() {
+                    self.local_delete(at).await?;
+                }
+            }
             if let (Err(error), Some(marker)) = (&submitted, &delivery_marker) {
                 if let Some(batch) = error.kept_batch() {
                     // Preserve the original submission's ID even if saving its evidence fails.

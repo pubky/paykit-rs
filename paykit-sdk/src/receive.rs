@@ -3081,7 +3081,7 @@ pub(crate) fn make_room_for_reply(
         // A proof of a payment without a request whose batch opening its record the client
         // keeps counts no more in the bounds and is never dropped for them (Paykit spec 8.4,
         // "Opened once verified").
-        if opening_kept_in_step(cx, &key, &reply)? {
+        if opening_kept_in_step(cx, &reply)? {
             continue;
         }
         *counts.entry(from).or_default() += 1;
@@ -3175,33 +3175,24 @@ pub(crate) fn make_room_for_reply(
     mark_dropped(cx, [(from, (at, at))])
 }
 
-/// Whether `reply`, kept at `kept_key`, is a proof of a payment without a request whose
-/// record a batch the client keeps opens: its own later write (`hw/`), or a receipt's that
-/// carries it (`ri/<record key>/`). The step can't ask the client about the batch, so a
-/// marker that names one waiting counts as kept.
-fn opening_kept_in_step(
-    cx: &mut ReceiveContext<'_>,
-    kept_key: &str,
-    reply: &StoredMessage,
-) -> Result<bool, Fail> {
+/// Whether `reply` is a proof of a payment without a request that a batch the client keeps
+/// opens its record with: its own later write (`hw/`), or a receipt's that names exactly this
+/// proof (`ob/`, [`crate::waiting::OpeningBatch`]). Only that proof is outside the bounds;
+/// the record's other proofs count (Paykit spec 8.4, "Opened once verified"). The step can't
+/// ask the client about the batch, so a marker that names one waiting counts as kept.
+fn opening_kept_in_step(cx: &mut ReceiveContext<'_>, reply: &StoredMessage) -> Result<bool, Fail> {
     if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
         return Ok(false);
     }
-    let marker = key::held_write(&reply.sender(), &reply.message().msg_id);
-    if state::cx_get::<[u8; 16]>(cx, &marker)?.is_some() {
-        return Ok(true);
-    }
-    let Some(crate::state::StateKey::KeptReply { record, .. }) =
-        crate::state::StateKey::parse(kept_key.as_bytes())
-    else {
-        return Err(Fail::corrupt());
-    };
-    Ok(state::cx_scan::<crate::receipt_delivery::ReceiptBatch>(
-        cx,
-        &key::receipt_batches_of(&record),
-    )?
-    .into_iter()
-    .any(|(_, batch)| matches!(batch, crate::receipt_delivery::ReceiptBatch::Awaiting(_))))
+    let (sender, msg_id) = (reply.sender(), &reply.message().msg_id);
+    Ok(
+        state::cx_get::<[u8; 16]>(cx, &key::held_write(&sender, msg_id))?.is_some()
+            || state::cx_get::<crate::waiting::OpeningBatch>(
+                cx,
+                &key::opening_batch(&sender, msg_id),
+            )?
+            .is_some(),
+    )
 }
 
 /// Count the drops from one receive effect together. Each victim is selected against the
