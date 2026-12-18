@@ -955,3 +955,38 @@ async fn test_offline_public_restored_kept_pending_answer_reads_paid_history() {
     assert!(payments[0].paid_by_method, "{payments:?}");
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
+
+/// The method's own answer to a restored offline handoff is `Failed`, while its history, which
+/// survives the restore, shows the payment made or still running: the history is read all the
+/// same, and the payment is never written failed (Paykit spec 7.1, No new attempt once paid;
+/// 7.2).
+async fn restored_kept_failed_answer(history_paid: bool) {
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world
+        .rail
+        .keep_handoff_answer(&id, paykit_sdk::rail::RailOutcome::Failed);
+    if history_paid {
+        world.rail.settle(&id, true);
+    }
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert_eq!(payments[0].paid_by_method, history_paid, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}
+
+#[tokio::test]
+async fn test_offline_public_restored_kept_failed_answer_reads_paid_history() {
+    restored_kept_failed_answer(true).await;
+}
+
+#[tokio::test]
+async fn test_offline_public_restored_kept_failed_answer_reads_pending_history() {
+    restored_kept_failed_answer(false).await;
+}

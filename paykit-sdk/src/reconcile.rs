@@ -52,7 +52,7 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::RestoreHold;
 use crate::journal::{Destination, JournalEntry, KeptAmount, KeptPeriod, Stage};
-use crate::pay::{history_vouches, own_deadline, Ask, PayOutcome, Written};
+use crate::pay::{history_vouches, own_deadline, PayOutcome, Written};
 use crate::paykit::Paykit;
 use crate::rail::{RailOutcome, RailPaid};
 use crate::records::KeptMessage;
@@ -419,10 +419,7 @@ impl Paykit {
                         .unwrap_or(unjournaled_restored);
                     // The claim may show the attempt `unknown`: a kept failure is no reason to
                     // skip a history that shows it paid since.
-                    let ask = Ask::StillPaid {
-                        history: declaration.history,
-                    };
-                    let answer = self.method_answer_for(id, me, ask).await?;
+                    let answer = self.method_answer(id, me).await?;
                     let settles = answer.settles(&declaration, restored);
                     match answer.outcome {
                         _ if !settles => {

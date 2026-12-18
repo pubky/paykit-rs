@@ -78,6 +78,7 @@ struct Inner {
     idempotent: bool,
     forgotten: Vec<AttemptId>,
     lookups_failing: u64,
+    scripted_lookups: VecDeque<Option<RailOutcome>>,
     unavailable_lookups: Vec<AttemptId>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
@@ -349,6 +350,18 @@ impl FakeRail {
     /// history would. The payment itself stands.
     pub fn forget_history(&self, key: &AttemptId) {
         self.lock().forgotten.push(*key);
+    }
+
+    /// Show `key`'s payment in the history again, after [`FakeRail::forget_history`], as a
+    /// history that was silent for a while.
+    pub fn remember_history(&self, key: &AttemptId) {
+        self.lock().forgotten.retain(|k| k != key);
+    }
+
+    /// The next lookups of a payment's outcome, in the method's history, answer `answers` in
+    /// turn, as a history read at a moment it showed those; later ones read the history again.
+    pub fn next_lookups_answer(&self, answers: Vec<Option<RailOutcome>>) {
+        self.lock().scripted_lookups = answers.into();
     }
 
     /// The next `n` lookups of a payment's outcome fail as the method's history being
@@ -670,6 +683,10 @@ impl Rail for FakeRail {
                     "the method's history can't be read now".into(),
                 ))
             });
+        }
+        if let Some(answer) = inner.scripted_lookups.pop_front() {
+            drop(inner);
+            return Box::pin(async move { Ok(answer) });
         }
         let keeps_history = inner.declaration.is_none_or(|d| d.history);
         let answer = if !keeps_history || inner.forgotten.contains(&idempotency_key) {
