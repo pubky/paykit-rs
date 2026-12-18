@@ -370,7 +370,7 @@ async fn test_host_calls_kept_failed_answer_leaves_the_lookup_to_the_host() {
     let attempt = AttemptId::from_bytes([11; 16]);
     let (host, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
     *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
-    let own = crate::wallet::as_app(WALLET, async { rail.handoff_answer(attempt, WALLET) }).await;
+    let own = rail.handoff_answer(attempt, WALLET);
     assert_eq!(own, Some(paykit_sdk::RailOutcome::Failed));
     assert!(matches!(
         within(rail.payment_by(attempt, WALLET)).await,
@@ -408,13 +408,13 @@ async fn test_host_calls_failing_lookup_is_no_answer_beside_a_kept_failure() {
 async fn test_host_calls_kept_paid_answer_needs_no_host_lookup() {
     let attempt = AttemptId::from_bytes([12; 16]);
     let (host, rail) = rail_with_kept(attempt, paid_answer(&attempt.to_text())).await;
-    let own = crate::wallet::as_app(WALLET, async { rail.handoff_answer(attempt, WALLET) }).await;
+    let own = rail.handoff_answer(attempt, WALLET);
     assert!(matches!(own, Some(paykit_sdk::RailOutcome::Paid(_))));
     assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-/// A kept answer answers only for its own handoff: not for another attempt, not for another
-/// wallet, and not once the attempt is handed off again.
+/// A kept answer answers only for its own handoff: not for another attempt, not for an
+/// attempt another wallet made, and not once the attempt is handed off again.
 #[tokio::test(start_paused = true)]
 async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     use crate::flights::Waited;
@@ -422,15 +422,13 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
     let other = AttemptId::from_bytes([14; 16]);
     let (_, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
     let rail = &rail;
-    let asked = |id: AttemptId, app: [u8; 16]| async move {
-        crate::wallet::as_app(app, async { rail.handoff_answer(id, app) }).await
-    };
+    let asked = |id: AttemptId, maker: [u8; 16]| rail.handoff_answer(id, maker);
     assert_eq!(
-        asked(attempt, WALLET).await,
+        asked(attempt, WALLET),
         Some(paykit_sdk::RailOutcome::Failed)
     );
-    assert_eq!(asked(other, WALLET).await, None);
-    assert_eq!(asked(attempt, [2; 16]).await, None);
+    assert_eq!(asked(other, WALLET), None);
+    assert_eq!(asked(attempt, [2; 16]), None);
     // Handed off again, and answered at once: the earlier late answer is gone.
     let answer = paid_answer(&attempt.to_text());
     let again = async move { Ok(answer) };
@@ -444,5 +442,5 @@ async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
         waited,
         Waited::Answered(Ok(MethodOutcome::Paid { .. }))
     ));
-    assert_eq!(asked(attempt, WALLET).await, None);
+    assert_eq!(asked(attempt, WALLET), None);
 }

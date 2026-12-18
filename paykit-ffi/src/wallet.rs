@@ -112,12 +112,6 @@ pub(crate) fn current_app() -> Option<AppId> {
     CURRENT.try_with(|app| *app).ok()
 }
 
-/// Run `call` as a command of the wallet for `app`.
-#[cfg(test)]
-pub(crate) async fn as_app<F: std::future::Future>(app: AppId, call: F) -> F::Output {
-    CURRENT.scope(app, call).await
-}
-
 /// The first wait before a settle that left a late answer unrecorded runs again, and the
 /// longest the wait grows to.
 const SETTLE_RETRY: Duration = Duration::from_secs(2);
