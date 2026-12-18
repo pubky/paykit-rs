@@ -7,9 +7,10 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
-    AllowanceRole, AllowanceStatus, BackupDevice, DispatchAlarm, HostRail, NativeWallet,
-    PaymentDecision, PaymentOutcome, PaymentResult, RefusalKind, RequestId, RuntimeTimer,
-    WalletError, WalletFailure, WalletHost, WalletScopes,
+    AllowanceResume, AllowanceRole, AllowanceStatus, BackupDevice, DispatchAlarm, HostRail,
+    NativeWallet, PaymentDecision, PaymentOutcome, PaymentResult, RefusalKind, RequestId,
+    ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost,
+    WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
@@ -349,6 +350,92 @@ async fn confirmation(world: &World) -> TestResult {
 fn test_allowance_confirmation_rejects_a_stale_hold_and_renews_consent() {
     run(Backend::Scripted, confirmation);
     run(Backend::Service, confirmation);
+}
+
+async fn resume(world: &World) -> TestResult {
+    let mut p = Box::pin(Parties::open(world)).await?;
+    let record = Box::pin(p.accept()).await?;
+    // Never restored: nothing to resume.
+    assert!(!p.payer.allowance(record.clone()).await?.resume_needed);
+    assert!(matches!(
+        p.payer.allowance_resume(record.clone()).await?,
+        AllowanceResume::NotOffered {
+            reason: ResumeUnavailable::NotHeld
+        }
+    ));
+    let id = p.payer.app_id().await?;
+    let backup = p.payer.backup().await?;
+
+    // The service cursor moves past the backup, so the restore isn't clean; the method keeps
+    // no history across it, so the user confirms a resume (Paykit spec 8.3, Resuming on
+    // confirmation).
+    Box::pin(p.checkout("1")).await?;
+    p.payer
+        .lend(async |app| app.app_mut().flush_cursor().await)
+        .await??;
+    p.payer.shutdown().await?;
+    let directory = tempfile::tempdir()?;
+    let mut restoring = (*host(world, directory.path(), p.account.clone())).clone();
+    restoring.rail = Arc::new(p.account.rail_without_history());
+    let restored = restoring
+        .restore(id, backup, BackupDevice::InPossession)
+        .await?;
+    receive(&restored).await?;
+    let mut remaining = 8;
+    loop {
+        match restored.reconcile().await {
+            Ok(_) => break,
+            Err(WalletError::RetryLater { failure })
+                if failure.code() == "records_unlisted" && remaining > 1 =>
+            {
+                remaining -= 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    restored.end_confirmed_reconciliation().await?;
+    let view = restored.allowance(record.clone()).await?;
+    assert!(view.resume_needed && view.confirmation_needed && !view.consented);
+    let AllowanceResume::Offered { offer } = restored.allowance_resume(record.clone()).await?
+    else {
+        return Err("expected a resume to confirm".into());
+    };
+    assert_eq!(offer.record, record);
+    assert_eq!(offer.token.record(), record);
+    assert!(offer.confirms_allowance);
+    assert_eq!(offer.usage.lifetime, "0");
+    invalid(
+        restored
+            .confirm_allowance_resume(offer.token.clone(), false)
+            .await,
+        "user_confirmed",
+    );
+    assert!(matches!(
+        restored
+            .confirm_allowance_resume(offer.token.clone(), true)
+            .await?,
+        ResumeOutcome::Resumed
+    ));
+    // One confirmation lifted both holds.
+    let view = restored.allowance(record.clone()).await?;
+    assert!(!view.resume_needed && !view.confirmation_needed && view.consented);
+    assert!(matches!(
+        restored.confirm_allowance_resume(offer.token, true).await?,
+        ResumeOutcome::Changed {
+            now: AllowanceResume::NotOffered {
+                reason: ResumeUnavailable::NotHeld
+            }
+        }
+    ));
+    invalid(restored.allowance_resume(vec![0; 31]).await, "record");
+    restored.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_allowance_resume_confirms_both_holds_after_a_restore() {
+    run(Backend::Scripted, resume);
+    run(Backend::Service, resume);
 }
 
 async fn scopes(world: &World) -> TestResult {
