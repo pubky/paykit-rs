@@ -91,6 +91,9 @@ impl Flights {
             if state.running.contains_key(&attempt) {
                 return Waited::AlreadyRunning;
             }
+            // A new handoff of the attempt: the answer kept from an earlier one no longer
+            // answers for it, and this call's own answer comes back or is kept in its place.
+            state.late.remove(&attempt);
             let stale_at = Instant::now() + limit.saturating_mul(STALE_AFTER);
             let running = Running {
                 app,
@@ -135,6 +138,7 @@ impl Flights {
     }
 
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
+    #[cfg(test)]
     pub(crate) fn late(&self, attempt: &str) -> Option<MethodOutcome> {
         self.state()
             .late

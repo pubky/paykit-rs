@@ -112,13 +112,20 @@ pub(crate) fn current_app() -> Option<AppId> {
     CURRENT.try_with(|app| *app).ok()
 }
 
+/// Run `call` as a command of the wallet for `app`.
+#[cfg(test)]
+pub(crate) async fn as_app<F: std::future::Future>(app: AppId, call: F) -> F::Output {
+    CURRENT.scope(app, call).await
+}
+
 /// The first wait before a settle that left a late answer unrecorded runs again, and the
 /// longest the wait grows to.
 const SETTLE_RETRY: Duration = Duration::from_secs(2);
 const SETTLE_RETRY_CAP: Duration = Duration::from_secs(60);
 
 /// Resume this wallet's payments after a host `pay` answered late: the resume takes each
-/// answer kept for this wallet through the method's lookup and asks the host about the rest.
+/// answer kept for this wallet as the method's own answer to its handoff
+/// ([`paykit_sdk::Rail::handoff_answer`]) and asks the host's lookup about the rest.
 /// Any outcome this settle computes stays durably recorded in Paykit's local state until the
 /// host reads and acknowledges it (`payment_outcomes` / `acknowledge_payment_outcome`, Paykit
 /// spec 7.2). A kept answer is let go only once the journal no longer shows its attempt

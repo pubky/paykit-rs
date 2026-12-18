@@ -8264,8 +8264,11 @@ impl Paykit {
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
-            let answer = match self.rail.payment_by(attempt_id, self.app_id()).await {
-                Ok(answer) => answer,
+            // Whether a failed attempt was paid since: the method's own `Paid` answer to the
+            // handoff, else its history (Paykit spec 7.2).
+            let ask = Ask::StillPaid { history: true };
+            let answer = match self.method_answer_for(attempt_id, self.app_id(), ask).await {
+                Ok(answer) => answer.outcome,
                 Err(error) => {
                     let error = PaykitError::from(error);
                     if stops_resume(&error) {

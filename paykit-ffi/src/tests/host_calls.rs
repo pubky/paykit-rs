@@ -263,3 +263,154 @@ fn test_reentrant_call_from_a_host_callback_is_refused() {
         .block_on(started);
     assert!(answer.is_ok());
 }
+
+/// A host whose lookup answers what the test set, counting each call.
+#[derive(Default)]
+struct Scripted {
+    lookup: std::sync::Mutex<Option<MethodOutcome>>,
+    lookups: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl PaymentMethod for Scripted {
+    fn select_endpoints(
+        &self,
+        _: Vec<EndpointCandidate>,
+        _: Option<Amount>,
+    ) -> Result<SelectedEndpoints, MethodError> {
+        Ok(SelectedEndpoints {
+            payable: Vec::new(),
+            failures: Vec::new(),
+        })
+    }
+    fn transfer(
+        &self,
+        _: String,
+        _: String,
+        amount: Amount,
+    ) -> Result<Arc<MethodTransfer>, MethodError> {
+        Ok(MethodTransfer::new(Some(amount)).unwrap())
+    }
+    async fn pay(&self, _: MethodPayment) -> Result<MethodOutcome, MethodError> {
+        std::future::pending().await
+    }
+    async fn payment(&self, _: String) -> Result<Option<MethodOutcome>, MethodError> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.lookup.lock().unwrap().clone())
+    }
+    async fn allowance_history(
+        &self,
+        _: Vec<u8>,
+    ) -> Result<Option<Vec<MethodHandoff>>, MethodError> {
+        Ok(None)
+    }
+    async fn verify(&self, _: MethodProof) -> Result<Option<u64>, MethodError> {
+        Ok(None)
+    }
+    fn settlement_id(&self, _: String, _: Vec<u8>) -> Result<Option<Vec<u8>>, MethodError> {
+        Ok(None)
+    }
+}
+
+/// The wallet the late answers below are kept for.
+const WALLET: [u8; 16] = [1; 16];
+
+fn paid_answer(attempt: &str) -> MethodOutcome {
+    MethodOutcome::Paid {
+        proof_json: format!(r#"{{"payment":"{attempt}"}}"#).into_bytes(),
+        paid_at_ms: None,
+    }
+}
+
+/// A rail over a scripted host with its own flights, where `attempt`'s `pay` for `WALLET`
+/// answered `answer` after the wallet stopped waiting.
+async fn rail_with_kept(attempt: AttemptId, answer: MethodOutcome) -> (Arc<Scripted>, HostRail) {
+    use crate::flights::Waited;
+    let host = Arc::new(Scripted::default());
+    let rail = HostRail::new(host.clone(), declared(true), Vec::new()).with_own_flights();
+    let limit = std::time::Duration::from_secs(1);
+    let (answered, pay) = tokio::sync::oneshot::channel::<MethodOutcome>();
+    let pay = async move {
+        pay.await.map_err(|_| MethodError::Unknown {
+            reason: "gone".into(),
+        })
+    };
+    let waited = within(
+        rail.flights()
+            .handoff(attempt.to_text(), Some(WALLET), pay, limit),
+    )
+    .await;
+    assert!(matches!(waited, Waited::StillRunning));
+    let _ = answered.send(answer);
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(rail.flights().late(&attempt.to_text()).is_some());
+    (host, rail)
+}
+
+/// A payment reported failed may still complete: a kept `Failed` is the method's answer to the
+/// handoff, and the lookup that asks whether the attempt was paid since is the host's, which
+/// here says it was (Paykit spec 7.1, No new attempt once paid; 7.2).
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_kept_failed_answer_leaves_the_lookup_to_the_host() {
+    let attempt = AttemptId::from_bytes([11; 16]);
+    let (host, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
+    *host.lookup.lock().unwrap() = Some(paid_answer(&attempt.to_text()));
+    let own = crate::wallet::as_app(WALLET, async { rail.handoff_answer(attempt, WALLET) }).await;
+    assert_eq!(own, Some(paykit_sdk::RailOutcome::Failed));
+    assert!(matches!(
+        within(rail.payment_by(attempt, WALLET)).await,
+        Ok(Some(paykit_sdk::RailOutcome::Paid(_)))
+    ));
+    assert!(matches!(
+        within(rail.payment(attempt)).await,
+        Ok(Some(paykit_sdk::RailOutcome::Paid(_)))
+    ));
+    assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// A kept `Paid` is the method's own answer: it ends the question without asking the host.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_kept_paid_answer_needs_no_host_lookup() {
+    let attempt = AttemptId::from_bytes([12; 16]);
+    let (host, rail) = rail_with_kept(attempt, paid_answer(&attempt.to_text())).await;
+    let own = crate::wallet::as_app(WALLET, async { rail.handoff_answer(attempt, WALLET) }).await;
+    assert!(matches!(own, Some(paykit_sdk::RailOutcome::Paid(_))));
+    assert_eq!(host.lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A kept answer answers only for its own handoff: not for another attempt, not for another
+/// wallet, and not once the attempt is handed off again.
+#[tokio::test(start_paused = true)]
+async fn test_host_calls_kept_answer_answers_only_its_own_handoff() {
+    use crate::flights::Waited;
+    let attempt = AttemptId::from_bytes([13; 16]);
+    let other = AttemptId::from_bytes([14; 16]);
+    let (_, rail) = rail_with_kept(attempt, MethodOutcome::Failed).await;
+    let rail = &rail;
+    let asked = |id: AttemptId, app: [u8; 16]| async move {
+        crate::wallet::as_app(app, async { rail.handoff_answer(id, app) }).await
+    };
+    assert_eq!(
+        asked(attempt, WALLET).await,
+        Some(paykit_sdk::RailOutcome::Failed)
+    );
+    assert_eq!(asked(other, WALLET).await, None);
+    assert_eq!(asked(attempt, [2; 16]).await, None);
+    // Handed off again, and answered at once: the earlier late answer is gone.
+    let answer = paid_answer(&attempt.to_text());
+    let again = async move { Ok(answer) };
+    let limit = std::time::Duration::from_secs(1);
+    let waited = within(
+        rail.flights()
+            .handoff(attempt.to_text(), Some(WALLET), again, limit),
+    )
+    .await;
+    assert!(matches!(
+        waited,
+        Waited::Answered(Ok(MethodOutcome::Paid { .. }))
+    ));
+    assert_eq!(asked(attempt, WALLET).await, None);
+}

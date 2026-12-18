@@ -498,10 +498,9 @@ impl Rail for HostRail {
             if self.flights.in_flight(&attempt) {
                 return Ok(Some(RailOutcome::Pending));
             }
-            // The method's own late answer, kept until the journal records it.
-            if let Some(outcome) = self.flights.late(&attempt) {
-                return outcome.into_rail().map(Some);
-            }
+            // The host's lookup answers, never the late answer of its own `pay`: that one is
+            // the method's answer to the handoff, given only by `handoff_answer`, and can't
+            // tell whether a payment reported failed completed since (Paykit spec 7.2).
             bounded(self.lookup_limit, self.method.payment(attempt))
                 .await?
                 .map(MethodOutcome::into_rail)
