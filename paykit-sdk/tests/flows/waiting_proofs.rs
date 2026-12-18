@@ -931,9 +931,10 @@ async fn test_waiting_proofs_opening_credit_after_a_size_refusal_is_made_by_hand
 
 #[tokio::test]
 async fn test_waiting_proofs_opening_marker_kept_after_an_uncertain_store_error() {
-    // The client's commit that keeps the credit's batch applies, but its answer is lost: the
-    // batch is kept, so the marker of the proof it opens the record with stays, and the
-    // proof shows the opening pending.
+    // The client's commit that keeps the credit's batch applies, but its answer is lost, and
+    // so is the read that would tell the batch kept: the error names no kept batch. The batch
+    // is kept, so the marker of the proof it opens the record with stays, and the proof
+    // shows the opening pending.
     let w = World::new();
     w.rail.state_no_payer(true);
     let mut wallet = w.wallet("wallet").await;
@@ -950,7 +951,9 @@ async fn test_waiting_proofs_opening_marker_kept_after_an_uncertain_store_error(
         .await;
     let (_, alice) = picked_alice(&w, &mut wallet, &mut shop).await;
     store.lose_keep_answer();
-    assert!(shop.confirm_payment(&alice.record).await.is_err());
+    store.fail_next_pending_read();
+    let error = shop.confirm_payment(&alice.record).await.unwrap_err();
+    assert!(error.kept_batch().is_none(), "{error:?}");
     assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
     let waiting = shop.waiting_proofs().await.unwrap();
     assert!(
