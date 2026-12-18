@@ -2794,6 +2794,20 @@ impl Protocol for PaykitProtocol {
             Err(Fail::Store(failure)) => return Outcome::Retry(failure),
             Err(_) => return Outcome::Retry(StoreFailure::of_entry(StoreError::Corrupt)),
         }
+        // A request left out stays processed while its parked entry may still be held: the
+        // mark (`lo/`) goes with the entry's note, once the client holds the entry no more,
+        // so a copy sent again before then is no new request (Paykit spec 8.1, "Requests not
+        // yet accepted"; `stored.rs`).
+        match state::cx_get::<bool>(cx, &key::left_out(&message.sender, &message.message.msg_id)) {
+            Ok(Some(_)) => {
+                return Outcome::Drop {
+                    reason: "Paykit spec 8.1: a request left out stays processed".into(),
+                };
+            }
+            Ok(None) => {}
+            Err(Fail::Store(failure)) => return Outcome::Retry(failure),
+            Err(_) => return Outcome::Retry(StoreFailure::of_entry(StoreError::Corrupt)),
+        }
         let one_time_request =
             stored_copy(message).is_ok_and(|stored| crate::floor::floor_applies(&stored));
         let effect =

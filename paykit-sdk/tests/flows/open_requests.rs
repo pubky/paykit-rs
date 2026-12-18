@@ -940,6 +940,55 @@ async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_e
 }
 
 #[tokio::test]
+async fn test_open_requests_stored_request_left_out_and_sent_again_while_its_entry_stays() {
+    let w = World::new();
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let mut other = w.wallet("other").await;
+    requests(&w, &other, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    other.receive(None).await.unwrap();
+    // Left out; its entry's forget fails, as a crash right before it would, so the entry
+    // stays parked.
+    failing.fail_forgets(true);
+    wallet.receive(None).await.unwrap();
+    failing.fail_forgets(false);
+    assert_eq!(told(&wallet).await.len(), 1);
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    // A slot frees and the shop sends the same message again before the entry goes: the
+    // receive step judges the copy first, and it stays left out.
+    let paid = other.requests().await.unwrap()[0].request;
+    other
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    send_request_again(&w, &mut shop, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!holds_request(&wallet, &request).await);
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    assert_eq!(told(&wallet).await.len(), 1);
+    assert!(wallet
+        .app()
+        .protocol_scan("paykit", b"lo/")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn test_open_requests_stored_request_left_out_stays_out_across_a_backup() {
     let w = World::new();
     let failing = Arc::new(crate::common::FailingRecordReads::default());
