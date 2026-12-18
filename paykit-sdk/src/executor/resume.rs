@@ -286,7 +286,7 @@ impl Paykit {
         }
         // Judged on the record and the own identity.json first: after a provider loss the
         // grant of the lost generation may no longer verify at all.
-        let view = self.allowance(record).await?;
+        let view = Box::pin(self.allowance_inner(record)).await?;
         if view.role != Some(AllowanceRole::Allower) || view.status != AllowanceStatus::Accepted {
             return no(Why::Inactive);
         }
