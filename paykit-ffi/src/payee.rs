@@ -481,7 +481,9 @@ pub enum ProofWait {
         /// The senders whose kept proofs claim this settlement.
         senders: Vec<Vec<u8>>,
     },
-    /// The method states that another kept proof's sender paid.
+    /// Another sender paid: the method states that another kept proof's sender paid, or a
+    /// record of the same payment, under any endpoint, is open for another sender and not
+    /// credited yet.
     PaidByOther,
     /// The proof may open its record: at the next receive, or now through
     /// `verify_payment` or `confirm_payment`.

@@ -1217,6 +1217,15 @@ pub(crate) fn restore_paykit_layer(
                 }
                 continue;
             }
+            // A record of a settlement opened for one sender, not credited yet, holds every
+            // other sender's proof of it after a restore too: the record itself is restored
+            // (Paykit spec 8.4, "Who paid").
+            StateKey::OpenedSettlement { .. } => {
+                state::restored::<crate::waiting::OpenedSettlement>(&key, &value, &binder)
+                    .map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             StateKey::LossBoundary => {
                 state::restored::<crate::LossBoundary>(&key, &value, &binder)
                     .map_err(|_| unread())?;

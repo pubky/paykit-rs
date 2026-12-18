@@ -54,8 +54,8 @@ pub enum WalletNoticeKind {
     /// `pick_payer` takes the user's pick. Raised once per record.
     PayerToPick,
     /// The user's pick of who paid a payment without a request ended: the payment method
-    /// states that another kept proof's sender paid, so the record opens for that sender
-    /// (Paykit spec 8.4, "Who paid"). `NoticeSubject::PickEnded` names the record and the
+    /// states that another kept proof's sender paid, or a record of the same payment, under
+    /// any endpoint, opened for another sender (Paykit spec 8.4, "Who paid"). `NoticeSubject::PickEnded` names the record and the
     /// picked proof.
     PayerPickEnded,
     /// A bounded recovery family discarded a window before a request covering it was delivered.

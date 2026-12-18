@@ -131,8 +131,9 @@ pub enum NoticeKind {
     /// [`crate::Paykit::pick_payer`]. Nothing is credited until then. Raised once per record.
     PayerToPick,
     /// The user's pick of who paid a payment without a request ended: the payment method
-    /// states that the sender of another kept proof of the same settlement is who paid, so
-    /// the record opens for that sender instead (Paykit spec 8.4, "Who paid").
+    /// states that the sender of another kept proof of the same settlement is who paid, or a
+    /// record of that settlement, under any endpoint, opened for another sender (Paykit spec
+    /// 8.4, "Who paid").
     /// [`SettlementSubject::PickEnded`] names the record and the picked proof. Raised once
     /// per record and proof.
     PayerPickEnded,

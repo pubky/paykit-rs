@@ -1668,6 +1668,7 @@ impl Paykit {
             let Body::PaymentProof(proof) = proof_stored.body() else {
                 return Err(Refusal::NotFound.into());
             };
+            let opened = self.opened_settlement_key(record, proof_stored);
             let mut refs = vec![proof_stored.hash()];
             match bound.binding()? {
                 RecordBinding::Request { request_hash }
@@ -1712,7 +1713,17 @@ impl Paykit {
             // record: the batch's own ID at the proof's later-write marker when it delivers
             // nothing, otherwise a marker naming where its ID is kept, written before the batch
             // and removed by it.
+            // The credit decides the settlement's payer with its mark: the record no longer
+            // stands open uncredited ([`crate::waiting::OpenedSettlement`]).
+            if let Some(opened) = opened {
+                batch = batch.local(pubky_dispatch_client::app::LocalWrite::Delete {
+                    key: opened.into_bytes(),
+                });
+            }
             let mut opening_marker = None;
+            // Where the client keeps this batch's ID: the receipt's delivery marker, or the
+            // opening proof's later-write marker when the receipt is only stored.
+            let mut kept_at = delivery_marker.clone();
             if let Some(one) = &opening {
                 let Some(kept_key) = &one.kept_key else {
                     return Ok(None);
@@ -1726,9 +1737,10 @@ impl Paykit {
                     None => {
                         batch = batch.keep_id_at(held.as_bytes().to_vec()).local(
                             pubky_dispatch_client::app::LocalWrite::Delete {
-                                key: held.into_bytes(),
+                                key: held.as_bytes().to_vec(),
                             },
                         );
+                        kept_at = Some(held);
                     }
                     Some(marker) => {
                         let at =
@@ -1757,19 +1769,13 @@ impl Paykit {
                             batch,
                             write,
                             details.unmarked_credit_confirmed.is_some(),
-                            delivery_marker.as_deref(),
+                            kept_at.as_deref(),
                         )
                     })
                     .await
                 }
                 None => self.submit(batch).await.map_err(PaykitError::from),
             };
-            // A batch refused for good opens nothing: its marker goes.
-            if let (Err(error), Some(at)) = (&submitted, &opening_marker) {
-                if error.kept_batch().is_none() {
-                    self.local_delete(at).await?;
-                }
-            }
             if let (Err(error), Some(marker)) = (&submitted, &delivery_marker) {
                 if let Some(batch) = error.kept_batch() {
                     // Preserve the original submission's ID even if saving its evidence fails.
@@ -1777,6 +1783,18 @@ impl Paykit {
                         on_heap(|| self.remember_receipt_application(&target, marker, batch)).await;
                 } else {
                     self.retire_refused_receipt_batch(Some(marker)).await?;
+                }
+                // The opening marker goes only once the batch is known not kept: its ID gone
+                // with a definite refusal. An error that leaves the outcome uncertain keeps
+                // the batch, and the marker with it (`ob/`).
+                if let Some(at) = &opening_marker {
+                    if self
+                        .local_get::<crate::receipt_delivery::ReceiptBatch>(marker)
+                        .await?
+                        .is_none()
+                    {
+                        self.local_delete(at).await?;
+                    }
                 }
             }
             match submitted {

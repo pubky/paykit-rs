@@ -1146,6 +1146,7 @@ impl Paykit {
                         if creates && unrequested {
                             let record = self.activity_key(&target)?;
                             Box::pin(self.end_pick(&mut locals, &record, &stored)).await?;
+                            self.opened_uncredited(&mut locals, &record, &stored)?;
                         }
                         self.place_note(&target, role, creates, stored.clone(), order, locals)
                             .await?
