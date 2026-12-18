@@ -82,6 +82,9 @@ pub mod rail;
 mod refusal_reasons;
 #[cfg(feature = "test-support")]
 pub use executor::with_early_ledger_compaction;
+pub use executor::{
+    AllowanceResume, AllowanceResumeOffer, AllowanceResumeToken, ResumeOutcome, ResumeUnavailable,
+};
 mod receipt_delivery;
 mod receipts;
 mod receive;

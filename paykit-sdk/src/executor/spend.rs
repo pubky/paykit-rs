@@ -94,6 +94,11 @@ fn seen_paid_for(
 
 /// A payment the Allowance's terms don't cover: final for automatic payment, though the
 /// user may still pay it by hand (Paykit spec 8.3).
+/// Why a resume after a restore holds an obligation from automatic payment.
+const RESUME_HELD: &str = "Paykit spec 8.3: an attempt of this obligation was unsettled when \
+     the Allowance resumed after a restore, or another installation's is still open: it is \
+     paid only by hand";
+
 fn not_automatic(why: &str) -> crate::PaykitError {
     Refusal::NotAutomatic(why.into()).into()
 }
@@ -552,7 +557,20 @@ impl AllowanceReservation {
     /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
+    ///
+    /// Then refused as not automatic when a confirmed resume after a restore holds
+    /// `obligation`: an attempt of it it counted spent for good, or another installation's
+    /// attempt written since that isn't `done`. The user can still pay it by hand (Paykit
+    /// spec 8.3, Resuming on confirmation; Doubtful obligations).
     pub(crate) async fn refuse_seen_paid(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
+        self.refuse_seen_paid_only(app, obligation).await?;
+        if self.checked.resume_held.contains(obligation) {
+            return Err(not_automatic(RESUME_HELD));
+        }
+        Ok(())
+    }
+
+    async fn refuse_seen_paid_only(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
         let ledger = &self.checked.ledger;
         let attempts: Vec<_> = ledger
             .entries

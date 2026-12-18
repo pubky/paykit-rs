@@ -7,6 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- An Allowance resumes after a phone restore on one confirmation by the
+  user (Paykit spec 8.3, Resuming on confirmation). Without a complete
+  payment history from the wallet, a restored executor now refuses with
+  `HeldForUserReason::AllowanceNotResumedAfterRestore`; the new
+  `Paykit::allowance_resume` gives the figures to show
+  (`AllowanceResume::Offered`), or why none is offered
+  (`ResumeUnavailable`), and `Paykit::confirm_allowance_resume` takes the
+  confirmation (`ResumeOutcome`). Every attempt the ledger lists that isn't
+  `done`, and every `totals.failed` item, is then counted spent for good and
+  its obligation is never paid automatically again, and the executor's own
+  lookups answer for the attempts it makes afterwards. `paykit_lib::allowances`
+  gains `resume_usage` and `unsettled_attempts`.
 - The route solver is now the Paykit Router: the `paykit-solver` crate is
   `paykit-router` (`paykit_router`, with `RouterError` for `SolverError`), and
   its spec moved to `specs/router/router-modes.md`. Routing is unchanged.

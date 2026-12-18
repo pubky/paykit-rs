@@ -32,6 +32,73 @@ pub(crate) struct ExecutorCheckpoint {
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) later: Option<KeptOp>,
     pub(super) signers: ReservationSigners,
+    /// The user's confirmed resumes of the Allowance after a restore (Paykit spec 8.3,
+    /// Resuming on confirmation). Absent in a checkpoint never resumed.
+    pub(crate) resumed: Option<ConfirmedResume>,
+}
+
+/// What the user's confirmations of a resume after a restore keep (Paykit spec 8.3, Resuming
+/// on confirmation). `spent` only grows: each confirmation adds every attempt its ledger
+/// listed that wasn't `done` and every `totals.failed` item, and no read or restore takes
+/// one away.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfirmedResume {
+    /// Each attempt counted spent for good, with its obligation, which is never paid
+    /// automatically again; sorted by attempt, each once.
+    pub(super) spent: Vec<ResumedAttempt>,
+    /// Confirmed since the last restore: only then do the executor's own lookups answer, and
+    /// only for the attempts this installation journals after the confirmation. A restore
+    /// clears it, and the user is asked again.
+    pub(crate) current: bool,
+}
+
+/// One attempt a confirmed resume counted spent for good.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResumedAttempt {
+    /// The attempt ID, as the wire spells it.
+    attempt: String,
+    #[serde(with = "serde_b64")]
+    obligation: [u8; 32],
+}
+
+impl ConfirmedResume {
+    /// Add `attempts`, each once: the set only grows.
+    pub(super) fn add(&mut self, attempts: impl IntoIterator<Item = (AttemptId, [u8; 32])>) {
+        let mut all: BTreeMap<String, [u8; 32]> = self
+            .spent
+            .drain(..)
+            .map(|kept| (kept.attempt, kept.obligation))
+            .collect();
+        for (attempt, obligation) in attempts {
+            all.entry(attempt.to_text()).or_insert(obligation);
+        }
+        self.spent = all
+            .into_iter()
+            .map(|(attempt, obligation)| ResumedAttempt {
+                attempt,
+                obligation,
+            })
+            .collect();
+    }
+
+    /// Every attempt counted spent for good, with its obligation; `None` for a stored one that
+    /// doesn't parse.
+    pub(super) fn attempts(&self) -> Option<Vec<(AttemptId, [u8; 32])>> {
+        self.spent
+            .iter()
+            .map(|kept| {
+                let id = AttemptId::parse(&kept.attempt).ok()?;
+                (id.to_text() == kept.attempt).then_some((id, kept.obligation))
+            })
+            .collect()
+    }
+
+    /// Sorted by attempt, each once, and every attempt in its wire form.
+    fn bound(&self) -> bool {
+        self.attempts().is_some() && self.spent.windows(2).all(|p| p[0].attempt < p[1].attempt)
+    }
 }
 
 /// Certificates of accepted reservation batches, shared by the openings they signed.
@@ -178,6 +245,7 @@ impl ExecutorHistory {
                     GrantEvidence::Verified { write: kept } => write(kept, record_key).is_some(),
                 };
                 grant
+                    && c.resumed.as_ref().is_none_or(ConfirmedResume::bound)
                     && c.signers.bound(binder.identity(), executor)
                     && c.later
                         .as_ref()
@@ -256,6 +324,17 @@ impl ExecutorHistory {
         }
         let (latest, accepted) = verified.last()?;
         let mut selected = (*latest).clone();
+        // Whatever any copy's confirmed resume counted spent stays spent (Paykit spec 8.3,
+        // Resuming on confirmation); a copy's confirmation counts only for that copy.
+        for (source, _) in &verified {
+            if let Some(resumed) = &source.resumed {
+                let attempts = resumed.attempts()?;
+                selected
+                    .resumed
+                    .get_or_insert_with(ConfirmedResume::default)
+                    .add(attempts);
+            }
+        }
         if verified.len() > 1 {
             for (source, _) in &verified {
                 for signer in &source.signers.0 {
@@ -397,5 +476,71 @@ impl ExecutorCheckpoint {
             application,
             ledger,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checkpoint() -> ExecutorCheckpoint {
+        ExecutorCheckpoint {
+            restored: true,
+            counterparty: [1; 32],
+            allowance_id: "d0efffb7-191b-4709-b6c7-e343af5500b4".into(),
+            grant: GrantEvidence::AwaitingProof {
+                value_hash: [2; 32],
+            },
+            later: None,
+            signers: ReservationSigners::default(),
+            resumed: None,
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_without_resumed_reads_as_never_resumed() {
+        // A checkpoint stored before resumes existed reads as never resumed, which it was
+        // (Paykit spec 8.3, Resuming on confirmation); no other shape is accepted.
+        let mut value = serde_json::to_value(checkpoint()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        assert!(object.remove("resumed").is_some());
+        let read: ExecutorCheckpoint = serde_json::from_value(value.clone()).unwrap();
+        assert!(read.resumed.is_none());
+        assert!(read == checkpoint());
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::Value::Bool(true));
+        assert!(serde_json::from_value::<ExecutorCheckpoint>(value).is_err());
+    }
+
+    #[test]
+    fn test_checkpoint_resumed_set_only_grows_and_binds_sorted() {
+        let id = |n: u8| AttemptId::from_bytes([n; 16]);
+        let mut resumed = ConfirmedResume::default();
+        resumed.add([(id(3), [3; 32]), (id(1), [1; 32])]);
+        resumed.add([(id(1), [9; 32]), (id(2), [2; 32])]);
+        assert_eq!(
+            resumed.attempts().unwrap(),
+            vec![(id(1), [1; 32]), (id(2), [2; 32]), (id(3), [3; 32])],
+            "an attempt keeps the obligation it was first counted with, each once"
+        );
+        assert!(resumed.bound());
+        let mut written = checkpoint();
+        written.resumed = Some(resumed.clone());
+        let read: ExecutorCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&written).unwrap()).unwrap();
+        assert!(read == written);
+        // Out of order, repeated or not in wire form, a stored set doesn't bind.
+        let mut unsorted = resumed.clone();
+        unsorted.spent.reverse();
+        assert!(!unsorted.bound());
+        let mut repeated = resumed.clone();
+        repeated.spent.push(resumed.spent[2].clone());
+        assert!(!repeated.bound());
+        let mut garbled = resumed;
+        garbled.spent[0].attempt = "not an attempt".into();
+        assert!(!garbled.bound());
+        assert!(garbled.attempts().is_none());
     }
 }

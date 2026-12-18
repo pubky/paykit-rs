@@ -1258,6 +1258,45 @@ pub fn usage(
     })
 }
 
+/// The attempts a confirmed resume counts spent for good (Paykit spec 8.3, Resuming on
+/// confirmation): every entry of `ledger` that isn't `done`, and every `totals.failed`
+/// item, each with its obligation, in ledger order. A `done` entry already spends.
+pub fn unsettled_attempts(ledger: &Ledger) -> Vec<(AttemptId, [u8; 32])> {
+    ledger
+        .entries
+        .iter()
+        .filter(|entry| entry.outcome != Some(EntryOutcome::Done))
+        .map(|entry| (entry.attempt_id, entry.obligation))
+        .chain(
+            ledger
+                .failed
+                .iter()
+                .map(|item| (item.attempt_id, item.obligation)),
+        )
+        .collect()
+}
+
+/// The usage a resume after a restore shows its user at time `t` (Paykit spec 8.3, Resuming
+/// on confirmation): [`usage`] with every attempt of [`unsettled_attempts`] counted spent,
+/// an entry in the lifetime amount and in the periods of its own `at`, a `totals.failed`
+/// item in the lifetime amount, whatever its claim or the payment method shows.
+///
+/// # Errors
+///
+/// As [`usage`]: [`Error::Invalid`] for a ledger that isn't valid against the terms, or a
+/// sum that overflows.
+pub fn resume_usage(terms: &AllowanceTerms, ledger: &Ledger, t: u64) -> Result<Usage> {
+    let spent = AttemptEvidence {
+        paid: true,
+        ..AttemptEvidence::default()
+    };
+    let evidence: HashMap<_, _> = unsettled_attempts(ledger)
+        .into_iter()
+        .map(|(attempt, _)| (attempt, spent))
+        .collect();
+    usage(terms, ledger, &evidence, t)
+}
+
 /// A limit of Allowance terms that refuses a payment (Paykit wire 5.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitKind {
@@ -2521,6 +2560,73 @@ mod tests {
             check_limits(&terms, &other_usage, &one),
             Err(LimitKind::InconsistentUsage)
         );
+    }
+
+    #[test]
+    fn test_resume_usage_counts_every_unsettled_attempt_spent() {
+        // Every entry that isn't `done` spends in its own period and the lifetime amount, and
+        // every `totals.failed` item in the lifetime amount (Paykit spec 8.3, Resuming on
+        // confirmation); ordinary usage releases the failures.
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let mut l = ledger(vec![
+            entry(
+                1,
+                "0.001",
+                "2026-02-28T01:00:00.000Z",
+                Some(EntryOutcome::Done),
+            ),
+            entry(
+                2,
+                "0.002",
+                "2026-02-28T02:00:00.000Z",
+                Some(EntryOutcome::Failed),
+            ),
+            entry(3, "0.003", "2026-02-28T03:00:00.000Z", None),
+            entry(
+                4,
+                "0.004",
+                "2026-02-27T00:00:00.000Z",
+                Some(EntryOutcome::Failed),
+            ),
+        ]);
+        l.failed.push(CompactedFailed {
+            obligation: [6; 32],
+            attempt_id: AttemptId::from_bytes([6; 16]),
+            value: Decimal::parse("0.005").unwrap(),
+        });
+        let at = t("2026-03-01T00:00:00.000Z");
+        let ordinary = usage(&terms, &l, &HashMap::new(), at).unwrap();
+        assert_eq!(ordinary.lifetime().as_str(), "0.004");
+        assert_eq!(ordinary.released(), 2);
+        let resumed = resume_usage(&terms, &l, at).unwrap();
+        assert_eq!(
+            (
+                resumed.lifetime().as_str(),
+                resumed.periods()[0].amount().as_str(),
+                resumed.periods()[0].count(),
+                resumed.spent(),
+                resumed.released(),
+                resumed.reserved()
+            ),
+            ("0.015", "0.006", 3, 4, 0, 0)
+        );
+        let id = |n: u8| (AttemptId::from_bytes([n; 16]), [n; 32]);
+        assert_eq!(
+            unsettled_attempts(&l),
+            vec![id(2), id(3), id(4), id(6)],
+            "a `done` entry already spends"
+        );
+    }
+
+    #[test]
+    fn test_resume_usage_refuses_an_invalid_ledger() {
+        let terms = AllowanceTerms::from_json(&terms()).unwrap();
+        let mut e = entry(1, "0.01", "2026-02-27T00:00:00.000Z", None);
+        e.asset = Asset::parse("usd").unwrap();
+        assert!(resume_usage(&terms, &ledger(vec![e]), 0).is_err());
+        let mut huge = ledger(vec![entry(1, "1", "2026-02-27T00:00:00.000Z", None)]);
+        huge.spent = Some(Decimal::from_scaled(u128::MAX));
+        assert!(resume_usage(&terms, &huge, t("2026-03-01T00:00:00.000Z")).is_err());
     }
 
     #[test]

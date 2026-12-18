@@ -51,6 +51,11 @@ pub(super) struct ReconciledLedger {
     pub(super) at: u64,
     pub(super) compaction: Option<LedgerCompaction>,
     pub(super) at_initial_ledger: bool,
+    /// The obligations a confirmed resume holds from automatic payment: those of the
+    /// attempts it counted spent for good, and of each attempt another installation of this
+    /// App ID wrote after it that isn't `done` (Paykit spec 8.3, Resuming on confirmation;
+    /// Doubtful obligations).
+    pub(super) resume_held: std::collections::HashSet<[u8; 32]>,
 }
 
 fn compacted_transfer_matches(
@@ -513,16 +518,20 @@ impl Paykit {
 
     /// Reconcile this app's accepted Allowance ledger (Paykit spec 8.3). Returns the verified
     /// usage, counting outstanding reservations in full. When the wallet gives no complete
-    /// account history, an executor never restored that has held every grant of the
-    /// Allowance counts from its own method's lookups (Own lookups outside a restore); when
-    /// it can't, or the current signed grant, ledger and claim cannot be reconciled with its
+    /// account history, an executor never restored, or one whose user confirmed a resume
+    /// since its last restore, that has held every grant of the Allowance counts from its own
+    /// method's lookups (Own lookups outside a restore, Resuming on confirmation); when it
+    /// can't, or the current signed grant, ledger and claim cannot be reconciled with its
     /// checkpoint, automatic use remains held.
     ///
     /// # Errors
     ///
-    /// The stored or signed evidence cannot be read, the client raises a rollback alarm,
-    /// or the service or storage operation fails. A successful reconciliation durably
-    /// accepts the complete current ledger before reporting its usage.
+    /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] for an executor restored
+    /// without a complete history until its user confirms a resume
+    /// ([`Paykit::allowance_resume`]), or restored behind its own ledger. The stored or
+    /// signed evidence cannot be read, the client raises a rollback alarm, or the service or
+    /// storage operation fails. A successful reconciliation durably accepts the complete
+    /// current ledger before reporting its usage.
     pub async fn reconcile_allowance(&mut self, record: &[u8; 32]) -> Result<Option<Usage>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -890,7 +899,26 @@ impl Paykit {
             .map(|(id, _)| id)
             .filter(|id| !listed.contains(id))
             .collect();
-        let result = |usage, ledger, grant, compaction, facts| ReconciledLedger {
+        // A confirmed resume since the last restore: what it counted spent for good is spent
+        // whatever is read, and the executor's own lookups answer for the attempts this
+        // installation journaled after it (Paykit spec 8.3, Resuming on confirmation).
+        let resume = match checkpoint
+            .resumed
+            .as_ref()
+            .filter(|resumed| resumed.current)
+        {
+            Some(resumed) => Some(resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?),
+            None => None,
+        };
+        let mut resume_held: std::collections::HashSet<[u8; 32]> = resume
+            .iter()
+            .flatten()
+            .map(|(_, obligation)| *obligation)
+            .collect();
+        let resume_spent: std::collections::HashSet<_> =
+            resume.iter().flatten().map(|(id, _)| *id).collect();
+        let result = |usage, ledger, grant, compaction, facts, resume_held| ReconciledLedger {
+            resume_held,
             signers,
             facts,
             applied_proposals: applied_proposals.suffixes,
@@ -932,13 +960,15 @@ impl Paykit {
                 exact_grant,
                 compaction,
                 Default::default(),
+                resume_held,
             )));
         }
         // The account-wide history when the method gives one; else, for an executor never
-        // restored that has held every grant of the Allowance, its own method's answer for
-        // each attempt its ledger lists (Paykit spec 8.3, Own lookups outside a restore). A
-        // restored executor needs the account-wide history (Paykit spec 8.3, Resuming the
-        // same executor). This version writes no repair.
+        // restored, or confirmed resumed since its last restore, that has held every grant of
+        // the Allowance, its own method's answer for each attempt its ledger lists (Paykit
+        // spec 8.3, Own lookups outside a restore). A restored executor needs the
+        // account-wide history (Paykit spec 8.3, Resuming the same executor) or its user's
+        // confirmation (Resuming on confirmation). This version writes no repair.
         let own_grants = accepted
             .record
             .grants
@@ -947,10 +977,26 @@ impl Paykit {
         let mut own_lookups = false;
         let inventory = match wallet_history(&*self.rail, self.identity()).await {
             Some(Some(inventory)) => Some(inventory),
-            Some(None) if !checkpoint.restored && own_grants => {
+            Some(None) if (!checkpoint.restored || resume.is_some()) && own_grants => {
                 own_lookups = true;
-                self.own_attempts_inventory(&proposed.terms.asset, &ledger)
+                let resumed = resume.as_ref().map(|_| &resume_spent);
+                match Box::pin(self.own_attempts_inventory(&proposed.terms.asset, &ledger, resumed))
                     .await?
+                {
+                    Some((inventory, others)) => {
+                        resume_held.extend(others);
+                        Some(inventory)
+                    }
+                    None => None,
+                }
+            }
+            // Held until the user confirms a resume, where one can be offered: the host
+            // learns so, and how to go on (Paykit spec 8.3, Resuming on confirmation).
+            Some(None) if own_grants => {
+                return Err(crate::Refusal::HeldForUser(
+                    crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                )
+                .into())
             }
             Some(None) | None => None,
         };
@@ -994,6 +1040,10 @@ impl Paykit {
         // counts as sighted ([`skips_claim_read`]). This rests on a `done` entry counting
         // spent whatever is seen: the skip can lift a hold, never lower the usage counted
         // (Paykit spec 8.3).
+        //
+        // An attempt a confirmed resume counted spent for good is one too: it spends whatever
+        // its claim, a lookup or a proof shows, and needs no read (Paykit spec 8.3, Resuming
+        // on confirmation).
         let settled: std::collections::HashSet<_> = ledger
             .entries
             .iter()
@@ -1003,9 +1053,16 @@ impl Paykit {
                     handed_off.contains_key(&entry.attempt_id),
                     checkpoint.restored,
                     held.get(&entry.attempt_id).and_then(Option::as_ref),
-                )
+                ) || resume_spent.contains(&entry.attempt_id)
             })
             .map(|entry| entry.attempt_id)
+            .chain(
+                ledger
+                    .failed
+                    .iter()
+                    .map(|item| item.attempt_id)
+                    .filter(|id| resume_spent.contains(id)),
+            )
             .collect();
         let mut settled_payments = Vec::new();
         let entries: Vec<_> = ledger
@@ -1496,6 +1553,7 @@ impl Paykit {
             exact_grant,
             compaction,
             writes,
+            resume_held,
         )))
     }
 }

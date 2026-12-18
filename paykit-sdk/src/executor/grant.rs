@@ -375,6 +375,7 @@ impl Paykit {
             allowance_id: view.allowance_id.as_str().into(),
             later: None,
             signers: Default::default(),
+            resumed: None,
             grant: GrantEvidence::AwaitingProof {
                 value_hash: hash(&value),
             },
