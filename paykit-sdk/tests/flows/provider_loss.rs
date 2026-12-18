@@ -4646,3 +4646,34 @@ async fn test_provider_loss_floor_upload_seen_only_in_a_listing_shows_no_generat
     );
     assert!(w.rail.all_pay_calls().is_empty());
 }
+
+#[tokio::test]
+async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
+    // Paykit spec 7.3: a statement is about the loss kept when it was given. A store holding
+    // that loss's window and statement with a newer loss recorded (`rl`), as another build's
+    // in-place restore leaves it, follows the recorded loss: the statement goes, and the
+    // obligation is in doubt again for a payment by hand.
+    let (w, mut wallet, request, statement) = loss_with_statement().await;
+    assert_eq!(kept_loss(&wallet).await.generation(), 2);
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"rl".to_vec(),
+                value: br#"{"v":3,"d":3}"#.to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    w.clock.advance_ms(60_000);
+    declare_second_loss(&w);
+    follow_loss(&mut wallet).await;
+    assert_eq!(kept_loss(&wallet).await.generation(), 3);
+    let left = wallet.app().protocol_scan("paykit", b"pn/").await.unwrap();
+    assert!(left.is_empty(), "{left:?} kept of {statement:?}");
+    let options = crate::common::over_hold(&wallet, &request).await;
+    let again = wallet.pay_request(&request, options).await.outcome;
+    assert_eq!(shown_generation(&doubt_of(&again)), 3, "{again:?}");
+    assert_eq!(executions(&w), 0);
+}

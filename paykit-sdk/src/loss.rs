@@ -7,7 +7,7 @@
 //! ([`LossBoundary`], `p/pl`): the generation recovered at, the declaration time and the end
 //! of the residual window. The app keeps it as soon as the client's registration at the new
 //! service has measured it, and the protocol's loss step writes it again with the loss's
-//! re-sends, in their one commit, both through one writer ([`loss_writes`]); a newer loss
+//! re-sends, in their one commit, both through [`loss_writes`]'s writes; a newer loss
 //! replaces it and drops the user's statements about the older one, an older one leaves it.
 //! A backup carries it, with those statements; an app restored from a backup taken before it
 //! learned of the loss writes it again when it follows the loss. While the client follows a
@@ -249,11 +249,14 @@ pub(crate) fn loss_writes(
         .map_err(crate::protocol::view_failure)
 }
 
-/// The one writer of the loss window an app keeps (Paykit spec 7.3; Paykit wire 5.6,
-/// Rewriting the floor): `boundary`, a loss followed, over `kept` and `recorded`, the
-/// boundary and the recorded loss kept before it, with `floor`'s loss bound raised to it.
-/// The protocol's loss step writes through it, and so does the keep of a window the client
-/// has measured before that step runs ([`Paykit::keep_added_app_loss`]).
+/// The writes of a loss this app followed (Paykit spec 7.3; Paykit wire 5.6, Rewriting the
+/// floor): `boundary` over `kept` and `recorded`, the boundary and the recorded loss kept
+/// before it ([`writes_over`]), with `floor`'s loss bound raised to it. The protocol's loss
+/// step writes through it, and so does the keep of a window the client has measured before
+/// that step runs ([`Paykit::keep_added_app_loss`]). An app added after a loss writes its
+/// boundary and recorded loss through [`writes_over`] alone: it followed no loss, so it has
+/// no loss bound and never rewrites the floor for it. A restore writes the three by its own
+/// merge, each never lowered ([`restored_loss`]).
 fn window_writes(
     kept: Option<LossBoundary>,
     recorded: Option<u64>,
@@ -285,9 +288,11 @@ fn bound_kept(
 }
 
 /// The writes of [`loss_writes`] for `boundary`, the loss followed, over `kept`, the boundary
-/// kept before it, and `recorded`, the loss recorded, each judged by itself: the newer of
-/// the two decides (Paykit spec 6, 7.3). The one window the app keeps is the later of
-/// theirs, never moved earlier.
+/// kept before it, and `recorded`, the loss recorded (Paykit spec 6, 7.3). A loss older than
+/// the newer of the two writes nothing. The user's statements are about the boundary kept,
+/// never the recorded loss: they stay only when `kept` is of the generation written, and go
+/// in every other case, with no boundary kept too. The one window the app keeps is the
+/// later of theirs, never moved earlier.
 fn writes_over(
     kept: Option<LossBoundary>,
     recorded: Option<u64>,
@@ -298,9 +303,10 @@ fn writes_over(
     // The recorded loss, never lowered: an older loss writes nothing at all.
     let recorded_put = || state::local_put(key::LOSS_RECORDED, &boundary.generation);
     let newest = kept.map(|kept| kept.generation).max(recorded);
+    let same_kept = kept.is_some_and(|kept| kept.generation == boundary.generation);
     Ok(match newest {
         Some(newest) if newest > boundary.generation => Vec::new(),
-        Some(newest) if newest == boundary.generation => vec![put()?, recorded_put()?],
+        _ if same_kept => vec![put()?, recorded_put()?],
         _ => vec![
             put()?,
             recorded_put()?,
@@ -580,8 +586,8 @@ impl Paykit {
     /// measured it, before the protocol's loss step runs (Paykit spec 7.3: the window an
     /// app knows is kept, in its backup too). The client's backup leaves out a recovery
     /// before that step, so a backup or an in-place restore meanwhile would otherwise lose
-    /// the window. Written by the one writer of the window ([`window_writes`]); the step
-    /// then finds the same loss kept and keeps the user's statements about it.
+    /// the window. Written as the loss step writes it ([`window_writes`]); the step then
+    /// finds the same loss kept and keeps the user's statements about it.
     ///
     /// # Errors
     ///
@@ -1055,12 +1061,18 @@ mod tests {
     #[test]
     fn test_loss_writes_judge_the_recorded_loss_by_itself() {
         // Paykit spec 6, 7.3: a recorded loss newer than the one followed writes nothing,
-        // with no boundary kept too; one at the same generation keeps the statements.
+        // with no boundary kept too.
         assert!(writes_over(None, Some(3), at(2)).unwrap().is_empty());
         assert!(writes_over(Some(at(2)), Some(3), at(2)).unwrap().is_empty());
+        // The statements are about the boundary kept: with none kept, or an older one kept
+        // under a newer recorded loss, they go.
         assert_eq!(
             writes_over(None, Some(2), at(2)).unwrap(),
-            vec![put(at(2)), recorded(at(2))]
+            vec![put(at(2)), recorded(at(2)), statements_dropped()]
+        );
+        assert_eq!(
+            writes_over(Some(at(2)), Some(3), at(3)).unwrap(),
+            vec![put(at(3)), recorded(at(3)), statements_dropped()]
         );
         assert_eq!(
             writes_over(None, Some(1), at(2)).unwrap(),
