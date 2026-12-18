@@ -594,6 +594,66 @@ impl AllowanceReservation {
         Ok(())
     }
 
+    /// Refuse an automatic payment of `obligation` while an attempt of it the ledger lists is
+    /// still pending at the payment method, as this read found it
+    /// ([`ReconciledLedger::pending_at_method`]): its money may still move, whatever a lookup
+    /// of it answered, so no attempt of the obligation is opened or handed off automatically
+    /// meanwhile (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending
+    /// holds a failure).
+    ///
+    /// `own` is the attempt a renewed first handoff is about to hand off, `None` at an
+    /// opening. That attempt is still unsubmitted, yet the method may already list it
+    /// pending: a host can record its own funding before it asks for the handoff, as a swap
+    /// does. Its own listing never holds it; every other attempt of the obligation still
+    /// does. At an opening no attempt of the obligation is excluded.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::MayBePaid`], as any doubt refuses an automatic payment: it holds, and the
+    /// payment goes once the method no longer reports the earlier attempt pending.
+    pub(crate) fn refuse_pending_at_method(
+        &self,
+        obligation: &[u8; 32],
+        own: Option<&paykit_lib::AttemptId>,
+    ) -> Result<()> {
+        let pending = &self.checked.pending_at_method;
+        if super::restore::ledger_attempts(&self.checked.ledger)
+            .into_iter()
+            .any(|(id, of)| &of == obligation && Some(&id) != own && pending.contains(&id))
+        {
+            return Err(Refusal::MayBePaid {
+                reason: "Paykit spec 7.1, 8.3: an earlier attempt's payment is still pending at the payment method".into(),
+                doubt: None,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Check the limits again for the attempt `attempt`, reserved in this read's ledger,
+    /// as its reservation was checked ([`check_spend_limits`]): against the usage without
+    /// its own entry, so it counts once. Usage that can't hold the entry reserved, or a
+    /// ledger that doesn't list it, holds the payment (Paykit spec 7.2 step 1, 8.3).
+    pub(crate) fn limits_hold_own(&self, attempt: &paykit_lib::AttemptId) -> Result<()> {
+        let unaccounted = || {
+            crate::PaykitError::from(execution_held(
+                "the attempt's reservation isn't accounted for under this Allowance",
+            ))
+        };
+        let checked = &self.checked;
+        let own = checked
+            .ledger
+            .entries
+            .iter()
+            .find(|entry| &entry.attempt_id == attempt)
+            .ok_or_else(unaccounted)?;
+        let others = checked
+            .usage
+            .without_reserved(own, checked.at)
+            .map_err(|_| unaccounted())?;
+        check_spend_limits(&checked.terms, &others, &own.value)
+    }
+
     pub(crate) fn active_window(&self) -> Option<Condition> {
         let terms = &self.checked.terms;
         let start = terms.active_from.as_ref().map(|t| t.ms());
@@ -805,13 +865,10 @@ impl Paykit {
         }
         let id = under.id()?;
         let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
-        // The ledger's own lookups leave this attempt's journal entry to this write: the
-        // caller holds the entry and writes it back after. A payment that read shows made is
-        // still kept as seen, and no `failed` goes into the ledger for it.
-        let base = {
-            let _writing = self.writing_outcome.start(entry.attempt()?);
-            Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await
-        };
+        // A payment the ledger's own lookups show made is kept as seen, with its proof, and
+        // no `failed` goes into the ledger for it; the caller then writes nothing of the
+        // failure (Paykit spec 7.2, "Failed means definitively not paid").
+        let base = Box::pin(self.executor_base(&key, LedgerRead::Outcome)).await;
         let Some(mut checked) = base? else {
             return Ok(batch);
         };
@@ -973,13 +1030,83 @@ impl Paykit {
                 return Ok(true);
             }
         } else if checked.revision != under.revision() || !self.consents(&key).await? {
+            // A first handoff that ends a wait goes on no Allowance the fresh read shows
+            // conflicted or ended, such as by another own app, and the wait ends with it
+            // (Paykit spec 7.2 step 1, 8.3).
+            let renewed = matches!(
+                kind,
+                Handoff::First {
+                    renewed: Some(_),
+                    ..
+                }
+            );
+            if let Some(record) =
+                bind_at(&checked.value, &self.identity(), &entry.payee, &id).filter(|_| renewed)
+            {
+                if record.conflicted.is_some() {
+                    return Err(Refusal::AllowanceConflicted.into());
+                }
+                if record.end.is_some() {
+                    return Err(Refusal::AllowanceEnded.into());
+                }
+            }
             return Ok(true);
         }
-        Ok(self.pause_at(&key).await?.blocks_automatic()
+        if self.pause_at(&key).await?.blocks_automatic()
             || self.pause_at(&ledger_key).await?.blocks_automatic()
             || self
                 .executor_replies_pending(&key, &entry.payee, &id, repeat)
-                .await?)
+                .await?
+        {
+            return Ok(true);
+        }
+        if !matches!(
+            kind,
+            Handoff::First {
+                renewed: Some(_),
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        // A first handoff that ends a wait reads the account inventory as the attempt's
+        // opening did, through the same reservation: an earlier attempt of the obligation it
+        // shows paid ends the wait, one it shows still pending holds it, whatever a lookup of
+        // that attempt answered, and an inventory that can't be read holds it (Paykit spec
+        // 7.1, No new attempt once paid; 7.2, "a payment reported failed may still complete").
+        let checked = match Box::pin(self.paying_base(&key, LedgerRead::Inventory)).await {
+            Ok(Some(checked)) => checked,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                return Ok(true);
+            }
+        };
+        let reservation = AllowanceReservation { key, id, checked };
+        match reservation.refuse_seen_paid(self, &entry.obligation).await {
+            Ok(()) => {}
+            Err(error @ crate::PaykitError::Refused(Refusal::AlreadyPaid)) => return Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                return Ok(true);
+            }
+        }
+        let own = entry.attempt()?;
+        if reservation
+            .refuse_pending_at_method(&entry.obligation, Some(&own))
+            .is_err()
+        {
+            return Ok(true);
+        }
+        match reservation.limits_hold_own(&own) {
+            Ok(()) => Ok(false),
+            // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
+            Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),
+            Err(error) => {
+                crate::pay::unless_stop(error)?;
+                Ok(true)
+            }
+        }
     }
 
     async fn executor_replies_pending(

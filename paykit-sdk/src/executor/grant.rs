@@ -220,7 +220,8 @@ impl Paykit {
             }
             // A missed inbox entry can hold an already handed off attempt. The user can
             // renew its consent against the exact ledger this installation incorporated.
-            // Every new reservation still needs the method's complete history.
+            // Every new reservation still needs verified usage: the method's complete history,
+            // or, for an executor never restored, its own lookups (Paykit spec 8.3).
             let renews_known_consent = matches!(
                 consent.consent,
                 Consent::Held {

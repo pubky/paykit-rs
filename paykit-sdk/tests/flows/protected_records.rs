@@ -25,7 +25,9 @@ use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut};
 use pubky_dispatch_core::records::{Inbox, CLOCK_TOLERANCE_MS};
 use pubky_dispatch_core::sealed::SealedValue;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{
+    draft, inject_raw_value, receive_two_payer_requests, request_from, store, World,
+};
 
 /// All ten Paykit collection names (Paykit spec 6, Paykit wire 5.1) that must never appear
 /// on the Dispatch wire (Dispatch spec 13.3).
@@ -209,6 +211,70 @@ async fn inject_proved_delete(
     signer.dispatch().app_op(&pruner_keys, op).unwrap();
 }
 
+/// The opened value `app` holds at `target`.
+async fn record_bytes(app: &Paykit, target: &RecordTarget) -> Vec<u8> {
+    let key = app.app().record_key(target).unwrap();
+    let held = app.app().shared_record(&key).await.unwrap().unwrap();
+    held.content.value().unwrap().to_vec()
+}
+
+/// Assert that a readable value at the wrong key was refused without becoming the seen mark.
+pub(crate) async fn assert_wrong_key_refused(reader: &Paykit, target: &RecordTarget) {
+    let key = reader.app().record_key(target).unwrap();
+    let flagged = reader.app().flagged_writes().await.unwrap();
+    let seen = reader.app().record_seen(&key).await.unwrap();
+    assert_eq!((flagged.len(), seen), (1, None), "{flagged:?}");
+    let held = reader.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.authenticated && held.flagged,
+        "wrong-key writer was not flagged: {held:?}"
+    );
+    assert!(
+        matches!(
+            &held.content,
+            RecordContent::Unreadable(pubky_dispatch_client::app::Unopened::Refused)
+        ),
+        "wrong-key value was not retained as refused: {held:?}"
+    );
+}
+
+/// Assert that the natural-key control or legitimate successor is live and seen.
+pub(crate) async fn assert_value_accepted(reader: &Paykit, target: &RecordTarget, value: &[u8]) {
+    let key = reader.app().record_key(target).unwrap();
+    let held = reader.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.authenticated && !held.flagged && !held.not_taken,
+        "bound value was not accepted: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(value));
+    assert_eq!(
+        reader.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(value)
+    );
+}
+
+/// Assert that `app`'s own write of `value` at `target` is refused before anything is signed.
+pub(crate) async fn assert_local_write_refused(
+    w: &World,
+    signer: &TestSigner,
+    app: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+) {
+    let key = app.app().record_key(target).unwrap();
+    let writes = w.record_writes(signer, &key);
+    let error = app
+        .app_mut()
+        .put_record(target, value, Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(ClientRefusal::Usage(_))),
+        "{error:?}"
+    );
+    assert_eq!(w.record_writes(signer, &key), writes);
+}
+
 /// Assert that local delete is refused with `Usage` and an authorized out-of-band delete
 /// (writer holding `paykit_prune`) is refused by the v0.2 reader without raising
 /// `Alarm::Rollback`: the verified copy stays intact, the writer is flagged, and a follow-up
@@ -370,6 +436,477 @@ async fn test_protected_records_refuse_local_and_authorized_delete_without_alarm
         assert_protected_record_guards(&w.alice, &mut wallet, &target, &natural, "pruner-list")
             .await;
     }
+}
+
+async fn payment_list_fixture() -> (
+    World,
+    Paykit,
+    Paykit,
+    Paykit,
+    RecordTarget,
+    RecordTarget,
+    Vec<u8>,
+    Vec<u8>,
+) {
+    let w = World::new();
+    let mut source = w.wallet("source").await;
+    let writer = w.wallet("writer").await;
+    let mut shop = w.shop().await;
+    let second = w
+        .join(
+            &w.bob,
+            "second",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    source.app_mut().invite(&w.bob_id()).await.unwrap();
+    w.list_to_alice(
+        &mut shop,
+        &[source.app_id()],
+        paykit_lib::ListVersion::new(1, 1).unwrap(),
+    )
+    .await;
+    let mut endpoints = std::collections::BTreeMap::new();
+    endpoints.insert(
+        crate::common::endpoint("btc-lightning-bolt12"),
+        paykit_lib::bodies::ListEndpoint {
+            payload: PaymentEndpointPayload::new("lno1second").unwrap(),
+            single_use: false,
+        },
+    );
+    let body = paykit_lib::bodies::PrivatePaymentList {
+        version: paykit_lib::ListVersion::new(1, 1).unwrap(),
+        payment_endpoints: endpoints,
+        expires_at: w.clock.now_ms() + 30 * 24 * crate::common::HOUR_MS,
+    }
+    .to_body()
+    .unwrap();
+    w.inject(
+        &w.bob,
+        "second",
+        &w.alice,
+        &[source.app_id()],
+        "paykit.private_payment_list",
+        Vec::new(),
+        body,
+    );
+    source.receive(None).await.unwrap();
+
+    let target_of = |app_id: &[u8; 16]| {
+        RecordTarget::new(
+            DispatchCollection::new(
+                Collection::PaymentLists.name(),
+                Collection::PaymentLists.fixed_policy(),
+            ),
+            &natural_key::payment_list(&w.bob_id(), app_id),
+        )
+    };
+    let natural = target_of(&shop.app_id());
+    let wrong = target_of(&second.app_id());
+    let foreign = record_bytes(&source, &natural).await;
+    let legitimate = record_bytes(&source, &wrong).await;
+    assert_ne!(foreign, legitimate);
+    (
+        w, source, writer, second, natural, wrong, foreign, legitimate,
+    )
+}
+
+#[tokio::test]
+async fn test_protected_payment_list_at_another_natural_key_refused_without_seen_mark() {
+    let (w, mut source, mut writer, _, natural, wrong, foreign, legitimate) =
+        payment_list_fixture().await;
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    let mut reader = w.wallet("reader").await;
+    reader.receive(None).await.unwrap();
+    assert_wrong_key_refused(&reader, &wrong).await;
+    assert_value_accepted(&reader, &natural, &foreign).await;
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    reader.receive(None).await.unwrap();
+    assert_value_accepted(&reader, &wrong, &legitimate).await;
+    assert_local_write_refused(&w, &w.alice, &mut source, &wrong, &foreign).await;
+}
+
+#[tokio::test]
+async fn test_protected_payer_activity_at_another_natural_key_refused_without_seen_mark() {
+    let w = World::new();
+    let _shop = w.shop().await;
+    let mut source = w.wallet("source").await;
+    let mut writer = w.wallet("writer").await;
+    let (first_ref, second_ref) = receive_two_payer_requests(&w, &mut source).await;
+    let natural = crate::outcome_record::payer_record(&first_ref);
+    let wrong = crate::outcome_record::payer_record(&second_ref);
+    let foreign = record_bytes(&source, &natural).await;
+    let legitimate = record_bytes(&source, &wrong).await;
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &foreign).await;
+    let mut reader = w.wallet("reader").await;
+    reader.receive(None).await.unwrap();
+    assert_wrong_key_refused(&reader, &wrong).await;
+    assert_value_accepted(&reader, &natural, &foreign).await;
+
+    inject_raw_value(&w.alice, "writer", &mut writer, &wrong, &legitimate).await;
+    reader.receive(None).await.unwrap();
+    assert_value_accepted(&reader, &wrong, &legitimate).await;
+    assert_local_write_refused(&w, &w.alice, &mut source, &wrong, &foreign).await;
+}
+
+async fn payee_activity_at_another_natural_key(label: Option<Label>) {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let scopes = || match &label {
+        Some(label) => AppScopes::new().request_label(label).build().unwrap(),
+        None => AppScopes::new().request().build().unwrap(),
+    };
+    let mut source = w.join(&w.bob, "source", scopes()).await;
+    let mut writer = w.join(&w.bob, "writer", scopes()).await;
+    let request = |reference: &str| {
+        let mut body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": reference,
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+        });
+        if let Some(label) = &label {
+            body["label"] = serde_json::Value::String(label.as_str().to_owned());
+        }
+        source
+            .app()
+            .sign_message(pubky_dispatch_client::app::OutgoingMessage::new(
+                w.alice_id(),
+                "paykit.payment_request",
+                body.as_object().cloned().unwrap(),
+            ))
+            .unwrap()
+    };
+    let first = request("order-first");
+    let second = request("order-second");
+    let target_of = |hash: &[u8; 32]| {
+        RecordTarget::new(
+            DispatchCollection::new(
+                Collection::PayeeActivity.name(),
+                Collection::PayeeActivity.policy(label.as_ref()),
+            ),
+            &natural_key::request_record(&w.bob_id(), hash),
+        )
+    };
+    let natural = target_of(&first.hash());
+    let wrong = target_of(&second.hash());
+    for (signed, target) in [(&first, &natural), (&second, &wrong)] {
+        let copy = paykit_lib::records::StoredMessage::new(
+            w.bob_id(),
+            source.app().cert().signed(),
+            signed.plaintext().clone(),
+            None,
+            &w.alice_id(),
+        )
+        .unwrap();
+        let mut record = paykit_lib::records::ActivityRecord::new(
+            paykit_lib::records::ActivitySide::Payee,
+            w.alice_id(),
+        );
+        record.msg_ids = vec![copy.message().msg_id.clone()];
+        record.request = Some(copy);
+        let value = record.to_json().unwrap();
+        let entry = source
+            .app_mut()
+            .record_op(target, Some(&value), Vec::new())
+            .await
+            .unwrap();
+        source
+            .app_mut()
+            .submit_batch(pubky_dispatch_client::app::OpBatch::for_protocol("paykit").entry(entry))
+            .await
+            .unwrap();
+    }
+    let foreign = record_bytes(&source, &natural).await;
+    let legitimate = record_bytes(&source, &wrong).await;
+
+    inject_raw_value(&w.bob, "writer", &mut writer, &wrong, &foreign).await;
+    let mut reader = w.join(&w.bob, "reader", scopes()).await;
+    reader.receive(None).await.unwrap();
+    assert_wrong_key_refused(&reader, &wrong).await;
+    assert_value_accepted(&reader, &natural, &foreign).await;
+
+    inject_raw_value(&w.bob, "writer", &mut writer, &wrong, &legitimate).await;
+    reader.receive(None).await.unwrap();
+    assert_value_accepted(&reader, &wrong, &legitimate).await;
+    assert_local_write_refused(&w, &w.bob, &mut source, &wrong, &foreign).await;
+}
+
+#[tokio::test]
+async fn test_protected_payee_activity_at_another_natural_key_refused_without_seen_mark() {
+    payee_activity_at_another_natural_key(None).await;
+}
+
+#[tokio::test]
+async fn test_protected_labelled_payee_activity_at_another_natural_key_refused_without_seen_mark() {
+    payee_activity_at_another_natural_key(Some(Label::parse("shop1").unwrap())).await;
+}
+
+#[tokio::test]
+async fn test_protected_labelled_payee_activity_payer_message_of_another_label_refused() {
+    let w = World::new();
+    let _wallet = w.wallet("wallet").await;
+    let payer = w.wallet("payer").await;
+    let mut source = w.shop().await;
+    let scopes = || AppScopes::new().request().build().unwrap();
+    let mut writer = w.join(&w.bob, "writer", scopes()).await;
+    let label = Label::parse("shop1").unwrap();
+    let body = serde_json::json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "order-labelled",
+        "proposal_expires_at": null,
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "label": label.as_str(),
+    });
+    let request = source
+        .app()
+        .sign_message(pubky_dispatch_client::app::OutgoingMessage::new(
+            w.alice_id(),
+            "paykit.payment_request",
+            body.as_object().cloned().unwrap(),
+        ))
+        .unwrap();
+    let target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.policy(Some(&label)),
+        ),
+        &natural_key::request_record(&w.bob_id(), &request.hash()),
+    );
+    let stored_request = paykit_lib::records::StoredMessage::new(
+        w.bob_id(),
+        source.app().cert().signed(),
+        request.plaintext().clone(),
+        None,
+        &w.alice_id(),
+    )
+    .unwrap();
+    // The request alone, then with the payer's acceptance under `label`.
+    let record = |label: Option<&str>| {
+        let mut record = paykit_lib::records::ActivityRecord::new(
+            paykit_lib::records::ActivitySide::Payee,
+            w.alice_id(),
+        );
+        record.msg_ids = vec![stored_request.message().msg_id.clone()];
+        record.request = Some(stored_request.clone());
+        if let Some(label) = label {
+            let mut outgoing = pubky_dispatch_client::app::OutgoingMessage::new(
+                w.bob_id(),
+                "paykit.payment_request_acceptance",
+                serde_json::json!({ "label": label })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            );
+            outgoing.refs.push(request.hash());
+            let signed = payer.app().sign_message(outgoing).unwrap();
+            let response = paykit_lib::records::StoredMessage::new(
+                w.alice_id(),
+                payer.app().cert().signed(),
+                signed.plaintext().clone(),
+                None,
+                &w.bob_id(),
+            )
+            .unwrap();
+            record.msg_ids.push(response.message().msg_id.clone());
+            record.response = Some(response);
+        }
+        record.to_json().unwrap()
+    };
+    let requested = record(None);
+    let mislabelled = record(Some("shop2"));
+    let accepted = record(Some(label.as_str()));
+    source
+        .app_mut()
+        .put_record(&target, &requested, Vec::new())
+        .await
+        .unwrap();
+    let mut reader = w.join(&w.bob, "reader", scopes()).await;
+    reader.receive(None).await.unwrap();
+    assert_value_accepted(&reader, &target, &requested).await;
+
+    // Over the record the reader has seen, the other label's acceptance is refused and its
+    // writer shown, and the record keeps what the reader trusts.
+    inject_raw_value(&w.bob, "writer", &mut writer, &target, &mislabelled).await;
+    reader.receive(None).await.unwrap();
+    let key = reader.app().record_key(&target).unwrap();
+    let held = reader.app().shared_record(&key).await.unwrap().unwrap();
+    assert!(
+        held.flagged,
+        "another label's acceptance was taken: {held:?}"
+    );
+    assert_eq!(held.content.value(), Some(requested.as_slice()));
+    assert_eq!(
+        reader.app().record_seen(&key).await.unwrap().as_deref(),
+        Some(requested.as_slice())
+    );
+
+    inject_raw_value(&w.bob, "writer", &mut writer, &target, &accepted).await;
+    reader.receive(None).await.unwrap();
+    assert_value_accepted(&reader, &target, &accepted).await;
+    assert_local_write_refused(&w, &w.bob, &mut source, &target, &mislabelled).await;
+}
+
+/// A payment without a request from alice's wallet to bob's shop, taken by both: the world,
+/// the wallet, the shop, the payer's and the payee's record targets, and their values.
+async fn unrequested_records() -> (
+    World,
+    Paykit,
+    Paykit,
+    RecordTarget,
+    RecordTarget,
+    Vec<u8>,
+    Vec<u8>,
+) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    w.list_to_alice(
+        &mut shop,
+        &[wallet.app_id()],
+        crate::common::list_version(1, 1),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let outcome = wallet
+        .pay_without_request(
+            paykit_sdk::UnrequestedPayment::new(w.bob_id(), crate::common::btc("0.0015"))
+                .with_options(
+                    PayOptions::default()
+                        .with_endpoint(crate::common::endpoint("btc-lightning-bolt12")),
+                ),
+        )
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Paid { attempt_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    shop.receive(None).await.unwrap();
+    let payer_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayerActivity.name(),
+            Collection::PayerActivity.fixed_policy(),
+        ),
+        &natural_key::payer_payment_record(&w.alice_id(), &attempt_id),
+    );
+    let payer_value = record_bytes(&wallet, &payer_target).await;
+    let sale = shop.payee_activity().await.unwrap()[0].record;
+    let held = shop.app().shared_record(&sale).await.unwrap().unwrap();
+    let payee_value = held.content.value().unwrap().to_vec();
+    let record = paykit_lib::records::ActivityRecord::read(
+        &payee_value,
+        &w.bob_id(),
+        paykit_lib::records::ActivitySide::Payee,
+    )
+    .unwrap();
+    let paykit_lib::Body::PaymentProof(proof) = record.proof.as_ref().unwrap().body() else {
+        panic!("the payee's record holds no proof");
+    };
+    let settlement = w
+        .rail
+        .settlement_id(&proof.payment_endpoint_identifier, &proof.proof)
+        .unwrap();
+    let payee_target = RecordTarget::new(
+        DispatchCollection::new(
+            Collection::PayeeActivity.name(),
+            Collection::PayeeActivity.fixed_policy(),
+        ),
+        &natural_key::payee_payment_record(&proof.payment_endpoint_identifier, &settlement),
+    );
+    assert_eq!(shop.app().record_key(&payee_target).unwrap(), sale);
+    (
+        w,
+        wallet,
+        shop,
+        payer_target,
+        payee_target,
+        payer_value,
+        payee_value,
+    )
+}
+
+#[tokio::test]
+async fn test_protected_unrequested_record_without_its_key_member_refused() {
+    let (w, mut wallet, mut shop, payer_target, payee_target, payer_value, payee_value) =
+        unrequested_records().await;
+    // A payer's record of a payment without a request that names no `attempt_id`, and a
+    // payee's that holds no proof: neither names its key (Paykit wire 5.3).
+    let payer_bare = paykit_lib::records::ActivityRecord::new(
+        paykit_lib::records::ActivitySide::Payer,
+        w.bob_id(),
+    )
+    .to_json()
+    .unwrap();
+    let payee_bare = paykit_lib::records::ActivityRecord::new(
+        paykit_lib::records::ActivitySide::Payee,
+        w.alice_id(),
+    )
+    .to_json()
+    .unwrap();
+    let mut payer_writer = w.wallet("writer").await;
+    let mut payee_writer = w
+        .join(
+            &w.bob,
+            "writer",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    inject_raw_value(
+        &w.alice,
+        "writer",
+        &mut payer_writer,
+        &payer_target,
+        &payer_bare,
+    )
+    .await;
+    inject_raw_value(
+        &w.bob,
+        "writer",
+        &mut payee_writer,
+        &payee_target,
+        &payee_bare,
+    )
+    .await;
+    let mut payer_reader = w.wallet("reader").await;
+    let mut payee_reader = w
+        .join(
+            &w.bob,
+            "reader",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    payer_reader.receive(None).await.unwrap();
+    payee_reader.receive(None).await.unwrap();
+    assert_wrong_key_refused(&payer_reader, &payer_target).await;
+    assert_wrong_key_refused(&payee_reader, &payee_target).await;
+
+    // The records' own values are then taken.
+    inject_raw_value(
+        &w.alice,
+        "writer",
+        &mut payer_writer,
+        &payer_target,
+        &payer_value,
+    )
+    .await;
+    inject_raw_value(
+        &w.bob,
+        "writer",
+        &mut payee_writer,
+        &payee_target,
+        &payee_value,
+    )
+    .await;
+    payer_reader.receive(None).await.unwrap();
+    payee_reader.receive(None).await.unwrap();
+    assert_value_accepted(&payer_reader, &payer_target, &payer_value).await;
+    assert_value_accepted(&payee_reader, &payee_target, &payee_value).await;
+    assert_local_write_refused(&w, &w.alice, &mut wallet, &payer_target, &payer_bare).await;
+    assert_local_write_refused(&w, &w.bob, &mut shop, &payee_target, &payee_bare).await;
 }
 
 #[tokio::test]
