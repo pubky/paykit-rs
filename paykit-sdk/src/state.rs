@@ -2506,7 +2506,7 @@ pub(crate) mod key {
     pub(crate) const LISTS_TOLD: &str = "lt";
     /// `lf`: this app's copy of the lists (`fg`, `dl`) may be behind the client's since the
     /// read it is from: a deny list gap told, a read of the lists begun, or a read that may
-    /// have left what the client owes about the lists untold (`Paykit::lists_maybe_untold`).
+    /// have left what the client owes about the lists untold (`Paykit::mark_lists_behind_if_untold`).
     pub(crate) const FLAGGED_BEHIND: &str = "lf";
     pub(crate) const HELD_LISTS: &str = "lh/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";
@@ -3226,7 +3226,7 @@ pub(crate) enum StateKey {
     ListsTold,
     /// `lf`: this app's copy of the lists may be behind the client's since the read it is
     /// from: a deny list gap told, a read of the lists begun, or a read that may have left
-    /// what the client owes about the lists untold (`Paykit::lists_maybe_untold`).
+    /// what the client owes about the lists untold (`Paykit::mark_lists_behind_if_untold`).
     FlaggedBehind,
     /// `lh/<record key>`: a list held over a record that didn't read.
     HeldList([u8; 32]),

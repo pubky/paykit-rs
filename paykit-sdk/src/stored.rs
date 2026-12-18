@@ -1102,7 +1102,7 @@ impl Paykit {
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         // This app's copy of the lists marked behind the client's (`lf`: a deny list gap told
         // since the read the copy is from, or a read that may have left one untold,
-        // `Paykit::lists_maybe_untold`) judges no stored request by the spam rule: with one
+        // `Paykit::mark_lists_behind_if_untold`) judges no stored request by the spam rule: with one
         // waiting, the lists are read once now, so the deny list, the
         // flagged senders and the read's time come from one read. Lists too large for one
         // commit (`receive::lists_not_kept`), or a read that fails, leave the request

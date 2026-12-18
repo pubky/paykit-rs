@@ -1625,6 +1625,10 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
+        // Taken from the read itself, before any later step of this receive can finish the
+        // client's listing (`Paykit::list_records`) and with it the only mark of what the read
+        // skipped (`Paykit::mark_lists_behind_if_untold`).
+        Box::pin(self.mark_lists_behind_if_untold(&report)).await?;
         // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
         if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
             self.own_record_read_owed = false;
@@ -1692,20 +1696,30 @@ impl Paykit {
         Ok(summary.with_record_latch(self.own_record_unknown))
     }
 
-    /// The steps of [`Paykit::after_read`].
-    /// Whether the read that gave `report` may have left untold a deny list gap or change
-    /// the client owes this app, which reads the lists. The client tells what it owes about
-    /// the lists only on a read that goes past its listing and its owed calls: not on one
-    /// that stopped (an owed call or the gap held, or the app no longer current here), nor
-    /// on one whose listing is unfinished or waits for a scope key, which leaves a listing
-    /// owed and the read unstopped. A read that returned an error gives no report, and no
-    /// stored request is judged on it. The client keeps no public mark of an owed gap, so
-    /// these two are what is known.
-    async fn lists_maybe_untold(&self, report: &ReceiveReport) -> Result<bool> {
-        Ok(crate::receive::reads_lists(self.app.cert().scopes())
-            && (report.stopped || self.app.listing_owed().await?))
+    /// Mark this app's copy of the lists behind the client's (`lf`) when the read that gave
+    /// `report` may have left untold a deny list gap or change the client owes this app,
+    /// which reads the lists, as after a read of the lists the host made through the client:
+    /// a stored request is then judged only on the lists read again (Paykit spec 8.1, "When
+    /// it is judged"; `open_requests.rs`).
+    ///
+    /// The client tells what it owes about the lists only on a read that goes past its
+    /// listing and its owed calls: not on one that stopped (an owed call or the gap held, or
+    /// the app no longer current here), nor on one whose listing is unfinished or waits for a
+    /// scope key, which leaves a listing owed and the read unstopped. The client keeps no
+    /// public mark of an owed gap, so these two are what is known, and only right after the
+    /// read: a listing this app finishes later in the receive settles the owed listing and
+    /// leaves the gap untold until the next read. A read that returned an error gives no
+    /// report, and no stored request is judged on it.
+    async fn mark_lists_behind_if_untold(&mut self, report: &ReceiveReport) -> Result<()> {
+        if crate::receive::reads_lists(self.app.cert().scopes())
+            && (report.stopped || self.app.listing_owed().await?)
+        {
+            self.local_put(key::FLAGGED_BEHIND, &true).await?;
+        }
+        Ok(())
     }
 
+    /// The steps of [`Paykit::after_read`].
     async fn after_read_steps(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
         let ReadResult {
             report,
@@ -1846,13 +1860,6 @@ impl Paykit {
         // The entries the client stored for good: their messages, kept above, written into
         // their records as room frees (`stored.rs`), unless the payer's side waits for its
         // scope keys or its listing, as for the payees' cancellations below.
-        // A read that may have left a deny list gap or change the client owes untold, after a
-        // read of the lists the host made through the client, leaves this app's copy behind:
-        // a stored request is judged only on the lists read again (Paykit spec 8.1, "When it
-        // is judged"; `open_requests.rs`).
-        if self.lists_maybe_untold(&report).await? {
-            self.local_put(key::FLAGGED_BEHIND, &true).await?;
-        }
         if !on_heap(|| self.payer_waits(keys)).await? {
             on_heap(|| self.place_stored(pending_read)).await?;
         }

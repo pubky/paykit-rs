@@ -1111,6 +1111,86 @@ async fn test_open_requests_stored_request_held_while_an_unfinished_listing_owes
     still_parked(&mut wallet, &request).await;
 }
 
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_this_app_finishes_the_listing_owing_the_lists(
+) {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A `missed` item leaves a listing of the collections owed, unfinished at the read.
+    let earlier = w.alice.dispatch().tip_seq();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    stale_listing_page(&w, earlier);
+    wallet.receive(None).await.unwrap();
+    // Another own app blocks bob, and the host reads the lists through the client.
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    // This app's records listed under no certificate yet, as before its first listing ends:
+    // after the client's read, which leaves its listing unfinished and tells nothing, the
+    // receive lists them itself, and that finishes the client's listing. Nothing is owed
+    // once the receive ends, yet the lists were never told.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                LocalWrite::Delete {
+                    key: b"ml".to_vec(),
+                },
+                LocalWrite::Delete {
+                    key: b"lc".to_vec(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    stale_listing_page(&w, earlier);
+    let read = wallet.receive(None).await.unwrap();
+    assert!(!read.report.stopped);
+    assert!(read.report.more);
+    assert!(read.records_unlisted.is_none(), "{read:?}");
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    // The request isn't judged on the copy this app kept before.
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    assert!(told(&wallet).await.is_empty());
+    // The next read tells the lists: bob is blocked, and it stays stored.
+    crate::common::finish_listing(&mut wallet).await;
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+/// The next page of a listing answers under a head from before `earlier`'s newer
+/// directory, which leaves the listing that reads it unfinished.
+fn stale_listing_page(w: &World, earlier: u64) {
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Head {
+            path: "records?collection".into(),
+            at: Some(earlier),
+            forked: false,
+        });
+}
+
 /// The wallet's own `GET /allow` in its next read can't be reached.
 fn allow_unreachable(w: &World) {
     w.alice
