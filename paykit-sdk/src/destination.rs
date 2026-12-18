@@ -353,8 +353,7 @@ impl Paykit {
             .await?
         {
             Ok(identity) => identity,
-            // An expiry the service's time already showed stays the refusal.
-            Err(refusal) => return Ok(Err(expired.map_or(refusal, Refusal::Destination))),
+            Err(refusal) => return Ok(Err(known(expired, refusal))),
         };
         // A read is reused only while the payee app records kept still use the record it
         // selected, judged now (Paykit spec 4).
@@ -443,7 +442,7 @@ impl Paykit {
                             })
                             .unwrap_or_else(|| "Paykit spec 7.2: the payee app no longer offers the selected public endpoint".into()),
                     )))),
-                    (Err(refusal), _) => return Ok(Err(refusal)),
+                    (Err(refusal), _) => return Ok(Err(known(expired, refusal))),
                 }
             }
             _ => {}
@@ -1114,6 +1113,12 @@ impl ReadBind<'_> {
         ReadLimits::tighten(&mut self.entry.read_limits, &self.kept, used);
         self.entry.read_limits != before
     }
+}
+
+/// The refusal of a check that couldn't finish: an expiry the service's time already
+/// showed, `expired`, stays the refusal (Paykit spec 4, 7.2).
+fn known(expired: Option<String>, refusal: Refusal) -> Refusal {
+    expired.map_or(refusal, Refusal::Destination)
 }
 
 /// The app `app_id` that sent the carrier, or whose record it is, is current in the payee's

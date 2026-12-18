@@ -179,6 +179,17 @@ impl std::fmt::Display for PublicAppFailure {
     }
 }
 
+/// One payee app's records seen, judged in a payment's read and committed once the pass
+/// is kept or discarded.
+pub(crate) struct SeenWrite {
+    /// The key of the app's records seen.
+    key: String,
+    /// The records seen, when they changed.
+    seen: Option<SeenRecords>,
+    /// The record the read uses for the app, when it may bind the payment.
+    used: Option<AppRecord>,
+}
+
 /// What is left of one read's bound ([`MAX_PUBLIC_ENDPOINTS`], [`MAX_PUBLIC_PAYLOAD_BYTES`]).
 struct Room {
     endpoints: usize,
@@ -629,7 +640,9 @@ impl Paykit {
     /// payment alike: an app whose record served now fails gives its failure and no endpoints
     /// (Paykit spec 4), except a conflict, reported while an earlier record held is still
     /// used (Dispatch spec 4.2). A payment's destination check passes its entry in `bind`:
-    /// each record used tightens its read limits as it is judged ([`ReadBind`]).
+    /// once a pass of the read is kept, each record it uses tightens the entry's read limits,
+    /// whatever that record's time, in the commit that keeps its records seen
+    /// ([`ReadBind`]); a pass discarded binds nothing.
     pub(crate) async fn public_records(
         &mut self,
         payee: &[u8; 32],
@@ -713,6 +726,7 @@ impl Paykit {
                 && payee_copy_usable(now, &identity, Need::DispatchCopy, by, confirmed)
             {
                 let start = failures.len();
+                let mut writes = Vec::new();
                 let records = self
                     .judge_public_records(
                         payee,
@@ -720,20 +734,30 @@ impl Paykit {
                         now,
                         fetched.records,
                         failures,
-                        bind.as_deref_mut(),
+                        bind.is_some().then_some(&mut writes),
                     )
                     .await?;
                 let mut observed = fetched.observed;
-                if let Some(answered) = match self.take_kept_lookup(payee).await? {
+                let answered = match self.take_kept_lookup(payee).await? {
                     Ok(answered) => answered,
-                    Err(refusal) => return Ok(Err(refusal)),
-                } {
+                    Err(refusal) => {
+                        self.keep_pass(writes, None, bind.as_deref_mut()).await?;
+                        return Ok(Err(refusal));
+                    }
+                };
+                if let Some(answered) = answered {
                     identity = answered;
                 }
                 let used_at = self.now();
-                if observed.current(&identity, used_at)
-                    && payee_copy_usable(used_at, &identity, Need::DispatchCopy, by, confirmed)
-                {
+                let kept = observed.current(&identity, used_at)
+                    && payee_copy_usable(used_at, &identity, Need::DispatchCopy, by, confirmed);
+                // The pass's last check is behind it: only a pass kept binds a payment, in
+                // the commits that keep its records seen. The document is the one its records
+                // were judged under, as `current` compares its hash (Paykit spec 4, 7.2).
+                let judged_by = kept.then_some((&identity.doc, now));
+                self.keep_pass(writes, judged_by, bind.as_deref_mut())
+                    .await?;
+                if kept {
                     observed.offered = records
                         .iter()
                         .map(|r| r.record.signed().doc_hash())
@@ -760,6 +784,10 @@ impl Paykit {
         }
     }
 
+    /// Judge the records `fetched` of `payee`'s apps under `doc` at `now`. The records seen
+    /// of each app are committed at once, or, with `deferred`, left there for the caller to
+    /// commit once the pass is kept, with the record the read uses for the app if it may
+    /// bind a payment.
     async fn judge_public_records(
         &mut self,
         payee: &[u8; 32],
@@ -767,7 +795,7 @@ impl Paykit {
         now: u64,
         fetched: Vec<([u8; 16], AppRecordResult)>,
         failures: &mut Vec<PublicAppFailure>,
-        mut bind: Option<&mut ReadBind<'_>>,
+        mut deferred: Option<&mut Vec<SeenWrite>>,
     ) -> Result<Vec<UsableRecord>> {
         // A record's expiry is judged by both clocks (Paykit spec 7.2).
         let clocks = Clocks {
@@ -828,8 +856,7 @@ impl Paykit {
                         // Kept before the failure is told: after a restart the records
                         // retained alone could make an earlier one look current.
                         // The app fails this read: no record of it binds a payment.
-                        self.keep_seen(&seen_key, Some(&seen), None, bind.as_deref_mut())
-                            .await?;
+                        self.keep_seen(&seen_key, Some(&seen), None, None).await?;
                         // Report the read's bound for otherwise usable endpoints. Compare
                         // the record without retaining it or taking room from later apps.
                         let over_bound = PaykitMember::read(&record)
@@ -864,9 +891,9 @@ impl Paykit {
             // The record this read decides to use for the app, if any: the record served,
             // verified and the newest, or one held that the read keeps using, a conflict's
             // earlier record included (Dispatch spec 4.2). Only it may bind a payment's read
-            // limits, before its time is judged ([`ReadBind::tighten`]); a record held that
-            // the read doesn't use, as when the record served can't be read or is ahead of
-            // the clock, binds nothing.
+            // limits, whatever its time ([`ReadBind::tighten`]); a record held that the read
+            // doesn't use, as when the record served can't be read or is ahead of the clock,
+            // binds nothing.
             let judged = 'judged: {
                 // A record at or before a group the reader couldn't keep is never used, nor an
                 // earlier one in its place, until a strictly later record is kept.
@@ -946,13 +973,22 @@ impl Paykit {
                 }
                 view.used().cloned()
             };
-            self.keep_seen(
-                &seen_key,
-                keep.then_some(&seen),
-                judged.as_ref().map(|used| (used, doc, now)),
-                bind.as_deref_mut(),
-            )
-            .await?;
+            // A record whose endpoints don't fit in what is left of the read's bound isn't
+            // used either (Paykit spec 4, below): only one that fits may bind.
+            let binds = judged.as_ref().filter(|used| {
+                PaykitMember::read(used).is_ok_and(|member| room.remaining_after(&member).is_some())
+            });
+            match deferred.as_deref_mut() {
+                Some(writes) => writes.push(SeenWrite {
+                    key: seen_key,
+                    used: binds.cloned(),
+                    seen: keep.then_some(seen),
+                }),
+                None => {
+                    self.keep_seen(&seen_key, keep.then_some(&seen), None, None)
+                        .await?
+                }
+            }
             let Some(used) = judged.as_ref() else {
                 continue;
             };
@@ -968,6 +1004,25 @@ impl Paykit {
             }
         }
         Ok(usable_records)
+    }
+
+    /// Commit the records seen in `writes`, of a pass of a payment's read, each app's in its
+    /// own commit. When the pass is kept, `judged_by` gives the payee's `identity.json` and
+    /// the time its records were judged at, and the record each app's read uses may tighten
+    /// the limits in `bind` in that commit; a pass discarded binds nothing.
+    async fn keep_pass(
+        &mut self,
+        writes: Vec<SeenWrite>,
+        judged_by: Option<(&IdentityDoc, u64)>,
+        mut bind: Option<&mut ReadBind<'_>>,
+    ) -> Result<()> {
+        for write in writes {
+            let used =
+                judged_by.and_then(|(doc, now)| write.used.as_ref().map(|used| (used, doc, now)));
+            self.keep_seen(&write.key, write.seen.as_ref(), used, bind.as_deref_mut())
+                .await?;
+        }
+        Ok(())
     }
 
     /// Commit `seen`, the records of one payee app kept for the comparison, when given,

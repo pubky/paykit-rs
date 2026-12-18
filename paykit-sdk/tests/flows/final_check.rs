@@ -52,6 +52,7 @@ struct HookedStore {
     stopped: std::sync::atomic::AtomicBool,
     acceptances: Mutex<Vec<String>>,
     history_hook: Mutex<Option<Hook>>,
+    seen_read_hook: Mutex<Option<Hook>>,
     fail_read_limits: std::sync::atomic::AtomicBool,
     watching: std::sync::atomic::AtomicBool,
     applied: std::sync::atomic::AtomicUsize,
@@ -133,6 +134,11 @@ impl HookedStore {
         *self.history_hook.lock().unwrap() = Some(hook);
     }
 
+    /// Run `hook` when the records seen of a payee app are next read from the store.
+    fn on_seen_read(&self, hook: Hook) {
+        *self.seen_read_hook.lock().unwrap() = Some(hook);
+    }
+
     /// Fail the next commit that journals an entry holding read limits, applying nothing.
     fn fail_read_limits_once(&self) {
         self.fail_read_limits
@@ -164,6 +170,11 @@ impl HookedStore {
 impl StateStore for HookedStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let value = self.inner.get(ns, key)?;
+        if key.starts_with(b"p/paykit/ar/") {
+            if let Some(hook) = self.seen_read_hook.lock().unwrap().take() {
+                hook();
+            }
+        }
         if key == b"p/paykit/dl" {
             if let Some(hook) = self.deny_hook.lock().unwrap().take() {
                 hook();
@@ -5428,6 +5439,7 @@ struct GatedOwnRead {
     due: std::sync::atomic::AtomicBool,
     upset: std::sync::atomic::AtomicBool,
     record_reads: std::sync::atomic::AtomicUsize,
+    on_record: Mutex<Option<Hook>>,
 }
 
 impl GatedOwnRead {
@@ -5444,6 +5456,7 @@ impl GatedOwnRead {
             due: false.into(),
             upset: false.into(),
             record_reads: 0.into(),
+            on_record: Mutex::new(None),
         })
     }
 
@@ -5461,6 +5474,11 @@ impl GatedOwnRead {
     fn record_reads(&self) -> usize {
         self.record_reads.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Run `hook` when bob's shop record is next read.
+    fn on_record(&self, hook: Hook) {
+        *self.on_record.lock().unwrap() = Some(hook);
+    }
 }
 
 impl HomeserverReader for GatedOwnRead {
@@ -5472,6 +5490,9 @@ impl HomeserverReader for GatedOwnRead {
         use std::sync::atomic::Ordering::SeqCst;
         if identity == self.bob && path == self.record {
             self.record_reads.fetch_add(1, SeqCst);
+            if let Some(hook) = self.on_record.lock().unwrap().take() {
+                hook();
+            }
             if self.armed.swap(false, SeqCst) {
                 self.due.store(true, SeqCst);
             }
@@ -5916,6 +5937,9 @@ enum UnusableAnswer {
     Ahead,
     /// A record too large for the history a reader keeps.
     OverBound,
+    /// A record that offers the endpoint with the same payload, and the deadline 60 s away,
+    /// among more endpoints than one read takes.
+    TooManyEndpoints,
 }
 
 #[tokio::test]
@@ -5933,12 +5957,17 @@ async fn test_final_check_repeat_not_bound_by_a_held_record_when_the_answer_is_o
     repeat_after_an_unusable_answer(UnusableAnswer::OverBound).await;
 }
 
+#[tokio::test]
+async fn test_final_check_repeat_not_bound_by_a_record_over_the_endpoint_bound() {
+    repeat_after_an_unusable_answer(UnusableAnswer::TooManyEndpoints).await;
+}
+
 /// Alice's payment to bob's public endpoint, on a record that runs for a day, was handed
 /// off once and its outcome isn't known. Bob then republishes the same payload with a
 /// deadline 60 s away, and her wallet's discovery reads it and keeps it among the records
 /// seen. Her resume's repeat finds his Homeserver serving `answer`: the app fails that read,
-/// which uses no record of it, so the record discovery kept binds nothing, and the repeat
-/// isn't made. After that deadline bob publishes a record running for two days, and her
+/// which uses no record of it, so neither the record discovery kept nor the one served binds,
+/// and the repeat isn't made. After that deadline bob publishes a record running for two days, and her
 /// next resume reads it and makes the repeat (Paykit spec 4, 7.2; Dispatch spec 4.2).
 async fn repeat_after_an_unusable_answer(answer: UnusableAnswer) {
     let w = Arc::new(World::new());
@@ -5988,6 +6017,13 @@ async fn repeat_after_an_unusable_answer(answer: UnusableAnswer) {
             member["description"] = serde_json::Value::String("a".repeat(9 * 1024 * 1024));
             crate::public::publish_app_at(&w, "shop", member, now, Some(t0 + 2 * DAY_MS));
         }
+        UnusableAnswer::TooManyEndpoints => {
+            let mut member = shop_endpoint();
+            for i in 0..paykit_sdk::app_records::MAX_PUBLIC_ENDPOINTS {
+                member["public_endpoints"][format!("btc-e{i}")] = "x".into();
+            }
+            crate::public::publish_app_at(&w, "shop", member, now, Some(sooner));
+        }
     }
     let resumed = payer.resume_payments().await.unwrap();
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{answer:?}: {resumed:?}");
@@ -6004,6 +6040,7 @@ async fn repeat_after_an_unusable_answer(answer: UnusableAnswer) {
             reason.starts_with("refused:") && reason.contains("a reader keeps")
                 || reason.starts_with("over the bound")
         }
+        UnusableAnswer::TooManyEndpoints => reason.starts_with("over the bound"),
     };
     assert!(own, "{answer:?}: {reason}");
     w.clock.set_ms(sooner + 1_000);
@@ -6022,9 +6059,11 @@ enum Unauthorized {
     /// Listed for a minute and then expired, while the shop's earlier certificate is renewed
     /// and open.
     Expired,
-    /// Missing a Dispatch permission its scopes need.
+    /// Listed, missing a Dispatch permission its scopes need, while the shop's earlier
+    /// certificate is renewed and open.
     WrongPermissions,
-    /// Without `paykit_request`, with the permissions its scopes need.
+    /// Listed without `paykit_request`, with the permissions its scopes need, while the
+    /// shop's earlier certificate is renewed and open.
     NoRequestScope,
 }
 
@@ -6067,8 +6106,9 @@ fn serve_shop_under(
 }
 
 /// The shop's certificate that speaks for bob, and the `case` one. For a closed renewal the
-/// shop's certificate is renewed first, and the first one is the unauthorized one; for an
-/// expired one, that is listed and the first one is renewed and open (Dispatch spec 3.6).
+/// shop's certificate is renewed first, and the first one is the unauthorized one; for the
+/// expired, missing-permission and request-less ones, that one is listed and the first one
+/// is renewed and open (Dispatch spec 3.6).
 fn shop_certificates(
     w: &World,
     case: Unauthorized,
@@ -6110,13 +6150,17 @@ fn shop_certificates(
             let mut permissions = listed.permissions().to_vec();
             assert!(permissions.pop().is_some());
             let spec = AppSpec::new(&scopes).with_permissions(&permissions);
-            (listed, issue_cert(key, &keys, &spec, now - 1).unwrap())
+            let missing = issue_cert(key, &keys, &spec, now + 1).unwrap();
+            list_instead(w, id, &missing, &listed, None);
+            (listed, missing)
         }
         Unauthorized::NoRequestScope => {
             let scopes = vec!["paykit_contacts".to_owned()];
             let permissions = paykit_lib::scopes::permissions_for(&scopes);
             let spec = AppSpec::new(&["paykit_contacts"]).with_permissions(&permissions);
-            (listed, issue_cert(key, &keys, &spec, now - 1).unwrap())
+            let contacts = issue_cert(key, &keys, &spec, now + 1).unwrap();
+            list_instead(w, id, &contacts, &listed, None);
+            (listed, contacts)
         }
         Unauthorized::RenewalClosed => {
             // Issued later than the listed one, so it differs from it.
@@ -6247,4 +6291,165 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
         let resumed = payer.resume_payments().await.unwrap();
         assert_eq!(w.rail.pay_calls(&attempt_id), 2, "{case:?}: {resumed:?}");
     }
+}
+
+#[tokio::test]
+async fn test_final_check_funding_not_bound_by_a_pass_discarded_after_its_records() {
+    // Alice's staged payment is planned on bob's record, which runs for a day, and her
+    // wallet waits for the host to fund it, just under 10 minutes after her copy of bob's
+    // identity.json was read. Bob republishes the same payload with a deadline 60 s away,
+    // her wallet's discovery reads it, and the host funds the attempt: the check reads that record, and while its records are
+    // judged a minute passes, her copy ages past its use, and bob publishes a record running
+    // for two days. The pass is discarded,
+    // and the next pass reads the new record. The discarded pass binds nothing, so the
+    // attempt is funded (Paykit spec 4, 7.2; Dispatch spec 4.3).
+    let w = Arc::new(World::new());
+    let store = Arc::new(HookedStore::default());
+    let app_id = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .app_id();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let reads = GatedOwnRead::new(&w);
+    let mut payer = longer_window_on_reads(&w, &store, app_id, &reads, None).await;
+    let t0 = w.clock.now_ms();
+    crate::public::publish(&w, shop_endpoint(), Some(t0 + DAY_MS));
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.set_ms(t0 + 9 * 60_000);
+    let attempt_id = stage_to_bob(&mut payer, &w).await;
+    w.clock.advance_ms(10_000);
+    let sooner = w.clock.now_ms() + 60_000;
+    crate::public::publish(&w, shop_endpoint(), Some(sooner));
+    // Her wallet's discovery reads it on the same copy, so the funding check reads again.
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.advance_ms(10_000);
+    // The check's read of the shop's record arms the change, which comes while that
+    // record is judged: after the pass's identity check, before its last one.
+    let world = Arc::clone(&w);
+    let judged = Arc::clone(&store);
+    reads.on_record(Box::new(move || {
+        judged.on_seen_read(Box::new(move || {
+            world.clock.advance_ms(60_000);
+            let until = Some(world.clock.now_ms() + 2 * DAY_MS);
+            crate::public::publish(&world, shop_endpoint(), until);
+        }));
+    }));
+    let funded = payer.fund_staged_attempt(attempt_id).await;
+    assert!(w.clock.now_ms() > sooner, "{funded:?}");
+    assert!(funded.is_ok(), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{funded:?}");
+}
+
+/// Alice's wallet `app_id` on `store`, reading the Homeservers through `reads`, with bob's
+/// Dispatch reached through `slow` when given, and its attempts orphaned 20 minutes later
+/// than its rail needs.
+async fn longer_window_on_reads(
+    w: &World,
+    store: &Arc<HookedStore>,
+    app_id: [u8; 16],
+    reads: &Arc<GatedOwnRead>,
+    slow: Option<&Arc<SlowDispatch>>,
+) -> Paykit {
+    let mut config = PaykitConfig::default();
+    let floor = paykit_sdk::orphan_floor_s(&paykit_sdk::Rail::declaration(&*w.rail));
+    config.orphan_after_s = Some(floor + 20 * 60);
+    let mut env = w.env(&w.alice, Arc::clone(store) as Arc<dyn StateStore>);
+    env.homeserver = Arc::clone(reads) as Arc<dyn HomeserverReader>;
+    if let Some(slow) = slow {
+        env.transport = Arc::clone(slow) as Arc<dyn Transport>;
+    }
+    Paykit::load(
+        env,
+        config,
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_final_check_funding_not_bound_by_a_pass_the_late_dispatch_answer_discards() {
+    // Bob's shop is renewed: its new certificate is listed, the earlier one still open.
+    // Alice's staged payment, which she confirmed, is planned on the shop's record under the
+    // new certificate, which runs for a day. Bob then publishes the same payload under the
+    // earlier certificate, with a deadline 30 s after the host will fund, and closes that
+    // certificate's renewal; only his Dispatch knows that document. When the host funds
+    // the attempt, her copy has aged and his Dispatch is slow: the check reads the record
+    // under the Homeserver's document, where the earlier certificate is still open. While
+    // the record is judged, a minute passes, the Dispatch answers with the newer document and
+    // the shop publishes a record running for two days. The pass is discarded and the next,
+    // under the newer document, uses the new record: the discarded pass binds nothing, and
+    // the attempt is funded (Paykit spec 4, 7.2; Dispatch spec 3.6, 4.3).
+    use pubky_dispatch_client::testing::{issue_cert, AppSpec};
+    use pubky_dispatch_core::records::AppRecord;
+    let w = Arc::new(World::new());
+    let store = Arc::new(HookedStore::default());
+    let app_id = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .app_id();
+    let reads = GatedOwnRead::new(&w);
+    let mut payer = longer_window_on_reads(&w, &store, app_id, &reads, None).await;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let keys = w.bob.identity().app_keys("shop");
+    let id = keys.app_id_bytes();
+    let held = w.bob.dispatch().app(&id).record.unwrap();
+    let earlier = AppRecord::verify(&held, &w.bob_id())
+        .unwrap()
+        .cert()
+        .clone();
+    let scopes: Vec<_> = earlier.scopes().iter().map(String::as_str).collect();
+    let spec = AppSpec::new(&scopes).with_permissions(earlier.permissions());
+    let now = w.clock.now_ms();
+    let renewed = issue_cert(w.bob.identity().key(), &keys, &spec, now + 1).unwrap();
+    list_instead(&w, id, &renewed, &earlier, None);
+    w.clock.advance_ms(1_000);
+    let t0 = w.clock.now_ms();
+    serve_shop_under(&w, &renewed, t0, Some(t0 + DAY_MS));
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.set_ms(t0 + 9 * 60_000);
+    let mut payment = crate::public::public_to_bob(&w);
+    payment.options.unconfirmed_identity_confirmed =
+        Some(pubky_dispatch_client::app::UserConfirmed::new());
+    let outcome = payer
+        .pay_without_request_staged(payment, |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome;
+    let Ok(PayOutcome::Pending { attempt_id, .. }) = outcome else {
+        panic!("{outcome:?}");
+    };
+    drop(payer);
+    w.clock.advance_ms(10_000);
+    let funded_at = w.clock.now_ms() + 11 * 60_000;
+    serve_shop_under(&w, &earlier, w.clock.now_ms(), Some(funded_at + 30_000));
+    let closed = w.clock.now_ms() - crate::common::HOUR_MS;
+    change_shop_on_the_dispatch_only(&w, |body| {
+        body.close_renewals(&id, closed);
+    });
+    w.clock.set_ms(funded_at);
+    let slow = held_dispatch(&w);
+    let mut payer = longer_window_on_reads(&w, &store, app_id, &reads, Some(&slow)).await;
+    // The funding check's read of the shop's record arms the change, which comes while that
+    // record is judged.
+    let world = Arc::clone(&w);
+    let judged = Arc::clone(&store);
+    let release = Arc::clone(&slow);
+    reads.on_record(Box::new(move || {
+        judged.on_seen_read(Box::new(move || {
+            world.clock.advance_ms(60_000);
+            let now = world.clock.now_ms();
+            serve_shop_under(&world, &renewed, now, Some(now + 2 * DAY_MS));
+            release.release();
+        }));
+    }));
+    let funded = payer.fund_staged_attempt(attempt_id).await;
+    assert!(w.clock.now_ms() > funded_at + 30_000, "{funded:?}");
+    assert!(funded.is_ok(), "{funded:?}");
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{funded:?}");
 }
