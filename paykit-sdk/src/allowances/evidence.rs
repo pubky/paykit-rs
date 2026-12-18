@@ -36,6 +36,12 @@ impl ConflictEvidence {
         self.message.stored(own)
     }
 
+    /// Whether the evidence stands for inputs not kept beside its message, which keep the
+    /// record held whatever its message proves to be.
+    pub(crate) fn additional(&self) -> bool {
+        self.additional
+    }
+
     pub(crate) fn bind(&self, record: &[u8; 32], binder: &Binder<'_>) -> Result<()> {
         let message = self.message.stored(binder.identity())?;
         self.message.received_at()?;
