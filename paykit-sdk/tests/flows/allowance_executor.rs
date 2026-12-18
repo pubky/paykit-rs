@@ -8284,3 +8284,112 @@ async fn test_allowance_executor_wait_holds_while_an_earlier_payment_is_in_doubt
         .unwrap();
     assert!(waiting.commit_pending);
 }
+
+/// The executor's staged retry of the obligation `executor_payment_failed` left failed,
+/// whose commit stage first runs `during`, then ends the wait as `ends` says; one still
+/// waiting is then funded. Returns the retry's attempt and what its wait ended with.
+async fn retry_after_a_wait(
+    payer: &mut paykit_sdk::Paykit,
+    request: &paykit_sdk::RequestRef,
+    key: &[u8; 32],
+    ends: WaitEnds,
+    during: impl FnOnce() + Send,
+) -> (
+    paykit_lib::AttemptId,
+    std::result::Result<paykit_sdk::PayOutcome, paykit_sdk::PaykitError>,
+) {
+    let staged = Box::pin(payer.pay_under_allowance_staged(
+        request,
+        key,
+        |_ctx| async {
+            paykit_sdk::ExecutorDecision::Allow(
+                paykit_sdk::ExecutorPayOptions::default().with_orphan_after_s(2 * 86_400),
+            )
+        },
+        move |_staged| {
+            during();
+            async move {
+                match ends {
+                    WaitEnds::Proceed => paykit_sdk::CommitOutcome::Proceed,
+                    WaitEnds::Fund => paykit_sdk::CommitOutcome::Pending,
+                }
+            }
+        },
+    ))
+    .await
+    .outcome;
+    let Ok(paykit_sdk::PayOutcome::Pending { attempt_id, .. }) = staged else {
+        panic!("{staged:?}");
+    };
+    let result = match ends {
+        WaitEnds::Proceed => staged,
+        WaitEnds::Fund => Box::pin(payer.fund_staged_attempt(attempt_id)).await,
+    };
+    (attempt_id, result)
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_holds_while_the_inventory_shows_an_earlier_payment_pending() {
+    // While the retry waits, the method's lookup of the earlier attempt still answers failed
+    // but its account inventory shows that payment pending, and the Allowance has room for
+    // both: the retry isn't handed off and keeps waiting (Paykit spec 7.1, 8.3).
+    for ends in [WaitEnds::Proceed, WaitEnds::Fund] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        let (request, attempt) =
+            Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+        let rail = std::sync::Arc::clone(&world.rail);
+        let (retry, result) = Box::pin(retry_after_a_wait(
+            &mut payer,
+            &request,
+            &key,
+            ends,
+            move || {
+                assert!(rail.hold_lookup_outcome(&attempt));
+                rail.report_history_pending(&attempt);
+            },
+        ))
+        .await;
+        assert!(
+            matches!(result, Ok(paykit_sdk::PayOutcome::Pending { .. })),
+            "{result:?}"
+        );
+        assert_eq!(world.rail.pay_calls(&retry), 0);
+        let waiting = payer
+            .payments()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.attempt_id == retry)
+            .unwrap();
+        assert!(waiting.commit_pending);
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_executor_wait_holds_without_the_account_inventory() {
+    // The method keeps no account inventory for the payer once the retry waits, so only
+    // the lookup of the earlier attempt, which answers failed, is read of it: the retry
+    // isn't handed off on that alone (Paykit spec 7.1, 8.3).
+    for ends in [WaitEnds::Proceed, WaitEnds::Fund] {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        let (request, attempt) =
+            Box::pin(executor_payment_failed(&world, &mut payer, &mut shop, &key)).await;
+        let rail = std::sync::Arc::clone(&world.rail);
+        let (retry, result) = Box::pin(retry_after_a_wait(
+            &mut payer,
+            &request,
+            &key,
+            ends,
+            move || {
+                assert!(rail.hold_lookup_outcome(&attempt));
+                rail.set_history_payer([0; 32]);
+            },
+        ))
+        .await;
+        assert!(
+            matches!(result, Ok(paykit_sdk::PayOutcome::Pending { .. })),
+            "{result:?}"
+        );
+        assert_eq!(world.rail.pay_calls(&retry), 0);
+    }
+}

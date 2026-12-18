@@ -715,6 +715,7 @@ impl Paykit {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
             restored: true,
             journaled_at_ms: self.now(),

@@ -392,6 +392,13 @@ pub(crate) struct JournalEntry {
     /// `commit_pending` is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) staged_unconfirmed_identity: Option<String>,
+    /// The earlier attempts of the obligation, by their IDs, whose payment the user confirmed
+    /// may still be made when this staged attempt was opened: those still pending at the
+    /// payment method and other own apps' failures (Paykit spec 7.1). A doubt the renewed
+    /// view finds beyond them was never confirmed. Retained only while `commit_pending` is
+    /// true.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged_doubt_confirmed: Vec<String>,
     /// The attempt waited before its handoff (`commit_pending`) and ended there, with no
     /// call to the payment method: written `failed`, or found ended on its claim. Set with
     /// the stage that leaves the wait, so an entry holding it was never handed off (Paykit
@@ -969,6 +976,7 @@ impl JournalEntry {
         self.commit_pending = false;
         self.staged_blocked_confirmed = false;
         self.staged_unconfirmed_identity = None;
+        self.staged_doubt_confirmed = Vec::new();
     }
 
     /// Mark an entry that still waits before its handoff as ended there
@@ -1741,6 +1749,7 @@ mod tests {
             commit_pending: false,
             staged_blocked_confirmed: false,
             staged_unconfirmed_identity: None,
+            staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
             restored: false,
             journaled_at_ms: 0,
