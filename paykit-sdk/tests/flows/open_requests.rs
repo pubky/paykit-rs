@@ -570,6 +570,67 @@ async fn test_open_requests_stored_request_waits_while_the_lists_arent_read() {
 }
 
 #[tokio::test]
+async fn test_open_requests_stored_request_given_up_at_its_days_while_the_lists_arent_read() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Lists that are never read don't keep the request past its 30 days: it is given up
+    // then, as any write not made, the host told.
+    lists.lists_restored(true);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    w.clock.advance_ms(31 * 24 * HOUR_MS);
+    wallet.receive(None).await.unwrap();
+    assert!(!holds_request(&wallet, &request).await);
+    assert!(wallet
+        .notices()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.kind == paykit_sdk::NoticeKind::MessageGivenUp));
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_an_own_unblock_isnt_shown() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().manage_contacts().build().unwrap(),
+    )
+    .await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    // The wallet's unblock of bob, after the floor's raise, and the receive's retry of it are
+    // kept unanswered: the list still holds bob, so the spam rule still does.
+    for after in [1, 0] {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: "/ops".into(),
+                after,
+            });
+    }
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
 async fn test_open_requests_stored_request_left_out_through_a_crash_before_its_entry_goes() {
     let w = World::new();
     let failing = Arc::new(crate::common::FailingRecordReads::default());

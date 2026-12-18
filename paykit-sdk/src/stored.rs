@@ -1541,7 +1541,6 @@ impl Paykit {
                         StoredJudgement::Admitted(writes) => {
                             locals.extend(writes);
                         }
-                        StoredJudgement::Waits => return Ok(Placed::Waits),
                         StoredJudgement::SenderHeld => return Ok(Placed::Not),
                         // Left out in one commit: the notice, the mark that told, and the
                         // stored note marked placed, so no crash leaves it to be judged

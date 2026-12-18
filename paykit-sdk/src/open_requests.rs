@@ -738,12 +738,10 @@ pub(crate) enum StoredJudgement {
     Admitted(Vec<LocalWrite>),
     /// Left out: the local writes to commit in its place, the notice once among them.
     LeftOut(Vec<LocalWrite>),
-    /// Not judged yet: the lists aren't completely read. The entry stays stored, never given
-    /// up meanwhile.
-    Waits,
-    /// Not judged while the copy of the lists shows its sender blocked or flagged: the spam
-    /// rule doesn't admit it now. The entry stays stored, and is given up past its 30 days as
-    /// any write not made.
+    /// Not judged now: the spam rule doesn't admit its sender, as the copy of the lists shows
+    /// it blocked or flagged, or isn't known complete. The entry stays stored, and is given
+    /// up past its 30 days as any write not made: nothing else extends them (Paykit spec 8.1,
+    /// "Stored entries").
     SenderHeld,
 }
 
@@ -751,8 +749,8 @@ impl Paykit {
     /// [`step_admits`], for a stored request's later write into the request record
     /// `record`, judged by the same times (Paykit spec 8.1, "When it is judged"), once the
     /// lists are completely read and the spam rule admits its sender, as the receive step
-    /// judges it: a sender the copy of the lists shows blocked or flagged waits, its entry
-    /// stored, as the step stores nothing of one.
+    /// judges it: a sender the copy of the lists shows blocked or flagged, or whose standing
+    /// it doesn't know, waits, its entry stored, as the step stores nothing of one.
     pub(crate) async fn admits_stored_request(
         &self,
         stored: &StoredMessage,
@@ -765,24 +763,26 @@ impl Paykit {
         // The receive step's rule ([`crate::receive::hold_of`]), on what this app keeps of the
         // lists outside a step, where the client's own copy isn't readable: its read of them,
         // which no restore keeps and a provider loss voids, as the client's copy then isn't
-        // known complete either; its copy of the deny list with its own blocks; and its copy
+        // known complete either, and which a deny change the client told since overtakes
+        // until the lists are read again, as this app's copy doesn't show the change; its
+        // copy of the deny list with its own marks ([`Paykit::spam_blocked`]); and its copy
         // of the flagged senders.
         if crate::receive::reads_lists(self.app.cert().scopes()) {
             let read = self.lists_read_at().await?.is_some();
+            let told = self.local_get::<u64>(key::LISTS_TOLD).await?.is_some();
             let standing = crate::receive::Standing {
                 lists_read: read,
-                lists_complete: read,
-                blocked: self.denied_with(&mut None, &sender).await?,
+                lists_complete: read && !told,
+                blocked: self.spam_blocked(&mut None, &sender).await?,
                 flagged: self
                     .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
                     .await?
                     .map(|flagged| flagged.contains(&sender)),
             };
             match crate::receive::hold_of(&standing) {
-                crate::receive::SenderHold::Unknown => return Ok(StoredJudgement::Waits),
-                crate::receive::SenderHold::Blocked | crate::receive::SenderHold::Flagged => {
-                    return Ok(StoredJudgement::SenderHeld)
-                }
+                crate::receive::SenderHold::Unknown
+                | crate::receive::SenderHold::Blocked
+                | crate::receive::SenderHold::Flagged => return Ok(StoredJudgement::SenderHeld),
                 crate::receive::SenderHold::Admitted => {}
             }
         }
@@ -826,7 +826,7 @@ impl Paykit {
         let mut denied = None;
         let mut blocked = BTreeSet::new();
         for counted in counts.senders() {
-            if self.denied_with(&mut denied, counted).await? {
+            if self.spam_blocked(&mut denied, counted).await? {
                 blocked.insert(*counted);
             }
         }
@@ -844,7 +844,7 @@ impl Paykit {
             };
             if allower.in_force_at(at)
                 && !self.stopped_here(&allowance, &allower.allowee).await?
-                && !self.denied_with(&mut denied, &allower.allowee).await?
+                && !self.spam_blocked(&mut denied, &allower.allowee).await?
             {
                 allowees.insert(allower.allowee);
             }
@@ -905,6 +905,30 @@ impl Paykit {
             left_out.extend(left_out_writes(&sender, reached, &most, raised)?);
         }
         Ok(StoredJudgement::LeftOut(left_out))
+    }
+
+    /// Whether the spam rule and the count of all senders take `pubky` as blocked outside a
+    /// step, with the copy of the deny list taken from `denied` ([`Paykit::denied_with`]):
+    /// held by the copy, or named by a mark of this app's own block or unblock. A block it
+    /// wrote counts at once; an unblock only once the copy of the lists shows it (Paykit
+    /// spec 8.1, "How fresh the deny list is"). This app's copy drops an unblock's
+    /// counterparty at once, for its payments and sends, and its mark stays until a read of
+    /// the lists shows the unblock, so a counterparty still marked is one the lists last read
+    /// still hold: blocked here, as [`crate::receive::admits_new_state`] judges it in a step.
+    async fn spam_blocked(
+        &self,
+        denied: &mut Option<std::collections::HashSet<[u8; 32]>>,
+        pubky: &[u8; 32],
+    ) -> crate::Result<bool> {
+        if crate::receive::reads_lists(self.app.cert().scopes())
+            && self
+                .local_get::<OwnBlockMark>(&key::own_block(pubky))
+                .await?
+                .is_some()
+        {
+            return Ok(true);
+        }
+        self.denied_with(denied, pubky).await
     }
 
     /// Whether a claim this app has read shows an attempt on the request `stored` of
