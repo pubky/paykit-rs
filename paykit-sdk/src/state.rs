@@ -981,6 +981,7 @@ impl Stored for bool {
             | StateKey::FloorOpened(_)
             | StateKey::LeftOut { .. }
             | StateKey::FlaggedBehind
+            | StateKey::PeriodRecorded { .. }
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -2892,6 +2893,17 @@ pub(crate) mod key {
         format!("{}{}", open_requests_in(window), b64(record_key))
     }
 
+    /// The held payer Billing Period records of the request at `record_key`.
+    pub(crate) fn periods_recorded(record_key: &[u8; 32]) -> String {
+        format!("pb/{}/", b64(record_key))
+    }
+
+    /// The held payer Billing Period record of the request at `record_key` for the period
+    /// starting at `start` (seconds).
+    pub(crate) fn period_recorded(record_key: &[u8; 32], start: u64) -> String {
+        format!("{}{}", periods_recorded(record_key), num(start))
+    }
+
     pub(crate) const ALLOWERS: &str = "oa/";
 
     /// The Allowance at `record_key` under which the user is the Allower.
@@ -3277,6 +3289,12 @@ pub(crate) enum StateKey {
     },
     /// `oa/<record key>`: an Allowance under which the user is the Allower.
     AllowerOf([u8; 32]),
+    /// `pb/<request record key>/<start>`: a held payer Billing Period record of the request
+    /// at that record key, for the period starting at `start` (seconds).
+    PeriodRecorded {
+        record: [u8; 32],
+        start: u64,
+    },
     /// `on/<sender>`: the host was told of `sender`'s requests left out.
     RequestsTold([u8; 32]),
     /// `nt/<sender>/not-recorded-<raised_at_ms>`: the notice that a request of `sender` was
@@ -3586,6 +3604,13 @@ impl StateKey {
                         }
                     }
                     "oa" => Self::AllowerOf(b64_32(rest)?),
+                    "pb" => {
+                        let (record, start) = rest.split_once('/')?;
+                        Self::PeriodRecorded {
+                            record: b64_32(record)?,
+                            start: number(start)?,
+                        }
+                    }
                     "on" => Self::RequestsTold(b64_32(rest)?),
                     "lh" => Self::HeldList(b64_32(rest)?),
                     "side" => Self::Side(msg_id(rest)?),
@@ -4894,6 +4919,13 @@ mod tests {
                 },
             ),
             (key::allower_of(&pubky), StateKey::AllowerOf(pubky)),
+            (
+                key::period_recorded(&pubky, 6),
+                StateKey::PeriodRecorded {
+                    record: pubky,
+                    start: 6,
+                },
+            ),
             (key::requests_told(&pubky), StateKey::RequestsTold(pubky)),
             (
                 key::requests_not_recorded(&pubky, 4),

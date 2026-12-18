@@ -17,8 +17,9 @@
 //! keeps none of the index, in place too, where the client clears the protocol's state before
 //! writing the layer; its listing, which comes before any request is judged (Paykit spec 8.1,
 //! "Records not listed yet"), observes every record again. The Allowances under which the
-//! user is the Allower are indexed the same way (`oa/<record key>`), read only once a count
-//! is reached.
+//! user is the Allower are indexed the same way (`oa/<record key>`), and so are the payer
+//! Billing Period records, under their request's record key (`pb/<request record
+//! key>/<start>`), both read only once a count is reached.
 //!
 //! The rule itself is [`judge`]; the receive step ([`step_admits`]) and a stored entry's later
 //! write ([`Paykit::admits_stored_request`]) gather what it reads from their own context.
@@ -27,7 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::bodies::ProposerRole;
 use paykit_lib::derive::natural_key;
-use paykit_lib::records::{ActivityRecord, ActivitySide, AllowanceRecord, StoredMessage};
+use paykit_lib::records::{
+    ActivityRecord, ActivitySide, AllowanceRecord, RecordBinding, StoredMessage,
+};
 use paykit_lib::{Body, Collection};
 use pubky_dispatch_client::app::{
     LocalWrite, ReceiveContext, RecordContent, RecordObservation, RecordTarget, SharedRecord,
@@ -335,9 +338,10 @@ fn recorded_writes(
 /// one-time request; for a recurring one, those of its first [`PERIODS_READ`] Billing
 /// Periods, of the latest [`PERIODS_READ`] up to `until`, and of the [`PERIODS_READ`] after
 /// it, which may be attempted early (Paykit spec 8.2), and those of the periods starting at
-/// `attempted` (seconds), the starts the request record this app saw lists as attempted, as
-/// a payer's reconciliation reads them (Paykit spec 7.3). The client lists no claims, so a
-/// claim of a period outside these isn't read: such a request is then judged on its other
+/// `attempted` (seconds), the starts the request record this app saw lists as attempted and
+/// those of its held payer Billing Period records ([`attempted_starts`]), as a payer's
+/// reconciliation reads them (Paykit spec 7.3). The client lists no claims, so a claim of a
+/// period none of these names isn't read: such a request is then judged on its other
 /// evidence.
 fn obligations(
     stored: &StoredMessage,
@@ -476,6 +480,27 @@ pub(crate) fn observe(
                 },
             });
         }
+        // A payer Billing Period record is indexed under its request's record key, so the
+        // limit reads the periods it shows attempted after the request record stops listing
+        // them (Paykit spec 8.2), or holds no request record at all.
+        let period = match record.content.value() {
+            Some(value) => period_entry(&own, &key_of, value, &record.key)?,
+            None => None,
+        };
+        if let Some(old) = previous
+            .map(|v| period_entry(&own, &key_of, v, &record.key))
+            .transpose()?
+            .flatten()
+        {
+            if period.as_ref() != Some(&old) {
+                writes.push(LocalWrite::Delete {
+                    key: old.into_bytes(),
+                });
+            }
+        }
+        if let Some(key) = period {
+            writes.push(state::local_put(&key, &true).map_err(view_failure)?);
+        }
         return Ok(writes);
     }
     if record.collection == Collection::Allowances.name()
@@ -528,6 +553,59 @@ fn request_entry(
         key::open_request(window_of(at), record),
         counted(&activity),
     )))
+}
+
+/// The index key of the payer Billing Period record at `record`, holding `value`: under the
+/// record key of its request's record, with its period's start. `None` for a value that isn't
+/// a period record bound to that key.
+fn period_entry(
+    own: &[u8; 32],
+    key_of: &KeyOf<'_>,
+    value: &[u8],
+    record: &[u8; 32],
+) -> Result<Option<String>, StoreFailure> {
+    let Ok(activity) = ActivityRecord::read(value, own, ActivitySide::Payer) else {
+        return Ok(None);
+    };
+    let Ok(RecordBinding::Period {
+        request_hash,
+        billing_period,
+    }) = activity.binding()
+    else {
+        return Ok(None);
+    };
+    let start = billing_period.start_secs();
+    let payee = activity.counterparty;
+    let own_target =
+        ActivityTarget::payer(natural_key::period_record(&payee, &request_hash, start));
+    if key_of(&own_target.record_target()).map_err(store_failure)? != *record {
+        return Ok(None);
+    }
+    let request = ActivityTarget::payer(natural_key::request_record(&payee, &request_hash));
+    let request_key = key_of(&request.record_target()).map_err(store_failure)?;
+    Ok(Some(key::period_recorded(&request_key, start)))
+}
+
+/// The period starts (seconds) whose claims are read for a recurring request past a count,
+/// besides the probes ([`obligations`]): those the request record this app saw, `seen`,
+/// lists as attempted, and those of the held payer Billing Period records of the request,
+/// `recorded`, the keys of the index [`observe`] keeps (`pb/<request record key>/<start>`).
+/// A period record stays when its request record no longer lists it, or is gone, as after a
+/// provider loss, so both are read, as a payer's reconciliation reads them (Paykit spec 7.3,
+/// 8.1 "What is never left out", 8.2).
+fn attempted_starts(
+    seen: Option<&[u8]>,
+    own: &[u8; 32],
+    sender: &[u8; 32],
+    recorded: impl IntoIterator<Item = String>,
+) -> Vec<u64> {
+    let mut starts = seen_attempted(seen, own, sender);
+    starts.extend(
+        recorded
+            .into_iter()
+            .filter_map(|key| key.rsplit('/').next().and_then(|n| n.parse::<u64>().ok())),
+    );
+    starts
 }
 
 /// The index entry of the Allowance at `record`, holding `value`, when the user is its
@@ -741,7 +819,14 @@ pub(crate) fn step_admits(
     if seen_accepted(seen.as_deref(), &own, &sender) {
         return Ok(true);
     }
-    let attempted = seen_attempted(seen.as_deref(), &own, &sender);
+    let attempted = attempted_starts(
+        seen.as_deref(),
+        &own,
+        &sender,
+        state::cx_scan::<bool>(cx, &key::periods_recorded(record))?
+            .into_iter()
+            .map(|(key, _)| key),
+    );
     let exemptions: Vec<_> = state::cx_scan(cx, key::SEND_EXEMPTIONS)?
         .into_iter()
         .map(|(_, e)| e)
@@ -950,7 +1035,15 @@ impl Paykit {
         };
         let hash = stored.hash();
         let seen = self.app.record_seen(record).await?;
-        let attempted = seen_attempted(seen.as_deref(), &own, &sender);
+        let attempted = attempted_starts(
+            seen.as_deref(),
+            &own,
+            &sender,
+            self.local_scan::<bool>(&key::periods_recorded(record))
+                .await?
+                .into_iter()
+                .map(|(key, _)| key),
+        );
         let exempt = seen_accepted(seen.as_deref(), &own, &sender)
             || confirmed_while_blocked(
                 &self
@@ -1385,6 +1478,88 @@ mod tests {
         );
         assert!(seen_attempted(Some(&seen), &alice.id(), &[9; 32]).is_empty());
         assert!(seen_attempted(None, &alice.id(), &bob.id()).is_empty());
+    }
+
+    #[test]
+    fn test_open_requests_retained_period_record_outside_the_probes_is_read() {
+        let alice = Party::new("alice", "wallet", &["paykit_pay", "paykit_contacts"]);
+        let bob = Party::new(
+            "bob",
+            "shop",
+            &["paykit_request", "paykit_settlements", "paykit_contacts"],
+        );
+        const START: u64 = 1_767_225_600;
+        let daily = bob.message_accepted(
+            &alice,
+            "paykit.payment_request",
+            object(serde_json::json!({
+                "amount": { "asset": "btc", "value": "1" },
+                "payment_reference": "plan-1",
+                "proposal_expires_at": null,
+                "payment_endpoints": { "btc-lightning-bolt11": "lnbc1" },
+                "payment_deadline": { "type": "period_start", "seconds": 3600 },
+                "recurrence": {
+                    "anchor": "2026-01-01T00:00:00.000Z", "ends_at": null, "every": 1,
+                    "starts_at": "2026-01-01T00:00:00.000Z", "unit": "day"
+                }
+            })),
+            crate::testkit::NOW,
+            Some(AT),
+        );
+        let start_of = |k: u64| START + k * 86_400;
+        // Record keys as the client derives them, one per natural key.
+        let key_of = |target: &RecordTarget| {
+            let mut key = [0u8; 32];
+            for (i, byte) in target.natural_key.iter().enumerate() {
+                key[i % 32] ^= byte.rotate_left(u32::try_from(i % 8).unwrap());
+            }
+            Ok(key)
+        };
+        let hash = daily.hash();
+        let request_key = key_of(
+            &ActivityTarget::payer(natural_key::request_record(&bob.id(), &hash)).record_target(),
+        )
+        .unwrap();
+        // The payer's Billing Period record of period 20, outside the probes at period 40.
+        let mut period = ActivityRecord::new(ActivitySide::Payer, bob.id());
+        period.request_hash = Some(hash);
+        period.billing_period = Some(paykit_lib::periods::PeriodRef {
+            starts_at: start_of(20) * 1000,
+            ends_at: start_of(21) * 1000,
+        });
+        let value = period.to_json().unwrap();
+        let period_key = key_of(
+            &ActivityTarget::payer(natural_key::period_record(&bob.id(), &hash, start_of(20)))
+                .record_target(),
+        )
+        .unwrap();
+        let entry = period_entry(&alice.id(), &key_of, &value, &period_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry, key::period_recorded(&request_key, start_of(20)));
+        // Bound to its own key only; a request record is no period record.
+        assert!(period_entry(&alice.id(), &key_of, &value, &request_key)
+            .unwrap()
+            .is_none());
+        let mut request = ActivityRecord::new(ActivitySide::Payer, bob.id());
+        request.request = Some(daily.clone());
+        let seen = request.to_json().unwrap();
+        assert!(period_entry(&alice.id(), &key_of, &seen, &request_key)
+            .unwrap()
+            .is_none());
+        // Both admission paths read the period's claim: with the request record not listing
+        // it, and with the request record gone.
+        let as_key = |start: u64| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&start.to_be_bytes());
+            key
+        };
+        let until = (START + 40 * 86_400) * 1000;
+        for seen in [Some(seen.as_slice()), None] {
+            let starts = attempted_starts(seen, &alice.id(), &bob.id(), [entry.clone()]);
+            assert_eq!(starts, vec![start_of(20)]);
+            assert!(obligations(&daily, until, &starts, as_key).contains(&as_key(start_of(20))));
+        }
     }
 
     #[test]

@@ -1205,7 +1205,9 @@ pub(crate) fn restore_paykit_layer(
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
-            StateKey::OpenRequest { .. } | StateKey::AllowerOf(_) => continue,
+            StateKey::OpenRequest { .. }
+            | StateKey::AllowerOf(_)
+            | StateKey::PeriodRecorded { .. } => continue,
             // A stored request left out stays left out across a backup taken before its
             // entry was forgotten: the restored client tells of the entry again, and its note
             // is kept placed, so the entry is forgotten rather than judged again (Paykit spec
