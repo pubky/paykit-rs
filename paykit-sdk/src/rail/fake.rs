@@ -93,8 +93,6 @@ struct Inner {
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
     stated_payers: BTreeMap<AttemptId, [u8; 32]>,
-    settlement_lookups: usize,
-    failing_lookup: Option<usize>,
     states_no_payer: bool,
 }
 
@@ -125,31 +123,6 @@ impl FakeRail {
     /// answers only once its declaration says it states who paid.
     pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_payers.insert(*key, payer);
-    }
-
-    /// Fail, once, the settlement lookup `after` lookups from now, as a method whose source
-    /// can't be reached that moment; [`Rail::settlement_id`] reads it as the bindings do, as
-    /// no settlement named.
-    pub fn fail_settlement_lookup(&self, after: usize) {
-        let mut inner = self.lock();
-        inner.failing_lookup = Some(inner.settlement_lookups.saturating_add(after));
-    }
-
-    /// How many times the settlement of a proof was asked of the rail so far.
-    pub fn settlement_lookups(&self) -> usize {
-        self.lock().settlement_lookups
-    }
-
-    /// Count a settlement lookup; whether it fails ([`FakeRail::fail_settlement_lookup`]).
-    fn lookup_fails(&self) -> bool {
-        let mut inner = self.lock();
-        let at = inner.settlement_lookups;
-        inner.settlement_lookups = at.saturating_add(1);
-        if inner.failing_lookup == Some(at) {
-            inner.failing_lookup = None;
-            return true;
-        }
-        false
     }
 
     /// Whether the rail states no sender as who paid, for a payment no
@@ -802,10 +775,6 @@ impl Rail for FakeRail {
         _: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
-        // As the bindings read a method's failure: no settlement named.
-        if self.lookup_fails() {
-            return None;
-        }
         fake_settlement_id(proof)
     }
 
