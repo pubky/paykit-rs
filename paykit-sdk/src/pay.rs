@@ -7951,8 +7951,8 @@ impl Paykit {
             let Some(mut entry) = on_heap(|| self.at_its_turn(listed)).await? else {
                 continue;
             };
-            // A finished entry the ledger's own lookups learned paid in this resume has its
-            // proof journaled: its outcome is written and the proof sent here (Paykit spec 7.2).
+            // An entry the ledger's own lookups learned paid in this resume has its proof
+            // journaled: its outcome is written and the proof sent here (Paykit spec 7.2).
             let attempt_id = entry.attempt()?;
             if self.resume_lookups.learned_paid(&attempt_id) {
                 if entry.stage == Stage::RailPaid && asked.insert(attempt_id) {

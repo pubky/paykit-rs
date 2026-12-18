@@ -69,7 +69,7 @@ pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailErro
 /// The method lookups a resume made, by attempt, kept only while that resume runs: each
 /// attempt is asked at most once per resume (Paykit spec 7.2). The resume holds a
 /// [`ResumeLookupsGuard`], whose drop clears them however the resume ends, a cancelled one
-/// included, so no later call takes an answer from it. It also keeps the finished entries
+/// included, so no later call takes an answer from it. It also keeps the entries
 /// the ledger's own lookups learned paid meanwhile, for the recheck to report in the same
 /// resume.
 #[derive(Clone, Default)]
@@ -120,15 +120,15 @@ impl ResumeLookups {
         self.held().is_some()
     }
 
-    /// Mark a finished `attempt` learned paid while a resume runs, for its recheck to report;
-    /// nothing outside one.
+    /// Mark `attempt` learned paid while a resume runs, for its recheck to report; nothing
+    /// outside one.
     pub(crate) fn learn(&self, attempt: AttemptId) {
         if self.active() {
             self.learned().insert(attempt);
         }
     }
 
-    /// Whether this resume learned the finished `attempt` paid.
+    /// Whether this resume learned `attempt` paid.
     pub(crate) fn learned_paid(&self, attempt: &AttemptId) -> bool {
         self.learned().contains(attempt)
     }
@@ -259,9 +259,10 @@ impl crate::Paykit {
         ) && !entry.restored
             && entry.offline.is_none()
         {
-            return self
-                .learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
-                .await;
+            self.learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
+                .await?;
+            self.resume_lookups.learn(attempt);
+            return Ok(());
         }
         // A finished entry learns the proof now ([`Self::keep_paid_answer`]), its claim
         // showing `failed` as the recheck reads it, so a backup carries it whenever the resume
@@ -588,13 +589,18 @@ mod tests {
         let lookups = ResumeLookups::default();
         let id = AttemptId::from_bytes([5; 16]);
         lookups.note(id, Ok(Some(RailOutcome::Failed)));
+        lookups.learn(id);
         assert!(lookups.get(&id).is_none());
+        assert!(!lookups.learned_paid(&id));
         let guard = lookups.start();
         assert!(lookups.active());
         lookups.note(id, Ok(Some(RailOutcome::Failed)));
         assert_eq!(lookups.get(&id), Some(Ok(Some(RailOutcome::Failed))));
+        lookups.learn(id);
+        assert!(lookups.learned_paid(&id));
         drop(guard);
         assert!(lookups.get(&id).is_none());
+        assert!(!lookups.learned_paid(&id));
         assert!(!lookups.active());
     }
 
