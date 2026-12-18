@@ -980,6 +980,7 @@ impl Stored for bool {
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
             | StateKey::LeftOut { .. }
+            | StateKey::FlaggedBehind
             | StateKey::Taken(_)
                 if *self =>
             {
@@ -2485,6 +2486,8 @@ pub(crate) mod key {
     pub(crate) const SERVICE_TIME: &str = "sv";
     /// `lt`: a deny change or gap the client told, not followed by a read of the lists.
     pub(crate) const LISTS_TOLD: &str = "lt";
+    /// `lf`: a deny list gap told since the read the flagged senders' copy (`fg`) is from.
+    pub(crate) const FLAGGED_BEHIND: &str = "lf";
     pub(crate) const HELD_LISTS: &str = "lh/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";
     pub(crate) const MISSED_UNLISTED: &str = "ml";
@@ -3184,6 +3187,8 @@ pub(crate) enum StateKey {
     ServiceTime,
     /// `lt`: a deny change or gap told and not followed by a read of the lists.
     ListsTold,
+    /// `lf`: a deny list gap told since the read the copy of the flagged senders is from.
+    FlaggedBehind,
     /// `lh/<record key>`: a list held over a record that didn't read.
     HeldList([u8; 32]),
     /// `side/<msg_id>`: the side of a message the app sent.
@@ -3457,6 +3462,7 @@ impl StateKey {
             "lu" => Self::ListsReadUnder,
             "sv" => Self::ServiceTime,
             "lt" => Self::ListsTold,
+            "lf" => Self::FlaggedBehind,
             "dl" => Self::Denied,
             "fg" => Self::Flagged,
             "fk" => Self::FloorKept,
@@ -4758,6 +4764,7 @@ mod tests {
             (key::LISTS_READ_UNDER.into(), StateKey::ListsReadUnder),
             (key::SERVICE_TIME.into(), StateKey::ServiceTime),
             (key::LISTS_TOLD.into(), StateKey::ListsTold),
+            (key::FLAGGED_BEHIND.into(), StateKey::FlaggedBehind),
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
             (

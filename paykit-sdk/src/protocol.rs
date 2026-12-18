@@ -1190,7 +1190,10 @@ pub(crate) fn restore_paykit_layer(
             // list the backup holds may be stale by any time, so the list is read again before
             // any payment (Paykit spec 8.1).
             // A deny change told goes with them: a restore reads the lists again anyway.
-            StateKey::ListsRead | StateKey::ListsReadUnder | StateKey::ListsTold => continue,
+            StateKey::ListsRead
+            | StateKey::ListsReadUnder
+            | StateKey::ListsTold
+            | StateKey::FlaggedBehind => continue,
             // How a raise was last tried belongs to the installation that tried it.
             StateKey::RaiseRetry => continue,
             // Nor the service time the delivery hook judges by: the restore's first read
@@ -2841,10 +2844,16 @@ impl Protocol for PaykitProtocol {
     }
 
     /// A gap in the deny list's history (Dispatch spec 8.3), taken as a change, with its list
-    /// kept for the receive (`Paykit::take_learned_lists`).
+    /// kept for the receive (`Paykit::take_learned_lists`). The gap's read of the lists
+    /// carries no flagged senders, so this app's copy of them is from an earlier read than
+    /// the gap's until it reads the lists itself (`lf`): a stored entry's later write isn't
+    /// judged by the spam rule on that copy meanwhile (Paykit wire 4.1).
     fn deny_list_gap(&self, gap: &DenyListGap) -> Result<Vec<LocalWrite>, StoreFailure> {
         self.delivery.learned(gap.list_read.then_some(&gap.denied));
-        Ok(vec![local_write(key::LISTS_TOLD, &u64::MAX)?])
+        Ok(vec![
+            local_write(key::LISTS_TOLD, &u64::MAX)?,
+            local_write(key::FLAGGED_BEHIND, &true)?,
+        ])
     }
 
     /// Entries the app can't read: ask the sender to send again (Paykit spec 9).

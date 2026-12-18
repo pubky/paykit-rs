@@ -99,8 +99,14 @@ async fn told(wallet: &Paykit) -> Vec<paykit_sdk::Notice> {
 
 /// Index entries of counted requests of `senders`, `n` each, accepted at `at`, whose records
 /// the wallet doesn't hold: entries of records gone. The index takes them as room used until
-/// a count is reached, then reads their records again and drops them.
-async fn seed_counted(wallet: &mut Paykit, senders: &[[u8; 32]], n: usize, at: u64) {
+/// a count is reached, then reads their records again and drops them. Returns the keys it
+/// wrote.
+async fn seed_counted(
+    wallet: &mut Paykit,
+    senders: &[[u8; 32]],
+    n: usize,
+    at: u64,
+) -> Vec<Vec<u8>> {
     let window = at / (30 * 24 * HOUR_MS);
     let mut writes = Vec::new();
     for (s, sender) in senders.iter().enumerate() {
@@ -123,6 +129,13 @@ async fn seed_counted(wallet: &mut Paykit, senders: &[[u8; 32]], n: usize, at: u
         .protocol_commit("paykit", &writes)
         .await
         .unwrap();
+    writes
+        .into_iter()
+        .map(|write| match write {
+            LocalWrite::Put { key, .. } => key,
+            LocalWrite::Delete { key } => key,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -603,6 +616,57 @@ async fn test_open_requests_stored_request_waits_while_the_lists_arent_read() {
 }
 
 #[tokio::test]
+async fn test_open_requests_stored_request_judged_by_the_flagged_senders_of_the_gaps_read() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Bob is flagged in a read of the lists Paykit doesn't take: the client's own, whose
+    // deny list gap is told with the same deny list. The stored request isn't judged on
+    // the flagged senders of the read before it: the lists are read again first.
+    lists.flag_from_next_copy(&w.bob_id());
+    wallet.app_mut().allow_list().await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_waits_while_the_lists_dont_fit_a_commit() {
+    let w = World::new();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER - 1,
+        Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A gap is told while the lists are too large for one commit: neither the client's
+    // copy nor this app's is taken from the gap's read, and the stored request waits.
+    lists.lists_too_large(true);
+    let _ = wallet.app_mut().allow_list().await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        wallet.request(&request).await.unwrap().status,
+        paykit_sdk::RequestStatus::Unrecorded
+    );
+    // Once a read of the lists fits, the request is judged on it and recorded.
+    lists.lists_too_large(false);
+    wallet.receive(None).await.unwrap();
+    assert!(holds_request(&wallet, &request).await);
+}
+
+#[tokio::test]
 async fn test_open_requests_stored_request_given_up_at_its_days_while_the_lists_arent_read() {
     let w = World::new();
     let lists = Arc::new(crate::common::ListsStore::default());
@@ -827,22 +891,15 @@ async fn test_open_requests_stored_request_left_out_stays_out_across_a_backup() 
         .is_empty());
 }
 
-/// Whether the wallet's index holds an entry [`seed_counted`] wrote: their record keys start
-/// with byte `0xee`.
-async fn holds_seeded(wallet: &Paykit) -> bool {
+/// Whether the wallet's index holds any of the entries [`seed_counted`] wrote, `seeded`.
+async fn holds_seeded(wallet: &Paykit, seeded: &[Vec<u8>]) -> bool {
     wallet
         .app()
         .protocol_scan("paykit", b"oc/")
         .await
         .unwrap()
         .into_iter()
-        .any(|(key, _)| {
-            let key = String::from_utf8(key).unwrap();
-            let record =
-                pubky_dispatch_core::enc::unb64_array::<32>(key.rsplit('/').next().unwrap())
-                    .unwrap();
-            record[0] == 0xee
-        })
+        .any(|(key, _)| seeded.contains(&key))
 }
 
 fn allowance_terms() -> paykit_lib::allowances::AllowanceTerms {
@@ -1001,7 +1058,7 @@ async fn test_open_requests_entries_of_records_gone_after_a_missed_item_dropped_
     requests(&w, &wallet, 1, "a");
     wallet.receive(None).await.unwrap();
     // Entries of records the app no longer holds.
-    seed_counted(
+    let seeded = seed_counted(
         &mut wallet,
         &[w.bob_id()],
         MAX_OPEN_REQUESTS_PER_SENDER,
@@ -1017,7 +1074,7 @@ async fn test_open_requests_entries_of_records_gone_after_a_missed_item_dropped_
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, 2);
     assert!(told(&wallet).await.is_empty());
-    assert!(!holds_seeded(&wallet).await);
+    assert!(!holds_seeded(&wallet, &seeded).await);
     assert_eq!(
         wallet
             .app()
@@ -1036,7 +1093,7 @@ async fn test_open_requests_entries_of_records_gone_after_a_provider_loss_droppe
     let mut shop = w.shop().await;
     request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
-    seed_counted(
+    let seeded = seed_counted(
         &mut wallet,
         &[w.bob_id()],
         MAX_OPEN_REQUESTS_PER_SENDER,
@@ -1054,7 +1111,7 @@ async fn test_open_requests_entries_of_records_gone_after_a_provider_loss_droppe
     wallet.receive(None).await.unwrap();
     assert_eq!(recorded(&wallet).await, held + 1);
     assert!(told(&wallet).await.is_empty());
-    assert!(!holds_seeded(&wallet).await);
+    assert!(!holds_seeded(&wallet, &seeded).await);
 }
 
 #[tokio::test]
@@ -1068,7 +1125,7 @@ async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation(
     let backup = wallet.backup().await.unwrap();
     let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     // After the backup, the installation holds entries of records gone.
-    seed_counted(
+    let seeded = seed_counted(
         &mut wallet,
         &[w.bob_id()],
         MAX_OPEN_REQUESTS_PER_SENDER,
@@ -1085,7 +1142,7 @@ async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation(
     )
     .await
     .unwrap();
-    assert!(!holds_seeded(&restored).await);
+    assert!(!holds_seeded(&restored, &seeded).await);
     restored.reconcile().await.unwrap();
     restored.end_reconcile(UserConfirmed::new()).await.unwrap();
     requests(&w, &restored, 1, "b");

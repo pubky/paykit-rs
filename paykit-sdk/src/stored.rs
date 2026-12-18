@@ -1100,6 +1100,34 @@ impl Paykit {
             notes.push((note.message.order()?, note_key, note, message));
         }
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        // A deny list gap told since the read the copy of the flagged senders is from leaves
+        // that copy behind the lists (`lf`), and a stored request isn't judged by the spam
+        // rule on it: with one waiting, the lists are read once now, so the deny list, the
+        // flagged senders and the read's time come from one read. Lists too large for one
+        // commit, or a read that fails, leave the request waiting, given up at its days
+        // (Paykit spec 8.1, "When it is judged"; Paykit wire 4.1).
+        if notes.iter().any(|(_, _, note, stored)| {
+            !note.placed && matches!(stored.body(), Body::PaymentRequest(_))
+        }) && self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some()
+            && !self.protocol.delivery.has_failed()
+        {
+            match Box::pin(self.read_lists_now()).await {
+                Err(PaykitError::Client(error))
+                    if matches!(error.unkept(), AppError::Alarm(_))
+                        || matches!(
+                            error.unkept(),
+                            AppError::Store(store)
+                                if !matches!(
+                                    store,
+                                    pubky_dispatch_client::error::StoreError::TooLarge { .. }
+                                )
+                        ) =>
+                {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
         for (order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a

@@ -816,6 +816,7 @@ pub struct ListsStore {
     pub failed_deny_reads: std::sync::atomic::AtomicUsize,
     pending_unblocks_unreadable: std::sync::atomic::AtomicBool,
     flagged_from_next_copy: std::sync::Mutex<Vec<[u8; 32]>>,
+    lists_too_large: std::sync::atomic::AtomicBool,
 }
 
 impl ListsStore {
@@ -870,6 +871,13 @@ impl ListsStore {
     pub fn deny_reads_fail(&self, fail: bool) {
         self.deny_fails
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Refuse every commit that replaces the client's copy of the lists (`lc/lists_at`) as
+    /// too large for one commit, or stop.
+    pub fn lists_too_large(&self, too_large: bool) {
+        self.lists_too_large
+            .store(too_large, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn pending_unblocks_unreadable(&self, unreadable: bool) {
@@ -991,6 +999,16 @@ impl ListsStore {
         let copies_flagged = batch.writes().iter().any(|write| {
             matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"p/paykit/fg")
         });
+        let copies_lists = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"lc/lists_at")
+        });
+        if copies_lists
+            && self
+                .lists_too_large
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::TooLarge { size: 1, cap: 0 });
+        }
         let outcome = apply(batch)?;
         if copies_flagged {
             let from_now = std::mem::take(&mut *self.flagged_from_next_copy.lock().unwrap());

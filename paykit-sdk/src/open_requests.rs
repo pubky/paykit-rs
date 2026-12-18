@@ -847,9 +847,12 @@ impl Paykit {
         if crate::receive::reads_lists(self.app.cert().scopes()) {
             let read = self.lists_read_at().await?.is_some();
             let told = self.local_get::<u64>(key::LISTS_TOLD).await?.is_some();
+            // The flagged senders' copy is from the read the deny list's is, and no gap was
+            // told since (`lf`): the copy is one read's, complete (Paykit wire 4.1).
+            let behind = self.local_get::<bool>(key::FLAGGED_BEHIND).await?.is_some();
             let standing = crate::receive::Standing {
                 lists_read: read,
-                lists_complete: read && !told,
+                lists_complete: read && !told && !behind,
                 blocked: self.spam_blocked(&mut None, &sender).await?,
                 flagged: self
                     .local_get::<Vec<[u8; 32]>>(key::FLAGGED)
