@@ -1528,6 +1528,171 @@ async fn test_resume_kept_paid_answer_without_history_refuses_a_replacement_of_u
     assert_not_paid_again(&w, &mut wallet, &request).await;
 }
 
+/// A request payment left open by a hanging method, then resolved `failed` by its user.
+async fn failed_by_the_user() -> (World, Paykit, RequestRef, AttemptId) {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Failed,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    (w, wallet, request, attempt_id)
+}
+
+/// The method's own `Pending` says the payment still runs: a history that shows nothing, or
+/// a failure, doesn't let a replacement go (Paykit spec 7.1, 7.2).
+async fn kept_pending_holds_a_replacement(history_failed: bool) {
+    let (w, mut wallet, request, attempt_id) = failed_by_the_user().await;
+    if history_failed {
+        w.rail.settle(&attempt_id, false);
+    } else {
+        w.rail.forget_history(&attempt_id);
+    }
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    let refused = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resume_kept_pending_answer_with_no_history_holds_a_replacement() {
+    kept_pending_holds_a_replacement(false).await;
+}
+
+#[tokio::test]
+async fn test_resume_kept_pending_answer_with_failed_history_holds_a_replacement() {
+    kept_pending_holds_a_replacement(true).await;
+}
+
+/// The method's own `Failed` finishes an own attempt the journal lost, as before: a history
+/// that shows nothing, or only a failure it can't vouch for after the restore, doesn't keep it
+/// in doubt (Paykit spec 7.2, 7.3).
+async fn kept_failed_finishes_an_entry_less_attempt(history_failed: bool) {
+    let (w, mut restored, attempt_id) = restored_attempt_after_backup(None, true).await;
+    if history_failed {
+        w.rail.settle(&attempt_id, false);
+    } else {
+        w.rail.forget_history(&attempt_id);
+    }
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let report = restored.reconcile().await.unwrap();
+    assert!(report.doubtful.is_empty(), "{report:?}");
+    let obligation = restored.payments().await.unwrap()[0].obligation;
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resume_reconcile_kept_failed_answer_with_no_history_finishes_the_attempt() {
+    kept_failed_finishes_an_entry_less_attempt(false).await;
+}
+
+#[tokio::test]
+async fn test_resume_reconcile_kept_failed_answer_with_failed_history_finishes_the_attempt() {
+    kept_failed_finishes_an_entry_less_attempt(true).await;
+}
+
+/// A restored open entry whose claim the user marked `unknown` after the backup: the method's
+/// own `Failed` doesn't write over that doubt while the history shows the payment paid or
+/// still running (Paykit spec 7.2, 7.3).
+async fn restored_unknown_with_kept_failed(history_paid: bool) {
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let backup = wallet.backup().await.unwrap();
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let (_, orphan_after_s) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    w.clock.advance_ms((orphan_after_s + 1) * 1000);
+    wallet
+        .resolve_attempt(
+            &obligation,
+            attempt_id,
+            Resolution::Unknown,
+            pubky_dispatch_client::app::UserConfirmed::new(),
+        )
+        .await
+        .unwrap();
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    if history_paid {
+        w.rail.settle(&attempt_id, true);
+    }
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        !outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_ne!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_resume_restored_unknown_with_kept_failed_and_paid_history_not_written_failed() {
+    restored_unknown_with_kept_failed(true).await;
+}
+
+#[tokio::test]
+async fn test_resume_restored_unknown_with_kept_failed_and_pending_history_not_written_failed() {
+    restored_unknown_with_kept_failed(false).await;
+}
+
 /// The outcome and orphan window, in seconds, of `attempt` on the claim of `obligation`, as
 /// `app` reads it.
 async fn claim_attempt(

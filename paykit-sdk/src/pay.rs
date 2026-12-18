@@ -2033,14 +2033,49 @@ pub(crate) enum Ask {
     /// The attempt's outcome: the method's own answer to the handoff ends the question.
     Outcome,
     /// Whether an attempt the claim shows `failed` or `unknown` may be paid after all, before
-    /// anything that would let a second payment go: a payment reported failed may still
-    /// complete (Paykit spec 7.1, No new attempt once paid; 7.2). Only the method's own `Paid`
-    /// ends the question; otherwise the method's history is read when it keeps one
-    /// (`history`), and without one the method's own answer, if any, stands.
+    /// anything that would let a second payment go or write over the doubt: a payment
+    /// reported failed may still complete (Paykit spec 7.1, No new attempt once paid; 7.2).
+    /// Only the method's own `Paid` ends the question; otherwise the method's history is read
+    /// when it keeps one (`history`). A `Paid` or `Pending` there wins; anything else leaves
+    /// the method's own answer, if any, standing.
     StillPaid {
         /// The method keeps a history to read ([`RailDeclaration::history`]).
         history: bool,
     },
+}
+
+impl Ask {
+    /// Whether the method's history is read after its own answer `own`.
+    fn reads_history(self, own: Option<&RailOutcome>) -> bool {
+        match (self, own) {
+            (Ask::Outcome, own) => own.is_none(),
+            (Ask::StillPaid { .. }, Some(RailOutcome::Paid(_))) => false,
+            (Ask::StillPaid { history }, _) => history,
+        }
+    }
+}
+
+/// The method's answer from its own answer to the handoff, `own`, and the answer of its
+/// history, `history`, when that was read ([`Paykit::method_answer_for`]). A history's `Paid`
+/// or `Pending` wins over the method's own answer, which could only be a `Pending` or `Failed`
+/// that a payment completing since doesn't change; any other history answer leaves the own
+/// answer standing, as the method's own.
+fn combined(own: Option<RailOutcome>, history: Option<Option<RailOutcome>>) -> MethodAnswer {
+    match (own, history) {
+        (own, None) => MethodAnswer {
+            own: own.is_some(),
+            outcome: own,
+        },
+        (_, Some(read @ Some(RailOutcome::Paid(_) | RailOutcome::Pending)))
+        | (None, Some(read)) => MethodAnswer {
+            outcome: read,
+            own: false,
+        },
+        (Some(own), Some(_)) => MethodAnswer {
+            outcome: Some(own),
+            own: true,
+        },
+    }
 }
 
 /// Whether the Allowance an attempt was reserved under has expired by the later of the
@@ -7669,11 +7704,14 @@ impl Paykit {
                 // Restored, it may have been handed off (Paykit spec 7.2): the backup
                 // can't tell.
                 match self.attempt_state(&entry).await? {
-                    Some((step, Outcome::Open | Outcome::Unknown)) => {
+                    Some((step, shown @ (Outcome::Open | Outcome::Unknown))) => {
                         entry.step = Some(step);
                         entry.clear_staged_commit();
                         entry.stage = Stage::Paying;
-                        out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
+                        let unknown = shown == Outcome::Unknown;
+                        out.extend(
+                            on_heap(|| self.resolve_handed_off(entry, asked, unknown)).await?,
+                        );
                     }
                     Some((_, outcome)) => {
                         entry.clear_staged_commit();
@@ -7692,7 +7730,7 @@ impl Paykit {
                         entry.step = None;
                         entry.clear_staged_commit();
                         entry.stage = Stage::Paying;
-                        out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
+                        out.extend(on_heap(|| self.resolve_handed_off(entry, asked, false)).await?);
                     }
                 }
             }
@@ -7721,7 +7759,7 @@ impl Paykit {
                 None => self.set_stage(&mut entry, Stage::Abandoned).await?,
             },
             Stage::Paying => {
-                out.extend(on_heap(|| self.resolve_handed_off(entry, asked)).await?);
+                out.extend(on_heap(|| self.resolve_handed_off(entry, asked, false)).await?);
             }
             Stage::RailPaid | Stage::RailFailed => {
                 out.push(self.resume_report(&mut entry).await?);
@@ -7853,7 +7891,22 @@ impl Paykit {
             .await
     }
 
-    /// [`Paykit::method_answer`], for what the lookup is for ([`Ask`]).
+    /// [`Paykit::method_answer`], for what the lookup is for ([`Ask`]): the method's own answer
+    /// to the handoff ([`crate::Rail::handoff_answer`]) first, then its history
+    /// ([`crate::Rail::payment_by`]) when the ask reads it ([`combined`]). The outcome returned,
+    /// and whether it is the method's own (`own`), for each ask, own answer and history
+    /// answer ("-" where the history isn't read):
+    ///
+    /// | Ask | Own | History | Outcome | Own |
+    /// |---|---|---|---|---|
+    /// | `Outcome` | none | none / Paid / Pending / Failed | the history's | no |
+    /// | `Outcome` | Paid / Pending / Failed | - | the own | yes |
+    /// | `StillPaid`, either | Paid | - | Paid | yes |
+    /// | `StillPaid { history: true }` | none | none / Paid / Pending / Failed | the history's | no |
+    /// | `StillPaid { history: true }` | Pending / Failed | Paid / Pending | the history's | no |
+    /// | `StillPaid { history: true }` | Pending / Failed | none / Failed | the own | yes |
+    /// | `StillPaid { history: false }` | none | - | none | no |
+    /// | `StillPaid { history: false }` | Pending / Failed | - | the own | yes |
     ///
     /// # Errors
     ///
@@ -7865,22 +7918,12 @@ impl Paykit {
         ask: Ask,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
-        let history = match (ask, &own) {
-            (Ask::Outcome, Some(_)) | (_, Some(RailOutcome::Paid(_))) => false,
-            (Ask::Outcome, None) => true,
-            (Ask::StillPaid { history }, _) => history,
+        let history = if ask.reads_history(own.as_ref()) {
+            Some(self.rail.payment_by(attempt_id, maker).await?)
+        } else {
+            None
         };
-        if !history {
-            return Ok(MethodAnswer {
-                own: own.is_some(),
-                outcome: own,
-            });
-        }
-        let outcome = self.rail.payment_by(attempt_id, maker).await?;
-        Ok(MethodAnswer {
-            outcome,
-            own: false,
-        })
+        Ok(combined(own, history))
     }
 
     /// Keep the `msg_id` the outcome sent `entry`'s proof under, beside the proof
@@ -8196,12 +8239,25 @@ impl Paykit {
         &mut self,
         mut entry: JournalEntry,
         asked: &mut HashSet<AttemptId>,
+        claim_unknown: bool,
     ) -> Result<Option<PayOutcome>> {
         let attempt_id = entry.attempt()?;
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
         let history = declaration.history && history_vouches(&declaration, entry.restored);
-        let answer = self.method_answer(attempt_id, self.app_id()).await?;
+        // A claim that shows the attempt `unknown` already holds a doubt the method's own
+        // `Failed` doesn't end: a history that shows it paid or still running since is read
+        // first (Paykit spec 7.2, 7.3).
+        let ask = if claim_unknown {
+            Ask::StillPaid {
+                history: declaration.history,
+            }
+        } else {
+            Ask::Outcome
+        };
+        let answer = self
+            .method_answer_for(attempt_id, self.app_id(), ask)
+            .await?;
         let settles = answer.settles(&declaration, entry.restored);
         if let Some(outcome) = answer.outcome {
             // A Paid or Failed answer the history can't vouch for leaves the restored entry
@@ -10802,6 +10858,67 @@ mod tests {
             let mut value = discovery_ask();
             value.as_object_mut().unwrap().remove(member).unwrap();
             assert!(serde_json::from_value::<ListAsk>(value).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod method_answer_table {
+    use super::*;
+
+    fn paid() -> RailOutcome {
+        RailOutcome::Paid(RailPaid {
+            proof: Map::new(),
+            paid_at_ms: None,
+        })
+    }
+
+    /// One answer by name: "none", "Paid", "Pending" or "Failed".
+    fn answer(name: &str) -> Option<RailOutcome> {
+        match name {
+            "none" => None,
+            "Paid" => Some(paid()),
+            "Pending" => Some(RailOutcome::Pending),
+            "Failed" => Some(RailOutcome::Failed),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Every ask, own answer and history answer, and what [`Paykit::method_answer_for`]
+    /// returns: the outcome by name, whether it is the method's own, and whether the history
+    /// was read. The rows are the table in its doc comment.
+    #[test]
+    fn test_method_answer_table_every_ask_own_and_history_answer() {
+        let asks = [
+            ("Outcome", Ask::Outcome),
+            ("StillPaid+history", Ask::StillPaid { history: true }),
+            ("StillPaid-history", Ask::StillPaid { history: false }),
+        ];
+        let names = ["none", "Paid", "Pending", "Failed"];
+        for (ask_name, ask) in asks {
+            for own_name in names {
+                for history_name in names {
+                    let own = answer(own_name);
+                    let read = ask.reads_history(own.as_ref());
+                    let got = combined(own, read.then(|| answer(history_name)));
+                    // The expected row.
+                    let (outcome, is_own, reads) = match (ask_name, own_name, history_name) {
+                        ("Outcome", "none", h) => (h, false, true),
+                        ("Outcome", o, _) => (o, true, false),
+                        (_, "Paid", _) => ("Paid", true, false),
+                        ("StillPaid+history", "none", h) => (h, false, true),
+                        ("StillPaid+history", _, h @ ("Paid" | "Pending")) => (h, false, true),
+                        ("StillPaid+history", o, _) => (o, true, true),
+                        ("StillPaid-history", "none", _) => ("none", false, false),
+                        ("StillPaid-history", o, _) => (o, true, false),
+                        _ => unreachable!(),
+                    };
+                    let case = format!("{ask_name} own {own_name} history {history_name}");
+                    assert_eq!(read, reads, "{case}");
+                    assert_eq!(got.outcome, answer(outcome), "{case}");
+                    assert_eq!(got.own, is_own, "{case}");
+                }
+            }
         }
     }
 }

@@ -419,7 +419,9 @@ impl Paykit {
                         .unwrap_or(unjournaled_restored);
                     // The claim may show the attempt `unknown`: a kept failure is no reason to
                     // skip a history that shows it paid since.
-                    let ask = Ask::StillPaid { history: true };
+                    let ask = Ask::StillPaid {
+                        history: declaration.history,
+                    };
                     let answer = self.method_answer_for(id, me, ask).await?;
                     let settles = answer.settles(&declaration, restored);
                     match answer.outcome {
