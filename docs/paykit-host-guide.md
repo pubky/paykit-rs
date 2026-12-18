@@ -829,7 +829,7 @@ A proof of a payment without a request opens its `payee_activity` record only on
 - `NotConfirmed` or `MethodUnavailable`: the payment method doesn't confirm the payment yet, or can't answer now.
 - `SenderHeld`: the sender is blocked or flagged, or the copy of the lists isn't known yet.
 - `PayerToPick`: the method confirms the payment but doesn't say who paid it. The user picks one of `senders` with `Paykit::pick_payer`, on that proof's `record`, `sender` and `msg_id`: each sender chooses its own message IDs, so a `msg_id` names a proof only with its sender. Nothing is credited automatically, even when only one sender claims the payment. The wallet raises `NoticeKind::PayerToPick` once per record, so a host that only reads notices learns of it.
-- `PaidByOther`: another sender paid this payment: it is credited already to another sender's record (or to one this app can't name), a record of the same payment, under any endpoint, is open for another sender, or the method states so. Once the payment is credited this is for good: no pick notice, and `pick_payer` refuses the proof.
+- `PaidByOther`: another sender paid this payment: a record of it this app can read is credited to another sender, a record of the same payment, under any endpoint, is open for another sender, or the method states so. Once the payment is credited this is for good: no pick notice, and `pick_payer` refuses the proof. A credit in a record this app can't read doesn't show here: the proof is judged as any, and its own credit is refused as credited elsewhere.
 - `Opens`: the record opens at the next `receive`, or now with `verify_payment` or `confirm_payment` on its `record`.
 - `OpeningPending`: a kept batch that opens the record waits to be sent.
 

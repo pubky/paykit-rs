@@ -1040,9 +1040,12 @@ impl Paykit {
             return Ok(None);
         }
         // The check goes on the heap, as `receive`'s steps do: it nests deep.
-        Ok(on_heap(|| self.verified(record, false, false))
-            .await?
-            .map(|credit| credit.paid_at))
+        let mut opened_for = None;
+        Ok(
+            on_heap(|| self.verified(record, false, false, &mut opened_for))
+                .await?
+                .map(|credit| credit.paid_at),
+        )
     }
 
     /// Credit uses the accepted service write for both the proof and its request.
@@ -1070,6 +1073,7 @@ impl Paykit {
         record: &[u8; 32],
         maybe_credited_confirmed: bool,
         unmarked_credit_confirmed: bool,
+        opened_for: &mut Option<[u8; 32]>,
     ) -> Result<Option<Box<VerifiedCredit>>> {
         if self.payee_deletion_held(record).await? {
             return Err(Refusal::CreditHistoryLost.into());
@@ -1081,6 +1085,16 @@ impl Paykit {
         let (target, bound, opening) = match self.credit_input(record).await? {
             Some(held) => {
                 let (target, bound) = self.bound_payee_record(&held)?;
+                // A record this confirmation found absent and opened for one sender, now
+                // naming another, opened by another own app: it is shown, and nothing more
+                // is done with it, no check of the method and no credit (Paykit spec 8.4,
+                // "Who paid").
+                if opened_for.is_some_and(|payer| payer != bound.counterparty) {
+                    return Err(Refusal::OpenedForOther {
+                        payer: bound.counterparty,
+                    }
+                    .into());
+                }
                 (target, bound, None)
             }
             None => {
@@ -1094,6 +1108,7 @@ impl Paykit {
                     }
                     Err(_) => return Ok(None),
                 };
+                *opened_for = Some(one.stored.sender());
                 let mut bound = activity::empty(ActivitySide::Payee, one.stored.sender());
                 activity::place(&mut bound, Role::Proof, one.stored.clone());
                 (one.target.clone(), bound, Some(one))
@@ -1416,6 +1431,7 @@ impl Paykit {
                                     record,
                                     maybe_credited_confirmed,
                                     unmarked_credit_confirmed,
+                                    opened_for,
                                 )
                             })
                             .await;
@@ -1644,7 +1660,7 @@ impl Paykit {
         let mut tries = 0;
         // The sender whose proof this confirmation opens the record for, once a pass found
         // the record absent and opened it: a retry credits that sender alone.
-        let mut opening_payer: Option<[u8; 32]> = None;
+        let mut opened_for: Option<[u8; 32]> = None;
         let msg_id = loop {
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {
@@ -1652,6 +1668,7 @@ impl Paykit {
                     record,
                     confirmed,
                     details.unmarked_credit_confirmed.is_some(),
+                    &mut opened_for,
                 )
             })
             .await?
@@ -1668,19 +1685,6 @@ impl Paykit {
                 ..
             } = *credit;
             let bound = &activity;
-            // A record absent on entry that another own app opened meanwhile for another
-            // sender is shown, never credited by this confirmation (Paykit spec 8.4, "Who
-            // paid").
-            match opening_payer {
-                Some(payer) if payer != bound.counterparty => {
-                    return Err(Refusal::OpenedForOther {
-                        payer: bound.counterparty,
-                    }
-                    .into());
-                }
-                None if opening.is_some() => opening_payer = Some(bound.counterparty),
-                _ => {}
-            }
             if let Some(receipt) = &bound.receipt {
                 return Ok(Some(receipt.message().msg_id.clone()));
             }

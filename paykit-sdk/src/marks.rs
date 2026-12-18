@@ -529,31 +529,6 @@ impl Paykit {
         Ok(())
     }
 
-    /// Count a reply from `sender` accepted at `at`, dropped for the bounds on kept replies
-    /// outside a receive step, in `tx`: its mark (`pd/<sender>`), due at once, as the step
-    /// counts one (`receive::mark_dropped`).
-    pub(crate) async fn count_dropped_reply(
-        &self,
-        tx: &mut crate::state::Tx,
-        sender: [u8; 32],
-        at: u64,
-    ) -> Result<()> {
-        let family = MarkFamily::Replies;
-        let held = self.local_get::<DropMark>(&family.key(&sender)).await?;
-        let others = match held {
-            Some(_) => Vec::new(),
-            None => self.marks_of(family).await?,
-        };
-        let counted = count_dropped(held, &others, sender, at, true);
-        if let Some(gone) = counted.evicted {
-            tx.delete(&family.key(&gone));
-        }
-        if let Some(mark) = counted.put {
-            tx.put(&family.key(&sender), &mark)?;
-        }
-        Ok(())
-    }
-
     /// Count a message from `sender` accepted at `at`, dropped while it waited for a scope key
     /// of `epoch`, in `tx`: its mark of key waits (`kw/<sender>`), with the epoch, due only
     /// while the app holds the keys it waits for ([`Paykit::ask_on_marks`]).

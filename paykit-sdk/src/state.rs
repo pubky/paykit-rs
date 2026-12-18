@@ -261,7 +261,7 @@ impl Paykit {
 
     /// Every marker of a batch the client keeps of a kept message's later write
     /// ([`key::held_write`]), by its key, with the batch ID it names, `None` for one that
-    /// doesn't read as one (`stored.rs`, [`Paykit::sweep_held_writes`]).
+    /// doesn't read as one (`stored.rs`, [`Paykit::sweep_batch_markers`]).
     ///
     /// # Errors
     ///

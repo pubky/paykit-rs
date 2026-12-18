@@ -1349,22 +1349,39 @@ impl Paykit {
         Ok(Ended::GivenUp)
     }
 
-    /// Forget every marker of a batch the client no longer keeps ([`held_write`]): applied,
-    /// dropped, or one it holds nothing of. A marker goes with its batch's apply, and with a
-    /// given-up message; this takes the rest, as of a message written another way, taken or
-    /// retired while its batch was dropped. It is safe: the client writes a marker in the
-    /// commit that keeps its batch, so a marker whose batch the client doesn't hold, read in
-    /// this same pass, is always stale. A marker that doesn't read goes too: it names no
-    /// batch. Run at the end of each receive, so the scan is bounded: no more markers than
-    /// the batches the client keeps plus the messages ended since the last receive.
+    /// Forget every marker of a batch the client no longer keeps, of both families: a kept
+    /// message's later write (`hw/`, [`held_write`]) and a receipt's batch that opens a record
+    /// with a proof (`ob/`, [`crate::waiting::OpeningBatch`]): applied, dropped, or one it
+    /// holds nothing of. A marker goes with its batch's apply, and with a given-up message;
+    /// this takes the rest, as of a message written another way, taken or retired while its
+    /// batch was dropped, so no marker of a dropped batch keeps its proof outside the bounds
+    /// on kept replies ([`crate::receive::opens_record_now`]). It is safe: a marker's batch is
+    /// kept by the client in the same call that writes the marker, so a marker whose batch the
+    /// client doesn't hold, read in this same pass, is always stale. A marker that doesn't
+    /// read goes too: it names no batch. Run at the end of each receive, so the scan is
+    /// bounded: no more markers than the batches the client keeps plus the messages ended
+    /// since the last receive.
     ///
     /// # Errors
     ///
     /// A store failure, or a kept batch that doesn't read.
-    pub(crate) async fn sweep_held_writes(&mut self) -> Result<()> {
+    pub(crate) async fn sweep_batch_markers(&mut self) -> Result<()> {
+        let mut markers = self.held_write_markers().await?;
+        for (rest, opening) in self
+            .local_scan::<crate::waiting::OpeningBatch>(key::OPENING_BATCHES)
+            .await?
+        {
+            let batch = self
+                .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
+                .await?;
+            markers.push((
+                format!("{}{rest}", key::OPENING_BATCHES),
+                batch.map(|batch| batch.id()),
+            ));
+        }
         let mut gone = Tx::default();
         let mut any = false;
-        for (marker, batch_id) in self.held_write_markers().await? {
+        for (marker, batch_id) in markers {
             let kept = match batch_id {
                 Some(batch_id) => matches!(
                     self.app.kept_batch(batch_id).await?,
@@ -1447,93 +1464,107 @@ impl Paykit {
                     tx.delete(&at);
                 }
                 self.local_commit(tx).await?;
-                // A proof its batch was to open the record with counts in the bounds again.
-                self.exemption_ended = true;
                 Ok(HeldWrite::None)
             }
         }
     }
 
-    /// Bring the kept replies back within both bounds, 64 per sender and 128 in all, once a
-    /// proof of a payment without a request came back under them in this receive, its
-    /// opening batch dropped: as an admission would, past a sender's bound its reply
-    /// accepted earliest goes, past the total the earliest of the sender holding the most,
-    /// each dropped as one never processed and counted in its sender's mark, so it is asked
-    /// for again (Paykit spec 8.1, "Replies before their record"). A proof that opens its
-    /// record now stays outside the bounds. Allowance answers, which an admission counts by
-    /// their proposal, are neither counted nor dropped here, and a reply whose pair the
-    /// client won't forget now is protected: the trim stops there, and the next admission
-    /// waits on it as the step does.
-    pub(crate) async fn trim_kept_replies(&mut self) -> Result<()> {
-        use crate::receive::{MAX_KEPT_REPLIES, MAX_KEPT_REPLIES_PER_SENDER};
-        let own = self.identity();
-        let mut members = Vec::new();
-        for (rest, kept) in self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await? {
-            let at = format!("{}{rest}", key::KEPT_REPLIES);
-            let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(at.as_bytes()) else {
-                return Err(PaykitError::corrupt());
-            };
-            let reply = kept.stored(&own)?;
-            if crate::allowances::is_allowance_response(reply.body())
-                || self.opens_record_now(&record, &reply).await?
-            {
-                continue;
-            }
-            members.push((
-                kept.order()?,
-                reply.sender(),
-                reply.message().msg_id.clone(),
-                at,
-            ));
-        }
-        members.sort();
-        let mut counts = std::collections::BTreeMap::<[u8; 32], usize>::new();
-        for (_, sender, _, _) in &members {
-            *counts.entry(*sender).or_default() += 1;
-        }
-        let mut gone = vec![false; members.len()];
+    /// Bring the kept replies back within both bounds, 64 per sender and 128 in all, when the
+    /// pool stands over them: as after a proof of a payment without a request, kept outside
+    /// them while a batch was to open its record with it, comes back under them, or after a
+    /// restore brought a pool over them (Paykit spec 8.1, "Replies before their record").
+    /// Read from the pool's state, never from a note of what changed, so a restart between
+    /// an exemption's end and this leaves nothing over the bounds for good. It applies
+    /// admission's own rule ([`crate::receive::pool_drops`]) with no reply arriving, one drop
+    /// at a time: the reply goes as one never processed, its pair forgotten, and counts in
+    /// its sender's mark by admission's one count ([`crate::receive::drop_marks`]), a window
+    /// the bound on marks retires told to the host, all in one commit. A reply whose pair
+    /// the client won't forget now, or a drop whose recovery state wouldn't fit, stops it
+    /// there: the next admission waits on it as the step does.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept reply that doesn't read.
+    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
         loop {
-            let donor = match counts
-                .iter()
-                .find(|(_, count)| **count > MAX_KEPT_REPLIES_PER_SENDER)
-            {
-                Some((sender, _)) => *sender,
-                None if counts.values().sum::<usize>() > MAX_KEPT_REPLIES => {
-                    match counts
-                        .iter()
-                        .max_by_key(|(from, count)| (**count, std::cmp::Reverse(**from)))
-                    {
-                        Some((sender, _)) => *sender,
-                        None => return Ok(()),
-                    }
-                }
-                None => return Ok(()),
+            let own = self.identity();
+            let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
+            // No pool this small stands over either bound.
+            if pool.len() <= crate::receive::MAX_KEPT_REPLIES_PER_SENDER {
+                return Ok(());
+            }
+            let mut entries = Vec::with_capacity(pool.len());
+            for (rest, kept) in pool {
+                let at = format!("{}{rest}", key::KEPT_REPLIES);
+                let Some(StateKey::KeptReply { record, .. }) = StateKey::parse(at.as_bytes())
+                else {
+                    return Err(PaykitError::corrupt());
+                };
+                let reply = kept.stored(&own)?;
+                let answers_held = if crate::allowances::is_allowance_response(reply.body()) {
+                    Some(
+                        kept.pending_source.is_some()
+                            || self.app.shared_record(&record).await?.is_some()
+                            || self.holds_pending_answer_now(&reply).await?,
+                    )
+                } else {
+                    None
+                };
+                entries.push(crate::receive::PoolEntry {
+                    key: at,
+                    sender: reply.sender(),
+                    msg_id: reply.message().msg_id.clone(),
+                    at: kept.received_at()?,
+                    record,
+                    opens_now: self.opens_record_now(&record, &reply).await?,
+                    answers_held,
+                });
+            }
+            let drops = match crate::receive::pool_drops(&entries, None, |a, b| {
+                self.app.received_order(a, b)
+            }) {
+                Ok(Some(drops)) => drops,
+                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(()),
+                Err(_) => return Err(PaykitError::corrupt()),
             };
-            let Some(index) = (0..members.len()).find(|i| !gone[*i] && members[*i].1 == donor)
+            let Some(gone) = drops.dropped.first().and_then(|index| entries.get(*index)) else {
+                return Ok(());
+            };
+            let marks = self
+                .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
+                .await?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect();
+            let (mut writes, retired) =
+                crate::receive::drop_marks(marks, [(gone.sender, (gone.at.0, gone.at.0))])
+                    .map_err(|_| PaykitError::corrupt())?;
+            let Some(retiring) = crate::reply_asks::retire_outside_receive(
+                self.local_scan(key::REPLY_ASKS).await?,
+                self.local_scan(key::NOTICES).await?,
+                &retired,
+                self.service_time().unwrap_or(0),
+            )?
             else {
                 return Ok(());
             };
-            let (order, sender, msg_id, at) = &members[index];
-            let mut tx = Tx::default();
-            tx.delete(at);
-            self.count_dropped_reply(&mut tx, *sender, order.0).await?;
+            writes.extend(retiring);
+            writes.push(pubky_dispatch_client::app::LocalWrite::Delete {
+                key: gone.key.as_bytes().to_vec(),
+            });
             match self
                 .app
                 .forget_processed(
                     crate::protocol::BACKUP_NAME,
-                    *sender,
-                    msg_id,
-                    &tx.into_writes(),
+                    gone.sender,
+                    &gone.msg_id,
+                    &writes,
                 )
                 .await
             {
                 Ok(_) => {}
                 Err(AppError::Refused(ClientRefusal::NotNow(_))) => return Ok(()),
                 Err(error) => return Err(error.into()),
-            }
-            gone[index] = true;
-            if let Some(count) = counts.get_mut(&donor) {
-                *count = count.saturating_sub(1);
             }
         }
     }
@@ -1587,7 +1618,6 @@ impl Paykit {
             Some(batch) => Ok(Some(batch.id())),
             None => {
                 self.local_delete(&at).await?;
-                self.exemption_ended = true;
                 Ok(None)
             }
         }
