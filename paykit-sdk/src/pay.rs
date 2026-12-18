@@ -8414,6 +8414,42 @@ impl Paykit {
         .await
     }
 
+    /// The [`Verdict`] on this app's attempt `attempt_id` on the claim `obligation`, for a
+    /// reader with no journal step of its own, the Allowance executor's own lookups
+    /// ([`Paykit::verdict`]), and the outcome the method gave beside it: its entry's restore
+    /// and journaling marks where this installation journaled it, none otherwise. `Err` inside
+    /// is the method's error, when its history was to be read and couldn't be.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn own_verdict(
+        &mut self,
+        attempt_id: AttemptId,
+        obligation: &[u8; 32],
+    ) -> Result<std::result::Result<(Verdict, Option<RailOutcome>), RailError>> {
+        let entry = self.journal_entry_on(&attempt_id, obligation).await?;
+        let restored = entry
+            .as_ref()
+            .is_some_and(JournalEntry::restored_for_history);
+        let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
+        let answer = match self.method_answer(attempt_id, self.app_id()).await {
+            Ok(answer) => answer,
+            Err(error) => return Ok(Err(error)),
+        };
+        let shown = answer.outcome.clone();
+        let verdict = self
+            .verdict_on(
+                attempt_id,
+                Ok(answer),
+                Some(obligation),
+                restored,
+                journaled_at,
+            )
+            .await?;
+        Ok(Ok((verdict, shown)))
+    }
+
     /// The [`Verdict`] on `answer`, the method's answer about the handoff of `attempt_id` or
     /// the error of a history that was to be read and couldn't be, however it was obtained: a
     /// lookup made now, or one kept from earlier, which takes this as it is. Only the answer

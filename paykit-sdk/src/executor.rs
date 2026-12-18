@@ -200,26 +200,36 @@ impl crate::Paykit {
         let mut unjournaled = Vec::new();
         let mut answered = true;
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
-            let answer = match self.resume_lookups.get(&attempt_id) {
-                Some(answer) => answer,
-                None => {
-                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
-                    self.resume_lookups.note(attempt_id, answer.clone());
-                    answer
-                }
-            };
-            let Ok(answer) = answer else {
+            // The method's answer goes through the one verdict on a handoff, as every reader's
+            // does ([`Paykit::own_verdict`]): a resume's lookup of the attempt is taken from
+            // its cache there, at most one per attempt per resume (Paykit spec 7.2).
+            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation).await? else {
                 answered = false;
                 continue;
             };
-            if let Some(RailOutcome::Paid(paid)) = &answer {
-                if !self
-                    .keep_own_paid(attempt_id, obligation, paid.clone())
-                    .await?
-                {
-                    unjournaled.push((attempt_id, obligation));
+            let answer = match verdict {
+                crate::pay::Verdict::Paid(paid) => {
+                    if !self
+                        .keep_own_paid(attempt_id, obligation, paid.clone())
+                        .await?
+                    {
+                        unjournaled.push((attempt_id, obligation));
+                    }
+                    Some(RailOutcome::Paid(paid))
                 }
-            }
+                // Shown running, or maybe made: the money may have moved, and the attempt
+                // stays counted until a word that decides (Paykit spec 8.3).
+                crate::pay::Verdict::Running | crate::pay::Verdict::Doubt => {
+                    Some(RailOutcome::Pending)
+                }
+                // Authoritative evidence it wasn't made: failed, or not listed.
+                crate::pay::Verdict::NotMade => {
+                    shown.filter(|shown| matches!(shown, RailOutcome::Failed))
+                }
+                // No word that decides: an outcome shown stays counted, and nothing shown is
+                // the attempt not listed (Paykit spec 8.3, Own lookups outside a restore).
+                crate::pay::Verdict::NoWord => shown.map(|_| RailOutcome::Pending),
+            };
             if let Some(outcome) = answer {
                 handoffs.push(AllowanceHandoff {
                     attempt_id,

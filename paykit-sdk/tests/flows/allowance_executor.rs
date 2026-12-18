@@ -1029,6 +1029,43 @@ async fn test_allowance_own_lookups_keep_a_pending_failure_counted() {
 }
 
 #[tokio::test]
+async fn test_allowance_own_lookups_keep_a_payment_shown_running_counted_once_unlisted() {
+    use paykit_sdk::Resolution;
+
+    // The user confirms a failure while the executor's own method shows the payment running;
+    // the method's history then no longer lists it. Its silence is no word over the payment
+    // it showed running, which may have moved the money: the attempt stays counted, as every
+    // reader of the method's answer judges it (Paykit spec 7.2, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger.entries[0].obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    world.rail.forget_history(&attempt_id);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+#[tokio::test]
 async fn test_allowance_own_lookups_count_a_failure_the_method_reports_paid() {
     use paykit_sdk::Resolution;
 
