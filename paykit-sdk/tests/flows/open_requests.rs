@@ -823,6 +823,41 @@ async fn test_open_requests_stored_request_judged_by_the_flagged_senders_the_hos
 }
 
 /// The wallet's own `GET /allow` in its next read can't be reached.
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_a_stopped_receive_owes_the_lists() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Another own app blocks bob, and the host reads the lists through the client, which
+    // owes Paykit the change. The next receive stops before the client tells it: the
+    // stored request isn't judged on the copy this app kept before.
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    allow_unreachable(&w);
+    let stopped = wallet.receive(None).await;
+    assert!(stopped.as_ref().map_or(true, |r| r.report.stopped));
+    still_parked(&mut wallet, &request).await;
+}
+
 fn allow_unreachable(w: &World) {
     w.alice
         .dispatch()

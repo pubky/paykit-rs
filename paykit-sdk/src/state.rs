@@ -2487,7 +2487,9 @@ pub(crate) mod key {
     pub(crate) const SERVICE_TIME: &str = "sv";
     /// `lt`: a deny change or gap the client told, not followed by a read of the lists.
     pub(crate) const LISTS_TOLD: &str = "lt";
-    /// `lf`: a deny list gap told since the read the flagged senders' copy (`fg`) is from.
+    /// `lf`: this app's copy of the lists (`fg`, `dl`) may be behind the client's: a deny list
+    /// gap told, a read of the lists begun, or a receive that stopped before the client told
+    /// what it owes, since the read the copy is from.
     pub(crate) const FLAGGED_BEHIND: &str = "lf";
     pub(crate) const HELD_LISTS: &str = "lh/";
     pub(crate) const RECORDS_UNLISTED: &str = "nl";

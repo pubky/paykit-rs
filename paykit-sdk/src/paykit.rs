@@ -1833,6 +1833,13 @@ impl Paykit {
         // The entries the client stored for good: their messages, kept above, written into
         // their records as room frees (`stored.rs`), unless the payer's side waits for its
         // scope keys or its listing, as for the payees' cancellations below.
+        // A receive that stopped early may leave a deny list gap or change the client owes this
+        // app untold, after a read of the lists the host made through the client: this app's
+        // copy is marked behind, so a stored request is judged only on the lists read again
+        // (Paykit spec 8.1, "When it is judged"; `open_requests.rs`).
+        if report.stopped && crate::receive::reads_lists(self.app.cert().scopes()) {
+            self.local_put(key::FLAGGED_BEHIND, &true).await?;
+        }
         if !on_heap(|| self.payer_waits(keys)).await? {
             on_heap(|| self.place_stored(pending_read)).await?;
         }
