@@ -581,18 +581,27 @@ impl AllowanceReservation {
     /// ([`ReconciledLedger::pending_at_method`]): its money may still move, whatever a lookup
     /// of it answered, so no attempt of the obligation is opened or handed off automatically
     /// meanwhile (Paykit spec 7.1, No automatic payment of doubtful claims; 8.3, Pending
-    /// holds a failure). The attempt that pays now is never in that list: it hasn't reached
-    /// the method.
+    /// holds a failure).
+    ///
+    /// `own` is the attempt a renewed first handoff is about to hand off, `None` at an
+    /// opening. That attempt is still unsubmitted, yet the method may already list it
+    /// pending: a host can record its own funding before it asks for the handoff, as a swap
+    /// does. Its own listing never holds it; every other attempt of the obligation still
+    /// does. At an opening no attempt of the obligation is excluded.
     ///
     /// # Errors
     ///
     /// [`Refusal::MayBePaid`], as any doubt refuses an automatic payment: it holds, and the
     /// payment goes once the method no longer reports the earlier attempt pending.
-    pub(crate) fn refuse_pending_at_method(&self, obligation: &[u8; 32]) -> Result<()> {
+    pub(crate) fn refuse_pending_at_method(
+        &self,
+        obligation: &[u8; 32],
+        own: Option<&paykit_lib::AttemptId>,
+    ) -> Result<()> {
         let pending = &self.checked.pending_at_method;
         if super::restore::ledger_attempts(&self.checked.ledger)
             .into_iter()
-            .any(|(id, of)| &of == obligation && pending.contains(&id))
+            .any(|(id, of)| &of == obligation && Some(&id) != own && pending.contains(&id))
         {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.1, 8.3: an earlier attempt's payment is still pending at the payment method".into(),
@@ -1058,13 +1067,14 @@ impl Paykit {
                 return Ok(true);
             }
         }
+        let own = entry.attempt()?;
         if reservation
-            .refuse_pending_at_method(&entry.obligation)
+            .refuse_pending_at_method(&entry.obligation, Some(&own))
             .is_err()
         {
             return Ok(true);
         }
-        match reservation.limits_hold_own(&entry.attempt()?) {
+        match reservation.limits_hold_own(&own) {
             Ok(()) => Ok(false),
             // A limit no outcome or window frees ends the wait (Paykit spec 8.3).
             Err(error @ crate::PaykitError::Refused(Refusal::NotAutomatic(_))) => Err(error),

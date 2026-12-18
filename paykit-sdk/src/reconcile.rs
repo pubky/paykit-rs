@@ -988,10 +988,10 @@ impl Paykit {
             // An attempt still waiting before its handoff ends there, journaled before the
             // batch goes, whatever the user resolved: this app never handed it off, so while
             // the batch is kept no staged call can fund it, and a resume writes it `failed`
-            // if the batch never applies (Paykit spec 7.2, "Waiting before the handoff").
-            if entry.stage == Stage::Attempted && entry.commit_pending {
-                self.end_wait_unfunded(entry).await?;
-            }
+            // if the batch never applies (Paykit spec 7.2, "Waiting before the handoff"). A
+            // restored entry may have been funded by the original device after its backup:
+            // it stays as it is, for the history to settle ([`Paykit::end_wait_unfunded`]).
+            self.end_wait_unfunded(entry).await?;
             if resolution == Resolution::Failed {
                 entry.end_before_the_call();
             }

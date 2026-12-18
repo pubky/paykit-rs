@@ -72,6 +72,9 @@ struct Inner {
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
     /// Lookups of an attempt still answered as before, after which it reads pending.
     lookups_before_pending: BTreeMap<AttemptId, usize>,
+    /// Attempts not handed off yet that the account inventory lists pending, for their
+    /// amount: a host's own funding record, made before it asks for the handoff.
+    funding_before_handoff: BTreeMap<AttemptId, PaymentAmount>,
     lost_handoff: bool,
     executions: BTreeMap<AttemptId, u64>,
     next: VecDeque<Behaviour>,
@@ -202,6 +205,13 @@ impl FakeRail {
         self.lock()
             .held_history_outcomes
             .insert(*key, RailOutcome::Pending);
+    }
+
+    /// List `key`, not handed off yet, in the account inventory as pending for `amount`
+    /// until it is, as a host has it that records its own funding before it asks for the
+    /// handoff, such as a swap.
+    pub fn report_history_funding(&self, key: &AttemptId, amount: PaymentAmount) {
+        self.lock().funding_before_handoff.insert(*key, amount);
     }
 
     /// Keep reporting the current outcome in the account inventory while the
@@ -745,6 +755,17 @@ impl Rail for FakeRail {
                         .unwrap_or(&p.outcome)
                         .clone(),
                 })
+                .chain(
+                    inner
+                        .funding_before_handoff
+                        .iter()
+                        .filter(|(id, _)| !inner.payments.contains_key(id))
+                        .map(|(id, amount)| AllowanceHandoff {
+                            attempt_id: *id,
+                            amount: amount.clone(),
+                            outcome: RailOutcome::Pending,
+                        }),
+                )
                 .collect()
         });
         Box::pin(async move { Ok(history) })
