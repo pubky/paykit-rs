@@ -938,3 +938,20 @@ async fn test_offline_public_late_recording_on_a_failed_claim_names_its_obligati
     assert!(!facts["d"]["proof"].is_null());
     assert_eq!(world.rail.pay_calls(&id), 1);
 }
+
+/// The method's own answer to a restored offline handoff is the `Pending` its `pay` gave,
+/// while its history, which survives the restore, shows the payment made since: the resume
+/// reads the history and journals the proof (Paykit spec 7.2).
+#[tokio::test]
+async fn test_offline_public_restored_kept_pending_answer_reads_paid_history() {
+    let (world, mut restored, id) = restored_open_attempt_with_history(true).await;
+    world
+        .rail
+        .keep_handoff_answer(&id, paykit_sdk::rail::RailOutcome::Pending);
+    world.rail.settle(&id, true);
+    restored.resume_payments().await.unwrap();
+    let payments = restored.payments().await.unwrap();
+    assert_eq!(payments.len(), 1, "{payments:?}");
+    assert!(payments[0].paid_by_method, "{payments:?}");
+    assert_eq!(world.rail.pay_calls(&id), 1);
+}

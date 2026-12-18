@@ -1851,6 +1851,23 @@ pub(crate) enum Written {
     /// payment that may have been made; the method's history or the user settles it (Paykit
     /// spec 7.2, "Failed means definitively not paid").
     PaidSeen,
+    /// A failure over an attempt the claim shows `unknown`, while the method's history shows
+    /// the payment still running, or paid where it can't vouch for that after a restore
+    /// ([`MethodAnswer::settles`]): nothing was written, and the attempt stays in doubt
+    /// until the method or the user settles it (Paykit spec 7.2, 7.3).
+    Unsettled,
+}
+
+/// What a failure over an attempt the claim shows `unknown` does, once the method is asked
+/// whether the payment was made after all ([`Paykit::failed_over_unknown`]).
+enum OverUnknown {
+    /// Nothing shows the payment made or running: `failed` goes.
+    Fail,
+    /// The method shows the payment made: the outcome goes the paid way.
+    Paid,
+    /// The payment may still complete, or was made on a record that can't vouch for it:
+    /// nothing is written.
+    Hold,
 }
 
 /// A new proof for the outcome, or the original already held for this payment.
@@ -2030,7 +2047,10 @@ impl MethodAnswer {
 /// What a lookup of a handoff's outcome is for ([`Paykit::method_answer_for`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Ask {
-    /// The attempt's outcome: the method's own answer to the handoff ends the question.
+    /// The attempt's outcome: the method's own `Paid` or `Failed` answer to the handoff ends
+    /// the question. Its own `Pending` is read on in its history where the method keeps one
+    /// ([`RailDeclaration::history`]): a payment it reported running may have completed
+    /// since, and a `Paid` there wins (Paykit spec 7.2).
     Outcome,
     /// Whether an attempt the claim shows `failed` or `unknown` may be paid after all, before
     /// anything that would let a second payment go or write over the doubt: a payment
@@ -2045,28 +2065,34 @@ pub(crate) enum Ask {
 }
 
 impl Ask {
-    /// Whether the method's history is read after its own answer `own`.
-    fn reads_history(self, own: Option<&RailOutcome>) -> bool {
+    /// Whether the method's history is read after its own answer `own`, where the method
+    /// declares a history to read (`declared`, [`RailDeclaration::history`]).
+    fn reads_history(self, own: Option<&RailOutcome>, declared: bool) -> bool {
         match (self, own) {
-            (Ask::Outcome, own) => own.is_none(),
-            (Ask::StillPaid { .. }, Some(RailOutcome::Paid(_))) => false,
+            (_, Some(RailOutcome::Paid(_))) => false,
+            (Ask::Outcome, None) => true,
+            (Ask::Outcome, Some(RailOutcome::Pending)) => declared,
+            (Ask::Outcome, Some(RailOutcome::Failed)) => false,
             (Ask::StillPaid { history }, _) => history,
         }
     }
 }
 
 /// The method's answer from its own answer to the handoff, `own`, and the answer of its
-/// history, `history`, when that was read ([`Paykit::method_answer_for`]). A history's `Paid`
-/// or `Pending` wins over the method's own answer, which could only be a `Pending` or `Failed`
-/// that a payment completing since doesn't change; any other history answer leaves the own
-/// answer standing, as the method's own.
+/// history, `history`, when that was read ([`Paykit::method_answer_for`]). Without an own
+/// answer the history's stands. Over an own `Pending` or `Failed`, which a payment completing
+/// since doesn't change, a history's `Paid` wins, and so does its `Pending` over an own
+/// `Failed`; any other history answer leaves the own answer standing, as the method's own.
+/// A `Paid` from the history is history, with the restore checks that apply to it
+/// ([`MethodAnswer::settles`]).
 fn combined(own: Option<RailOutcome>, history: Option<Option<RailOutcome>>) -> MethodAnswer {
     match (own, history) {
         (own, None) => MethodAnswer {
             own: own.is_some(),
             outcome: own,
         },
-        (_, Some(read @ Some(RailOutcome::Paid(_) | RailOutcome::Pending)))
+        (_, Some(read @ Some(RailOutcome::Paid(_))))
+        | (Some(RailOutcome::Failed), Some(read @ Some(RailOutcome::Pending)))
         | (None, Some(read)) => MethodAnswer {
             outcome: read,
             own: false,
@@ -3363,7 +3389,7 @@ impl Paykit {
                 })
             }
             // Only a failure is refused this way; this writes a payment made.
-            Written::PaidSeen => {
+            Written::PaidSeen | Written::Unsettled => {
                 return Ok(PayOutcome::Uncertain {
                     attempt_id: *attempt_id,
                 })
@@ -6761,6 +6787,9 @@ impl Paykit {
             // source: it may have been paid, and stays open for the history or the user to
             // settle.
             Ok(Written::PaidSeen) => return Ok(PayOutcome::Uncertain { attempt_id }),
+            // A failure over a claim that shows the attempt `unknown`, while the method's
+            // history shows it running or can't vouch for a payment made: it stays in doubt.
+            Ok(Written::Unsettled) => return Ok(PayOutcome::Uncertain { attempt_id }),
             // A batch the client kept, refused about the caller before it was sent, still goes
             // once the app is current again: the entry stays, as for any outcome unwritten,
             // so a refusal of that batch later leaves it for a resume to write again.
@@ -6866,9 +6895,11 @@ impl Paykit {
             } else {
                 None
             };
+            // A failure always reads its claim: `failed` never goes over an attempt the claim
+            // shows `unknown` before the method is asked again (below).
             let known_step = entry
                 .step
-                .filter(|_| !matches!(proof, Some(PaidProof::Original(_))));
+                .filter(|_| paid && !matches!(proof, Some(PaidProof::Original(_))));
             // A payment made whose step isn't known reads its claim before the record's
             // update: an attempt the claim shows `failed`, by this app, the user, or the
             // user's `failed` after `unknown`, which changes the claim alone, is a payment
@@ -6876,8 +6907,23 @@ impl Paykit {
             // 7.3). Read with every try, so a stop or a failed read before it costs nothing.
             let shown = match (paid && proof.is_some(), known_step) {
                 (true, None) => Some(self.attempt_state(entry).await?),
+                _ if !paid => Some(self.attempt_state(entry).await?),
                 _ => None,
             };
+            // Every `failed` on the claim goes through here: over an attempt the claim shows
+            // `unknown`, a doubt the user or another own app left, it goes only once the
+            // method, asked whether the payment was made after all, shows it neither made nor
+            // running. A kept `Failed` of the method alone never ends that doubt, releases a
+            // reservation or lets a second payment go (Paykit spec 7.1, 7.2, 7.3).
+            if !paid && matches!(shown, Some(Some((_, Outcome::Unknown)))) {
+                match on_heap(|| self.failed_over_unknown(entry)).await? {
+                    OverUnknown::Fail => {}
+                    OverUnknown::Paid => {
+                        return on_heap(|| self.write_outcome(entry, true, overwrite)).await
+                    }
+                    OverUnknown::Hold => return Ok(Written::Unsettled),
+                }
+            }
             if matches!(shown, Some(Some((_, Outcome::Failed)))) {
                 entry.failed_on_claim = true;
                 // Kept with the proof in the attempt's facts, in a local commit before the
@@ -7047,6 +7093,33 @@ impl Paykit {
         Err(PaykitError::Conflict(
             "the claim or the activity record kept changing".into(),
         ))
+    }
+
+    /// Whether a failure may go over `entry`'s attempt, which the claim shows `unknown`
+    /// ([`Paykit::write_outcome`]): the method is asked whether the payment was made after
+    /// all ([`Ask::StillPaid`]). A payment it shows made, on an answer that settles the entry
+    /// ([`MethodAnswer::settles`]), is journaled with its proof and goes the paid way; one
+    /// still running, or made on a record that can't vouch for it after a restore, holds;
+    /// anything else lets `failed` go (Paykit spec 7.2, 7.3).
+    async fn failed_over_unknown(&mut self, entry: &mut JournalEntry) -> Result<OverUnknown> {
+        let declaration = self.rail.declaration();
+        let ask = Ask::StillPaid {
+            history: declaration.history,
+        };
+        let answer = self
+            .method_answer_for(entry.attempt()?, self.app_id(), ask)
+            .await?;
+        let settles = answer.settles(&declaration, entry.restored);
+        match answer.outcome {
+            Some(RailOutcome::Paid(RailPaid {
+                proof, paid_at_ms, ..
+            })) if settles => {
+                self.learn_paid(entry, proof, paid_at_ms).await?;
+                Ok(OverUnknown::Paid)
+            }
+            Some(RailOutcome::Paid(_) | RailOutcome::Pending) => Ok(OverUnknown::Hold),
+            Some(RailOutcome::Failed) | None => Ok(OverUnknown::Fail),
+        }
     }
 
     /// The payer's activity record after the payment (Paykit spec 7.2 step 3): the
@@ -7857,8 +7930,19 @@ impl Paykit {
     /// ([`MethodAnswer::settles`]) leaves the entry as it is. `RailPaid` is the state the proof's journal
     /// write leaves before anything else of the outcome, which a crash may leave too (Paykit
     /// spec 7.2).
+    ///
+    /// The method's own `Failed` is journaled only once its history, when it keeps one,
+    /// shows the payment neither made nor running ([`Ask::StillPaid`]): the entry may be one
+    /// whose claim another own app or the user left `unknown`, which this step doesn't read,
+    /// and a `RailFailed` entry is reported `failed` (Paykit spec 7.2, 7.3).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
-        let answer = self.method_answer(entry.attempt()?, self.app_id()).await?;
+        let declaration = self.rail.declaration();
+        let ask = Ask::StillPaid {
+            history: declaration.history,
+        };
+        let answer = self
+            .method_answer_for(entry.attempt()?, self.app_id(), ask)
+            .await?;
         if !answer.settles(&self.rail.declaration(), entry.restored) {
             return Ok(());
         }
@@ -7900,11 +7984,16 @@ impl Paykit {
     /// | Ask | Own | History | Outcome | Own |
     /// |---|---|---|---|---|
     /// | `Outcome` | none | none / Paid / Pending / Failed | the history's | no |
-    /// | `Outcome` | Paid / Pending / Failed | - | the own | yes |
+    /// | `Outcome` | Paid / Failed | - | the own | yes |
+    /// | `Outcome`, history declared | Pending | Paid | Paid | no |
+    /// | `Outcome`, history declared | Pending | none / Pending / Failed | Pending | yes |
+    /// | `Outcome`, no history declared | Pending | - | Pending | yes |
     /// | `StillPaid`, either | Paid | - | Paid | yes |
     /// | `StillPaid { history: true }` | none | none / Paid / Pending / Failed | the history's | no |
-    /// | `StillPaid { history: true }` | Pending / Failed | Paid / Pending | the history's | no |
-    /// | `StillPaid { history: true }` | Pending / Failed | none / Failed | the own | yes |
+    /// | `StillPaid { history: true }` | Pending / Failed | Paid | Paid | no |
+    /// | `StillPaid { history: true }` | Failed | Pending | Pending | no |
+    /// | `StillPaid { history: true }` | Pending | none / Pending / Failed | Pending | yes |
+    /// | `StillPaid { history: true }` | Failed | none / Failed | Failed | yes |
     /// | `StillPaid { history: false }` | none | - | none | no |
     /// | `StillPaid { history: false }` | Pending / Failed | - | the own | yes |
     ///
@@ -7918,7 +8007,8 @@ impl Paykit {
         ask: Ask,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
-        let history = if ask.reads_history(own.as_ref()) {
+        let declared = self.rail.declaration().history;
+        let history = if ask.reads_history(own.as_ref(), declared) {
             Some(self.rail.payment_by(attempt_id, maker).await?)
         } else {
             None
@@ -10889,25 +10979,38 @@ mod method_answer_table {
     /// was read. The rows are the table in its doc comment.
     #[test]
     fn test_method_answer_table_every_ask_own_and_history_answer() {
+        // Each ask, with whether the method declares a history (`Outcome` reads it after an
+        // own `Pending` only where one is declared; `StillPaid` carries its own flag).
         let asks = [
-            ("Outcome", Ask::Outcome),
-            ("StillPaid+history", Ask::StillPaid { history: true }),
-            ("StillPaid-history", Ask::StillPaid { history: false }),
+            ("Outcome+declared", Ask::Outcome, true),
+            ("Outcome-declared", Ask::Outcome, false),
+            ("StillPaid+history", Ask::StillPaid { history: true }, true),
+            (
+                "StillPaid-history",
+                Ask::StillPaid { history: false },
+                false,
+            ),
         ];
         let names = ["none", "Paid", "Pending", "Failed"];
-        for (ask_name, ask) in asks {
+        for (ask_name, ask, declared) in asks {
             for own_name in names {
                 for history_name in names {
                     let own = answer(own_name);
-                    let read = ask.reads_history(own.as_ref());
+                    let read = ask.reads_history(own.as_ref(), declared);
                     let got = combined(own, read.then(|| answer(history_name)));
                     // The expected row.
                     let (outcome, is_own, reads) = match (ask_name, own_name, history_name) {
-                        ("Outcome", "none", h) => (h, false, true),
-                        ("Outcome", o, _) => (o, true, false),
                         (_, "Paid", _) => ("Paid", true, false),
+                        ("Outcome+declared" | "Outcome-declared", "none", h) => (h, false, true),
+                        ("Outcome+declared" | "Outcome-declared", "Failed", _) => {
+                            ("Failed", true, false)
+                        }
+                        ("Outcome+declared", "Pending", "Paid") => ("Paid", false, true),
+                        ("Outcome+declared", "Pending", _) => ("Pending", true, true),
+                        ("Outcome-declared", "Pending", _) => ("Pending", true, false),
                         ("StillPaid+history", "none", h) => (h, false, true),
-                        ("StillPaid+history", _, h @ ("Paid" | "Pending")) => (h, false, true),
+                        ("StillPaid+history", _, "Paid") => ("Paid", false, true),
+                        ("StillPaid+history", "Failed", "Pending") => ("Pending", false, true),
                         ("StillPaid+history", o, _) => (o, true, true),
                         ("StillPaid-history", "none", _) => ("none", false, false),
                         ("StillPaid-history", o, _) => (o, true, false),

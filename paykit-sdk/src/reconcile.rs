@@ -901,6 +901,8 @@ impl Paykit {
                     }
                     // Only a failure is refused this way; this writes a payment made.
                     Written::PaidSeen => Err(Refusal::AlreadyPaid.into()),
+                    // Only a failure holds this way; this writes a payment made.
+                    Written::Unsettled => Err(Refusal::AlreadyPaid.into()),
                 };
             }
         }
