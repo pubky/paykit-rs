@@ -261,7 +261,7 @@ impl WalletHost {
             .map_err(map_signer_error)?;
 
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let vault = Arc::new(EphemeralVault(secret));
             let keyring = IdentityKeyring::open(vault.clone())
                 .map_err(SignerError::from)
@@ -355,7 +355,7 @@ impl WalletHost {
 
         let protocols = paykit_protocols()?;
         let this = self.clone();
-        crate::runtime::run(async move {
+        crate::runtime::run(move || async move {
             let vault = Arc::new(EphemeralVault(secret));
             let keyring = IdentityKeyring::open(vault.clone())
                 .map_err(SignerError::from)
