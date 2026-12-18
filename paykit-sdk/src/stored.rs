@@ -1216,6 +1216,37 @@ impl Paykit {
         Ok(())
     }
 
+    /// Drop the left-out marks (`lo/`) that no stored entry stands behind: neither a note nor
+    /// a parked entry the client holds for the same message. A backup taken after an entry
+    /// was forgotten and before its note and mark went carries the mark alone, which nothing
+    /// else removes. A mark whose entry the client still holds stays, so that entry is still
+    /// forgotten rather than judged again (Paykit spec 8.1, "When it is judged"). Run once
+    /// the restored entries are reconciled ([`Paykit::end_reconcile`]).
+    pub(crate) async fn drop_unbacked_left_out(&mut self) -> Result<()> {
+        let marks = self.local_scan::<bool>(key::LEFT_OUT).await?;
+        if marks.is_empty() {
+            return Ok(());
+        }
+        let own = self.identity();
+        let mut held = std::collections::BTreeSet::new();
+        for summary in self.app.parked_entries().await? {
+            if let Some(entry) = self.app.parked_entry(summary.stored_id).await? {
+                if let Some(stored) = parked_message(&entry, &own) {
+                    held.insert(key::left_out(&entry.sender, &stored.message().msg_id));
+                }
+            }
+        }
+        let mut tx = Tx::default();
+        for (rest, _) in marks {
+            let mark = format!("{}{rest}", key::LEFT_OUT);
+            let note = format!("{}{rest}", key::STORED_NOTES);
+            if !held.contains(&mark) && self.stored_note(&note).await?.is_none() {
+                tx.delete(&mark);
+            }
+        }
+        self.local_commit(tx).await
+    }
+
     /// Tell the host, in `tx`, that the message `msg_id` from `sender`, whose entry the client
     /// dropped while it waited for a scope key, is given up ([`NoticeKind::MessageGivenUp`],
     /// from a key wait, with no entry's handle and no request named: the entry is gone). The

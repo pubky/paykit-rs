@@ -1346,6 +1346,89 @@ async fn test_open_requests_restore_in_place_keeps_the_latest_notice_time() {
 }
 
 #[tokio::test]
+async fn test_open_requests_left_out_mark_without_its_entry_dropped_after_a_restore() {
+    let w = World::new();
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            AppScopes::new().pay().build().unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let mut other = w.wallet("other").await;
+    requests(&w, &other, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    other.receive(None).await.unwrap();
+    failing.fail_forgets(true);
+    wallet.receive(None).await.unwrap();
+    failing.fail_forgets(false);
+    let marks = wallet.app().protocol_scan("paykit", b"lo/").await.unwrap();
+    assert_eq!(marks.len(), 1);
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    // A backup taken after the entry was forgotten and before its note and mark went: it
+    // carries the mark alone.
+    let writes: Vec<_> = marks
+        .into_iter()
+        .map(|(key, value)| pubky_dispatch_client::app::LocalWrite::Put { key, value })
+        .collect();
+    wallet
+        .app_mut()
+        .protocol_commit("paykit", &writes)
+        .await
+        .unwrap();
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.receive(None).await.unwrap();
+    assert!(restored
+        .app()
+        .protocol_scan("paykit", b"lo/")
+        .await
+        .unwrap()
+        .is_empty());
+    // A slot frees and the same message comes again: the restored client holds its pair
+    // processed, so the copy is a duplicate, and nothing opens a record for it (Paykit spec
+    // 8.1, "Requests not yet accepted").
+    let paid = other.requests().await.unwrap()[0].request;
+    other
+        .pay_request(&paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    restored.receive(None).await.unwrap();
+    send_request_again(&w, &mut shop, &request).await;
+    let report = restored.receive(None).await.unwrap().report;
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, pubky_dispatch_client::app::AppEvent::Duplicate { .. })),
+        "{:?}",
+        report.events
+    );
+    assert!(lacks_request(&restored, &request).await);
+}
+
+#[tokio::test]
 async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation() {
     let w = World::new();
     let kept = store();

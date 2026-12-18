@@ -1184,6 +1184,7 @@ impl Paykit {
         self.app
             .end_reconcile_for(crate::protocol::BACKUP_NAME, confirmed)
             .await?;
+        on_heap(|| self.drop_unbacked_left_out()).await?;
         self.sync_continuity();
         Ok(())
     }

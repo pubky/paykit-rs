@@ -2760,10 +2760,13 @@ pub(crate) mod key {
         format!("{STORED_NOTES}{}/{msg_id}", b64(sender))
     }
 
+    /// The marks of stored requests left out (`stored.rs`).
+    pub(crate) const LEFT_OUT: &str = "lo/";
+
     /// The mark that the stored request `msg_id` of `sender` was left out by the limit on
     /// requests not yet accepted, kept until its entry is forgotten.
     pub(crate) fn left_out(sender: &[u8; 32], msg_id: &str) -> String {
-        format!("lo/{}/{msg_id}", b64(sender))
+        format!("{LEFT_OUT}{}/{msg_id}", b64(sender))
     }
 
     /// The batch the client keeps of the later write of `sender`'s message `msg_id`, which
