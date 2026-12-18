@@ -80,7 +80,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   reports it pending (Paykit spec 7.1, 8.3).
 - `resolve_attempt` on a staged payment still waiting before its handoff ends
   the wait in the journal before its batch goes, so a kept batch never sits
-  beside an attempt that could still be funded.
+  beside an attempt that could still be funded. A restored attempt is never
+  ended that way, by any call: the original device may have funded it after
+  the backup, so it stays on the payment method's history.
+- An executor's staged payment the account inventory lists pending itself,
+  from the host's own funding record (a swap), is still handed off; any other
+  attempt of the obligation listed pending holds it.
+- A block floor kept past an automatic payment's request ends its wait even
+  when the request's record is missing or doesn't read: the floor is judged on
+  the signed request kept with the attempt (Paykit spec 7.2, wire 5.6).
+- A journal entry marked ended before its handoff that still waits, or that
+  holds anything a handoff leaves (a proof, the method's failure, a question
+  to the method, a released acceptance), is refused as a corrupt store.
 - A user's staged payment keeps the earlier attempts whose doubt the user
   confirmed when it was opened, `unknown` ones included. A doubt found when its wait ends beyond those
   writes it `failed`, held for the user, so the next payment asks for the

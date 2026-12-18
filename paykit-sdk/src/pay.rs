@@ -2532,7 +2532,7 @@ impl Paykit {
             }
             let reservation = on_heap(|| self.allowance_reservation(&key, &request.payee)).await?;
             reservation.refuse_seen_paid(self, &obligation).await?;
-            reservation.refuse_pending_at_method(&obligation)?;
+            reservation.refuse_pending_at_method(&obligation, None)?;
             reservation.request(&record, claim.as_ref(), None)?;
             let hold = if blocked {
                 Some(AutomaticHold::Blocked)
@@ -3834,7 +3834,15 @@ impl Paykit {
     /// `failed`. A `failed` batch kept for a later submit then never sits beside an entry a
     /// staged call could still fund, and both staged calls answer it resolved (Paykit spec
     /// 7.2, "Waiting before the handoff").
+    ///
+    /// A restored entry, or one not waiting, is left as it is, for every caller: a restored
+    /// entry came from a backup, and the original device may have funded it after the
+    /// backup was taken, so it never ends unfunded and stays on the history reconciliation
+    /// path (Paykit spec 7.2, "Starting to pay").
     pub(crate) async fn end_wait_unfunded(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        if entry.restored || entry.stage != Stage::Attempted || !entry.commit_pending {
+            return Ok(());
+        }
         entry.end_unfunded();
         entry.failed_before_call = true;
         self.set_stage(entry, Stage::RailFailed).await
@@ -6861,8 +6869,9 @@ impl Paykit {
             return Ok(Written::PaidSeen);
         }
         // Every way out of a wait before the handoff that writes `failed` comes here: the
-        // wait ends in the journal before the batch is built (Paykit spec 7.2).
-        if !paid && entry.stage == Stage::Attempted && entry.commit_pending {
+        // wait ends in the journal before the batch is built (Paykit spec 7.2). A restored
+        // entry is left on the history path ([`Paykit::end_wait_unfunded`]).
+        if !paid {
             self.end_wait_unfunded(entry).await?;
         }
         if paid && !self.payment_base_changed(entry).await? {
@@ -8820,6 +8829,28 @@ impl Paykit {
                 "Paykit spec 7.2: the payment's record isn't there or doesn't read",
             ))
         };
+        // A block floor this app keeps past the request's creation never comes down: an
+        // automatic payment of it is held for the user for good. It is judged on the signed
+        // request kept with the attempt, as the deadline is, so a record that is missing or
+        // doesn't read can't hide it (Paykit spec 7.2; wire 5.6). A recurring request, the
+        // one a Billing Period's attempt keeps, has no floor ([`crate::floor::floor_applies`]).
+        let floor_holds = match (&entry.request, entry.user_started) {
+            (Some(kept), false) => {
+                let floor = self.floor_kept().await?.seen_ms;
+                floor.is_some()
+                    && crate::floor::dated_before(
+                        &kept.stored(&self.identity())?,
+                        crate::floor::SharedFloor::Known(floor),
+                        None,
+                    )
+            }
+            _ => false,
+        };
+        let held_from_automatic = || {
+            Ok(Some(WaitStop::Ended(Refusal::HeldForUser(
+                crate::HeldForUserReason::HeldFromAutomatic,
+            ))))
+        };
         let mut held = None;
         for target in &records {
             // A cancellation the app keeps stops the request whatever the read gives.
@@ -8845,6 +8876,9 @@ impl Paykit {
                 }
             };
             let Some(record) = read else {
+                if floor_holds && request.as_ref() == Some(&target.natural_key) {
+                    return held_from_automatic();
+                }
                 held.get_or_insert_with(unread);
                 continue;
             };
@@ -8862,22 +8896,8 @@ impl Paykit {
             if request.as_ref() != Some(&target.natural_key) {
                 continue;
             }
-            // A block floor this app keeps past the request's creation never comes down: an
-            // automatic payment of it is held for the user for good (Paykit wire 5.6).
-            if !entry.user_started {
-                let floor = self.floor_kept().await?.seen_ms;
-                if record.request.as_ref().is_some_and(|stored| {
-                    floor.is_some()
-                        && crate::floor::dated_before(
-                            stored,
-                            crate::floor::SharedFloor::Known(floor),
-                            None,
-                        )
-                }) {
-                    return ended(Refusal::HeldForUser(
-                        crate::HeldForUserReason::HeldFromAutomatic,
-                    ));
-                }
+            if floor_holds {
+                return held_from_automatic();
             }
             let key = self.activity_key(target)?;
             if held.is_none() && self.held(&key, &record).await? {
