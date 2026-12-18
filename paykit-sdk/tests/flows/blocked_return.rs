@@ -6717,3 +6717,98 @@ async fn test_blocked_return_allowance_accepted_while_a_raise_is_owed_pays_nothi
     );
     assert!(w.rail.all_pay_calls().is_empty());
 }
+
+#[tokio::test]
+async fn test_blocked_return_owed_raise_holds_no_payment_by_hand() {
+    // Paykit spec 8.1; Paykit wire 5.6, Raising: another app unblocks carol while the
+    // wallet's raise meets conflicts, so it is owed. It holds carol's one-time requests from
+    // automatic payment only: a new request from bob is paid by hand, a Billing Period by
+    // hand, and a payment without a request goes.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+    wallet.block(&w.carol_id()).await.unwrap();
+    let mut shop = w.shop().await;
+    let subscription = shop
+        .send_request(
+            w.alice_id(),
+            crate::periods::monthly(w.clock.now_ms(), None),
+        )
+        .await
+        .unwrap()
+        .request
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.accept_subscription(&subscription).await.unwrap();
+    shop.receive(None).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("9", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let mut contacts = w
+        .join_with(
+            &w.alice,
+            "contacts",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    contacts.unblock(&w.carol_id()).await.unwrap();
+    w.clock.advance_ms(11 * MINUTE_MS);
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
+    wallet.receive(None).await.unwrap();
+    assert!(unblock_raise_owed(&wallet).await);
+    // A conflict the receive left unspent is answered by reading again, as a host does.
+    let mut paid = None;
+    for _ in 0..4 {
+        let options = crate::common::over_hold(&wallet, &request).await;
+        match wallet.pay_request(&request, options).await.outcome {
+            Err(paykit_sdk::PaykitError::Conflict(_)) => continue,
+            outcome => {
+                paid = Some(outcome.unwrap());
+                break;
+            }
+        }
+    }
+    assert!(
+        matches!(paid, Some(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+    assert!(unblock_raise_owed(&wallet).await);
+    let options = crate::common::over_hold(&wallet, &subscription).await;
+    let period = wallet
+        .pay_period(&subscription, &crate::periods::january(), options)
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(period, paykit_sdk::PayOutcome::Paid { .. }),
+        "{period:?}"
+    );
+    crate::public::publish(
+        &w,
+        serde_json::json!({
+            "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+            "public_endpoints": { "btc-lightning-bolt12": "lno1tips" }
+        }),
+        Some(w.clock.now_ms() + 30 * 24 * 60 * MINUTE_MS),
+    );
+    let payment = paykit_sdk::UnrequestedPayment::new(w.bob_id(), crate::common::btc("0.001"))
+        .with_options(paykit_sdk::PayOptions::default().with_mode(
+            paykit_sdk::PaymentMode::Public(pubky_dispatch_client::app::UserConfirmed::new()),
+        ));
+    let unrequested = wallet.pay_without_request(payment).await.outcome.unwrap();
+    assert!(
+        matches!(unrequested, paykit_sdk::PayOutcome::Paid { .. }),
+        "{unrequested:?}"
+    );
+    assert!(unblock_raise_owed(&wallet).await);
+    assert_eq!(w.rail.all_executions().len(), 3);
+}

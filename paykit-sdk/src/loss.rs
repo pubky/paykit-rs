@@ -686,7 +686,7 @@ impl Paykit {
     /// doubt named when the user was shown it (Paykit spec 7.3): its doubt after the loss
     /// ends, for it alone, so a payment of it by hand goes as any other, the claim's own doubt
     /// still counting. It lifts no automatic payment and no repeat of one: those are judged
-    /// without it ([`Paykit::loss_doubt`]). The host asks only after showing the user that another own app may
+    /// without it. The host asks only after showing the user that another own app may
     /// have paid it at the old service: the obligation is the one a
     /// [`crate::Refusal::MayBePaid`] showed with [`crate::PaymentDoubt::before_loss`]. A
     /// payment the user makes over that doubt instead

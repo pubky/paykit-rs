@@ -1342,3 +1342,31 @@ async fn test_floor_rewrite_state_of_an_earlier_build_refused() {
         ]
     );
 }
+
+#[tokio::test]
+async fn test_floor_rewrite_payment_without_a_request_goes_after_a_loss() {
+    // Paykit spec 7.3, 8.1: a payment without a request has no obligation a loss leaves in
+    // doubt and no request the floor dates, so it goes after a loss as before it.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    crate::public::publish(
+        &w,
+        serde_json::json!({
+            "capabilities": { "endpoint_identifiers": ["btc-lightning-bolt12"] },
+            "public_endpoints": { "btc-lightning-bolt12": "lno1tips" }
+        }),
+        Some(w.clock.now_ms() + 30 * 24 * 3_600_000),
+    );
+    let payment = paykit_sdk::UnrequestedPayment::new(w.bob_id(), crate::common::btc("0.001"))
+        .with_options(
+            PayOptions::default().with_mode(paykit_sdk::PaymentMode::Public(UserConfirmed::new())),
+        );
+    let paid = wallet.pay_without_request(payment).await.outcome.unwrap();
+    assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(executions(&w), 1);
+}
