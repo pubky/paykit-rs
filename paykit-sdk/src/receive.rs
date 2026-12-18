@@ -700,8 +700,12 @@ fn came_back_from_block(
     let seen = cx.record_seen(&cx.record_key(&target)?)?;
     let kept = state::cx_get::<crate::floor::FloorKept>(cx, key::FLOOR_KEPT)?.unwrap_or_default();
     // The loss bound kept: the loss step writes it in the receive that follows a loss. One
-    // whose declaration time isn't known holds (Paykit wire 5.6, Rewriting the floor).
-    let window = state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?;
+    // whose declaration time isn't known holds (Paykit wire 5.6, Rewriting the floor); with
+    // no loss named, no window is kept for one.
+    let window = match lost {
+        Some(_) => state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?,
+        None => None,
+    };
     let bound = if crate::loss::bound_unknown(window.as_ref()) {
         Some(crate::floor::BOUND_UNKNOWN)
     } else {
