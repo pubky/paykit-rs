@@ -11,6 +11,7 @@ use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceStatus, AppScopes, Paykit, Refusal};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::{first_grant_in, terms};
 use crate::common::{draft, request_from, store, World};
@@ -159,6 +160,12 @@ async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() 
     // (Paykit spec 8.3).
     let (w, mut payer, mut shop, key) = Box::pin(granted_then_lost()).await;
     let not_resumed = Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AllowanceNotResumed);
+    // Dated past the loss's window, so the loss leaves it in no doubt (Paykit spec 7.3).
+    let until = crate::provider_loss::kept_loss(&payer)
+        .await
+        .uncertain_until_ms();
+    w.clock
+        .advance_ms((until + 2 * CLOCK_TOLERANCE_MS).saturating_sub(w.clock.now_ms()));
     let one_time = |w: &World| draft("1", w.clock.now_ms());
     let request = Box::pin(request_from(&mut shop, payer.identity(), one_time(&w))).await;
     Box::pin(payer.receive(None)).await.unwrap();

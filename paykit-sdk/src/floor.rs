@@ -38,21 +38,25 @@
 //!   deletes it and the service refuses a delete in every generation. A delete the app can
 //!   authenticate is the client's refusal or rollback alarm (Dispatch spec 10.1, 10.3.1); one it
 //!   can't is the service's word, ignored, keeping the floor seen.
-//! - **Rewriting:** after a provider loss, over a divergent view and over a value that doesn't
-//!   read, the floor *needs rewriting* ([`needs_rewriting`], Paykit wire 5.6, Rewriting the
-//!   floor): a higher floor may hide at the lost provider, in an upload, or in that value.
-//!   Until it is rewritten every one-time request counts as dated before it. An app holding
-//!   `paykit_pay` writes it again by itself at its next receive (`Paykit::rewrite_floor`), or
-//!   with the raise it owes, above every floor it could hide; an app without `paykit_pay`
-//!   writes nothing and waits for one that has it. A divergence seen is kept ([`FloorKept`])
-//!   until the app reads a strictly later write.
+//! - **Rewriting:** while the floor is below the app's loss bound, the highest end of the
+//!   provider losses it followed plus the clock tolerance, whoever wrote it and the record
+//!   absent included, over a divergent view and over a value that doesn't read, the floor
+//!   *needs rewriting* ([`needs_rewriting`], Paykit wire 5.6, Rewriting the floor): a higher
+//!   floor may hide at the lost provider, in an upload, or in that value. Until it is
+//!   rewritten every one-time request counts as dated before it. An app holding `paykit_pay`
+//!   writes it again by itself at its next receive (`Paykit::rewrite_floor`), or with the
+//!   raise it owes, to the highest of the floor seen, the raise, the loss bound and its
+//!   latest verified service time plus the tolerance; after a `409 conflict` it reads the
+//!   floor again and writes only if it still needs rewriting. An app without `paykit_pay`
+//!   writes nothing and waits for one that has it; an app added after the loss keeps no loss
+//!   bound and rewrites nothing for it. A divergence seen is kept ([`FloorKept`]) until the
+//!   app reads a strictly later write.
 //! - **The highest floor seen** is kept in the same record, so an in-place restore from an
 //!   earlier backup, or a later lower write, never lowers it.
 
 use paykit_lib::derive::natural_key;
 use paykit_lib::records::{BlockFloorRecord, StoredMessage};
 use paykit_lib::Body;
-use pubky_dispatch_client::app::RESIDUAL_WINDOW_MS;
 use pubky_dispatch_client::app::{
     AppEvent, KeptReason, OpBatch, RecordContent, RecordRead, RecordTarget, SharedRecord, Unopened,
 };
@@ -64,6 +68,7 @@ use std::sync::atomic::Ordering;
 use crate::activity;
 use crate::error::{Refusal, Result};
 use crate::hold::RecordSide;
+use crate::loss::LossBoundary;
 use crate::paykit::Paykit;
 use crate::state::{key, Tx};
 use paykit_lib::collections::Collection;
@@ -384,10 +389,10 @@ pub(crate) enum FloorUnknown {
 
 /// What this app keeps of the block floor in its own state (`fk`, Paykit wire 5.6, Seen floor
 /// and permanence and Rewriting the floor): the highest floor it has seen and the generation
-/// it saw it in, the newest generation it saw the record live in, and the write it held when
-/// it last saw the record divergent. A backup carries them, and an in-place restore keeps the
-/// higher of the backup's and the installation's ([`FloorKept::with`]). Every member is
-/// present in what is stored.
+/// it saw it in, its loss bound, the newest generation it saw the record live in, and the write it held when it last saw
+/// the record divergent. A backup carries them, and an in-place restore keeps the higher of
+/// the backup's and the installation's ([`FloorKept::with`]). Every member is present in what
+/// is stored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FloorKept {
@@ -395,10 +400,15 @@ pub(crate) struct FloorKept {
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) seen_ms: Option<u64>,
     /// The generation the app saw that floor in, `None` where it couldn't tell: a provider
-    /// loss covering it may have lost a write as high, so a lower floor after it needs
-    /// rewriting.
+    /// loss since may have lost it, so a lower floor after it needs rewriting.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) seen_in: Option<u64>,
+    /// The app's loss bound, in Unix milliseconds, once it followed a provider loss: the
+    /// window it keeps then plus the clock tolerance ([`LossBoundary::bound_ms`]), never
+    /// lowered; the floor needs rewriting while it is below it (Paykit wire 5.6, Rewriting
+    /// the floor). An app added after a loss has none for it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(crate) loss_bound_ms: Option<u64>,
     /// The newest generation the app followed while it saw the record live: an absence in
     /// that generation, or a later one no provider loss covers, is no lawful absence (Paykit
     /// wire 5.6, Seen floor and permanence).
@@ -418,21 +428,24 @@ fn write_of(held: Option<&SharedRecord>) -> [u64; 2] {
 }
 
 impl FloorKept {
-    /// Both kept: the higher floor seen with its generation, the newer generation live and
-    /// the later divergent write.
+    /// Both kept: the higher floor seen with its generation, the higher loss bound, the newer
+    /// generation live and the later divergent write.
     pub(crate) fn with(self, other: FloorKept) -> FloorKept {
         let (seen_ms, seen_in) = (self.seen_ms, self.seen_in).max((other.seen_ms, other.seen_in));
         FloorKept {
             seen_ms,
             seen_in,
+            loss_bound_ms: self.loss_bound_ms.max(other.loss_bound_ms),
             live_in: self.live_in.max(other.live_in),
             divergent_at: self.divergent_at.max(other.divergent_at),
         }
     }
 
     /// What `held`, a view of the floor record the app read while it followed `generation`,
-    /// adds: its floor and generation when it reads, and its divergence. `None` for a
-    /// generation the caller can't tell, as for an installation's copy at a restore.
+    /// adds: its floor and generation when it reads, the generation it is live in, and its
+    /// divergence.
+    /// `None` for a generation the caller can't tell, as for an installation's copy at a
+    /// restore.
     pub(crate) fn of_view(held: &SharedRecord, generation: Option<u64>) -> FloorKept {
         let value = held.content.value();
         let seen_ms = value
@@ -441,6 +454,7 @@ impl FloorKept {
         FloorKept {
             seen_ms,
             seen_in: seen_ms.and(generation),
+            loss_bound_ms: None,
             live_in: value.and(generation),
             divergent_at: held.divergent.then(|| write_of(Some(held))),
         }
@@ -483,38 +497,33 @@ impl FloorKept {
     }
 }
 
-/// Whether `held`'s write is proved in a generation after `lost`, the generation the newest
-/// own `identity.json` names lost: one of the sequence the loss started (Paykit wire 5.6,
-/// Rewriting the floor). An absence, a recovery upload and a write from before the loss
-/// aren't.
-pub(crate) fn proved_after(held: Option<&SharedRecord>, lost: u64) -> bool {
-    held.is_some_and(|held| held.authenticated && held.version.generation > lost)
-}
-
 /// Whether the floor record `held`, holding `current` when its value reads, needs rewriting
-/// (Paykit wire 5.6, Rewriting the floor), with `kept`, what this app keeps of the floor, and
-/// `lost`, the generation the newest own `identity.json` names lost, and `seen`, the highest
-/// floor seen: after a provider loss until a write is proved after it, a current floor lower
-/// than one seen in a generation the loss covers, a divergence seen until a later write, a
-/// value that doesn't read, and a write the app refused or didn't take, which it builds on,
-/// but a lower floor with no loss since the one seen, which stays ignored.
+/// (Paykit wire 5.6, Rewriting the floor), with `kept`, what this app keeps of the floor, its
+/// loss bound `bound`, `seen`, the highest floor seen, and `lost`, the generation the newest
+/// own `identity.json` names lost: a floor below the loss bound, or below the floor seen with
+/// a loss since the app saw that one, the record absent included, whoever wrote it; a
+/// divergence seen until a later write; a value that doesn't read; and a write the app
+/// refused or didn't take, which it builds on, but a lower floor with no loss since the floor
+/// seen, which stays ignored.
 pub(crate) fn needs_rewriting(
     held: Option<&SharedRecord>,
     current: Option<u64>,
     seen: Option<u64>,
     kept: &FloorKept,
     lost: Option<u64>,
+    bound: Option<u64>,
 ) -> bool {
-    let after_loss = lost.is_some_and(|lost| !proved_after(held, lost));
-    let lower = current.is_some_and(|current| seen.is_some_and(|seen| current < seen));
-    let lowered =
-        lower && lost.is_some_and(|lost| kept.seen_in.is_none_or(|seen_in| seen_in <= lost));
+    let below = bound.is_some_and(|bound| current.is_none_or(|current| current < bound));
+    let lower = seen.is_some_and(|seen| current.is_none_or(|current| current < seen));
+    // Seen in a generation the loss covers, or one the app can't tell.
+    let lost_since = lost.is_some_and(|lost| kept.seen_in.is_none_or(|seen_in| seen_in <= lost));
+    let lowered = lower && lost_since;
     let untrusted = held.is_some_and(|held| {
         held.divergent
             || ((held.flagged || held.not_taken) && !(lower && !lowered))
             || (current.is_none() && !matches!(held.content, RecordContent::Deleted))
     });
-    after_loss || lowered || untrusted || kept.divergent_at.is_some()
+    below || lowered || untrusted || kept.divergent_at.is_some()
 }
 
 /// The floor of the record `held`, with `seen`, the mark of the newest value the app took that
@@ -523,12 +532,13 @@ pub(crate) fn needs_rewriting(
 /// the floor seen; with none seen, it can't be read, as a value sealed under a key not held
 /// can't. An authenticated delete, and no record after the app saw one live in a generation
 /// `lost` doesn't cover, are the rollback alarm's (Paykit wire 5.6, Seen floor and
-/// permanence).
+/// permanence). `bound` is the app's loss bound ([`Paykit::loss_bound`]).
 pub(crate) fn shared_floor_of(
     held: Option<&SharedRecord>,
     seen: Option<&[u8]>,
     kept: FloorKept,
     lost: Option<u64>,
+    bound: Option<u64>,
 ) -> SharedFloor {
     let read = |value: &[u8]| {
         BlockFloorRecord::read(value)
@@ -551,7 +561,7 @@ pub(crate) fn shared_floor_of(
         _ => {}
     }
     let highest = current.max(seen);
-    if needs_rewriting(held, current, seen, &kept, lost) {
+    if needs_rewriting(held, current, seen, &kept, lost, bound) {
         SharedFloor::Rewrite(highest)
     } else {
         SharedFloor::Known(highest)
@@ -656,7 +666,31 @@ impl Paykit {
         let kept = self.floor_kept().await?;
         let seen = self.app.record_seen(key).await?;
         let lost = self.app.own_identity().body().recovery_from;
-        Ok(shared_floor_of(held, seen.as_deref(), kept, lost))
+        let bound = self.loss_bound(&kept).await?;
+        Ok(shared_floor_of(held, seen.as_deref(), kept, lost, bound))
+    }
+
+    /// This app's loss bound (Paykit wire 5.6, Rewriting the floor): the higher of the one it
+    /// keeps (`kept`) and the one the loss its client follows now gives, over the window kept
+    /// ([`LossBoundary::bound_ms`]). `None` with neither, as at an app added after the loss,
+    /// whose own window covers what the loss may hide (Paykit spec 7.3).
+    pub(crate) async fn loss_bound(&self, kept: &FloorKept) -> Result<Option<u64>> {
+        if self.app.own_identity().body().recovery_from.is_none() && kept.loss_bound_ms.is_none() {
+            return Ok(None);
+        }
+        let following = self
+            .app
+            .recovery_info()
+            .await?
+            .map(|info| LossBoundary::of(&info.loss));
+        let following = match following {
+            Some(loss) => {
+                let window = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
+                Some(loss.over(window.as_ref()).bound_ms())
+            }
+            None => None,
+        };
+        Ok(kept.loss_bound_ms.max(following))
     }
 
     /// What this app keeps of the floor ([`FloorKept`]).
@@ -675,9 +709,7 @@ impl Paykit {
     /// when `answered_now`, a read the current service answered now, and then the generation
     /// the app follows (Paykit wire 5.6, Seen floor and permanence). So a floor seen only
     /// through a listing or the feed as an upload raises no absence alarm after a fresh-device
-    /// restore, while its highest floor seen still holds. A floor proved after the provider
-    /// loss the identity names is the loss's time for an app that keeps none
-    /// ([`Paykit::keep_loss_from_floor`]).
+    /// restore, while its highest floor seen still holds.
     pub(crate) async fn keep_floor_view(
         &mut self,
         held: &SharedRecord,
@@ -699,23 +731,22 @@ impl Paykit {
             self.local_put(key::FLOOR_KEPT, &after).await?;
         }
         let lost = self.app.own_identity().body().recovery_from;
-        let floor = held
+        let current = held
             .content
             .value()
-            .and_then(|value| BlockFloorRecord::read(value).ok());
-        let current = floor.as_ref().map(|floor| floor.floor_ms);
-        // Never false where the full check (`floor_of_read`) is true: the floor seen it adds
-        // only spares a lower write, and every case after a loss is read again.
-        self.floor_rewrite_due =
-            lost.is_some() || needs_rewriting(Some(held), current, after.seen_ms, &after, lost);
-        if let Some(lost) = lost {
-            if let Some(floor) =
-                floor.filter(|_| proved_after(Some(held), lost) && !held.flagged && !held.not_taken)
-            {
-                self.keep_loss_from_floor(lost, held.version.generation, floor.floor_ms)
-                    .await?;
-            }
-        }
+            .and_then(|value| BlockFloorRecord::read(value).ok())
+            .map(|floor| floor.floor_ms);
+        // Never false where the full check (`floor_of_read`) is true: every case after a loss,
+        // where the client's loss adds to the bound kept, is read again.
+        self.floor_rewrite_due = lost.is_some()
+            || needs_rewriting(
+                Some(held),
+                current,
+                after.seen_ms,
+                &after,
+                lost,
+                after.loss_bound_ms,
+            );
         Ok(())
     }
 
@@ -740,6 +771,7 @@ impl Paykit {
     /// reads the Dispatch again, before every write, at a load, at each receive's end and
     /// before a backup.
     pub(crate) async fn keep_held_floor(&mut self) -> Result<()> {
+        self.keep_added_app_loss().await?;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
         if let Some(held) = self.app.shared_record(&key).await? {
             self.keep_floor_view(&held, false).await?;
@@ -1132,34 +1164,15 @@ impl Paykit {
         })
     }
 
-    /// The service time a rewrite is to, before the clock tolerance (Paykit wire 5.6,
-    /// Rewriting the floor): that of this app's latest verified read and, when the floor
-    /// needs rewriting for the provider loss the identity names (`after_loss`), no earlier
-    /// than the end of the loss's residual window this app keeps and its declaration plus the
-    /// residual window, or, keeping none, the end the window would have for a declaration at
-    /// that read's time with no clock offset measured, which the client takes as twice the
-    /// clock tolerance (Dispatch spec 12.6, Residual risk).
-    async fn rewrite_time(&self, after_loss: bool) -> Result<u64> {
+    /// The floor a rewrite writes at least (Paykit wire 5.6, Rewriting the floor): the
+    /// higher of this app's loss bound and the service time of its latest verified read plus
+    /// the clock tolerance.
+    async fn rewrite_to(&self) -> Result<u64> {
         let read = self.service_time().ok_or_else(unreadable_floor)?;
-        if !after_loss {
-            return Ok(read);
-        }
-        let lost = self.app.own_identity().body().recovery_from;
-        let kept = self
-            .real_decisive_loss()
-            .await?
-            .map(|loss| loss.boundary)
-            .filter(|loss| {
-                loss.declared_at_ms != 0 && lost.is_none_or(|lost| loss.generation > lost)
-            });
-        Ok(match kept {
-            Some(loss) => read
-                .max(loss.uncertain_until_ms)
-                .max(loss.declared_at_ms.saturating_add(RESIDUAL_WINDOW_MS)),
-            None => read
-                .saturating_add(RESIDUAL_WINDOW_MS)
-                .saturating_add(CLOCK_TOLERANCE_MS.saturating_mul(2)),
-        })
+        let bound = self.loss_bound(&self.floor_kept().await?).await?;
+        Ok(read
+            .saturating_add(CLOCK_TOLERANCE_MS)
+            .max(bound.unwrap_or(0)))
     }
 
     /// Prepare a conditional write of the floor: a raise to `to_ms`, of the higher of the
@@ -1181,12 +1194,7 @@ impl Paykit {
         let held = self.app.shared_record(&key).await?;
         let (floor, to) = match (shared, to_ms) {
             (SharedFloor::Rewrite(floor), _) => {
-                // After a loss every rewrite is past its window.
-                let after_loss = self.app.own_identity().body().recovery_from.is_some();
-                let at = self
-                    .rewrite_time(after_loss)
-                    .await?
-                    .saturating_add(CLOCK_TOLERANCE_MS);
+                let at = self.rewrite_to().await?;
                 (floor, floor.max(to_ms).map_or(at, |floor| floor.max(at)))
             }
             (SharedFloor::Known(_), None) => return Ok(None),
@@ -1232,11 +1240,13 @@ impl Paykit {
     }
 
     /// Submit `batch`; after a `409 conflict` the floor is read again before the error
-    /// returns, so the next try builds on what the Dispatch holds.
+    /// returns, so the next try builds on what the Dispatch holds, and writes only if the
+    /// floor it reads still needs rewriting or a raise is still owed (Paykit wire 5.6,
+    /// Rewriting the floor).
     pub(crate) async fn submit_floor(&mut self, batch: OpBatch) -> Result<()> {
         match self.submit(batch).await {
             // The write taken is kept as any view read: it ends a divergence kept for an
-            // earlier write, and after a loss it is a floor proved after it.
+            // earlier write.
             Ok(_) => self.keep_held_floor().await,
             Err(error) => {
                 if error.code() == Some(ErrorCode::Conflict) {
@@ -1551,6 +1561,7 @@ mod tests {
         FloorKept {
             seen_ms,
             seen_in,
+            loss_bound_ms: None,
             live_in,
             divergent_at: None,
         }
@@ -1562,7 +1573,7 @@ mod tests {
         // a value that doesn't read, with or without a floor seen.
         let taken = held(value(70), true, false);
         assert_eq!(
-            shared_floor_of(Some(&taken), None, FloorKept::default(), None),
+            shared_floor_of(Some(&taken), None, FloorKept::default(), None, None),
             SharedFloor::Known(Some(70))
         );
         for untrusted in [
@@ -1576,22 +1587,39 @@ mod tests {
             },
         ] {
             assert_eq!(
-                shared_floor_of(Some(&untrusted), None, FloorKept::default(), None),
+                shared_floor_of(Some(&untrusted), None, FloorKept::default(), None, None),
                 SharedFloor::Rewrite(Some(70))
             );
-            // A lower floor than one seen, with no loss since, stays ignored, not rewritten;
-            // after a loss that covers the floor seen, it is rewritten.
+            // A lower floor than one seen after the loss stays ignored, not rewritten, unless
+            // it is below the loss bound.
             let higher = BlockFloorRecord::new(90).to_json().unwrap();
             assert_eq!(
-                shared_floor_of(Some(&untrusted), Some(&higher), FloorKept::default(), None),
+                shared_floor_of(
+                    Some(&untrusted),
+                    Some(&higher),
+                    FloorKept::default(),
+                    None,
+                    None
+                ),
                 SharedFloor::Known(Some(90))
             );
             assert_eq!(
                 shared_floor_of(
                     Some(&untrusted),
                     None,
-                    kept(Some(90), Some(1), Some(1)),
-                    Some(1)
+                    kept(Some(90), Some(2), Some(2)),
+                    Some(1),
+                    Some(70)
+                ),
+                SharedFloor::Known(Some(90))
+            );
+            assert_eq!(
+                shared_floor_of(
+                    Some(&untrusted),
+                    None,
+                    kept(Some(90), Some(2), Some(2)),
+                    Some(1),
+                    Some(71)
                 ),
                 SharedFloor::Rewrite(Some(90))
             );
@@ -1604,11 +1632,17 @@ mod tests {
         ] {
             let unreadable = held(content, true, false);
             assert_eq!(
-                shared_floor_of(Some(&unreadable), None, FloorKept::default(), None),
+                shared_floor_of(Some(&unreadable), None, FloorKept::default(), None, None),
                 SharedFloor::Rewrite(None)
             );
             assert_eq!(
-                shared_floor_of(Some(&unreadable), Some(&seen), FloorKept::default(), None),
+                shared_floor_of(
+                    Some(&unreadable),
+                    Some(&seen),
+                    FloorKept::default(),
+                    None,
+                    None
+                ),
                 SharedFloor::Rewrite(Some(90))
             );
         }
@@ -1618,18 +1652,24 @@ mod tests {
     fn test_floor_unknown_without_a_value_or_a_seen_floor() {
         let none = FloorKept::default();
         assert_eq!(
-            shared_floor_of(None, None, none, None),
+            shared_floor_of(None, None, none, None, None),
             SharedFloor::Known(None)
         );
         let seen = BlockFloorRecord::new(70).to_json().unwrap();
         assert_eq!(
-            shared_floor_of(None, Some(&seen), none, None),
+            shared_floor_of(None, Some(&seen), none, None, None),
             SharedFloor::Known(Some(70))
         );
         // A value sealed under a key not held yet is waited for, not rewritten.
         let sealed = RecordContent::Unreadable(Unopened::KeyNotHeld { data_epoch: 1 });
         assert_eq!(
-            shared_floor_of(Some(&held(sealed, true, false)), Some(&seen), none, Some(1)),
+            shared_floor_of(
+                Some(&held(sealed, true, false)),
+                Some(&seen),
+                none,
+                Some(1),
+                None
+            ),
             SharedFloor::Unknown(FloorUnknown::Unread)
         );
     }
@@ -1641,76 +1681,134 @@ mod tests {
         // A later lower write, an in-place restore or a lost mark never lowers the floor.
         let current = held(value(50), true, false);
         assert_eq!(
-            shared_floor_of(Some(&current), Some(&seen), kept, None),
+            shared_floor_of(Some(&current), Some(&seen), kept, None, None),
             SharedFloor::Known(Some(90))
         );
         assert_eq!(
-            shared_floor_of(None, None, kept, None),
+            shared_floor_of(None, None, kept, None, None),
             SharedFloor::Known(Some(90))
         );
         let higher = held(value(120), true, false);
         assert_eq!(
-            shared_floor_of(Some(&higher), Some(&seen), kept, None),
+            shared_floor_of(Some(&higher), Some(&seen), kept, None, None),
             SharedFloor::Known(Some(120))
         );
     }
 
     #[test]
-    fn test_floor_needs_rewriting_after_a_loss_until_a_write_proved_after_it() {
-        // Generation 1 lost; the held write is in generation 1 (`held`).
+    fn test_floor_needs_rewriting_below_the_loss_bound_whoever_wrote_it() {
+        // Paykit wire 5.6, Rewriting the floor: generation 1 lost, the app's loss bound 100.
+        // Below it, from before the loss, an upload, or proved after it, a write signed again
+        // included: rewritten, up to the highest floor seen.
         let before = held(value(80), true, false);
-        assert_eq!(
-            shared_floor_of(Some(&before), None, FloorKept::default(), Some(1)),
-            SharedFloor::Rewrite(Some(80))
-        );
-        // A recovery upload, unauthenticated, isn't proved after the loss either.
         let upload = SharedRecord {
             version: pubky_dispatch_core::ops::RecordVersion::new(2, 3),
             ..held(value(80), false, false)
         };
-        assert_eq!(
-            shared_floor_of(Some(&upload), None, FloorKept::default(), Some(1)),
-            SharedFloor::Rewrite(Some(80))
-        );
-        // Absent after the loss, also after a floor seen live in a generation it covers.
-        assert_eq!(
-            shared_floor_of(None, None, kept(Some(70), Some(1), Some(1)), Some(1)),
-            SharedFloor::Rewrite(Some(70))
-        );
-        // A write proved in a later generation ends it.
         let after = SharedRecord {
             version: pubky_dispatch_core::ops::RecordVersion::new(2, 3),
-            ..before
+            ..before.clone()
         };
+        for below in [&before, &upload, &after] {
+            assert_eq!(
+                shared_floor_of(Some(below), None, FloorKept::default(), Some(1), Some(100)),
+                SharedFloor::Rewrite(Some(80))
+            );
+        }
+        // Absent after the loss, also after a floor seen live in a generation it covers.
         assert_eq!(
-            shared_floor_of(Some(&after), None, FloorKept::default(), Some(1)),
+            shared_floor_of(
+                None,
+                None,
+                kept(Some(70), Some(1), Some(1)),
+                Some(1),
+                Some(100)
+            ),
+            SharedFloor::Rewrite(Some(70))
+        );
+        // At the bound or above it, whoever wrote it and whenever: no rewrite.
+        for at in [100, 120] {
+            let floor = held(value(at), true, false);
+            assert_eq!(
+                shared_floor_of(Some(&floor), None, FloorKept::default(), Some(1), Some(100)),
+                SharedFloor::Known(Some(at))
+            );
+        }
+        // An app with no bound, as one added after the loss, or a key change in place with no
+        // loss, rewrites nothing for the loss.
+        assert_eq!(
+            shared_floor_of(Some(&before), None, FloorKept::default(), Some(1), None),
             SharedFloor::Known(Some(80))
         );
-        // A key change in place with no loss needs no rewrite.
         assert_eq!(
-            shared_floor_of(Some(&after), None, FloorKept::default(), None),
+            shared_floor_of(Some(&after), None, FloorKept::default(), None, None),
             SharedFloor::Known(Some(80))
-        );
-        // A later loss again needs one.
-        assert_eq!(
-            shared_floor_of(Some(&after), None, FloorKept::default(), Some(2)),
-            SharedFloor::Rewrite(Some(80))
         );
     }
 
     #[test]
-    fn test_floor_lower_than_one_seen_before_a_loss_needs_rewriting() {
+    fn test_floor_apps_with_different_offsets_rewrite_to_the_higher_bound() {
+        // Paykit wire 5.6, Rewriting the floor: two apps follow one loss with different clock
+        // offsets, so different bounds. The first writes its bound; the second, whose bound
+        // is higher, finds it below and rewrites; then neither needs to.
+        let (low, high) = (100, 130);
+        let first = held(value(low), true, false);
+        assert_eq!(
+            shared_floor_of(Some(&first), None, FloorKept::default(), Some(1), Some(low)),
+            SharedFloor::Known(Some(low))
+        );
+        assert_eq!(
+            shared_floor_of(
+                Some(&first),
+                None,
+                FloorKept::default(),
+                Some(1),
+                Some(high)
+            ),
+            SharedFloor::Rewrite(Some(low))
+        );
+        let second = held(value(high), true, false);
+        for bound in [low, high] {
+            assert_eq!(
+                shared_floor_of(
+                    Some(&second),
+                    None,
+                    FloorKept::default(),
+                    Some(1),
+                    Some(bound)
+                ),
+                SharedFloor::Known(Some(high))
+            );
+        }
+    }
+
+    #[test]
+    fn test_floor_lower_than_one_seen_before_a_loss_rewritten_up_to_it() {
+        // Paykit wire 5.6, Rewriting the floor: seen at 90 in generation 1, which the loss of
+        // generation 2 covers. A lower floor after it, or none, is rewritten up to 90, with
+        // no loss bound, as at an app added after an earlier loss.
         let lower = SharedRecord {
             version: pubky_dispatch_core::ops::RecordVersion::new(3, 1),
             ..held(value(50), true, false)
         };
-        // Seen at 90 in generation 1, which the loss of generation 2 covers: rewritten up to it.
         assert_eq!(
             shared_floor_of(
                 Some(&lower),
                 None,
                 kept(Some(90), Some(1), Some(3)),
-                Some(2)
+                Some(2),
+                None
+            ),
+            SharedFloor::Rewrite(Some(90))
+        );
+        // A generation not known is taken as covered.
+        assert_eq!(
+            shared_floor_of(
+                Some(&lower),
+                None,
+                kept(Some(90), None, Some(3)),
+                Some(2),
+                None
             ),
             SharedFloor::Rewrite(Some(90))
         );
@@ -1720,13 +1818,49 @@ mod tests {
                 Some(&lower),
                 None,
                 kept(Some(90), Some(3), Some(3)),
-                Some(2)
+                Some(2),
+                None
             ),
             SharedFloor::Known(Some(90))
         );
-        // A generation not known is taken as covered.
+        // At or above the floor seen, nothing to rewrite.
+        let higher = held(value(90), true, false);
         assert_eq!(
-            shared_floor_of(Some(&lower), None, kept(Some(90), None, Some(3)), Some(2)),
+            shared_floor_of(
+                Some(&higher),
+                None,
+                kept(Some(90), Some(1), Some(1)),
+                Some(2),
+                None
+            ),
+            SharedFloor::Known(Some(90))
+        );
+    }
+
+    #[test]
+    fn test_floor_lower_than_seen_with_no_bound_stays_ignored() {
+        // Paykit wire 5.6, Seen floor and permanence: a lower floor with no loss since the
+        // floor seen is ignored, not rewritten, its writer shown; the floor seen applies.
+        let lower = held(value(50), true, false);
+        assert_eq!(
+            shared_floor_of(
+                Some(&lower),
+                None,
+                kept(Some(90), Some(1), Some(1)),
+                None,
+                None
+            ),
+            SharedFloor::Known(Some(90))
+        );
+        // With a bound above it, it is rewritten.
+        assert_eq!(
+            shared_floor_of(
+                Some(&lower),
+                None,
+                kept(Some(90), Some(2), Some(2)),
+                Some(1),
+                Some(60)
+            ),
             SharedFloor::Rewrite(Some(90))
         );
     }
@@ -1738,20 +1872,21 @@ mod tests {
         // No loss, or one before the floor was seen live: the absence is unlawful.
         for lost in [None, Some(2)] {
             assert_eq!(
-                shared_floor_of(None, None, kept, lost),
+                shared_floor_of(None, None, kept, lost, Some(100)),
                 SharedFloor::Unknown(FloorUnknown::Gone)
             );
         }
-        // A loss of that generation or a later one covers it: rewritten, the floor seen kept.
+        // A loss of that generation or a later one covers it: rewritten below the bound, the
+        // floor seen kept.
         for lost in [Some(3), Some(4)] {
             assert_eq!(
-                shared_floor_of(None, None, kept, lost),
+                shared_floor_of(None, None, kept, lost, Some(100)),
                 SharedFloor::Rewrite(Some(70))
             );
         }
         // A record held decides as before.
         assert_eq!(
-            shared_floor_of(Some(&held(value(80), true, false)), None, kept, None),
+            shared_floor_of(Some(&held(value(80), true, false)), None, kept, None, None),
             SharedFloor::Known(Some(80))
         );
     }
@@ -1763,11 +1898,11 @@ mod tests {
         let delete = held(RecordContent::Deleted, false, false);
         let seen = BlockFloorRecord::new(70).to_json().unwrap();
         assert_eq!(
-            shared_floor_of(Some(&delete), Some(&seen), FloorKept::default(), None),
+            shared_floor_of(Some(&delete), Some(&seen), FloorKept::default(), None, None),
             SharedFloor::Known(Some(70))
         );
         assert_eq!(
-            shared_floor_of(Some(&delete), None, FloorKept::default(), None),
+            shared_floor_of(Some(&delete), None, FloorKept::default(), None, None),
             SharedFloor::Unknown(FloorUnknown::Unread)
         );
         // An authenticated one, which the permanent policy forbids, holds whatever was seen.
@@ -1777,6 +1912,7 @@ mod tests {
                 Some(&authenticated),
                 Some(&seen),
                 FloorKept::default(),
+                None,
                 None
             ),
             SharedFloor::Unknown(FloorUnknown::Gone)
@@ -1789,7 +1925,13 @@ mod tests {
         // A divergent view needs rewriting, however high the floor it shows.
         let divergent = held(value(9_000_000_000_000), true, true);
         assert_eq!(
-            shared_floor_of(Some(&divergent), Some(&seen), FloorKept::default(), None),
+            shared_floor_of(
+                Some(&divergent),
+                Some(&seen),
+                FloorKept::default(),
+                None,
+                None
+            ),
             SharedFloor::Rewrite(Some(9_000_000_000_000))
         );
         // Kept over the write held then, version 2 of generation 1: a cleared view of that
@@ -1806,11 +1948,11 @@ mod tests {
         let cleared = held(value(10_000), true, false);
         assert_eq!(kept.after_view(&cleared), kept);
         assert!(matches!(
-            shared_floor_of(Some(&cleared), Some(&seen), kept, None),
+            shared_floor_of(Some(&cleared), Some(&seen), kept, None, None),
             SharedFloor::Rewrite(_)
         ));
         assert_eq!(
-            shared_floor_of(None, Some(&seen), kept, None),
+            shared_floor_of(None, Some(&seen), kept, None, None),
             SharedFloor::Unknown(FloorUnknown::Gone)
         );
         // A strictly later write that isn't divergent ends it; a divergent one moves it.
@@ -2009,18 +2151,21 @@ mod tests {
         let a = FloorKept {
             seen_ms: Some(70),
             seen_in: Some(3),
+            loss_bound_ms: Some(3),
             live_in: Some(3),
             divergent_at: Some([3, 1]),
         };
         let b = FloorKept {
             seen_ms: Some(90),
             seen_in: Some(2),
+            loss_bound_ms: Some(2),
             live_in: Some(2),
             divergent_at: None,
         };
         let both = FloorKept {
             seen_ms: Some(90),
             seen_in: Some(2),
+            loss_bound_ms: Some(3),
             live_in: Some(3),
             divergent_at: Some([3, 1]),
         };
@@ -2034,6 +2179,7 @@ mod tests {
             FloorKept {
                 seen_ms: Some(80),
                 seen_in: Some(4),
+                loss_bound_ms: None,
                 live_in: Some(4),
                 divergent_at: Some([1, 2]),
             }
@@ -2041,8 +2187,8 @@ mod tests {
         // A delete is no live floor; an installation's copy tells no generation.
         let deleted = held(RecordContent::Deleted, false, false);
         assert_eq!(FloorKept::of_view(&deleted, Some(4)).live_in, None);
-        assert_eq!(FloorKept::of_view(&view, None).live_in, None);
         assert_eq!(FloorKept::of_view(&view, None).seen_in, None);
+        assert_eq!(FloorKept::of_view(&view, None).live_in, None);
     }
 
     /// A floor value of `floor_ms` with a member no writer here knows.

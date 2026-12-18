@@ -683,8 +683,8 @@ fn mark_blocked(
 /// Whether `stored`, a request from `sender`, may have come back after a block (`marks.rs`):
 /// its signed `created_at` is earlier than its sender's block mark's latest time, or the
 /// block floor, the identity's or the raise this app owes, plus the clock tolerance, or the
-/// floor can't be read or needs rewriting after `lost`, the generation the newest own
-/// `identity.json` names lost (`crate::floor`). Such a request is paid only by hand: it is never paid
+/// floor can't be read or needs rewriting, with `lost`, the generation the newest own
+/// `identity.json` names lost, and the loss bound kept (`crate::floor`). Such a request is paid only by hand: it is never paid
 /// automatically, by this app or another own app's executor (`manual_only`, Paykit wire 5.3;
 /// Paykit spec 8.1, "Blocked counterparties").
 fn came_back_from_block(
@@ -699,7 +699,9 @@ fn came_back_from_block(
     let held = cx.record(&target)?;
     let seen = cx.record_seen(&cx.record_key(&target)?)?;
     let kept = state::cx_get::<crate::floor::FloorKept>(cx, key::FLOOR_KEPT)?.unwrap_or_default();
-    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, lost);
+    // The loss bound kept: the loss step writes it in the receive that follows a loss.
+    let bound = kept.loss_bound_ms;
+    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, lost, bound);
     Ok(came_back_by(
         stored,
         mark.map(|mark| mark.latest_ms),

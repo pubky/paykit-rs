@@ -3910,11 +3910,11 @@ mod tests {
     fn test_floor_kept_binds_to_its_key_and_is_never_empty() {
         use crate::floor::FloorKept;
         let kept = serde_json::json!({
-            "seen_ms": 70, "seen_in": 2, "live_in": 2, "divergent_at": [2, 3]
+            "seen_ms": 70, "seen_in": 2, "loss_bound_ms": 2, "live_in": 2, "divergent_at": [2, 3]
         });
         assert!(reads::<FloorKept>(key::FLOOR_KEPT, kept.clone()));
         let none = serde_json::json!({
-            "seen_ms": null, "seen_in": null, "live_in": null, "divergent_at": null
+            "seen_ms": null, "seen_in": null, "loss_bound_ms": null, "live_in": null, "divergent_at": null
         });
         let mut divergent = none.clone();
         divergent["divergent_at"] = serde_json::json!([0, 0]);
@@ -3922,7 +3922,13 @@ mod tests {
         assert!(!reads::<FloorKept>(key::BLOCK_FLOOR, kept.clone()));
         assert!(!reads::<FloorKept>(key::FLOOR_KEPT, none));
         // Every member is present: none missing, none unknown.
-        for member in ["seen_ms", "seen_in", "live_in", "divergent_at"] {
+        for member in [
+            "seen_ms",
+            "seen_in",
+            "loss_bound_ms",
+            "live_in",
+            "divergent_at",
+        ] {
             let mut missing = kept.clone();
             missing.as_object_mut().unwrap().remove(member);
             assert!(!reads::<FloorKept>(key::FLOOR_KEPT, missing), "{member}");

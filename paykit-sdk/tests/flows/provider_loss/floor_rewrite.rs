@@ -1,13 +1,13 @@
 //! The block floor after a provider loss (Paykit wire 5.6, Rewriting the floor; Paykit spec
-//! 7.3 and 8.1): an app holding `paykit_pay` rewrites the floor at its next receive, past the
-//! loss's window, once for all of the user's apps. A one-time request dated before the
+//! 7.3 and 8.1): an app holding `paykit_pay` that followed the loss rewrites the floor while
+//! it is below the app's loss bound, whoever wrote it. A one-time request dated before the
 //! rewritten floor is paid only by hand; a later one goes automatically. An app added after
-//! the loss takes the loss's time from the first floor it reads proved after it.
+//! the loss rewrites nothing for it: it keeps its own window, from the first service time it
+//! verified.
 
 use std::sync::Arc;
 
-use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
-use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, PeriodPrice, Rail};
+use paykit_sdk::{PayOptions, PayOutcome, Paykit, PaykitConfig, Rail};
 use pubky_dispatch_client::app::{RecordTarget, UserConfirmed};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::testing::ScriptedDispatch;
@@ -63,28 +63,19 @@ fn past_the_floor(w: &World, floor_ms: u64) {
         .advance_ms(floor_ms.saturating_sub(now) + CLOCK_TOLERANCE_MS + 1_000);
 }
 
-/// Alice's wallet holding `paykit_pay` and `paykit_manage_contacts`, inviting bob.
-async fn contacts_wallet(w: &World) -> Paykit {
-    let mut wallet = w
-        .join_with(
-            &w.alice,
-            "wallet",
-            paykit_sdk::AppScopes::new()
-                .pay()
-                .manage_contacts()
-                .build()
-                .unwrap(),
-            PaykitConfig::default(),
-            store(),
-        )
-        .await;
-    wallet.app_mut().invite(&w.bob_id()).await.unwrap();
-    wallet
-}
-
 /// Alice's payer app `name`, approved after the loss: the `identity.json` listing it is
 /// delivered to `next`, the service recovering the account, which it joins.
 async fn joined_after_loss(w: &World, next: &ScriptedDispatch, name: &str) -> Paykit {
+    joined_after_loss_on(w, next, name, store()).await
+}
+
+/// [`joined_after_loss`], on `storage`.
+async fn joined_after_loss_on(
+    w: &World,
+    next: &ScriptedDispatch,
+    name: &str,
+    storage: Arc<dyn pubky_dispatch_client::store::StateStore>,
+) -> Paykit {
     let request = w.approve(
         &w.alice,
         name,
@@ -93,7 +84,7 @@ async fn joined_after_loss(w: &World, next: &ScriptedDispatch, name: &str) -> Pa
     next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
         .unwrap();
     let mut app = Paykit::join(
-        w.env(&w.alice, store()),
+        w.env(&w.alice, storage),
         PaykitConfig::default(),
         request,
         Arc::clone(&w.rail) as Arc<dyn Rail>,
@@ -112,9 +103,9 @@ async fn joined_after_loss(w: &World, next: &ScriptedDispatch, name: &str) -> Pa
 #[tokio::test]
 async fn test_floor_rewrite_after_a_loss_once_for_every_app() {
     // Paykit wire 5.6, Rewriting the floor: after the loss the wallet's receive rewrites the
-    // floor past the loss's window; the phone, following the loss after it, reads that write
-    // proved after the loss and writes nothing. A request from before the loss is never paid
-    // automatically; one dated after the rewritten floor is.
+    // floor to its loss bound; the phone, following the loss after it, reads a floor at no
+    // lower bound than its own and writes nothing. A request from before the loss is never
+    // paid automatically; one dated after the rewritten floor is.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut phone = w.wallet("phone").await;
@@ -281,62 +272,137 @@ async fn test_floor_rewrite_again_after_a_second_loss() {
 }
 
 #[tokio::test]
-async fn test_floor_rewrite_app_added_after_the_loss_takes_its_time_from_the_floor() {
-    // Paykit spec 7.3, an app added after a loss: the laptop joins after the wallet rewrote
-    // the floor. It takes the end of the loss's window from that floor, less the clock
-    // tolerance, and keeps it in its backup. A subscription accepted after that time stays
-    // payable automatically there when a later unblock raises the floor: the raise doesn't
-    // move the time it took.
+async fn test_floor_rewrite_corrects_a_low_floor_written_after_the_loss() {
+    // Paykit wire 5.6, Rewriting the floor: after the wallet rewrote the floor, the phone
+    // writes a lower floor at the new service, as an old write signed again there would. The
+    // wallet's next receive finds the floor below its loss bound, whoever wrote it, and
+    // rewrites it.
     let w = World::new();
-    let mut wallet = contacts_wallet(&w).await;
-    let mut shop = w.shop().await;
-    // Bob's request before the loss makes him a counterparty the loss's steps carry over.
-    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let until = follow_loss(&mut wallet).await;
+    follow_loss(&mut phone).await;
+    let rewritten = shared_floor(&phone).await.unwrap();
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let low = floor_revision(&w, &phone, &next);
+    w.clock.advance_ms(1_000);
     wallet.receive(None).await.unwrap();
+    assert_ne!(floor_revision(&w, &wallet, &next), low);
+    let corrected = shared_floor(&wallet).await.unwrap();
+    assert!(
+        corrected >= until + CLOCK_TOLERANCE_MS,
+        "{corrected} {until}"
+    );
+    assert!(corrected >= rewritten, "{corrected} {rewritten}");
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_app_that_loses_the_race_writes_nothing_more() {
+    // Paykit wire 5.6, Rewriting the floor: both apps follow the loss; the phone's write
+    // can't go at first, and the wallet rewrites the floor meanwhile. The phone, reading the
+    // floor again, finds it at no lower bound than its own and doesn't write.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let written = floor_revision(&w, &wallet, &next);
+    assert!(written.is_some());
+    follow_loss(&mut phone).await;
+    phone.receive(None).await.unwrap();
+    assert_eq!(floor_revision(&w, &phone, &next), written);
+}
+
+/// The time `app`, added after the loss, keeps as the end of the loss's window.
+async fn added_until(app: &Paykit) -> u64 {
+    kept_loss(app).await.uncertain_until_ms()
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_app_added_after_the_loss_keeps_its_own_window() {
+    // Paykit spec 7.3, an app added after a loss: the laptop joins after the wallet rewrote
+    // the floor. It keeps the end of the loss's window from the first service time it
+    // verified, plus the residual window with no offset measured and the tolerance, whatever
+    // floor it reads. A request dated before it is in doubt there; one after it plus the
+    // tolerance goes automatically. The time is kept across a restart and a restore.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
     w.clock.advance_ms(60_000);
     let next = declare_loss(&w);
     follow_loss(&mut wallet).await;
     let floor = shared_floor(&wallet).await.unwrap();
-    let mut laptop = joined_after_loss(&w, &next, "laptop").await;
-    let taken = kept_loss(&laptop).await;
-    assert_eq!(taken.uncertain_until_ms(), floor - CLOCK_TOLERANCE_MS);
-
-    // A subscription accepted past that time, then carol blocked and unblocked.
     past_the_floor(&w, floor);
-    let now = w.clock.now_ms();
-    let sent = shop
-        .send_request(w.alice_id(), crate::periods::monthly(now, None))
+    let joined_from = w.clock.now_ms();
+    let laptop_store = store();
+    let mut laptop = joined_after_loss_on(&w, &next, "laptop", Arc::clone(&laptop_store)).await;
+    let joined_to = w.clock.now_ms();
+    laptop.app_mut().invite(&w.bob_id()).await.unwrap();
+    shop.app_mut()
+        .identity_of(&w.alice_id(), true)
         .await
         .unwrap();
-    let subscription = sent.request.unwrap();
-    wallet.receive(None).await.unwrap();
-    wallet.accept_subscription(&subscription).await.unwrap();
-    shop.receive(None).await.unwrap();
-    wallet.app_mut().invite(&w.carol_id()).await.unwrap();
-    wallet.block(&w.carol_id()).await.unwrap();
-    w.clock.advance_ms(60_000);
-    wallet.unblock(&w.carol_id()).await.unwrap();
-    let raised = shared_floor(&wallet).await.unwrap();
-    assert!(raised > floor);
-    laptop.receive(None).await.unwrap();
-    assert_eq!(shared_floor(&laptop).await, Some(raised));
-    assert_eq!(kept_loss(&laptop).await, taken);
-    let period = PeriodRef::from(
-        Recurrence::new(AnchoredRule::new(now, 1, Unit::Month).unwrap(), now, None)
-            .unwrap()
-            .periods(1)
-            .unwrap()
-            .remove(0),
+    let window = pubky_dispatch_client::app::RESIDUAL_WINDOW_MS + 4 * CLOCK_TOLERANCE_MS;
+    let until = added_until(&laptop).await;
+    assert!(
+        (joined_from + window..=joined_to + window).contains(&until),
+        "{until}"
     );
-    let paid = Box::pin(laptop.pay_period_automatically(
-        &subscription,
-        &period,
-        PeriodPrice::RequestedAmount,
-    ))
-    .await
-    .outcome
-    .unwrap();
+    // The laptop rewrites nothing for the loss.
+    let written = floor_revision(&w, &laptop, &next);
+    assert_eq!(written, floor_revision(&w, &wallet, &next));
+
+    // Dated after the floor but before the laptop's window ends: in doubt, not paid.
+    let early = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    laptop.receive(None).await.unwrap();
+    doubt_of(
+        &laptop
+            .pay_request(&early, PayOptions::default())
+            .await
+            .outcome,
+    );
+    let outcome = laptop
+        .pay_request_automatically(&early, PayOptions::default())
+        .await
+        .outcome;
+    assert!(outcome.is_err(), "{outcome:?}");
+    assert_eq!(executions(&w), 0);
+
+    // Kept across a restart.
+    let app_id = laptop.app_id();
+    drop(laptop);
+    let mut laptop = w
+        .load_on_clock(&w.alice, laptop_store, app_id, Arc::clone(&w.clock))
+        .await;
+    laptop.receive(None).await.unwrap();
+    assert_eq!(added_until(&laptop).await, until);
+
+    // Dated after it plus the tolerance: paid automatically.
+    past_the_floor(&w, until);
+    let later = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    laptop.receive(None).await.unwrap();
+    assert_eq!(added_until(&laptop).await, until);
+    let paid = laptop
+        .pay_request_automatically(&later, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
+    assert_eq!(executions(&w), 1);
+    assert_eq!(floor_revision(&w, &laptop, &next), written);
 
     // Restored on a fresh device from its backup, it keeps the same time.
     let backup = laptop.backup().await.unwrap();
@@ -350,25 +416,59 @@ async fn test_floor_rewrite_app_added_after_the_loss_takes_its_time_from_the_flo
     ))
     .await
     .unwrap();
-    assert_eq!(kept_loss(&restored).await, taken);
+    assert_eq!(added_until(&restored).await, until);
 }
 
 #[tokio::test]
-async fn test_floor_rewrite_app_added_before_the_rewrite_takes_its_own() {
-    // Paykit spec 7.3: the laptop joins after the loss, before any app rewrote the floor. The
-    // floor it rewrites itself is the first it reads proved after the loss, and the end of the
-    // loss's window comes from it.
+async fn test_floor_rewrite_app_added_before_any_rewrite_writes_nothing() {
+    // Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor: the laptop joins after the loss,
+    // before any app rewrote the floor. It keeps no loss bound, so it never rewrites the
+    // floor for the loss; its own window holds what the loss may hide.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(60_000);
     let next = declare_loss(&w);
     drop(wallet);
-    let laptop = joined_after_loss(&w, &next, "laptop").await;
-    assert!(floor_revision(&w, &laptop, &next).is_some());
-    let floor = shared_floor(&laptop).await.expect("the floor, rewritten");
-    assert_eq!(
-        kept_loss(&laptop).await.uncertain_until_ms(),
-        floor - CLOCK_TOLERANCE_MS
+    let joined_from = w.clock.now_ms();
+    let mut laptop = joined_after_loss(&w, &next, "laptop").await;
+    laptop.receive(None).await.unwrap();
+    assert_eq!(floor_revision(&w, &laptop, &next), None);
+    assert!(
+        added_until(&laptop).await
+            >= joined_from
+                + pubky_dispatch_client::app::RESIDUAL_WINDOW_MS
+                + 4 * CLOCK_TOLERANCE_MS
     );
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_app_added_after_a_loss_keeps_its_window_through_a_second() {
+    // Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor: the laptop joins after a loss
+    // and keeps its join-time window. It then follows a second loss whose window ends
+    // earlier: it keeps the later, join-time one, and, having followed a loss, rewrites the
+    // floor to that window plus the tolerance.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    drop(wallet);
+    let mut laptop = joined_after_loss(&w, &next, "laptop").await;
+    let joined = added_until(&laptop).await;
+    assert_eq!(floor_revision(&w, &laptop, &next), None);
+    w.clock.advance_ms(60_000);
+    let later = declare_second_loss(&w);
+    let second = laptop
+        .app()
+        .recovery_info()
+        .await
+        .unwrap()
+        .map(|info| info.loss.uncertain_until_ms);
+    assert!(second.is_some_and(|second| second < joined), "{second:?} {joined}");
+    assert_eq!(follow_loss(&mut laptop).await, joined);
+    assert_eq!(added_until(&laptop).await, joined);
+    let floor = shared_floor(&laptop).await.expect("the floor, rewritten");
+    assert!(floor >= joined + CLOCK_TOLERANCE_MS, "{floor} {joined}");
+    assert!(floor_revision(&w, &laptop, &later).is_some());
 }

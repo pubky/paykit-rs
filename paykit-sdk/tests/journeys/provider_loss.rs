@@ -1,7 +1,8 @@
 //! After a provider loss: a wallet of the payer's identity rewrites the block floor past the
 //! loss's window, so a one-time request from before the loss is never paid automatically and
-//! one created after the rewritten floor is; a wallet added after the loss takes the loss's
-//! time from that floor (Paykit spec 7.3 and 8.1; Paykit wire 5.6, Rewriting the floor).
+//! one created after the rewritten floor is; a wallet added after the loss keeps its own window,
+//! from the first service time it verified (Paykit spec 7.3 and 8.1; Paykit wire 5.6, Rewriting
+//! the floor).
 
 use std::sync::Arc;
 
@@ -124,8 +125,9 @@ async fn rewritten_after_loss(world: &World) -> TestResult {
     assert!(matches!(paid, PayOutcome::Paid { .. }), "{paid:?}");
     assert_eq!(rail.all_pay_calls().values().sum::<u64>(), 1);
 
-    // A wallet that joins after the loss takes the loss's time from the floor: the request
-    // from before the loss is in doubt, and a later one goes automatically.
+    // A wallet that joins after the loss keeps its own window, from the first service time it
+    // verified: the request from before the loss is in doubt, and one after that window goes
+    // automatically.
     let mut laptop = Box::pin(payer.join_unlisted(
         world,
         "laptop",
@@ -149,6 +151,7 @@ async fn rewritten_after_loss(world: &World) -> TestResult {
         matches!(doubt.refusal(), Some(Refusal::MayBePaid { .. })),
         "{doubt}"
     );
+    world.advance_ms(pubky_dispatch_client::app::RESIDUAL_WINDOW_MS + 6 * CLOCK_TOLERANCE_MS);
     let sent = Box::pin(shop.send_request(
         wallet.identity(),
         invoice(

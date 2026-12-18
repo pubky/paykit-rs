@@ -109,9 +109,11 @@ pub(super) async fn follow_generation(app: &mut Paykit) -> u64 {
     info.loss.uncertain_until_ms
 }
 
-/// Recover at the new service and complete payment reconciliation.
+/// Recover at the new service and complete payment reconciliation. Returns the end of the
+/// loss's window the app keeps, never before the declaration plus the residual window and
+/// the clock tolerance (Paykit spec 7.3).
 pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
-    let until = follow_generation(app).await;
+    follow_generation(app).await;
     // Reconciliation requests a fresh listing, even when receive finished its own listing.
     let pages = crate::certificate::client_listing_requests(app.app().cert());
     let mut reconciled = app.reconcile().await;
@@ -139,7 +141,7 @@ pub(super) async fn follow_loss(app: &mut Paykit) -> u64 {
         }
     }
     app.end_reconcile(UserConfirmed::new()).await.unwrap();
-    until
+    kept_loss(app).await.uncertain_until_ms()
 }
 
 /// The payer's activity for this request, as both of Alice's apps address it.
