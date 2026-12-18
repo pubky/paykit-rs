@@ -4684,9 +4684,9 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
     // public endpoint meanwhile. The check before the attempt reads the record again and
     // refuses as the planning read would have: a replaced endpoint as changed, a moved or
     // withdrawn one as having no destination, with nothing written (Paykit spec 8.4). A
-    // record that keeps the payload but has expired is no change: it keeps the destination's
-    // refusal (Paykit spec 4, 7.2).
-    for change in ["replace", "move", "withdraw", "expire"] {
+    // record that keeps the payload but has expired, or one that no longer verifies, shows
+    // no change: each keeps the destination's refusal (Paykit spec 4, 7.2).
+    for change in ["replace", "move", "withdraw", "expire", "unreadable"] {
         let replace = change == "replace";
         let w = Arc::new(World::new());
         let storage = crate::common::store();
@@ -4725,6 +4725,14 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
                     _ => serde_json::json!({ "public_endpoints": {} }),
                 };
                 let now = changed.clock.now_ms();
+                if change == "unreadable" {
+                    let app_id = changed.bob.identity().app_keys("shop").app_id_bytes();
+                    let path = pubky_dispatch_core::records::app_record_path(&app_id);
+                    changed
+                        .homeserver
+                        .put(changed.bob_id(), &path, b"not a record".to_vec());
+                    return;
+                }
                 let expires = if change == "expire" {
                     Some(now)
                 } else {
@@ -4748,7 +4756,7 @@ async fn test_final_check_public_endpoint_changed_before_the_attempt_keeps_its_r
                 ),
                 "{refused:?}"
             );
-        } else if change == "expire" {
+        } else if change == "expire" || change == "unreadable" {
             assert!(
                 matches!(refusal, paykit_sdk::Refusal::Destination(_)),
                 "{refused:?}"
