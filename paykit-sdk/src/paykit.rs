@@ -824,6 +824,9 @@ pub struct Paykit {
     /// as this app last kept its view of the floor ([`Paykit::keep_floor_view`]), for the
     /// receive step's floor checks ([`crate::loss::Continuity::floor_refused_lower`]).
     pub(crate) floor_lower_refused_at: Option<pubky_dispatch_core::ops::RecordVersion>,
+    /// The generation the app saw its highest floor in, as it last kept its view of the
+    /// floor, for the regression check ([`crate::loss::Continuity::floor_seen_in`]).
+    pub(crate) floor_seen_in: Option<u64>,
     /// The latest device time this handle's retry check saw since its last unwritten try, so
     /// a clock put back, part of the way included, ends a wait ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_clock_seen: std::sync::atomic::AtomicU64,
@@ -915,6 +918,7 @@ impl Paykit {
             lists_read_this_pass: false,
             raise_tried_in_read: false,
             floor_lower_refused_at: None,
+            floor_seen_in: None,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1457,6 +1461,7 @@ impl Paykit {
             recovery_from: self.app.own_identity().body().recovery_from,
             alarm: self.app.alarm().is_some(),
             floor_refused_lower: self.floor_lower_refused_at,
+            floor_seen_in: self.floor_seen_in,
         });
     }
 

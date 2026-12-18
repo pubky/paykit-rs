@@ -6883,7 +6883,7 @@ async fn test_blocked_return_divergence_ended_by_an_unopened_write_keeps_the_sto
     let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
     let divergence = serde_json::json!({ "v": 3, "d": {
         "seen_ms": null, "seen_in": null, "loss_bound_ms": null, "live_in": null,
-        "divergent_at": [0, 0]
+        "divergent_at": [0, 0], "divergent_event": null
     } });
     wallet
         .app_mut()
@@ -6988,4 +6988,151 @@ async fn test_blocked_return_standalone_rewrite_left_unwritten_waits() {
         tries.push(raise_retry(&wallet).await.map(|(tries, _)| tries));
     }
     assert_eq!(tries, vec![Some(1), Some(2), Some(2)]);
+}
+
+#[tokio::test]
+async fn test_blocked_return_unblock_over_a_divergent_floor_writes_once() {
+    // Paykit wire 5.6, Rewriting the floor: the wallet's unblock reads the floor divergent
+    // and writes it, its raise carried, before any receive. The client's report of that
+    // divergence is of the write the unblock replaced: it marks nothing on the clean write,
+    // so the next receive writes the floor no second time.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.block(&w.bob_id()).await.unwrap();
+    let key = floor_key(&w, &wallet);
+    w.alice
+        .dispatch()
+        .make_divergent([0x5a; 16], key, [1; 32])
+        .unwrap();
+    wallet.unblock(&w.bob_id()).await.unwrap();
+    let written = w.alice.dispatch().record(&key).map(|held| held.revision);
+    assert!(!floor_divergence_kept(&wallet).await);
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        w.alice.dispatch().record(&key).map(|held| held.revision),
+        written
+    );
+    assert!(!floor_divergence_kept(&wallet).await);
+}
+
+#[tokio::test]
+async fn test_blocked_return_lower_write_refused_lets_a_later_request_pay() {
+    // Paykit wire 5.6, Seen floor and permanence and Final handoff authorization: a lower
+    // floor the wallet refused stays current at the service, with no loss. The read before
+    // the handoff shows that refused write; the higher floor the wallet holds governs, so a
+    // request dated after it plus the tolerance is paid automatically.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let high = w.clock.now_ms() + 10 * MINUTE_MS;
+    let mut phone = payer_app(&w, "phone").await;
+    for floor in [high, 1] {
+        phone
+            .app_mut()
+            .put_record(
+                &floor_record(&w),
+                &paykit_lib::records::BlockFloorRecord::new(floor)
+                    .to_json()
+                    .unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+    }
+    w.clock.advance_ms(
+        high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
+    );
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let paid = wallet
+        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        matches!(paid, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_lower_write_named_only_in_continuous_history() {
+    // Paykit wire 5.6, Seen floor and permanence: a lower floor is shown with its writer
+    // only when no provider loss came since the floor seen. In continuous history the
+    // wallet refuses the phone's lower write and names it.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    let high = w.clock.now_ms() + 10 * MINUTE_MS;
+    for floor in [high, 1] {
+        phone
+            .app_mut()
+            .put_record(
+                &floor_record(&w),
+                &paykit_lib::records::BlockFloorRecord::new(floor)
+                    .to_json()
+                    .unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+    }
+    let key = floor_key(&w, &wallet);
+    let flagged = wallet.app().flagged_writes().await.unwrap();
+    assert!(flagged.iter().any(|write| write.key == key), "{flagged:?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_unblock_before_the_payer_listing_waits() {
+    // Paykit wire 5.6, Rewriting the floor: a floor that needs rewriting is waited for while
+    // the payer records aren't listed. An app that joins and unblocks before its first
+    // receive writes no rewrite, and the unblock waits with it.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.block(&w.bob_id()).await.unwrap();
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    let key = floor_key(&w, &phone);
+    let before = w.alice.dispatch().record(&key).map(|held| held.revision);
+    let request = w.approve(
+        &w.alice,
+        "laptop",
+        &AppScopes::new().pay().manage_contacts().build().unwrap(),
+    );
+    let mut laptop = Paykit::join(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        request,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    let unblocked = laptop.unblock(&w.bob_id()).await;
+    assert!(unblocked.is_err(), "{unblocked:?}");
+    assert_eq!(
+        w.alice.dispatch().record(&key).map(|held| held.revision),
+        before
+    );
 }

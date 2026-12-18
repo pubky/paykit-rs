@@ -755,6 +755,10 @@ fn came_back_from_block(
                 held.as_ref(),
                 &cx.record_condition(&cx.record_key(&target)?)?,
                 refused_lower,
+                lost,
+                // Taken as listed: a write the listing may yet show counts as absent, which
+                // holds a request rather than letting one through.
+                true,
             )
         }
         _ => crate::floor::FloorView::from(held.as_ref()),

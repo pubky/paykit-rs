@@ -1557,7 +1557,7 @@ impl Paykit {
         {
             // Kept before the event is taken, held or not: the floor needs rewriting (Paykit
             // wire 5.6, Rewriting the floor).
-            return self.keep_floor_divergent().await;
+            return self.keep_floor_divergent(event).await;
         }
         let (marked, Some(view)) = self.mark_and_view(record).await? else {
             return Ok(());

@@ -328,6 +328,15 @@ pub(crate) fn restored_loss(
         (Some(previous), Some(backup)) if previous.generation > backup.generation => {
             Some(previous.over(Some(&backup)))
         }
+        // The same loss, its declaration known only to the installation: a backup taken
+        // before the client gave it never replaces a known one with none.
+        (Some(previous), Some(backup))
+            if previous.generation == backup.generation
+                && backup.declared_at_ms == 0
+                && previous.declared_at_ms > 0 =>
+        {
+            Some(previous.over(Some(&backup)))
+        }
         (Some(previous), Some(backup)) => Some(backup.over(Some(&previous))),
         (previous, backup) => previous.or(backup),
     }
@@ -445,6 +454,11 @@ pub(crate) struct Continuity {
     /// a write refused since doesn't match the version, so the step takes it as a write that
     /// needs rewriting, which holds a request rather than letting one through.
     pub(crate) floor_refused_lower: Option<pubky_dispatch_core::ops::RecordVersion>,
+    /// The generation the app saw its highest floor in, as it last kept its view of the
+    /// floor (`FloorKept::seen_in`), `None` where it can't tell: with a loss since that
+    /// generation, a lower floor is no regression to name (Paykit wire 5.6, Seen floor and
+    /// permanence).
+    pub(crate) floor_seen_in: Option<u64>,
 }
 
 /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`
@@ -608,15 +622,20 @@ impl Paykit {
         }
         let following = LossBoundary::of(&info.loss);
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
-        if kept.is_some_and(|kept| {
-            kept.generation > following.generation
-                || (kept.generation == following.generation
-                    && kept.uncertain_until_ms >= following.uncertain_until_ms)
-        }) {
+        let floor = self.floor_kept().await?;
+        // Kept already, the loss bound included: a window an in-place restore brought back
+        // over one an added app kept may lack the bound.
+        let bound_kept = floor.loss_bound_ms >= following.over(kept.as_ref()).bound_ms();
+        if bound_kept
+            && kept.is_some_and(|kept| {
+                kept.generation > following.generation
+                    || (kept.generation == following.generation
+                        && kept.uncertain_until_ms >= following.uncertain_until_ms)
+            })
+        {
             return Ok(());
         }
         let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
-        let floor = self.floor_kept().await?;
         let writes = window_writes(kept, recorded, floor, following)?;
         if !writes.is_empty() {
             self.app

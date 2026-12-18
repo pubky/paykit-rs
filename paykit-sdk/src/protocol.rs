@@ -564,7 +564,7 @@ fn previous_pending_unblocks(
 
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
-/// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
+/// either never lowers the floor or drops the hold (Paykit wire 5.6, Rewriting the floor). A fresh
 /// destination has none.
 fn previous_floor_kept(
     restoring: &RestoreContext<'_>,
@@ -2124,11 +2124,14 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the pending unblocks cannot be written")?,
         );
     }
-    writes.push(
-        floor_kept
-            .write()
-            .map_err(|_| "the block floor hold cannot be written")?,
-    );
+    // Nothing kept by either is nothing to write: the store held no `fk` before.
+    if !floor_kept.is_empty() {
+        writes.push(
+            floor_kept
+                .write()
+                .map_err(|_| "the block floor hold cannot be written")?,
+        );
+    }
     for (key, notice) in delivery_notices {
         let value = state::encode(&notice).map_err(|_| "a delivery notice cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
@@ -3283,11 +3286,22 @@ impl PaykitProtocol {
                 let Ok(later) = BlockFloorRecord::read(value) else {
                     return Some("Paykit wire 5.6: a block_floor record that doesn't read".into());
                 };
-                // Wire 5.6: the floor only rises. Every lower floor is refused with the same
-                // reason, which the floor's checks match to tell a lower write, ignored, from
-                // a write refused by any other rule (`crate::floor::FloorView`).
+                // Wire 5.6: the floor only rises, and a lower floor is shown with its writer
+                // only with no provider loss since the floor seen, in its generation or one
+                // the app can't tell: after one, the lower write is taken, and the floor seen,
+                // which the app keeps, has it rewritten (Rewriting the floor). Every lower
+                // floor refused has the same reason, which the floor's checks match to tell a
+                // lower write, ignored, from a write refused by any other rule
+                // (`crate::floor::FloorView`).
+                let continuity = self.continuity();
+                let lost_since = continuity.recovery_from.is_some_and(|lost| {
+                    continuity
+                        .floor_seen_in
+                        .is_none_or(|seen_in| seen_in <= lost)
+                });
                 held.check_later_write(&later)
                     .err()
+                    .filter(|_| !lost_since)
                     .map(|_| LOWER_FLOOR.to_owned())
             }
             Collection::Allowances => {
