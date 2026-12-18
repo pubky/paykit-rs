@@ -2,7 +2,7 @@
 
 A wallet owns one `Paykit` handle for each approved App ID. Supply the same
 durable Dispatch store, transport, clock and Homeserver access when reopening it.
-Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/836f6aa2582ac56bc5db7908b97e4b6f958321cb/docs/app-host-guide.md)
+Use the [Dispatch app host guide](https://github.com/pubky/pubky-dispatch/blob/40bae79fa479a7aafd2ecd2e21f3c90571771f4a/docs/app-host-guide.md)
 for store guarantees, approval and client outcomes. Keep app keys and backups in
 host-protected storage and serialize operations on the handle. A memory store
 cannot preserve unanswered writes or payments across a restart.
@@ -1121,7 +1121,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `attempted_periods_full` | `Refusal::AttemptedPeriodsFull` | `RetryLater` | Wait for an open period attempt to finish. |
 | `no_destination` | `Refusal::NoDestination` | `NotSent` | No endpoint could be used; the payment result's public failures name the payee apps that couldn't be read. Pay again when the payee has one, or choose another destination. |
 | `unsupported_endpoint` | `Refusal::UnsupportedEndpoint` | `NotSent` | Choose an endpoint or method that pays it. |
-| `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before anything was written. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed` for a public payment bound to a reviewed payload (`expected_payload_hash`), the payee replaced or withdrew the endpoint after the attempt was recorded: read the payee's public endpoints again and ask the user again. |
+| `destination` | `Refusal::Destination` | `NotSent` | The destination failed its check before any attempt was made. Pay again when the payee has a usable endpoint for this request; a request whose destination names an app that is gone needs a new request from the payee. As the cause of `attempt_failed`, the check failed after the attempt was recorded and nothing was handed off; for a public endpoint, the payee replaced or withdrew it, or its record expired: read the payee's public endpoints again and ask the user again. |
 | `label` | `Refusal::Label` | `NotSent` | Send under a selling label the app holds. |
 | `recurring` | `Refusal::Recurring` | `NotSent` | Pay a recurring request by its Billing Periods. |
 | `attempt_failed` | `Refusal::AttemptFailed` | as its cause | The attempt was written and failed before money moved, and nothing was paid. It comes as the case of `attemptedFailure()`, and follows that refusal's row; a confirmation passes `attemptedFailure()` back. |
@@ -1157,7 +1157,7 @@ A failure that comes once the request may have left the device comes as `Outcome
 | `call_again` | `NotNowReason::CallAgain` | `RetryLater` | Make the same call again. |
 | `allowance_limit` | `NotNowReason::AllowanceLimit` | `RetryLater` | The Allowance limit has no room now; pay when its window rolls or an earlier attempt still reserved comes back failed. |
 | `answer_outcome_unknown` | `HeldForUserReason::AnswerOutcomeUnknown` | `NeedsUser` | Whether the earlier Allowance answer was delivered isn't known: show it; a `receive` may learn it, or its delivery may have failed for good. |
-| `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`): no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement found after the attempt is recorded comes as `attempt_failed` for `destination`, and a withdrawn endpoint as `no_destination`; ask again on those too. |
+| `public_endpoint_changed` | `HeldForUserReason::PublicEndpointChanged` | `NeedsUser` | The payee replaced the public endpoint the user reviewed (`expected_payload_hash`), or the one a public payment was planned on: no attempt, activity record or journal entry was made and nothing was paid; the newer signed record is kept, so an older copy isn't taken as current after a restart. Read the payee's public endpoints again, show the current one and pay it only once the user chooses it. A replacement found after the attempt is recorded comes as `attempt_failed` for `destination`, and a withdrawn endpoint as `no_destination`; ask again on those too. |
 | `not_now` | a `NotNowReason` the bindings don't know | `RetryLater` | Call again later. |
 | `counterparty_blocked` | `HeldForUserReason::CounterpartyBlocked` | `NeedsUser` | The deny list holds the counterparty: the user unblocks it, then call again. |
 | `held_from_automatic` | `HeldForUserReason::HeldFromAutomatic` | `NeedsUser` | A block or a pause holds the request from automatic payment: the user unblocks or confirms the record, or pays it by hand. |

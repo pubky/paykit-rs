@@ -614,9 +614,11 @@ pub enum HeldForUserKind {
     /// The payment method confirms a payment without a request but doesn't state who paid:
     /// the user picks among `waiting_proofs` with `pick_payer` (Paykit spec 8.4).
     PayerToPick,
-    /// The public endpoint the user reviewed (`PaymentOptions.expected_payload_hash`) changed
-    /// since: nothing was written or paid. Read `payee_public_endpoints` again, show the
-    /// current row and pay it only once the user chooses it.
+    /// The public endpoint the user reviewed (`PaymentOptions.expected_payload_hash`), or the
+    /// one a public payment was planned on, changed since: no attempt, activity record or journal entry was made and nothing was paid; the
+    /// newer signed record is kept, so an older copy isn't taken as current after a restart.
+    /// Read `payee_public_endpoints` again, show the current row and pay it only once the user
+    /// chooses it.
     PublicEndpointChanged,
     /// A reason these bindings don't know.
     Unknown,
