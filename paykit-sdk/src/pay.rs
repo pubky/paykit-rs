@@ -6900,11 +6900,9 @@ impl Paykit {
             } else {
                 None
             };
-            // A failure always reads its claim: `failed` never goes over an attempt the claim
-            // shows `unknown` before the method is asked again (below).
             let known_step = entry
                 .step
-                .filter(|_| paid && !matches!(proof, Some(PaidProof::Original(_))));
+                .filter(|_| !matches!(proof, Some(PaidProof::Original(_))));
             // A payment made whose step isn't known reads its claim before the record's
             // update: an attempt the claim shows `failed`, by this app, the user, or the
             // user's `failed` after `unknown`, which changes the claim alone, is a payment
@@ -6912,7 +6910,11 @@ impl Paykit {
             // 7.3). Read with every try, so a stop or a failed read before it costs nothing.
             let shown = match (paid && proof.is_some(), known_step) {
                 (true, None) => Some(self.attempt_state(entry).await?),
-                _ if !paid => Some(self.attempt_state(entry).await?),
+                // A failure whose step isn't known reads its claim here, for the check below.
+                // A known step is the claim as this app last read it: one changed since, such
+                // as to `unknown` by the user or another own app, refuses the write, and the
+                // try after the `409 conflict` reads the claim.
+                (false, None) if !paid => Some(self.attempt_state(entry).await?),
                 _ => None,
             };
             // Every `failed` on the claim goes through here: over an attempt the claim shows
@@ -6929,7 +6931,7 @@ impl Paykit {
                     OverUnknown::Hold => return Ok(Written::Unsettled),
                 }
             }
-            if matches!(shown, Some(Some((_, Outcome::Failed)))) {
+            if paid && matches!(shown, Some(Some((_, Outcome::Failed)))) {
                 entry.failed_on_claim = true;
                 // Kept with the proof in the attempt's facts, in a local commit before the
                 // outcome's batch: an outcome whose batch doesn't go keeps it once the claim
