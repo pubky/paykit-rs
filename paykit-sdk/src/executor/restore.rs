@@ -214,6 +214,55 @@ fn skips_claim_read(
 }
 
 impl Paykit {
+    /// Keep the sighting of the payment `source` shows made of the ledger's attempt `id` of
+    /// `obligation`, named paid by the deadline the claim and the journal give
+    /// ([`crate::state::named_deadline`]). An attempt already seen this way, by `held` (the
+    /// sighting read before, if any) or the store, reads nothing more, unless `again`. Every
+    /// sighting is written with its name, in one commit, and a restore keeps a name either
+    /// copy holds. A sighting stands without its name only once the name was pruned, from its
+    /// deadline plus 30 days, while a journal entry or the Allowance ledger keeps the facts,
+    /// as a backup can carry them: past that time the obligation can't be paid, and naming it
+    /// again from a claim that is gone would keep the key for good. A claim the read hasn't
+    /// read yet is read once for its deadline and kept in `reads`. Returns the deadline the
+    /// sighting names, or `None` where nothing was written (Paykit spec 7.1, No new attempt
+    /// once paid).
+    async fn keep_sighting(
+        &mut self,
+        id: &paykit_lib::AttemptId,
+        obligation: [u8; 32],
+        source: crate::journal::PaidSource,
+        held: Option<Option<crate::journal::PaidSeen>>,
+        again: bool,
+        reads: &mut HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
+    ) -> Result<Option<Option<u64>>> {
+        let seen = match held {
+            Some(seen) => seen,
+            None => self.held_sighting(id, obligation).await?,
+        };
+        if !again && seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
+            return Ok(None);
+        }
+        let read = match reads.get(&obligation) {
+            Some(read) => read.clone(),
+            None => {
+                let read = self.app.read_claim(&obligation).await?;
+                reads.insert(obligation, read.clone());
+                read
+            }
+        };
+        let lists = read
+            .as_ref()
+            .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
+        let own = self
+            .journal_entry_on(id, &obligation)
+            .await?
+            .map(|entry| entry.deadline);
+        let claim = read.as_ref().and_then(|read| read.view.deadline);
+        let deadline = crate::state::named_deadline(lists, claim, own);
+        self.saw_paid(id, obligation, source, deadline).await?;
+        Ok(Some(deadline))
+    }
+
     /// The attempts `ledger` lists that this installation ever saw paid by a strong source,
     /// for the obligation the ledger holds ([`Paykit::paid_seen`]), of those the read asks for
     /// ([`asked_attempts`]): only where a sighting can change what the read counts or
@@ -990,9 +1039,26 @@ impl Paykit {
             Some(None) if (!checkpoint.restored || resume.is_some()) && own_grants => {
                 own_lookups = true;
                 let resumed = resume.as_ref().map(|_| &resume_spent);
-                match Box::pin(self.own_attempts_inventory(&proposed.terms.asset, &ledger, resumed))
-                    .await?
-                {
+                let (inventory, unjournaled) =
+                    Box::pin(self.own_attempts_inventory(&proposed.terms.asset, &ledger, resumed))
+                        .await?;
+                // A paid answer is kept as seen at once, whether or not the rest of the
+                // lookups answer: one for an attempt this installation never journaled, such
+                // as another installation's of the App ID, takes the claim's deadline, as the
+                // sightings below do (Paykit spec 7.1, No new attempt once paid; 7.2, "Failed
+                // means definitively not paid").
+                for (id, obligation) in unjournaled {
+                    self.keep_sighting(
+                        &id,
+                        obligation,
+                        crate::journal::PaidSource::PaidHistory,
+                        None,
+                        false,
+                        &mut reads,
+                    )
+                    .await?;
+                }
+                match inventory {
                     Some((inventory, others)) => {
                         resume_held.extend(others);
                         Some(inventory)
@@ -1284,35 +1350,19 @@ impl Paykit {
             } else {
                 shown
             };
-            // An attempt already seen this way reads nothing more. Every sighting is written
-            // with its name, in one commit, and a restore keeps a name either copy holds. A
-            // sighting stands without its name only once the name was pruned, from its
-            // deadline plus 30 days, while a journal entry or the Allowance ledger keeps the
-            // facts, as a backup can carry them: past that time the obligation can't be paid,
-            // and naming it again from a claim that is gone would keep the key for good.
-            let seen = match held.get(&id) {
-                Some(seen) => *seen,
-                None => self.held_sighting(&id, obligation).await?,
-            };
-            if !pending && seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
-                continue;
-            }
-            // A claim the reservation verified without reading it is read for its
-            // deadline.
-            let read = match reads.get(&obligation) {
-                Some(read) => read.clone(),
-                None => self.app.read_claim(&obligation).await?,
-            };
-            let lists = read
-                .as_ref()
-                .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
-            let own = self
-                .journal_entry_on(&id, &obligation)
+            let Some(deadline) = self
+                .keep_sighting(
+                    &id,
+                    obligation,
+                    source,
+                    held.get(&id).copied(),
+                    pending,
+                    &mut reads,
+                )
                 .await?
-                .map(|entry| entry.deadline);
-            let claim = read.as_ref().and_then(|read| read.view.deadline);
-            let deadline = crate::state::named_deadline(lists, claim, own);
-            self.saw_paid(&id, obligation, source, deadline).await?;
+            else {
+                continue;
+            };
             if pending {
                 corroborated.push((id, obligation, shown, deadline));
             }
