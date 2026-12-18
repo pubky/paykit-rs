@@ -1792,8 +1792,17 @@ pub(crate) fn handed_off(stage: Stage, restored: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// An entry paying the request `hash` of `payee`, as a payment journals it.
+    pub(crate) fn paying(payee: [u8; 32], hash: [u8; 32]) -> JournalEntry {
+        JournalEntry {
+            payee,
+            request_hash: Some(pubky_dispatch_core::enc::b64(&hash)),
+            ..an_entry(Stage::Paying)
+        }
+    }
 
     /// An entry at `stage`, as a payment journals it, holding nothing the method said.
     fn an_entry(stage: Stage) -> JournalEntry {
