@@ -4857,6 +4857,7 @@ async fn test_final_check_public_record_expiring_at_the_paying_commit_fails_the_
         matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
         "{refused:?}"
     );
+    assert_eq!(w.clock.now_ms(), expires, "the Paying commit ran");
     assert!(w.rail.all_executions().is_empty());
     let attempt = payer.payments().await.unwrap().remove(0);
     assert_eq!(attempt.stage, paykit_sdk::Stage::Finished);
@@ -4902,6 +4903,11 @@ async fn test_final_check_refreshed_record_shorter_deadline_governs_the_fence() 
             matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
             "sooner {sooner}: {refused:?}"
         );
+        assert_eq!(
+            w.clock.now_ms(),
+            near,
+            "sooner {sooner}: the Paying commit ran"
+        );
         assert!(w.rail.all_executions().is_empty(), "sooner {sooner}");
         let attempt = payer.payments().await.unwrap().remove(0);
         assert_eq!(
@@ -4909,5 +4915,153 @@ async fn test_final_check_refreshed_record_shorter_deadline_governs_the_fence() 
             paykit_sdk::Stage::Finished,
             "sooner {sooner}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_final_check_refreshed_record_shorter_deadline_survives_a_restart() {
+    // Alice's staged payment is planned on bob's record, which runs for a day. Once the
+    // attempt is recorded, her copy ages and bob republishes the same payload with a
+    // deadline 20 s away: the pay gate reads it again, and the host's commit stage leaves
+    // the attempt pending. Her wallet restarts, bob republishes once more with a deadline a
+    // day away, and the host funds the attempt after the sooner deadline. The journal kept
+    // the sooner record, so the attempt is refused and written `failed`, never paid
+    // (Paykit spec 4, 7.2).
+    let w = Arc::new(World::new());
+    let store = Arc::new(HookedStore::default());
+    let payer = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let app_id = payer.app_id();
+    let mut payer = payer;
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let endpoint = || crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop");
+    let read = w.clock.now_ms();
+    crate::public::publish(&w, endpoint(), Some(read + 86_400_000));
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.set_ms(read + 9 * 60_000);
+    let near = read + 10 * 60_000 + 40_000;
+    let changed = Arc::clone(&w);
+    store.on_attempted(Box::new(move || {
+        changed.clock.set_ms(read + 10 * 60_000 + 20_000);
+        let now = changed.clock.now_ms();
+        crate::public::publish_app_at(&changed, "shop", endpoint(), now, Some(near));
+    }));
+    let outcome = payer
+        .pay_without_request_staged(crate::public::public_to_bob(&w), |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome;
+    let Ok(PayOutcome::Pending { attempt_id, .. }) = outcome else {
+        panic!("{outcome:?}");
+    };
+    drop(payer);
+    let mut payer = Paykit::load(
+        w.env(&w.alice, Arc::clone(&store) as Arc<dyn StateStore>),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    w.clock.set_ms(near - 5_000);
+    let now = w.clock.now_ms();
+    crate::public::publish_app_at(&w, "shop", endpoint(), now, Some(read + 86_400_000));
+    w.clock.set_ms(near + 1_000);
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(paykit_sdk::Refusal::AttemptFailed(reason)) if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
+async fn test_final_check_shorter_deadline_read_before_the_attempt_governs_the_handoff() {
+    // Alice reads bob's public endpoints, and her payment is planned on his record, which
+    // runs for a day, just under 10 minutes later. Her own identity.json is read again
+    // before anything is written and that read takes 5 s: her copy ages, and bob republishes
+    // the same payload with a deadline 30 s away. The check before the attempt reads it
+    // again and it still carries the endpoint, so the attempt is recorded on it. At the
+    // `Paying` commit that deadline passes: the handoff is refused and nothing is paid, with
+    // her Dispatch reachable or not (Paykit spec 4, 7.2).
+    for offline in [false, true] {
+        let w = Arc::new(World::new());
+        let store = Arc::new(HookedStore::default());
+        let original = w
+            .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let app_id = original.app_id();
+        drop(original);
+        let mut shop = w.shop().await;
+        shop.app_mut().invite(&w.alice_id()).await.unwrap();
+        let endpoint = || crate::public::one_endpoint("btc-lightning-bolt12", "lno1shop");
+        crate::public::publish(&w, endpoint(), Some(w.clock.now_ms() + 86_400_000));
+        let reads = HookedReads::new(&w);
+        let mut env = w.env(&w.alice, Arc::clone(&store) as Arc<dyn StateStore>);
+        env.homeserver = Arc::clone(&reads) as Arc<dyn HomeserverReader>;
+        let mut payer = Paykit::load(
+            env,
+            PaykitConfig::default(),
+            app_id,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        )
+        .await
+        .unwrap();
+        payer.receive(None).await.unwrap();
+        assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+        w.clock.advance_ms(10 * 60_000 - 2_000);
+        if offline {
+            payer.receive(None).await.unwrap();
+        }
+        let near = w.clock.now_ms() + 5_000 + 30_000;
+        let changed = Arc::clone(&w);
+        reads.then(
+            w.alice_id(),
+            5_000,
+            Some(Box::new(move || {
+                let now = changed.clock.now_ms();
+                crate::public::publish_app_at(&changed, "shop", endpoint(), now, Some(near));
+            })),
+        );
+        let clock = Arc::clone(&w.clock);
+        store.on_paying(Box::new(move || clock.set_ms(near)));
+        if offline {
+            w.router.remove(w.alice.origin());
+        }
+        // The offline path pays only an endpoint the call names.
+        let payment = crate::public::public_to_bob(&w);
+        let options = payment
+            .options
+            .clone()
+            .with_endpoint(crate::common::endpoint("btc-lightning-bolt12"));
+        let refused = payer
+            .pay_without_request(payment.with_options(options))
+            .await
+            .outcome
+            .unwrap_err();
+        assert!(
+            reads.steps.lock().unwrap().is_empty(),
+            "offline {offline}: {refused:?}"
+        );
+        assert_eq!(
+            w.clock.now_ms(),
+            near,
+            "offline {offline}: the Paying commit ran"
+        );
+        let refusal = refused.refusal().cloned().unwrap();
+        let destination = match &refusal {
+            paykit_sdk::Refusal::AttemptFailed(reason) => reason.as_ref().clone(),
+            other => other.clone(),
+        };
+        assert!(
+            matches!(destination, paykit_sdk::Refusal::Destination(_)),
+            "offline {offline}: {refused:?}"
+        );
+        assert!(w.rail.all_executions().is_empty(), "offline {offline}");
     }
 }

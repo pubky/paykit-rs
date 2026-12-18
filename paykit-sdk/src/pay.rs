@@ -117,10 +117,10 @@ pub struct PayOptions {
     /// time offers another payload there, the payment is refused with
     /// [`crate::HeldForUserReason::PublicEndpointChanged`] before an attempt, an activity
     /// record or a journal entry is made; the newer signed record is still kept (Paykit
-    /// spec 4). One withdrawn since is refused with [`Refusal::NoDestination`]. A
-    /// replacement found by a check after the attempt is recorded refuses it before the
-    /// handoff with [`Refusal::AttemptFailed`] for [`Refusal::Destination`], the attempt
-    /// written `failed` (Paykit spec 7.2). Refused as [`Refusal::Usage`] without `list_app`
+    /// spec 4). One withdrawn before the attempt is recorded is refused with
+    /// [`Refusal::NoDestination`]. A replacement or a withdrawal found by a check after the
+    /// attempt is recorded refuses it before the handoff with [`Refusal::AttemptFailed`] for
+    /// [`Refusal::Destination`], the attempt written `failed` (Paykit spec 7.2). Refused as [`Refusal::Usage`] without `list_app`
     /// and `endpoint`, and for any other destination: a Private Payment List or a request's
     /// own endpoints.
     pub expected_payload_hash: Option<[u8; 32]>,
@@ -3754,6 +3754,19 @@ impl Paykit {
         JournalEntry::on_claim(self.journal_entry(attempt).await?, obligation)
     }
 
+    /// Journal the record whose sooner deadline a check read for `entry`, if it isn't kept
+    /// already, so a resume judges that deadline too (Paykit spec 4, 7.2).
+    async fn journal_governing(&mut self, entry: &mut JournalEntry) -> Result<()> {
+        if let Carrier::Record(record) = self.governing_carrier(entry)? {
+            if entry.carrier_record.as_ref() != Some(record.signed()) {
+                entry.keep_carrier(&Carrier::Record(record));
+                self.save(entry).await?;
+            }
+        }
+        self.refreshed_record = None;
+        Ok(())
+    }
+
     /// Journal `entry`, checked first as [`Paykit::journal_write`] does: only a state a
     /// resume and a restore read back is persisted.
     async fn save(&mut self, entry: &JournalEntry) -> Result<()> {
@@ -5475,7 +5488,8 @@ impl Paykit {
         .await??;
         // A newer record the check read, offering the same payload, is the one kept, so its
         // limits govern every check after the attempt (Paykit spec 4, 7.2).
-        let carrier = self.governing(&entry.payee, &entry.destination, carrier);
+        let carrier = self.governing(&entry.destination, carrier);
+        self.refreshed_record = None;
         entry.keep_carrier(&carrier);
         self.current_rate_details(&entry, &identity)??;
         self.activity_write_base(&self.activity_key(&record)?)
@@ -5698,9 +5712,10 @@ impl Paykit {
             wall_ms: answered_wall_ms,
             at: answered_at,
         };
-        let doc = match on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, false))
-            .await?
-        {
+        let gate =
+            on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, false)).await?;
+        self.journal_governing(&mut entry).await?;
+        let doc = match gate {
             Ok(doc) => doc,
             Err(held) => {
                 return match first_handoff_hold(held) {
@@ -5725,6 +5740,7 @@ impl Paykit {
             entry.commit_pending = true;
             entry.staged_blocked_confirmed = blocked_confirmed;
             entry.staged_unconfirmed_identity = unconfirmed.is_some();
+            let governing = self.governing_carrier(&entry)?;
             self.save(&entry).await?;
             let staged = StagedAttempt {
                 attempt_id,
@@ -5757,11 +5773,12 @@ impl Paykit {
                     // Keep `commit_pending` set on disk through `pay_gate` and pre-handoff
                     // checks; `handoff` clears it atomically when transitioning to `Paying`
                     // (or on a terminal `failed` outcome).
-                    match on_heap(|| {
-                        self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, false)
+                    let gate = on_heap(|| {
+                        self.pay_gate(&entry, &governing, &claim, by, unconfirmed, false)
                     })
-                    .await?
-                    {
+                    .await?;
+                    self.journal_governing(&mut entry).await?;
+                    match gate {
                         Ok(fresh_doc) => fresh_doc,
                         Err(held) => {
                             return match first_handoff_hold(held) {
@@ -5859,16 +5876,18 @@ impl Paykit {
         entry.step = Some(claim.step);
         let opened_at_ms = attempt.opened_at;
         let orphan_after_s = attempt.orphan_after;
-        let carrier = self.governing_carrier(&entry)?;
+        self.journal_governing(&mut entry).await?;
+        let carrier = entry.kept_carrier(&self.identity())?;
         let blocked_confirmed = entry.staged_blocked_confirmed;
         let unconfirmed = entry.staged_unconfirmed_identity.then(UserConfirmed::new);
         // Keep `commit_pending` and staged confirmations on disk through `pay_gate` and
         // pre-handoff checks so cancellation, transient errors, or `FinalCheck::Hold` leave
         // the staged attempt intact for retry; `handoff` clears them when entering `Paying`
         // or writing a terminal `failed` outcome.
-        let doc = match on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, true))
-            .await?
-        {
+        let gate =
+            on_heap(|| self.pay_gate(&entry, &carrier, &claim, by, unconfirmed, true)).await?;
+        self.journal_governing(&mut entry).await?;
+        let doc = match gate {
             Ok(doc) => doc,
             Err(held) => {
                 return match first_handoff_hold(held) {
@@ -6338,6 +6357,7 @@ impl Paykit {
             // known unsubmitted, and the resume writes it `failed`.
             let (check, judged) =
                 on_heap(|| self.final_payment_check(&entry, payee, by, confirmed, kind)).await?;
+            self.journal_governing(&mut entry).await?;
             let claim = match check {
                 FinalCheck::Pay => {
                     // Starting to pay is journaled just before the payment begins (Paykit spec
@@ -6349,19 +6369,7 @@ impl Paykit {
                         entry.staged_blocked_confirmed,
                         entry.staged_unconfirmed_identity,
                     );
-                    // A newer record a check read, with the same payload and a sooner
-                    // deadline, is journaled with the entry, so a resume judges it too
-                    // (Paykit spec 4, 7.2).
-                    let first = matches!(kind, Handoff::First { .. });
-                    if let Carrier::Record(record) = self.governing_carrier(&entry)? {
-                        if entry.carrier_record.as_ref() != Some(record.signed()) {
-                            entry.keep_carrier(&Carrier::Record(record));
-                            if !first {
-                                self.save(&entry).await?;
-                            }
-                        }
-                    }
-                    if first {
+                    if matches!(kind, Handoff::First { .. }) {
                         self.set_stage(&mut entry, Stage::Paying).await?;
                     }
                     match on_heap(|| self.payment_fence(&entry, judged, by, confirmed, kind)).await
@@ -6428,10 +6436,12 @@ impl Paykit {
             //   is under 5 minutes old (the budget less the clock tolerance), so a copy read
             //   again now stays under its 10 minutes until then, and one retry is enough.
             // A refusal at the gate is taken as on the first pass.
-            let carrier = self.governing_carrier(&entry)?;
-            payee = match on_heap(|| self.pay_gate(&entry, &carrier, claim, by, confirmed, false))
-                .await?
-            {
+            self.journal_governing(&mut entry).await?;
+            let carrier = entry.kept_carrier(&self.identity())?;
+            let gate =
+                on_heap(|| self.pay_gate(&entry, &carrier, claim, by, confirmed, false)).await?;
+            self.journal_governing(&mut entry).await?;
+            payee = match gate {
                 Ok(doc) => doc,
                 Err(held) => {
                     return match first_handoff_hold(held) {
@@ -8185,7 +8195,10 @@ impl Paykit {
             if self.repeat_withheld(&entry).await? {
                 return Ok(Some(PayOutcome::Uncertain { attempt_id }));
             }
-            let doc = match self.repeat_held(&entry, &claim).await? {
+            self.journal_governing(&mut entry).await?;
+            let held = self.repeat_held(&entry, &claim).await?;
+            self.journal_governing(&mut entry).await?;
+            let doc = match held {
                 Ok(doc) => doc,
                 Err(held) => return Ok(Some(held)),
             };
@@ -9169,7 +9182,7 @@ impl Paykit {
         // Nothing time-bound is judged before an await and trusted after it: the own
         // identity.json's read may have taken the destination past its expiry. It is judged on
         // the newest record a check read that carries the endpoint.
-        let governing = self.governing(&entry.payee, &entry.destination, carrier.clone());
+        let governing = self.governing(&entry.destination, carrier.clone());
         if let Err(refusal) = self.destination_valid(
             &entry.payee,
             &entry.destination,
