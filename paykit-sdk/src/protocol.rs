@@ -825,6 +825,19 @@ pub(crate) fn restore_paykit_layer(
             .map_err(|_| "the installation holds an invalid queued stop")?;
         previous_stops.insert(k, stop);
     }
+    // Each sender's latest notice time of requests not recorded: an in-place restore keeps
+    // the later of the installation's and the backup's, a sender the backup lacks included,
+    // so no notice raised after the backup is raised again at its time and ID, which an
+    // acknowledgement of it would remove (Paykit spec 8.1; the host guide's notices).
+    let mut previous_told = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::REQUESTS_TOLD.as_bytes())
+        .map_err(|_| "the installation's notice marks cannot be read")?
+    {
+        let told = state::restored::<crate::open_requests::RequestsTold>(&k, &value, &binder)
+            .map_err(|_| "the installation holds an invalid notice mark")?;
+        previous_told.insert(k, told.raised_at_ms);
+    }
     // Durable settled-obligation marks kept by this installation survive an in-place restore
     // so an older backup never forgets an obligation already seen SETTLED (Paykit spec 7.2).
     let mut previous_settled = std::collections::BTreeMap::new();
@@ -1218,8 +1231,13 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::RequestsTold(_) => {
-                state::restored::<crate::open_requests::RequestsTold>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
+                let mut told =
+                    state::restored::<crate::open_requests::RequestsTold>(&key, &value, &binder)
+                        .map_err(|_| unread())?;
+                if let Some(raised) = previous_told.remove(&key) {
+                    told.raised_at_ms = told.raised_at_ms.max(raised);
+                }
+                let value = state::encode(&told).map_err(|_| "a notice mark cannot be written")?;
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
@@ -2085,6 +2103,14 @@ pub(crate) fn restore_paykit_layer(
     for (key, record) in paid_seen {
         let value =
             state::encode(&record).map_err(|_| "an obligation found paid cannot be written")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    for (key, raised_at_ms) in previous_told {
+        let told = crate::open_requests::RequestsTold {
+            told: false,
+            raised_at_ms,
+        };
+        let value = state::encode(&told).map_err(|_| "a notice mark cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, settled) in previous_settled {

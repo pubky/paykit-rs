@@ -2911,9 +2911,12 @@ pub(crate) mod key {
         format!("{ALLOWERS}{}", b64(record_key))
     }
 
+    /// The marks of the senders' notices of requests not recorded (`open_requests.rs`).
+    pub(crate) const REQUESTS_TOLD: &str = "on/";
+
     /// The mark that the host was told of `sender`'s requests left out.
     pub(crate) fn requests_told(sender: &[u8; 32]) -> String {
-        format!("on/{}", b64(sender))
+        format!("{REQUESTS_TOLD}{}", b64(sender))
     }
 
     /// The prefix of the notices that requests of `sender` were left out.

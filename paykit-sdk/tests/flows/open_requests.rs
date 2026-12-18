@@ -1278,6 +1278,74 @@ async fn test_open_requests_entries_of_records_gone_after_a_provider_loss_droppe
 }
 
 #[tokio::test]
+async fn test_open_requests_restore_in_place_keeps_the_latest_notice_time() {
+    let w = World::new();
+    let kept = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&kept)).await;
+    let mut shop = w.shop().await;
+    let first_paid = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    let second_paid = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER - 2, "a");
+    wallet.receive(None).await.unwrap();
+    requests(&w, &wallet, 1, "b");
+    wallet.receive(None).await.unwrap();
+    let first = told(&wallet).await;
+    assert_eq!(first.len(), 1);
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    // After the backup, at the same service time: the first notice is acknowledged, a slot
+    // frees and fills, and a second notice is raised and acknowledged.
+    wallet.acknowledge_notice(&first[0].id).await.unwrap();
+    wallet
+        .pay_request(&first_paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    requests(&w, &wallet, 1, "c");
+    wallet.receive(None).await.unwrap();
+    requests(&w, &wallet, 1, "d");
+    wallet.receive(None).await.unwrap();
+    let second = told(&wallet).await;
+    assert_eq!(second.len(), 1);
+    wallet.acknowledge_notice(&second[0].id).await.unwrap();
+    drop(wallet);
+    // The backup restored in place: the replayed first notice is acknowledged, another app
+    // pays a request, the slot fills, and a third notice is raised. It is its own: acknowledging the second
+    // again leaves it.
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, kept),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    restored.receive(None).await.unwrap();
+    for notice in told(&restored).await {
+        restored.acknowledge_notice(&notice.id).await.unwrap();
+    }
+    let mut payer = w.wallet("payer").await;
+    payer.receive(None).await.unwrap();
+    payer
+        .pay_request(&second_paid, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    requests(&w, &restored, 1, "e");
+    restored.receive(None).await.unwrap();
+    requests(&w, &restored, 1, "f");
+    restored.receive(None).await.unwrap();
+    let third = told(&restored).await;
+    assert_eq!(third.len(), 1);
+    assert!(third[0].raised_at_ms > second[0].raised_at_ms);
+    let _ = restored.acknowledge_notice(&second[0].id).await;
+    assert_eq!(told(&restored).await.len(), 1);
+}
+
+#[tokio::test]
 async fn test_open_requests_restore_in_place_keeps_no_entry_of_the_installation() {
     let w = World::new();
     let kept = store();
