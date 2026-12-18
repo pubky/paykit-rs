@@ -552,6 +552,74 @@ async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
         .unwrap();
 }
 
+/// Keep a verified signed `done` of `request`'s obligation on `wallet`: the record of its
+/// payments seen (`ps/`) naming an attempt whose facts hold the sighting (`jf/`), as reading
+/// the claim leaves once the claim view and the SETTLED mark are both gone.
+async fn mark_signed_done(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&request.payee),
+        &wallet.app().blind(&request.request_hash),
+        0,
+    );
+    let attempt = "mAFdg5_0tVNjmrgiTUZW4g";
+    let named = json!({ "v": 3, "d": { "attempts": [attempt], "deadline": null } });
+    let facts = json!({ "v": 3, "d": {
+        "attempt_id": attempt, "proof": null, "paid_at_ms": null, "proof_msg_id": null,
+        "method_failed": false, "failed_on_claim": false, "ask_again": false,
+        "paid_seen": {
+            "source": { "kind": "signed_done" },
+            "obligation": b64(&obligation),
+            "first_seen_ms": 1
+        },
+        "ledger_dropped": false
+    }});
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                LocalWrite::Put {
+                    key: format!("ps/{}", b64(&obligation)).into_bytes(),
+                    value: serde_json::to_vec(&named).unwrap(),
+                },
+                LocalWrite::Put {
+                    key: format!("jf/{attempt}").into_bytes(),
+                    value: serde_json::to_vec(&facts).unwrap(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_open_requests_request_with_its_obligation_seen_signed_done_recorded_past_the_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    // The wallet keeps a verified signed `done` of the obligation, and neither a claim view,
+    // a SETTLED mark nor a journal entry of it: an attempt is shown.
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    mark_signed_done(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_with_its_obligation_seen_signed_done_written_past_the_count(
+) {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    mark_signed_done(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
 #[tokio::test]
 async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_past_the_count() {
     let w = World::new();
