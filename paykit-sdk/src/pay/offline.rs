@@ -41,6 +41,7 @@ impl Paykit {
                 None,
                 Initiator::User,
                 options.unconfirmed_identity_confirmed,
+                true,
             )
             .await??;
         entry.offline = Some(OfflineRecording::AwaitingRecording);

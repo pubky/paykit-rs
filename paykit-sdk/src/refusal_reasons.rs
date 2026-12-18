@@ -229,7 +229,9 @@ pub enum HeldForUserReason {
     AnswerOutcomeUnknown,
     /// A public payment named the payload the user reviewed
     /// ([`crate::PayOptions::expected_payload_hash`]), and the record read at payment time
-    /// offers another one under that app and identifier: the payee replaced it since. No
+    /// offers another one under that app and identifier: the payee replaced it since. A
+    /// public payment without one gets it too when the record, read again before any write,
+    /// offers another payload than the one the payment was planned on. No
     /// attempt, activity record or journal entry was made and nothing was handed to the
     /// payment method; the newer signed record is kept, so an older copy isn't taken as
     /// current after a restart. The host reads the payee's public endpoints again, shows the
@@ -237,7 +239,9 @@ pub enum HeldForUserReason {
     /// replacement found after the attempt is recorded refuses it with
     /// [`crate::Refusal::AttemptFailed`] for [`crate::Refusal::Destination`] instead, and one
     /// withdrawn with [`crate::Refusal::NoDestination`]; the host asks again on those too.
-    #[error("Paykit spec 8.4: the public endpoint changed since the user reviewed it")]
+    #[error(
+        "Paykit spec 8.4: the public endpoint changed since it was reviewed or the payment planned"
+    )]
     PublicEndpointChanged,
 }
 
