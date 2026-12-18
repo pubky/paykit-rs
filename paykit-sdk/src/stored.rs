@@ -1227,7 +1227,9 @@ impl Paykit {
 
     /// Read the lists once when `waiting`, an item this app judges by the spam rule on its
     /// copy of them is waiting, and that copy is behind the lists
-    /// ([`Paykit::lists_copy_behind`]): a stored request, or a proof of a payment without a
+    /// ([`Paykit::lists_copy_behind`]: a deny list gap told since the read the copy is from,
+    /// or a read that may have left one untold, `Paykit::mark_lists_behind_if_untold`): a
+    /// stored request, or a proof of a payment without a
     /// request, stored or kept. Nothing is judged on such a copy: the deny list, the flagged
     /// senders and the read's time then come from one read. Lists too large for one commit
     /// (`receive::lists_not_kept`), a read that fails, in this operation or before in it, or

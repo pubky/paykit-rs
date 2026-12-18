@@ -944,6 +944,11 @@ impl Paykit {
         {
             batch = on_heap(|| self.executor_outcome(own, resolution == Resolution::Done, batch))
                 .await?;
+            // The ledger's read may have seen the payment made: it is never confirmed
+            // `failed` (Paykit spec 7.2, "Failed means definitively not paid").
+            if resolution == Resolution::Failed && self.paid_seen(&attempt).await?.is_some() {
+                return Err(Refusal::AlreadyPaid.into());
+            }
         }
         // With no claim entry, the journal keeps the user's `done` on the entry itself: no
         // payment of its obligation goes again while it is journaled (Paykit spec 8.4).
@@ -1197,10 +1202,12 @@ impl Paykit {
             // Queued: what isn't sent now goes at the next receive.
             let _ = Box::pin(self.send_asks(&mut None)).await;
         }
+        // Before reconcile mode ends, so a store error here leaves it open for the host to
+        // end again, which runs the sweep again.
+        on_heap(|| self.drop_unbacked_left_out()).await?;
         self.app
             .end_reconcile_for(crate::protocol::BACKUP_NAME, confirmed)
             .await?;
-        on_heap(|| self.drop_unbacked_left_out()).await?;
         self.sync_continuity();
         Ok(())
     }

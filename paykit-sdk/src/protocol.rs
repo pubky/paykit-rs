@@ -1012,11 +1012,8 @@ pub(crate) fn restore_paykit_layer(
             .attempt_ids()
             .map_err(|_| "an obligation found paid names no readable attempt")?;
         for attempt in attempts {
-            let seen = facts
-                .get(&attempt)
-                .and_then(|kept| kept.facts().paid_seen)
-                .filter(|seen| seen.source.is_strong());
-            if seen.is_none_or(|seen| seen.obligation != obligation) {
+            let kept = facts.get(&attempt).map(state::StoredFacts::facts);
+            if state::ObligationPaidSeen::named_sighting(&obligation, kept).is_err() {
                 // The backup names it without its own sighting: no store makes it whole.
                 // Otherwise the installation's record does, which an empty store drops.
                 return Err(if backup_named.contains(&(key.clone(), attempt))
