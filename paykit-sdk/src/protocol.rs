@@ -825,6 +825,19 @@ pub(crate) fn restore_paykit_layer(
             .map_err(|_| "the installation holds an invalid queued stop")?;
         previous_stops.insert(k, stop);
     }
+    // Each sender's latest notice time of requests not recorded: an in-place restore keeps
+    // the later of the installation's and the backup's, a sender the backup lacks included,
+    // so no notice raised after the backup is raised again at its time and ID, which an
+    // acknowledgement of it would remove (Paykit spec 8.1; the host guide's notices).
+    let mut previous_told = std::collections::BTreeMap::new();
+    for (k, value) in restoring
+        .previous_local_scan(key::REQUESTS_TOLD.as_bytes())
+        .map_err(|_| "the installation's notice marks cannot be read")?
+    {
+        let told = state::restored::<crate::open_requests::RequestsTold>(&k, &value, &binder)
+            .map_err(|_| "the installation holds an invalid notice mark")?;
+        previous_told.insert(k, told.raised_at_ms);
+    }
     // Durable settled-obligation marks kept by this installation survive an in-place restore
     // so an older backup never forgets an obligation already seen SETTLED (Paykit spec 7.2).
     let mut previous_settled = std::collections::BTreeMap::new();
@@ -1190,7 +1203,10 @@ pub(crate) fn restore_paykit_layer(
             // list the backup holds may be stale by any time, so the list is read again before
             // any payment (Paykit spec 8.1).
             // A deny change told goes with them: a restore reads the lists again anyway.
-            StateKey::ListsRead | StateKey::ListsReadUnder | StateKey::ListsTold => continue,
+            StateKey::ListsRead
+            | StateKey::ListsReadUnder
+            | StateKey::ListsTold
+            | StateKey::FlaggedBehind => continue,
             // How a raise was last tried belongs to the installation that tried it.
             StateKey::RaiseRetry => continue,
             // Nor the service time the delivery hook judges by: the restore's first read
@@ -1199,6 +1215,32 @@ pub(crate) fn restore_paykit_layer(
             // A read's records to check against the block floor belong to the read: the
             // restore holds every open request (`hold.rs`).
             StateKey::FloorOpened(_) => continue,
+            // The index of the limit on requests not yet accepted is the records': the
+            // restore's listing, which comes before any request is judged, observes every
+            // record again (`open_requests.rs`).
+            StateKey::OpenRequest { .. }
+            | StateKey::AllowerOf(_)
+            | StateKey::PeriodRecorded { .. } => continue,
+            // A stored request left out stays left out across a backup taken before its
+            // entry was forgotten: the restored client tells of the entry again, and its note
+            // is kept placed, so the entry is forgotten rather than judged again (Paykit spec
+            // 8.1, "When it is judged").
+            StateKey::LeftOut { .. } => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
+            StateKey::RequestsTold(_) => {
+                let mut told =
+                    state::restored::<crate::open_requests::RequestsTold>(&key, &value, &binder)
+                        .map_err(|_| unread())?;
+                if let Some(raised) = previous_told.remove(&key) {
+                    told.raised_at_ms = told.raised_at_ms.max(raised);
+                }
+                let value = state::encode(&told).map_err(|_| "a notice mark cannot be written")?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             // This app's blocks not yet shown by the list are: the client's kept batches
             // belong to the device that kept them, so the restored app keeps counting each
             // and writes it again (`Paykit::send_own_blocks_again`). Its unblocks aren't: an unblock counts
@@ -1756,7 +1798,8 @@ pub(crate) fn restore_paykit_layer(
             StateKey::UnrecordedStop { .. }
             | StateKey::MessageNotice { .. }
             | StateKey::Notice { .. }
-            | StateKey::BlockedLost { .. } => {
+            | StateKey::BlockedLost { .. }
+            | StateKey::RequestsNotRecorded { .. } => {
                 let notice =
                     state::restored::<KeptNotice>(&key, &value, &binder).map_err(|_| unread())?;
                 // The installation's notice of a stop it told wins (`stop_notices`), and so
@@ -2060,6 +2103,14 @@ pub(crate) fn restore_paykit_layer(
     for (key, record) in paid_seen {
         let value =
             state::encode(&record).map_err(|_| "an obligation found paid cannot be written")?;
+        writes.push(LocalWrite::Put { key, value });
+    }
+    for (key, raised_at_ms) in previous_told {
+        let told = crate::open_requests::RequestsTold {
+            told: false,
+            raised_at_ms,
+        };
+        let value = state::encode(&told).map_err(|_| "a notice mark cannot be written")?;
         writes.push(LocalWrite::Put { key, value });
     }
     for (key, settled) in previous_settled {
@@ -2776,6 +2827,20 @@ impl Protocol for PaykitProtocol {
             Err(Fail::Store(failure)) => return Outcome::Retry(failure),
             Err(_) => return Outcome::Retry(StoreFailure::of_entry(StoreError::Corrupt)),
         }
+        // A request left out stays processed while its parked entry may still be held: the
+        // mark (`lo/`) goes with the entry's note, once the client holds the entry no more,
+        // so a copy sent again before then is no new request (Paykit spec 8.1, "Requests not
+        // yet accepted"; `stored.rs`).
+        match state::cx_get::<bool>(cx, &key::left_out(&message.sender, &message.message.msg_id)) {
+            Ok(Some(_)) => {
+                return Outcome::Drop {
+                    reason: "Paykit spec 8.1: a request left out stays processed".into(),
+                };
+            }
+            Ok(None) => {}
+            Err(Fail::Store(failure)) => return Outcome::Retry(failure),
+            Err(_) => return Outcome::Retry(StoreFailure::of_entry(StoreError::Corrupt)),
+        }
         let one_time_request =
             stored_copy(message).is_ok_and(|stored| crate::floor::floor_applies(&stored));
         let effect =
@@ -2826,10 +2891,16 @@ impl Protocol for PaykitProtocol {
     }
 
     /// A gap in the deny list's history (Dispatch spec 8.3), taken as a change, with its list
-    /// kept for the receive (`Paykit::take_learned_lists`).
+    /// kept for the receive (`Paykit::take_learned_lists`). The gap's read of the lists
+    /// carries no flagged senders, so this app's copy of them is from an earlier read than
+    /// the gap's until it reads the lists itself (`lf`): a stored entry's later write isn't
+    /// judged by the spam rule on that copy meanwhile (Paykit wire 4.1).
     fn deny_list_gap(&self, gap: &DenyListGap) -> Result<Vec<LocalWrite>, StoreFailure> {
         self.delivery.learned(gap.list_read.then_some(&gap.denied));
-        Ok(vec![local_write(key::LISTS_TOLD, &u64::MAX)?])
+        Ok(vec![
+            local_write(key::LISTS_TOLD, &u64::MAX)?,
+            local_write(key::FLAGGED_BEHIND, &true)?,
+        ])
     }
 
     /// Entries the app can't read: ask the sender to send again (Paykit spec 9).
@@ -2991,6 +3062,11 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::AllowanceProposals.name() {
             return crate::allowances::observe_reopened(observation, context);
         }
+        if observation.record.collection == Collection::PayerActivity.name()
+            || observation.record.collection == Collection::Allowances.name()
+        {
+            return crate::open_requests::observe(observation, context);
+        }
         if observation.record.collection == Collection::PayeeActivity.name() {
             return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
                 self.settlement_id(endpoint, proof)
@@ -3020,8 +3096,42 @@ impl Protocol for PaykitProtocol {
         seen: Option<&[u8]>,
         value: &[u8],
     ) -> Option<Result<Vec<u8>, String>> {
-        (input.collection.name == Collection::AllowanceProposals.name())
-            .then(|| self.pending_mark(input, seen, value))
+        if input.collection.name == Collection::AllowanceProposals.name() {
+            return Some(self.pending_mark(input, seen, value));
+        }
+        // The mark was bound to this key when it was taken, so the same value is too.
+        if seen == Some(value) {
+            return None;
+        }
+        // Binding (Paykit wire 5.3, 5.4; Dispatch spec 8.2): a value whose signed contents
+        // belong at another key, or under another label, is refused, every write of it the
+        // first included, so it never becomes the mark the record's own value is then judged
+        // by. Only a refusal is answered here: a bound value goes on to the ordinary seen and
+        // regression rules, whatever mark is held.
+        let own = self.own()?;
+        let collection = Collection::from_name(&input.collection.name)?;
+        let label = collection.policy_label(&input.collection.policy)?;
+        let target = match crate::records::value_target(
+            collection,
+            label.as_ref(),
+            &own.identity,
+            value,
+            &|endpoint, proof| self.settlement_id(endpoint, proof),
+        )? {
+            Ok(target) => target,
+            Err(reason) => return Some(Err(reason.into())),
+        };
+        let bound = target.collection.policy == input.collection.policy
+            && input.record_key(&target).is_ok_and(|key| key == input.key);
+        (!bound).then(|| {
+            Err(match collection {
+                Collection::PayerActivity | Collection::PayeeActivity => {
+                    "Paykit wire 5.3: an activity record that belongs at another key"
+                }
+                _ => "Paykit wire 5.4: a record that belongs at another key",
+            }
+            .into())
+        })
     }
 
     /// The roles the app has seen in a record (Paykit wire 5.3 "Seen roles", 5.4).
@@ -3044,10 +3154,6 @@ impl Protocol for PaykitProtocol {
             (Collection::PayeeActivity, Some(v)) => {
                 activity::read(Some(v), &own.identity, ActivitySide::Payee).is_some()
             }
-            // The limit: the client gives this mark no record key, so a value is not bound
-            // here to the key its payee and app derive (Paykit wire 5.4), and another payee
-            // app's valid record written at a key becomes the mark there, against which the
-            // real payee app's lists are then refused. Binding needs the key from the client.
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }

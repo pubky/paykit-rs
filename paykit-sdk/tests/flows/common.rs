@@ -19,14 +19,101 @@ use paykit_lib::{
 use paykit_lib::{Label, PaymentReference};
 use paykit_sdk::rail::FakeRail;
 use paykit_sdk::{AppScopes, Paykit, PaykitConfig, RequestDraft, RequestRef, RequestedScopes};
+use pubky_dispatch_client::app::RecordTarget;
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
 use pubky_dispatch_client::transport::Transport;
-use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
+use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
+
+/// Write `value` at `target` as `writer`, bypassing the SDK's own record checks while keeping
+/// the operation's key derivation, expected version, certificate and sealing authentic. The
+/// current service version makes this an update; `RecordVersion::NONE` creates the record.
+pub async fn inject_raw_value(
+    signer: &TestSigner,
+    writer_name: &str,
+    writer: &mut Paykit,
+    target: &RecordTarget,
+    value: &[u8],
+) {
+    let key = writer.app().record_key(target).unwrap();
+    let expected_version = signer
+        .dispatch()
+        .record(&key)
+        .map_or(RecordVersion::NONE, |record| record.state.version);
+    let collection = writer.app().collection_id(&target.collection.name);
+    let epoch = writer.app().data_epoch();
+    let scope = target.collection.policy.read_scope.as_str();
+    let value_sealed = SealedValue::seal(
+        &writer.app().scope_key(epoch, scope).unwrap(),
+        &writer.identity(),
+        epoch,
+        scope,
+        &key,
+        value,
+    )
+    .unwrap();
+    let blinded_key = writer
+        .app()
+        .naming_key()
+        .record_blind(&collection, &target.natural_key);
+    let op = OpKind::RecordPut(RecordPut {
+        key,
+        collection,
+        policy: target.collection.policy.clone(),
+        expected_version,
+        value_sealed,
+        id_inputs: IdInputs { blinded_key },
+    });
+    signer
+        .dispatch()
+        .app_op(&signer.identity().app_keys(writer_name), op)
+        .unwrap();
+}
+
+/// Deliver two payment requests to `source` and return their references after it receives them.
+pub async fn receive_two_payer_requests(
+    w: &World,
+    source: &mut Paykit,
+) -> (RequestRef, RequestRef) {
+    source.app_mut().invite(&w.bob_id()).await.unwrap();
+    let request = |reference: &str| {
+        let body = serde_json::json!({
+            "amount": { "asset": "btc", "value": "1" },
+            "payment_reference": reference,
+            "proposal_expires_at": null,
+            "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" }
+        });
+        w.sign_as(
+            &w.bob,
+            "shop",
+            &w.alice,
+            "paykit.payment_request",
+            Vec::new(),
+            body.as_object().cloned().unwrap(),
+        )
+    };
+    let first = request("order-first");
+    let second = request("order-second");
+    for plaintext in [&first, &second] {
+        w.deliver(&w.bob, "shop", &w.alice, &[source.app_id()], plaintext);
+    }
+    source.receive(None).await.unwrap();
+    (
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: first.hash(),
+        },
+        RequestRef {
+            payee: w.bob_id(),
+            request_hash: second.hash(),
+        },
+    )
+}
 
 /// Deliver the first collection page of each bounded read from before a newer directory.
 pub fn delay_listing_pages(signer: &TestSigner, earlier: u64) {
@@ -317,6 +404,19 @@ impl World {
         higher
     }
 
+    /// A signer of its own, `name`, at a Dispatch of its own routed at `origin`.
+    pub fn signer(&self, name: &str, origin: &str) -> TestSigner {
+        let signer = TestSigner::at(
+            TestIdentity::new(&Seeds::default(), name),
+            origin,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.homeserver),
+            spec(),
+        );
+        self.router.add_dispatch(signer.origin(), signer.dispatch());
+        signer
+    }
+
     pub fn carol_id(&self) -> [u8; 32] {
         self.carol.identity().public()
     }
@@ -514,6 +614,9 @@ pub struct FailingRecordReads {
     corrupt_journal: std::sync::atomic::AtomicBool,
     /// While set, every listing of the held records fails.
     scans_armed: std::sync::atomic::AtomicBool,
+    /// While set, every commit that removes a stored entry of the client fails, as a crash
+    /// right before it would.
+    forgets_fail: std::sync::atomic::AtomicBool,
 }
 
 impl FailingRecordReads {
@@ -555,6 +658,12 @@ impl FailingRecordReads {
     pub fn corrupt_journal(&self, corrupt: bool) {
         self.corrupt_journal
             .store(corrupt, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail every commit that removes a stored entry of the client, or stop.
+    pub fn fail_forgets(&self, fail: bool) {
+        self.forgets_fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fail only the `n`th read of a held record from now on, once.
@@ -674,6 +783,15 @@ impl FailingRecordReads {
         >,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
+        let forgets = batch.writes().iter().any(|write| {
+            matches!(
+                write,
+                pubky_dispatch_client::store::Write::Delete { key, .. } if key.starts_with(b"parked/")
+            )
+        });
+        if forgets && self.forgets_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
         apply(batch)
     }
 }
@@ -692,13 +810,25 @@ pub struct ListsStore {
     flagged_senders: std::sync::Mutex<Vec<[u8; 32]>>,
     flagged_unknown: std::sync::atomic::AtomicBool,
     unknown: std::sync::atomic::AtomicBool,
+    read_unknown: std::sync::atomic::AtomicBool,
     deny_fails: std::sync::atomic::AtomicBool,
     pub missing_list_reads: std::sync::atomic::AtomicUsize,
     pub failed_deny_reads: std::sync::atomic::AtomicUsize,
     pending_unblocks_unreadable: std::sync::atomic::AtomicBool,
+    flagged_from_next_copy: std::sync::Mutex<Vec<[u8; 32]>>,
+    lists_too_large: std::sync::atomic::AtomicBool,
 }
 
 impl ListsStore {
+    /// Show `pubky` flagged in the client's copy of the lists at once, and in Paykit's copy
+    /// of the flagged senders (`fg`) only from the next time Paykit writes it, as a sender
+    /// flagged since Paykit's last read of the lists.
+    pub fn flag_from_next_copy(&self, pubky: &[u8; 32]) {
+        let key = format!("lc/flag/{}", pubky_dispatch_core::enc::pubky_id(pubky));
+        self.flagged.lock().unwrap().push(key.into_bytes());
+        self.flagged_from_next_copy.lock().unwrap().push(*pubky);
+    }
+
     /// Show `pubky` among the flagged senders of the last `GET /allow`.
     pub fn flag(&self, pubky: &[u8; 32]) {
         let key = format!("lc/flag/{}", pubky_dispatch_core::enc::pubky_id(pubky));
@@ -729,10 +859,25 @@ impl ListsStore {
             .store(unknown, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Show the copy of the lists as a restore leaves it, or stop: the client's never read
+    /// (`lc/lists_at`) and Paykit's read of them (`lr`) both absent, as neither is restored.
+    pub fn lists_restored(&self, restored: bool) {
+        self.lists_unknown(restored);
+        self.read_unknown
+            .store(restored, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Fail every read of a deny-list entry, or stop.
     pub fn deny_reads_fail(&self, fail: bool) {
         self.deny_fails
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Refuse every commit that replaces the client's copy of the lists (`lc/lists_at`) as
+    /// too large for one commit, or stop.
+    pub fn lists_too_large(&self, too_large: bool) {
+        self.lists_too_large
+            .store(too_large, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn pending_unblocks_unreadable(&self, unreadable: bool) {
@@ -750,6 +895,9 @@ impl StateStore for ListsStore {
         if self.unknown.load(std::sync::atomic::Ordering::SeqCst) && key == b"lc/lists_at" {
             self.missing_list_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
+        if self.read_unknown.load(std::sync::atomic::Ordering::SeqCst) && key == b"p/paykit/lr" {
             return Ok(None);
         }
         if key == b"p/paykit/bf"
@@ -848,7 +996,25 @@ impl ListsStore {
         >,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
-        apply(batch)
+        let copies_flagged = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"p/paykit/fg")
+        });
+        let copies_lists = batch.writes().iter().any(|write| {
+            matches!(write, pubky_dispatch_client::store::Write::Put { key, .. } if key == b"lc/lists_at")
+        });
+        if copies_lists
+            && self
+                .lists_too_large
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::TooLarge { size: 1, cap: 0 });
+        }
+        let outcome = apply(batch)?;
+        if copies_flagged {
+            let from_now = std::mem::take(&mut *self.flagged_from_next_copy.lock().unwrap());
+            self.flagged_senders.lock().unwrap().extend(from_now);
+        }
+        Ok(outcome)
     }
 }
 

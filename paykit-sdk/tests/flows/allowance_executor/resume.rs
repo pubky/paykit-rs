@@ -921,3 +921,162 @@ async fn test_allowance_resume_a_restored_proof_gives_no_own_history() {
         "12"
     );
 }
+
+/// What the other installation leaves pending at the method after the confirmation.
+#[derive(Clone, Copy, Debug)]
+enum OtherPays {
+    OneTime,
+    Period,
+}
+
+/// Pay `request` under the Allowance at `key`: once, or its Billing Period `period`.
+async fn pay_other(
+    app: &mut Paykit,
+    paying: OtherPays,
+    request: &RequestRef,
+    period: &paykit_lib::periods::PeriodRef,
+    key: &[u8; 32],
+) -> paykit_sdk::PayResult {
+    match paying {
+        OtherPays::OneTime => Box::pin(app.pay_under_allowance(request, key)).await,
+        OtherPays::Period => Box::pin(app.pay_period_under_allowance(request, period)).await,
+    }
+}
+
+/// After its user's confirmation on a restored installation, another installation of the
+/// same App ID opens an attempt the method leaves pending, and its user confirms it failed.
+/// The resume doesn't release that obligation: the restored executor doesn't pay it
+/// automatically, before and after a further confirmation, while an unrelated obligation
+/// pays (Paykit spec 7.1; 8.3, Resuming on confirmation; Pending holds a failure; Doubtful
+/// obligations). With `lookup_failed` the lookup of that attempt answers failed while the
+/// account history shows it pending, so the claim's check passes and only the resume's
+/// hold refuses it.
+async fn other_installation_pending_stays_held(paying: OtherPays, lookup_failed: bool) {
+    let case = format!("{paying:?}, lookup failed: {lookup_failed}");
+    use paykit_lib::periods::{AnchoredRule, PeriodRef, Recurrence, Unit};
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    let start = world.clock.now_ms() / 1_000 * 1_000;
+    let schedule = Recurrence::new(
+        AnchoredRule::new(start, 1, Unit::Hour).unwrap(),
+        start,
+        None,
+    )
+    .unwrap();
+    let period = PeriodRef::from(schedule.periods(1).unwrap()[0]);
+    let request = match paying {
+        OtherPays::OneTime => {
+            Box::pin(request_from(
+                &mut shop,
+                payer.identity(),
+                draft("9", world.clock.now_ms()),
+            ))
+            .await
+        }
+        OtherPays::Period => {
+            Box::pin(request_from(
+                &mut shop,
+                payer.identity(),
+                draft("9", start).with_recurrence(schedule),
+            ))
+            .await
+        }
+    };
+    Box::pin(payer.receive(None)).await.unwrap();
+    if let OtherPays::Period = paying {
+        Box::pin(payer.accept_subscription_under_allowance(&request, &key))
+            .await
+            .unwrap();
+        Box::pin(shop.receive(None)).await.unwrap();
+    }
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(shop.identity());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    Box::pin(restored.receive(None)).await.unwrap();
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "7");
+    Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+        .await
+        .unwrap();
+
+    // The other installation's attempt, left pending by the method and confirmed failed.
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(pay_other(&mut payer, paying, &request, &period, &key))
+        .await
+        .outcome
+        .unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = pending else {
+        panic!("{pending:?}");
+    };
+    let obligation = obligation_of(&payer, &attempt_id).await;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        paykit_sdk::Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    if lookup_failed {
+        world.rail.settle(&attempt_id, false);
+        world.rail.report_history_pending(&attempt_id);
+    }
+
+    let before = world.rail.all_executions();
+    Box::pin(restored.receive(None)).await.unwrap();
+    let _ = Box::pin(restored.resume_payments()).await;
+    let held = Box::pin(pay_other(&mut restored, paying, &request, &period, &key)).await;
+    assert!(held.outcome.is_err(), "{paying:?}: {held:?}");
+    assert_eq!(world.rail.all_executions(), before, "{paying:?}");
+    // A further confirmation of the usage the ledger now shows releases nothing of it.
+    if let AllowanceResume::Offered(again) =
+        Box::pin(restored.allowance_resume(&key)).await.unwrap()
+    {
+        Box::pin(restored.confirm_allowance_resume(&again, UserConfirmed::new()))
+            .await
+            .unwrap();
+    }
+    let held = Box::pin(pay_other(&mut restored, paying, &request, &period, &key)).await;
+    assert!(held.outcome.is_err(), "{paying:?}: {held:?}");
+    assert_eq!(world.rail.all_executions(), before, "{paying:?}");
+    // An unrelated obligation pays within the remaining capacity.
+    world.clock.advance_ms(60_001);
+    let other = Box::pin(request_from(
+        &mut shop,
+        world.alice_id(),
+        draft("4", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(restored.receive(None)).await.unwrap();
+    let paid = Box::pin(restored.pay_under_allowance(&other, &key)).await;
+    assert!(
+        matches!(paid.outcome, Ok(PayOutcome::Paid { .. })),
+        "{case}: {paid:?}"
+    );
+    assert_eq!(lifetime(&mut restored, &key).await, "20", "{case}");
+}
+
+#[tokio::test]
+async fn test_allowance_resume_keeps_another_installations_pending_request_held() {
+    for lookup_failed in [false, true] {
+        Box::pin(other_installation_pending_stays_held(
+            OtherPays::OneTime,
+            lookup_failed,
+        ))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_resume_keeps_another_installations_pending_period_held() {
+    for lookup_failed in [false, true] {
+        Box::pin(other_installation_pending_stays_held(
+            OtherPays::Period,
+            lookup_failed,
+        ))
+        .await;
+    }
+}

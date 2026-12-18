@@ -73,45 +73,14 @@ pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailErro
 /// The method lookups a resume made, by attempt, kept only while that resume runs: each
 /// attempt is asked at most once per resume (Paykit spec 7.2). The resume holds a
 /// [`ResumeLookupsGuard`], whose drop clears them however the resume ends, a cancelled one
-/// included, so no later call takes an answer from it.
+/// included, so no later call takes an answer from it. It also keeps the entries
+/// the ledger's own lookups learned paid meanwhile, for the recheck to report in the same
+/// resume.
 #[derive(Clone, Default)]
 pub(crate) struct ResumeLookups(
     std::sync::Arc<std::sync::Mutex<Option<HashMap<AttemptId, LookupAnswer>>>>,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AttemptId>>>,
 );
-
-/// The attempt whose Allowance outcome is being written, while its ledger base is read. The
-/// write holds a [`WritingOutcomeGuard`], whose drop puts back what was there before, a
-/// cancelled write included.
-#[derive(Clone, Default)]
-pub(crate) struct WritingOutcome(std::sync::Arc<std::sync::Mutex<Option<AttemptId>>>);
-
-/// Puts back the attempt [`WritingOutcome`] held before, when dropped.
-pub(crate) struct WritingOutcomeGuard(WritingOutcome, Option<AttemptId>);
-
-impl Drop for WritingOutcomeGuard {
-    fn drop(&mut self) {
-        *self.0.held() = self.1;
-    }
-}
-
-impl WritingOutcome {
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<AttemptId>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Mark `attempt` as being written until the returned guard drops.
-    pub(crate) fn start(&self, attempt: AttemptId) -> WritingOutcomeGuard {
-        let before = self.held().replace(attempt);
-        WritingOutcomeGuard(self.clone(), before)
-    }
-
-    /// Whether `attempt` is being written.
-    pub(crate) fn is(&self, attempt: &AttemptId) -> bool {
-        self.held().as_ref() == Some(attempt)
-    }
-}
 
 /// Clears its [`ResumeLookups`] when dropped.
 pub(crate) struct ResumeLookupsGuard(ResumeLookups);
@@ -119,6 +88,7 @@ pub(crate) struct ResumeLookupsGuard(ResumeLookups);
 impl Drop for ResumeLookupsGuard {
     fn drop(&mut self) {
         *self.0.held() = None;
+        self.0.learned().clear();
     }
 }
 
@@ -129,9 +99,16 @@ impl ResumeLookups {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn learned(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<AttemptId>> {
+        self.1
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Keep lookups from now until the returned guard drops.
     pub(crate) fn start(&self) -> ResumeLookupsGuard {
         *self.held() = Some(HashMap::new());
+        self.learned().clear();
         ResumeLookupsGuard(self.clone())
     }
 
@@ -145,6 +122,19 @@ impl ResumeLookups {
     /// Whether a resume is running.
     pub(crate) fn active(&self) -> bool {
         self.held().is_some()
+    }
+
+    /// Mark `attempt` learned paid while a resume runs, for its recheck to report; nothing
+    /// outside one.
+    pub(crate) fn learn(&self, attempt: AttemptId) {
+        if self.active() {
+            self.learned().insert(attempt);
+        }
+    }
+
+    /// Whether this resume learned `attempt` paid.
+    pub(crate) fn learned_paid(&self, attempt: &AttemptId) -> bool {
+        self.learned().contains(attempt)
     }
 
     /// Keep `answer` for `attempt` while a resume runs; nothing outside one.
@@ -294,11 +284,6 @@ impl crate::Paykit {
             self.saw_paid(&attempt, obligation, source, entry.deadline)
                 .await?;
         }
-        // The attempt whose outcome is being written keeps its entry as the writer holds it;
-        // the sighting above stops that write's `failed` in the ledger.
-        if self.writing_outcome.is(&attempt) {
-            return Ok(());
-        }
         // A payment still in progress, handed off and not restored, learns the proof now, as
         // the resume's own lookup of it would ([`Paykit::journal_method_answer`]): a backup
         // taken before the next resume carries it, for a method whose history doesn't
@@ -309,23 +294,27 @@ impl crate::Paykit {
         ) && !entry.restored
             && entry.offline.is_none()
         {
-            return self
-                .learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
-                .await;
-        }
-        // A finished entry the recheck asks about learns the proof there, in this resume,
-        // with its report (Paykit spec 7.2); outside a resume, or for another finished entry,
-        // it learns it here ([`Self::keep_paid_answer`]), its claim showing `failed` as the
-        // recheck reads it.
-        if self.resume_lookups.active() && (entry.failed_by_method || entry.ask_method) {
+            self.learn_paid(&mut entry, paid.proof, paid.paid_at_ms)
+                .await?;
+            self.resume_lookups.learn(attempt);
             return Ok(());
         }
-        if entry.stage == crate::journal::Stage::Finished {
+        // A finished entry learns the proof now ([`Self::keep_paid_answer`]), its claim
+        // showing `failed` as the recheck reads it, so a backup carries it whenever the resume
+        // stops; during a resume the recheck then writes its outcome and sends the proof, in
+        // the same resume (Paykit spec 7.2). A writer of this attempt's failure finds the
+        // sighting above and writes nothing.
+        let finished = entry.stage == crate::journal::Stage::Finished;
+        if finished {
             entry.failed_on_claim = crate::pay::failed_on_claim_when_paid(&entry);
         }
         let deadline = entry.deadline;
         self.keep_paid_answer(&obligation, attempt, Some(entry), paid, deadline, false)
-            .await
+            .await?;
+        if finished {
+            self.resume_lookups.learn(attempt);
+        }
+        Ok(())
     }
 }
 
@@ -629,31 +618,24 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn test_writing_outcome_ends_with_its_write_however_it_ends() {
-        // The attempt being written is marked only while its write runs, a cancelled write
-        // included, whose guard drops with its future.
-        let writing = WritingOutcome::default();
-        let id = AttemptId::from_bytes([5; 16]);
-        let guard = writing.start(id);
-        assert!(writing.is(&id));
-        drop(guard);
-        assert!(!writing.is(&id));
-    }
-
-    #[test]
     fn test_resume_lookups_end_with_their_resume_however_it_ends() {
         // A resume's lookups last only while it runs, a cancelled resume included, whose
         // guard drops with its future (Paykit spec 7.2).
         let lookups = ResumeLookups::default();
         let id = AttemptId::from_bytes([5; 16]);
         lookups.note(id, Ok(Some(RailOutcome::Failed)));
+        lookups.learn(id);
         assert!(lookups.get(&id).is_none());
+        assert!(!lookups.learned_paid(&id));
         let guard = lookups.start();
         assert!(lookups.active());
         lookups.note(id, Ok(Some(RailOutcome::Failed)));
         assert_eq!(lookups.get(&id), Some(Ok(Some(RailOutcome::Failed))));
+        lookups.learn(id);
+        assert!(lookups.learned_paid(&id));
         drop(guard);
         assert!(lookups.get(&id).is_none());
+        assert!(!lookups.learned_paid(&id));
         assert!(!lookups.active());
     }
 
