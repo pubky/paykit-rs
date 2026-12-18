@@ -390,8 +390,16 @@ fn seen_attempted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> Vec
         .unwrap_or_default()
 }
 
-fn claim_shows_attempt(condition: &Condition) -> bool {
-    matches!(condition, Condition::ClaimStep { step, .. } if *step > 0)
+/// Whether this app's evidence of an obligation shows an attempt on it (Paykit spec 8.1,
+/// "a claim it has read"): the claim view it holds past its first step, or its durable
+/// SETTLED mark (`so/`), which outlives the view across a provider loss, the tombstone's
+/// expiry and a restore (Paykit spec 7.2). The journal is checked per request
+/// ([`journal_shows`]).
+fn evidence_shows_attempt(
+    condition: &Condition,
+    settled: Option<state::SettledObligation>,
+) -> bool {
+    settled.is_some() || matches!(condition, Condition::ClaimStep { step, .. } if *step > 0)
 }
 
 /// Whether the user's confirmation to a blocked payee shows the request `hash` of `payee`
@@ -838,7 +846,8 @@ pub(crate) fn step_admits(
     for obligation in obligations(stored, until, &attempted, |start| {
         crate::receive::obligation(cx, &sender, &hash, start)
     }) {
-        if claim_shows_attempt(&cx.claim_condition(&obligation)?) {
+        let settled = state::cx_get(cx, &key::settled_obligation(&obligation))?;
+        if evidence_shows_attempt(&cx.claim_condition(&obligation)?, settled) {
             return Ok(true);
         }
     }
@@ -1119,9 +1128,9 @@ impl Paykit {
         self.denied_with(denied, pubky).await
     }
 
-    /// Whether a claim this app has read shows an attempt on the request `stored` of
+    /// Whether this app's evidence of a claim shows an attempt on the request `stored` of
     /// `sender`, or on one of the Billing Periods [`obligations`] names, those starting at
-    /// `attempted` among them.
+    /// `attempted` among them ([`evidence_shows_attempt`]).
     async fn claims_show_attempt(
         &self,
         stored: &StoredMessage,
@@ -1136,7 +1145,10 @@ impl Paykit {
         for obligation in obligations(stored, until, attempted, |start| {
             paykit_lib::derive::request_obligation_blinded(&blinded_payee, &blinded_hash, start)
         }) {
-            if claim_shows_attempt(&self.app.claim_condition(&obligation).await?) {
+            let settled = self
+                .local_get(&key::settled_obligation(&obligation))
+                .await?;
+            if evidence_shows_attempt(&self.app.claim_condition(&obligation).await?, settled) {
                 return Ok(true);
             }
         }
@@ -1356,14 +1368,23 @@ mod tests {
     #[test]
     fn test_open_requests_claim_step_shows_an_attempt_only_past_its_first() {
         let key = [1; 32];
-        assert!(!claim_shows_attempt(&Condition::ClaimStep {
+        let first = Condition::ClaimStep {
             claim_key: key,
-            step: 0
-        }));
-        assert!(claim_shows_attempt(&Condition::ClaimStep {
-            claim_key: key,
-            step: 1
-        }));
+            step: 0,
+        };
+        assert!(!evidence_shows_attempt(&first, None));
+        assert!(evidence_shows_attempt(
+            &Condition::ClaimStep {
+                claim_key: key,
+                step: 1
+            },
+            None
+        ));
+        // The kept SETTLED mark shows one whatever view the client holds now.
+        let settled = state::SettledObligation {
+            deletable_from_ms: None,
+        };
+        assert!(evidence_shows_attempt(&first, Some(settled)));
     }
 
     #[test]

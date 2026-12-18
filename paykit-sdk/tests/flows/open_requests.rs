@@ -518,6 +518,56 @@ async fn test_open_requests_stored_request_past_the_count_no_longer_stored() {
     assert_eq!(told(&wallet).await.len(), 1);
 }
 
+/// Keep the SETTLED mark of `request`'s obligation (`so/`) on `wallet`, as another own app
+/// settling it leaves once the claim view is gone, after a provider loss among others.
+async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let obligation = paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&request.payee),
+        &wallet.app().blind(&request.request_hash),
+        0,
+    );
+    let value = json!({ "v": 3, "d": { "deletable_from_ms": null } });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: format!("so/{}", b64(&obligation)).into_bytes(),
+                value: serde_json::to_vec(&value).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_past_the_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    // The wallet holds the obligation's SETTLED mark and neither a claim view nor a journal
+    // entry of it: an attempt is shown, so the request isn't left out.
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    mark_settled(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.request(&request).await.is_ok());
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_with_its_obligation_marked_settled_written_past_the_count(
+) {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    mark_settled(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.request(&request).await.is_ok());
+    assert!(told(&wallet).await.is_empty());
+}
+
 #[tokio::test]
 async fn test_open_requests_stored_request_waits_while_the_spam_rule_holds_its_sender() {
     let w = World::new();
