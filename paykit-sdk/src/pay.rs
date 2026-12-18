@@ -4347,6 +4347,12 @@ impl Paykit {
             // A lookup that fails fails the payment, whoever made the attempt: the error may
             // hide a Paid answer.
             let entry = self.journal_entry_on(&attempt, obligation).await?;
+            // An attempt that ended its wait before the handoff was never handed to the
+            // method: there is nothing to ask about it (Paykit spec 7.2, "Waiting before the
+            // handoff").
+            if !other_app && entry.as_ref().is_some_and(|entry| entry.ended_unfunded) {
+                continue;
+            }
             let restored = !other_app
                 && match entry.as_ref() {
                     Some(entry) => entry.restored,
@@ -7322,8 +7328,12 @@ impl Paykit {
     /// payment made goes the paid way, journaled with its proof; anything else holds, and a
     /// lookup that fails is returned, nothing written (Paykit spec 7.2, 7.3).
     async fn failed_over_unknown(&mut self, entry: &mut JournalEntry) -> Result<OverUnknown> {
+        // Known never handed to the method: refused before the call, never dispatched, ended
+        // in its wait before the handoff ([`JournalEntry::ended_unfunded`]), or an entry no
+        // restore left in doubt that never reached its call.
         let unsubmitted = entry.failed_before_call
             || entry.never_dispatched
+            || entry.ended_unfunded
             || (!entry.restored && matches!(entry.stage, Stage::Recorded | Stage::Attempted));
         if unsubmitted {
             return Ok(OverUnknown::Fail);

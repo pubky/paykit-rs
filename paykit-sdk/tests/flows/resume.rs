@@ -1454,6 +1454,44 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_ope
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// An attempt that ended its wait before the handoff, written `failed` by the host, was never
+/// handed to the method: the next payment of the request asks the method nothing about it, and
+/// it is paid once (Paykit spec 7.2, "Waiting before the handoff").
+#[tokio::test]
+async fn test_resume_attempt_ended_unfunded_is_not_asked_about() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request_staged(&request, PayOptions::default(), |_staged| async {
+            paykit_sdk::CommitOutcome::Pending
+        })
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected a waiting attempt");
+    };
+    let failed = wallet
+        .fail_staged_attempt(attempt_id, "funding failed".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(failed, PayOutcome::Failed { attempt_id: id, .. } if id == attempt_id),
+        "{failed:?}"
+    );
+    let again = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(again, PayOutcome::Paid { .. }), "{again:?}");
+    assert_eq!(w.rail.lookups_asked(&attempt_id), 0);
+    assert_eq!(w.rail.pay_calls(&attempt_id), 0);
+}
+
 /// A request payment whose open attempt the user resolved `resolution`, on a method that
 /// keeps a history or not, and the method's `Paid` answer for it, read before the history
 /// was set.

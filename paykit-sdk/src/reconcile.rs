@@ -366,6 +366,13 @@ impl Paykit {
             .iter()
             .filter_map(|e| e.attempt().ok().map(|id| (id.to_bytes(), e.restored)))
             .collect();
+        // Attempts that ended their wait before the handoff: never handed to the method, so
+        // it is never asked about them; the resume writes their `failed`.
+        let ended_unfunded: HashSet<[u8; 16]> = journal
+            .iter()
+            .filter(|e| e.ended_unfunded)
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
         // `claims.read`): the payer records' obligations wait for an app holding it, and
         // the client's own doubtful claims below are still reported.
@@ -402,7 +409,7 @@ impl Paykit {
                     }
                     continue;
                 }
-                if attempt.owner == me {
+                if attempt.owner == me && !ended_unfunded.contains(&attempt.attempt_id) {
                     // An own attempt the journal doesn't hold, such as one made after the
                     // backup a restore came from: the method's history decides, and the
                     // outcome goes the normal way, `done` with the activity record and the
