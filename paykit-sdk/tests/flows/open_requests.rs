@@ -552,44 +552,171 @@ async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
         .unwrap();
 }
 
-/// Keep a verified signed `done` of `request`'s obligation on `wallet`: the record of its
-/// payments seen (`ps/`) naming an attempt whose facts hold the sighting (`jf/`), as reading
-/// the claim leaves once the claim view and the SETTLED mark are both gone.
-async fn mark_signed_done(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
-    let obligation = paykit_lib::derive::request_obligation_blinded(
+/// The obligation of `request`'s period starting at `start` (seconds; 0 for a one-time
+/// request), as `wallet` blinds it.
+fn obligation_of(wallet: &Paykit, request: &paykit_sdk::RequestRef, start: u64) -> [u8; 32] {
+    paykit_lib::derive::request_obligation_blinded(
         &wallet.app().blind(&request.payee),
         &wallet.app().blind(&request.request_hash),
-        0,
-    );
-    let attempt = "mAFdg5_0tVNjmrgiTUZW4g";
-    let named = json!({ "v": 3, "d": { "attempts": [attempt], "deadline": null } });
-    let facts = json!({ "v": 3, "d": {
-        "attempt_id": attempt, "proof": null, "paid_at_ms": null, "proof_msg_id": null,
-        "method_failed": false, "failed_on_claim": false, "ask_again": false,
-        "paid_seen": {
-            "source": { "kind": "signed_done" },
-            "obligation": b64(&obligation),
-            "first_seen_ms": 1
-        },
-        "ledger_dropped": false
-    }});
+        start,
+    )
+}
+
+/// Keep on `wallet` the record of `obligation`'s payments seen (`ps/`), naming each of
+/// `seen`'s attempts, and beside each the facts holding its sighting from the source named
+/// (`jf/`, a `PaidSource` as its record spells it), or no facts for `None`: as reading the
+/// claim or the method leaves once the claim view and the SETTLED mark are both gone.
+async fn mark_seen_paid(wallet: &mut Paykit, obligation: [u8; 32], seen: &[(&str, Option<&str>)]) {
+    let attempts: Vec<_> = seen.iter().map(|(attempt, _)| *attempt).collect();
+    let named = json!({ "v": 3, "d": { "attempts": attempts, "deadline": null } });
+    let mut writes = vec![LocalWrite::Put {
+        key: format!("ps/{}", b64(&obligation)).into_bytes(),
+        value: serde_json::to_vec(&named).unwrap(),
+    }];
+    for (attempt, source) in seen {
+        let Some(source) = source else { continue };
+        let facts = json!({ "v": 3, "d": {
+            "attempt_id": attempt, "proof": null, "paid_at_ms": null, "proof_msg_id": null,
+            "method_failed": false, "failed_on_claim": false, "ask_again": false,
+            "paid_seen": {
+                "source": { "kind": source },
+                "obligation": b64(&obligation),
+                "first_seen_ms": 1
+            },
+            "ledger_dropped": false
+        }});
+        writes.push(LocalWrite::Put {
+            key: format!("jf/{attempt}").into_bytes(),
+            value: serde_json::to_vec(&facts).unwrap(),
+        });
+    }
     wallet
         .app_mut()
-        .protocol_commit(
-            "paykit",
-            &[
-                LocalWrite::Put {
-                    key: format!("ps/{}", b64(&obligation)).into_bytes(),
-                    value: serde_json::to_vec(&named).unwrap(),
-                },
-                LocalWrite::Put {
-                    key: format!("jf/{attempt}").into_bytes(),
-                    value: serde_json::to_vec(&facts).unwrap(),
-                },
-            ],
-        )
+        .protocol_commit("paykit", &writes)
         .await
         .unwrap();
+}
+
+const ATTEMPT: &str = "mAFdg5_0tVNjmrgiTUZW4g";
+const OTHER_ATTEMPT: &str = "nAFdg5_0tVNjmrgiTUZW4g";
+
+/// Keep a verified signed `done` of `request`'s obligation on `wallet`.
+async fn mark_signed_done(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let obligation = obligation_of(wallet, request, 0);
+    mark_seen_paid(wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+}
+
+/// The wallet at the count of bob's requests, and bob's next request, not received yet.
+async fn at_the_count(w: &World) -> (Paykit, paykit_sdk::RequestRef) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    (wallet, request)
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_by_history_beside_a_signed_done_recorded() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[
+            (ATTEMPT, Some("paid_history")),
+            (OTHER_ATTEMPT, Some("signed_done")),
+        ],
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_only_by_history_left_out() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // The method's history is no claim read: the request is judged on the rest, and left out.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("paid_history"))]).await;
+    wallet.receive(None).await.unwrap();
+    assert!(lacks_request(&wallet, &request).await);
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_without_its_sighting_is_a_corrupt_store() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // The record names an attempt with no facts: the store breaks its rule, and nothing is
+    // judged on it. The client keeps the message, stored as refused by the store, and the
+    // request is neither left out nor its sender told.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, None)]).await;
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(
+        parked[0].reason,
+        pubky_dispatch_client::app::ParkReason::StoreRejected
+    );
+    assert!(told(&wallet).await.is_empty());
+    assert!(wallet
+        .app()
+        .protocol_scan("paykit", b"lo/")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_recurring_request_with_a_period_seen_signed_done_written() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "plan-1",
+        "proposal_expires_at": pubky_dispatch_core::time::rfc3339(w.clock.now_ms() + 24 * HOUR_MS),
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": {
+            "anchor": "2026-01-31T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-31T00:00:00.000Z",
+            "unit": "month"
+        }
+    });
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_request",
+        Vec::new(),
+        body.as_object().cloned().unwrap(),
+    );
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    let request = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: parked[0].hash,
+    };
+    let other = w.wallet("other").await;
+    requests(&w, &other, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    // A signed `done` of its first Billing Period, starting 2026-01-31.
+    let obligation = obligation_of(&wallet, &request, 1_769_817_600);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+    let mut other = other;
+    other.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
 }
 
 #[tokio::test]

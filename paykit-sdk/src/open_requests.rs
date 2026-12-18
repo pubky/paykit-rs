@@ -397,8 +397,9 @@ struct ObligationEvidence {
     condition: Condition,
     /// The durable SETTLED mark (`so/`) is kept.
     settled: bool,
-    /// The facts of an attempt the obligation's record of payments seen (`ps/`) names hold
-    /// a verified signed `done` of it (`jf/`).
+    /// An attempt the obligation's record of payments seen (`ps/`) names holds a verified
+    /// signed `done` of it (`jf/`), read through
+    /// [`state::ObligationPaidSeen::named_sighting`].
     signed_done: bool,
 }
 
@@ -414,15 +415,6 @@ fn evidence_shows_attempt(evidence: &ObligationEvidence) -> bool {
         || matches!(evidence.condition, Condition::ClaimStep { step, .. } if step > 0)
 }
 
-/// Whether one of `facts` holds a verified signed `done` of `obligation`.
-fn signed_done_of(obligation: &[u8; 32], facts: &[crate::journal::AttemptFacts]) -> bool {
-    facts.iter().any(|facts| {
-        facts.paid_seen.as_ref().is_some_and(|seen| {
-            seen.source == crate::journal::PaidSource::SignedDone && seen.obligation == *obligation
-        })
-    })
-}
-
 /// [`ObligationEvidence`] of `obligation`, read in the receive step.
 fn step_evidence(
     cx: &mut ReceiveContext<'_>,
@@ -430,15 +422,18 @@ fn step_evidence(
 ) -> Result<ObligationEvidence, Fail> {
     let named =
         state::cx_get::<state::ObligationPaidSeen>(cx, &key::obligation_paid_seen(obligation))?;
-    let mut facts = Vec::new();
+    let mut signed_done = false;
     for attempt in named
         .map_or(Ok(Vec::new()), |named| named.attempt_ids())
         .map_err(|_| Fail::corrupt())?
     {
-        if let Some(kept) = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(&attempt))?
-        {
-            facts.push(kept.into_facts());
-        }
+        let kept = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(&attempt))?;
+        let source = state::ObligationPaidSeen::named_sighting(
+            obligation,
+            kept.as_ref().map(state::StoredFacts::facts),
+        )
+        .map_err(|_| Fail::corrupt())?;
+        signed_done |= source == crate::journal::PaidSource::SignedDone;
     }
     Ok(ObligationEvidence {
         condition: cx.claim_condition(obligation)?,
@@ -447,7 +442,7 @@ fn step_evidence(
             &key::settled_obligation(obligation),
         )?
         .is_some(),
-        signed_done: signed_done_of(obligation, &facts),
+        signed_done,
     })
 }
 
@@ -1208,14 +1203,16 @@ impl Paykit {
         let named = self
             .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(obligation))
             .await?;
-        let mut facts = Vec::new();
+        let mut signed_done = false;
         for attempt in named.map_or(Ok(Vec::new()), |named| named.attempt_ids())? {
-            if let Some(kept) = self
+            let kept = self
                 .local_get::<state::StoredFacts>(&key::attempt_facts(&attempt))
-                .await?
-            {
-                facts.push(kept.into_facts());
-            }
+                .await?;
+            let source = state::ObligationPaidSeen::named_sighting(
+                obligation,
+                kept.as_ref().map(state::StoredFacts::facts),
+            )?;
+            signed_done |= source == crate::journal::PaidSource::SignedDone;
         }
         Ok(ObligationEvidence {
             condition: self.app.claim_condition(obligation).await?,
@@ -1223,7 +1220,7 @@ impl Paykit {
                 .local_get::<state::SettledObligation>(&key::settled_obligation(obligation))
                 .await?
                 .is_some(),
-            signed_done: signed_done_of(obligation, &facts),
+            signed_done,
         })
     }
 }
@@ -1438,7 +1435,7 @@ mod tests {
     }
 
     #[test]
-    fn test_open_requests_signed_done_counts_only_of_its_obligation() {
+    fn test_open_requests_named_sighting_is_strong_and_of_its_obligation() {
         use crate::journal::{AttemptFacts, PaidSeen, PaidSource};
         let obligation = [1; 32];
         let seen = |source, obligation| AttemptFacts {
@@ -1449,21 +1446,26 @@ mod tests {
             }),
             ..AttemptFacts::default()
         };
-        assert!(signed_done_of(
-            &obligation,
-            &[seen(PaidSource::SignedDone, obligation)]
-        ));
-        // The method's history isn't a claim read, and a sighting of another obligation
-        // shows nothing of this one.
-        assert!(!signed_done_of(
-            &obligation,
-            &[seen(PaidSource::PaidHistory, obligation)]
-        ));
-        assert!(!signed_done_of(
-            &obligation,
-            &[seen(PaidSource::SignedDone, [2; 32])]
-        ));
-        assert!(!signed_done_of(&obligation, &[]));
+        let read = |facts: Option<&AttemptFacts>| {
+            state::ObligationPaidSeen::named_sighting(&obligation, facts)
+        };
+        let signed = seen(PaidSource::SignedDone, obligation);
+        assert_eq!(read(Some(&signed)).unwrap(), PaidSource::SignedDone);
+        // The method's history is a strong sighting, valid beside the record, but no claim
+        // read: admission counts it for nothing, and the record still reads.
+        let history = seen(PaidSource::PaidHistory, obligation);
+        assert_eq!(read(Some(&history)).unwrap(), PaidSource::PaidHistory);
+        // Missing facts, none sighted, a weak sighting or one of another obligation break
+        // what the record promises: a corrupt store.
+        assert!(read(None).is_err());
+        assert!(read(Some(&AttemptFacts::default())).is_err());
+        assert!(read(Some(&seen(
+            PaidSource::PayerProof { dated: false },
+            obligation
+        )))
+        .is_err());
+        assert!(read(Some(&seen(PaidSource::ClaimShowsDone, obligation))).is_err());
+        assert!(read(Some(&seen(PaidSource::SignedDone, [2; 32]))).is_err());
     }
 
     #[test]

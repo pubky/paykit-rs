@@ -1142,6 +1142,23 @@ impl ObligationPaidSeen {
             .collect()
     }
 
+    /// The source of the sighting of `obligation`'s payment that `facts`, those of an
+    /// attempt this record names (`jf/<attempt_id>`), hold: every reader of the record takes
+    /// it through here. The facts must exist and hold a strong sighting of this obligation,
+    /// written in the same commit as the record; missing facts, no sighting, a weak one or
+    /// one of another obligation is a corrupt store.
+    pub(crate) fn named_sighting(
+        obligation: &[u8; 32],
+        facts: Option<&crate::journal::AttemptFacts>,
+    ) -> Result<crate::journal::PaidSource> {
+        match facts.and_then(|facts| facts.paid_seen) {
+            Some(seen) if seen.source.is_strong() && seen.obligation == *obligation => {
+                Ok(seen.source)
+            }
+            _ => Err(PaykitError::corrupt()),
+        }
+    }
+
     /// `held` with `attempt` named too and the stricter deadline kept: a deadline not
     /// known, kept for good, wins over a known one, and of two known ones the later wins.
     pub(crate) fn with(held: Option<Self>, attempt: &AttemptId, deadline: Option<u64>) -> Self {
