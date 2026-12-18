@@ -1610,9 +1610,9 @@ mod tests {
         bare.unrecorded = None;
         assert!(bind_notice(&key, &bare).is_err());
         // Nor is its count carried by another notice.
-        let mut other = KeptNotice::identity(NoticeKind::BlockFloorHeld, 5);
+        let mut other = KeptNotice::identity(NoticeKind::FloorRaiseWaiting, 5);
         other.unrecorded = own.unrecorded.clone();
-        assert!(bind_notice(&key::identity_notice(NoticeKind::BlockFloorHeld), &other).is_err());
+        assert!(bind_notice(&key::identity_notice(NoticeKind::FloorRaiseWaiting), &other).is_err());
     }
 
     fn classes(withdrawn: &[&str], offered: &[&str], changed: &[&str]) -> EndpointClasses {
