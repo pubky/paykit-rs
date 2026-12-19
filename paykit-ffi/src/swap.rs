@@ -322,9 +322,7 @@ impl NativeWallet {
                     else {
                         continue;
                     };
-                    if value.is_empty() {
-                        continue;
-                    }
+                    // A released slot is deleted, never emptied: an empty one is corrupt.
                     let held = serde_json::from_slice::<Held>(&value).map_err(|_| corrupt())?;
                     let prefix = client::answer_prefix(&hash);
                     let mut answers = Vec::new();
@@ -357,7 +355,7 @@ impl NativeWallet {
                             .ok()
                             .and_then(|key| <[u8; 32]>::try_from(key).ok())
                             .map(|p| pubky_dispatch_core::enc::pubky_id(&p))
-                            .unwrap_or(held.provider),
+                            .ok_or_else(corrupt)?,
                         other_app: held.other_app,
                         answers,
                     });
@@ -476,31 +474,33 @@ impl NativeWallet {
                     if held.as_ref().is_some_and(|held| held.not_taken) {
                         return Err(not_now("a newer write waits to be taken"));
                     }
-                    let mut stored = held.as_ref().map(stored_record).transpose()?.flatten();
+                    let stored = held.as_ref().map(stored_record).transpose()?.flatten();
                     // A write over an upload after a provider loss sets `uploaded`, so the
                     // record still shows it once live again; merged as over an uploaded
                     // record, whose missing members prove nothing (Section 6, `uploaded`).
                     let over_upload = match &held {
-                        Some(held) => matches!(
-                            app.app().record_condition(&held.key).await?,
-                            Condition::RecordCurrent { .. }
-                        ),
+                        Some(held) => upload_current(app, held).await?,
                         None => false,
                     };
-                    if over_upload {
-                        if let Some(stored) = &mut stored {
-                            stored.uploaded = true;
-                        }
-                    }
+                    mine.uploaded |= over_upload;
                     if over_upload && stored == read {
-                        // Nothing newer: only the upload's rule applies, as the merge applies
-                        // it, a late `unfunded` and `timed_out` pair dropped.
-                        if mine.unfunded
-                            && mine.timed_out
-                            && !stored.as_ref().is_some_and(|stored| stored.unfunded)
-                        {
-                            mine.unfunded = false;
-                            mine.timed_out = false;
+                        // Nothing newer: only the upload's rules apply, as the merge applies
+                        // them. A late `unfunded` and `timed_out` pair is dropped, and a
+                        // timeout pair the upload carries is no longer final: the swap may
+                        // have been funded or claimed after all.
+                        if let Some(stored) = &stored {
+                            if mine.unfunded && mine.timed_out && !stored.unfunded {
+                                mine.unfunded = false;
+                                mine.timed_out = false;
+                            }
+                            if stored.unfunded
+                                && stored.timed_out
+                                && !stored.uploaded
+                                && stored.compacted.is_none()
+                            {
+                                mine.final_at = None;
+                                mine.compacted = None;
+                            }
                         }
                     } else if stored != read {
                         if let Some(stored) = &stored {
@@ -515,7 +515,6 @@ impl NativeWallet {
                         }
                         read = stored.clone();
                     }
-                    mine.uploaded |= over_upload;
                     let value =
                         serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
                     let conditions = fence_end_ms
@@ -765,15 +764,30 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
     }
 }
 
+/// Whether the record's current write is an upload after a provider loss, or a copy from
+/// before the loss that the new Dispatch doesn't hold yet (its read leaves no condition
+/// naming it, so the lost generation tells it).
+async fn upload_current(app: &Paykit, record: &SharedRecord) -> Result<bool, WalletError> {
+    if matches!(
+        app.app().record_condition(&record.key).await?,
+        Condition::RecordCurrent { .. }
+    ) {
+        return Ok(true);
+    }
+    Ok(app
+        .app()
+        .own_identity()
+        .body()
+        .recovery_from
+        .is_some_and(|lost| record.version.generation <= lost))
+}
+
 /// [`record_read`], with whether its current write is an upload or a pre-loss copy.
 async fn record_read_of(
     app: &Paykit,
     record: &SharedRecord,
 ) -> Result<Option<SwapRecordRead>, WalletError> {
-    let upload = matches!(
-        app.app().record_condition(&record.key).await?,
-        Condition::RecordCurrent { .. }
-    );
+    let upload = upload_current(app, record).await?;
     Ok(record_read(record).map(|mut read| {
         read.upload_current = upload;
         read

@@ -598,7 +598,12 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
     Ok(())
 }
 
-async fn write_over_upload(world: &World) -> TestResult {
+/// A wallet whose provider was lost after its commit, reloaded at the successor with its
+/// records not uploaded yet; `before` changes the record before the loss.
+async fn lost_wallet(
+    world: &World,
+    before: Option<fn(&mut Value)>,
+) -> Result<(Arc<NativeWallet>, [u8; 32]), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -614,9 +619,22 @@ async fn write_over_upload(world: &World) -> TestResult {
     wallet
         .swap_commit(pubky_id(&provider), commit_body(), record, None)
         .await?;
+    if let Some(change) = before {
+        let read = wallet
+            .swap_read_record(pubky_id(&provider), QID.into())
+            .await?
+            .ok_or("no record")?
+            .json;
+        let mut mine: Value = serde_json::from_str(&read)?;
+        change(&mut mine);
+        let SwapWrite::Written { .. } = wallet
+            .swap_write_record(Some(read), mine.to_string(), None)
+            .await?
+        else {
+            return Err("the write before the loss wasn't written".into());
+        };
+    }
     wallet.shutdown().await?;
-
-    // The provider is lost; the wallet uploads its records to the new Dispatch.
     Box::pin(world.set_account_missing("https://buyer.payments.test", &owner, true)).await?;
     let successor = "https://swap-successor.payments.test";
     world.add_dispatch(successor, &[&owner]).await?;
@@ -625,35 +643,97 @@ async fn write_over_upload(world: &World) -> TestResult {
         pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
     ))
     .await?;
-    let wallet = wallet_host.load(app_id).await?;
+    std::mem::forget(root);
+    Ok((wallet_host.load(app_id).await?, provider))
+}
+
+/// Runs the wallet's receive loop until its records are uploaded.
+async fn upload(wallet: &NativeWallet) {
     for _ in 0..8 {
         let _ = Box::pin(wallet.receive()).await;
     }
-    let uploaded = wallet
+}
+
+/// Writes `change` over the record read now.
+async fn write_change(
+    wallet: &NativeWallet,
+    provider: [u8; 32],
+    change: fn(&mut Value),
+) -> Result<SwapRecord, Box<dyn std::error::Error>> {
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    assert!(read.upload_current);
+    let mut mine: Value = serde_json::from_str(&read.json)?;
+    change(&mut mine);
+    let SwapWrite::Written { json } = wallet
+        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .await?
+    else {
+        return Err("the write wasn't written".into());
+    };
+    Ok(serde_json::from_str(&json)?)
+}
+
+fn in_transit(record: &mut Value) {
+    record["state"] = json!("in_transit");
+    record["detail"] = json!("lockup_pending");
+    record["state_at"] = json!("2026-12-18T12:00:05.000Z");
+    record["final_at"] = json!("2026-12-18T12:00:06.000Z");
+}
+
+async fn write_over_upload(world: &World) -> TestResult {
+    let (wallet, provider) = lost_wallet(world, None).await?;
+    upload(&wallet).await;
+    let read = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await?
         .ok_or("no uploaded record")?;
-    assert!(uploaded.upload_current);
-    let read = uploaded.json;
-    assert!(!serde_json::from_str::<SwapRecord>(&read)?.uploaded);
+    assert!(!serde_json::from_str::<SwapRecord>(&read.json)?.uploaded);
 
-    // The first write over the upload marks it (Section 6, `uploaded`).
-    let mut status: Value = serde_json::from_str(&read)?;
-    status["state"] = json!("in_transit");
-    status["detail"] = json!("lockup_pending");
-    status["state_at"] = json!("2026-12-18T12:00:05.000Z");
-    let SwapWrite::Written { json } = wallet
-        .swap_write_record(Some(read), status.to_string(), None)
-        .await?
-    else {
-        return Err("the write over the upload wasn't written".into());
-    };
-    assert!(serde_json::from_str::<SwapRecord>(&json)?.uploaded);
+    // The first write over the upload marks it (Section 6, `uploaded`), and keeps the
+    // rest of the change.
+    let written = write_change(&wallet, provider, in_transit).await?;
+    assert!(written.uploaded);
+    assert!(written.final_at.is_some());
     let live = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await?
         .ok_or("no record")?;
     assert!(!live.upload_current);
+    Ok(())
+}
+
+async fn write_before_upload(world: &World) -> TestResult {
+    // The new Dispatch holds nothing yet: the read gives the wallet's own copy as an
+    // upload, and a write over it is marked as one.
+    let (wallet, provider) = lost_wallet(world, None).await?;
+    // Its upload fails once: the wallet reads at the new Dispatch with its own copy.
+    world.unreachable("POST", "/recovery/upload");
+    let _ = Box::pin(wallet.receive()).await;
+    let written = write_change(&wallet, provider, in_transit).await?;
+    assert!(written.uploaded);
+    Ok(())
+}
+
+fn timed_out(record: &mut Value) {
+    record["unfunded"] = json!(true);
+    record["timed_out"] = json!(true);
+    record["final_at"] = json!("2026-12-18T12:00:04.000Z");
+}
+
+async fn timeout_over_upload(world: &World) -> TestResult {
+    // A timeout pair from before the loss is final no longer once uploaded: the swap may
+    // have been funded after all.
+    let (wallet, provider) = lost_wallet(world, Some(timed_out)).await?;
+    upload(&wallet).await;
+    let written = write_change(&wallet, provider, |record| {
+        record["state_at"] = json!("2026-12-18T12:00:05.000Z");
+    })
+    .await?;
+    assert!(written.uploaded && written.unfunded && written.timed_out);
+    assert!(written.final_at.is_none());
     Ok(())
 }
 
@@ -670,6 +750,16 @@ fn test_swap_record_writes_that_conflict_go_again() {
 #[test]
 fn test_swap_record_write_over_an_upload_marks_it() {
     run(Backend::Scripted, write_over_upload);
+}
+
+#[test]
+fn test_swap_record_write_before_its_upload_marks_it() {
+    run(Backend::Scripted, write_before_upload);
+}
+
+#[test]
+fn test_swap_record_write_over_an_uploaded_timeout_is_not_final() {
+    run(Backend::Scripted, timeout_over_upload);
 }
 
 #[test]
