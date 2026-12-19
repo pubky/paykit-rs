@@ -167,6 +167,23 @@ async fn commit_and_record(world: &World) -> TestResult {
         Err(WalletError::InvalidInput { .. })
     ));
     assert!(wallet.swap_records().await?.is_empty());
+    // A record before its commit holds nothing that follows it, and when its quote was checked.
+    for (member, value) in [
+        ("funding_started", json!(true)),
+        ("final_at", json!("2026-12-18T12:00:00.000Z")),
+        ("quote_checked_at", Value::Null),
+        ("v", json!(2)),
+    ] {
+        let mut bad: Value = serde_json::from_str(&record)?;
+        bad[member] = value;
+        let refused = wallet
+            .swap_commit(pubky_id(&provider), commit_body(), bad.to_string(), None)
+            .await;
+        assert!(
+            matches!(refused, Err(WalletError::InvalidInput { .. })),
+            "{member}: {refused:?}"
+        );
+    }
     // A malformed invite code is the caller's error.
     assert!(matches!(
         wallet
@@ -299,6 +316,16 @@ async fn record_writes_merge(world: &World) -> TestResult {
         .await?
         .ok_or("no record")?
         .json;
+
+    // A write built on another swap's record is the caller's error.
+    let mut other_swap: Value = serde_json::from_str(&read)?;
+    other_swap["quote_id"] = json!("7c9e6679-7425-40de-944b-e07fc1f90ae7");
+    assert!(matches!(
+        wallet
+            .swap_write_record(Some(other_swap.to_string()), read.clone(), None)
+            .await,
+        Err(WalletError::InvalidInput { .. })
+    ));
 
     // A status written on the version read.
     let mut status: Value = serde_json::from_str(&read)?;

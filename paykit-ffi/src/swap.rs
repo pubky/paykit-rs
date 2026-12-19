@@ -11,13 +11,15 @@ use pubky_dispatch_client::app::{
     RecordRead, RecordTarget, Refusal, SharedRecord,
 };
 use pubky_dispatch_client::error::ClientError;
+use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::Sender;
+use pubky_dispatch_core::ops::{Condition, OpKind};
 use serde_json::{Map, Value};
 use swap_protocol::client::{self, Held, HeldKind, Received, Role};
 use swap_protocol::collection;
-use swap_protocol::frame::FrameDoc;
+use swap_protocol::frame::{FrameDoc, MAX_FRAME};
 use swap_protocol::kinds::{self, Chained, Commit, Kind, Quote};
 use swap_protocol::record::{merge, merge_change, KeptMessage, SetOnceConflict, SwapRecord};
 use swap_protocol::PROTOCOL;
@@ -103,9 +105,13 @@ pub struct SwapRecordRead {
     /// The current write is by a removed app and nothing dates it (Dispatch spec 12.2 step
     /// 3): no automatic step relies on it.
     pub doubtful: bool,
-    /// The Dispatch's current write is one the app didn't take or refused: `json` is the
-    /// write it trusts, and the next write builds on the current one (Dispatch spec 8.2).
+    /// The Dispatch's current write is one the app didn't take yet: `json` is the write it
+    /// trusts, and [`NativeWallet::swap_write_record`] waits until that write is taken or
+    /// replaced (Dispatch spec 8.2).
     pub not_taken: bool,
+    /// The Dispatch's current write is one the app refused: `json` is the write it trusts,
+    /// and the next write replaces the refused one (Dispatch spec 8.2).
+    pub flagged: bool,
     /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
     /// step 3): its missing members prove nothing.
     pub divergent: bool,
@@ -167,9 +173,30 @@ impl NativeWallet {
                     .map_err(|_| WalletError::invalid("body"))?;
                 commit.check().map_err(|_| WalletError::invalid("body"))?;
                 let mut record = parse_record(&record)?;
-                if record.commit.is_some()
+                // A record before its commit holds the quote and nothing that follows it
+                // (Section 6).
+                if record.v != 1
+                    || record.commit.is_some()
                     || record.contract.is_some()
                     || record.compacted.is_some()
+                    || record.final_at.is_some()
+                    || record.refusal.is_some()
+                    || record.recovered.is_some()
+                    || record.swap_id.is_some()
+                    || record.lockup.is_some()
+                    || record.preimage.is_some()
+                    || record.state.is_some()
+                    || record.observed != Default::default()
+                    || record.funding_started
+                    || record.unfunded
+                    || record.timed_out
+                    || record.failed_back
+                    || record.user_resolved
+                    || record.uploaded
+                    || !record
+                        .quote_checked_at
+                        .as_deref()
+                        .is_some_and(|at| pubky_dispatch_core::time::parse_rfc3339(at).is_ok())
                     || pubky_key(&record.provider).ok() != Some(provider)
                     || record.quote_id != commit.quote_id
                     || record.owner_ref != commit.owner_ref
@@ -197,9 +224,7 @@ impl NativeWallet {
                 record.commit = Some(own_kept(app, signed.plaintext())?);
                 // One commit per quote: any record for it, one this app can't open included,
                 // means one was made already.
-                if app
-                    .app_mut()
-                    .read_record(&target)
+                if fresh(app, &target)
                     .await?
                     .is_some_and(|held| !matches!(held.content, RecordContent::Deleted))
                 {
@@ -218,7 +243,14 @@ impl NativeWallet {
                 let msg_id = signed.msg_id().to_owned();
                 app.app_mut()
                     .submit_batch(
+                        // The reply grant goes with every commit: a wallet without
+                        // `lists.read` can't see whether another own app pruned it (Section
+                        // 4.4, "Reply grant every time").
                         OpBatch::for_protocol(PROTOCOL)
+                            .op(OpKind::AllowPut {
+                                pubky: provider,
+                                reason: PeerReason::Reply,
+                            })
                             .entry(write)
                             .local(hold)
                             .queue(signed),
@@ -272,6 +304,7 @@ impl NativeWallet {
     pub async fn swap_held(&self) -> Result<Vec<SwapHeld>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let swap = app.app();
                 let mut out = Vec::new();
@@ -283,15 +316,21 @@ impl NativeWallet {
                     else {
                         continue;
                     };
-                    let Ok(held) = serde_json::from_slice::<Held>(&value) else {
+                    if value.is_empty() {
                         continue;
-                    };
+                    }
+                    let held = serde_json::from_slice::<Held>(&value).map_err(|_| corrupt())?;
                     let prefix = client::answer_prefix(&hash);
                     let mut answers = Vec::new();
                     for (key, value) in swap.protocol_scan(PROTOCOL, &prefix).await? {
+                        // A taken slot is empty.
+                        if value.is_empty() {
+                            continue;
+                        }
                         let role = key.get(prefix.len()..).and_then(role_of);
-                        let received = serde_json::from_slice::<Received>(&value).ok();
-                        if let (Some(role), Some(received)) = (role, received) {
+                        let received =
+                            serde_json::from_slice::<Received>(&value).map_err(|_| corrupt())?;
+                        if let Some(role) = role {
                             answers.push(SwapAnswer {
                                 role,
                                 kind: received.kind,
@@ -351,6 +390,7 @@ impl NativeWallet {
     pub async fn swap_records(&self) -> Result<Vec<SwapRecordRead>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let records = app.app().records_of(collection::SWAPS).await?;
                 Ok(records.iter().filter_map(record_read).collect())
@@ -368,20 +408,17 @@ impl NativeWallet {
     ) -> Result<Option<SwapRecordRead>, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let provider =
                     pubky_key(&provider).map_err(|_| WalletError::invalid("provider"))?;
                 let target = target(&provider, &quote_id)?;
-                match app.app_mut().read_record_fresh(&target).await? {
-                    RecordRead::Fresh(held) => {
+                match fresh(app, &target).await? {
+                    Some(held) => {
                         stored_record(&held)?;
                         Ok(record_read(&held))
                     }
-                    RecordRead::Kept {
-                        reason: KeptReason::NotFound,
-                        ..
-                    } => Ok(None),
-                    _ => Err(not_now("the Dispatch gave no current read")),
+                    None => Ok(None),
                 }
             })
         })
@@ -406,22 +443,46 @@ impl NativeWallet {
     ) -> Result<SwapWrite, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 app.read_first_after_restore().await?;
                 let mut read = read.as_deref().map(parse_record).transpose()?;
                 let mut mine = parse_record(&mine)?;
+                if mine.v != 1
+                    || read.as_ref().is_some_and(|read| {
+                        read.provider != mine.provider || read.quote_id != mine.quote_id
+                    })
+                {
+                    return Err(WalletError::invalid("record"));
+                }
                 let provider =
                     pubky_key(&mine.provider).map_err(|_| WalletError::invalid("record"))?;
                 let target = target(&provider, &mine.quote_id)?;
+                let mut last = None;
                 for _ in 0..WRITE_ROUNDS {
-                    let held = app.app_mut().read_record(&target).await?;
+                    let held = fresh(app, &target).await?;
                     // A newer write the app hasn't taken yet is never written over unseen
                     // (Dispatch spec 8.2): the write waits until it is taken or replaced.
                     if held.as_ref().is_some_and(|held| held.not_taken) {
                         return Err(not_now("a newer write waits to be taken"));
                     }
-                    let stored = held.as_ref().map(stored_record).transpose()?.flatten();
-                    if stored != read {
+                    let mut stored = held.as_ref().map(stored_record).transpose()?.flatten();
+                    // A write over an upload after a provider loss sets `uploaded`, so the
+                    // record still shows it once live again; merged as over an uploaded
+                    // record, whose missing members prove nothing (Section 6, `uploaded`).
+                    let over_upload = match &held {
+                        Some(held) => matches!(
+                            app.app().record_condition(&held.key).await?,
+                            Condition::RecordCurrent { .. }
+                        ),
+                        None => false,
+                    };
+                    if over_upload {
+                        if let Some(stored) = &mut stored {
+                            stored.uploaded = true;
+                        }
+                    }
+                    if stored != read || over_upload {
                         if let Some(stored) = &stored {
                             mine = match merged(read.as_ref(), stored, &mine) {
                                 Ok(merged) => merged,
@@ -434,6 +495,7 @@ impl NativeWallet {
                         }
                         read = stored.clone();
                     }
+                    mine.uploaded |= over_upload;
                     let value =
                         serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
                     let conditions = fence_end_ms
@@ -448,12 +510,15 @@ impl NativeWallet {
                         }
                         // The fence's condition failed: the service's time is past its end
                         // (Dispatch wire 6.3).
-                        Err(error) if fence_closed(&error) => return Ok(SwapWrite::FenceClosed),
-                        Err(error) if is_conflict(&error) => {}
+                        Err(error) if fence_end_ms.is_some() && fence_closed(&error) => {
+                            return Ok(SwapWrite::FenceClosed)
+                        }
+                        Err(error) if is_conflict(&error) => last = Some(error),
                         Err(error) => return Err(error.into()),
                     }
                 }
-                Err(not_now("the record kept changing"))
+                // The record kept changing: the last conflict, for the host to retry.
+                Err(last.map_or_else(|| not_now("the record kept changing"), Into::into))
             })
         })
         .await
@@ -504,6 +569,7 @@ impl NativeWallet {
     async fn swap_local(&self, writes: Vec<LocalWrite>) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
+                app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 app.app_mut().protocol_commit(PROTOCOL, &writes).await?;
                 Ok(())
@@ -533,6 +599,49 @@ fn other_identity(app: &Paykit, provider: &str) -> Result<[u8; 32], WalletError>
         return Err(WalletError::invalid("provider"));
     }
     Ok(provider)
+}
+
+/// The record at `target` as a fresh read of the Dispatch shows it (Dispatch wire 7.4.9):
+/// `None` when the Dispatch holds none. A read that couldn't reach the Dispatch is retried
+/// later, one it refused keeps its code, and one whose current write the app doesn't hold
+/// waits.
+async fn fresh(
+    app: &mut Paykit,
+    target: &RecordTarget,
+) -> Result<Option<SharedRecord>, WalletError> {
+    match app.app_mut().read_record_fresh(target).await? {
+        RecordRead::Fresh(held) => Ok(Some(held)),
+        RecordRead::Kept {
+            reason: KeptReason::NotFound,
+            ..
+        } => Ok(None),
+        RecordRead::Kept {
+            reason: KeptReason::Unreachable(why),
+            ..
+        } => {
+            Err(paykit_sdk::PaykitError::from(paykit_sdk::Refusal::DispatchUnavailable(why)).into())
+        }
+        RecordRead::Kept {
+            reason: KeptReason::DispatchRefused { code },
+            ..
+        } => Err(AppError::Dispatch(ClientError::Dispatch {
+            status: code.status(),
+            code,
+            message: String::new(),
+            current: Value::Null,
+            known_version: None,
+            retry_after: None,
+        })
+        .into()),
+        _ => Err(not_now(
+            "the Dispatch's current write isn't one the app holds",
+        )),
+    }
+}
+
+/// A held or answer slot that doesn't parse: the store is corrupt.
+fn corrupt() -> WalletError {
+    AppError::Store(pubky_dispatch_client::store::StoreError::Corrupt).into()
 }
 
 fn not_now(reason: &str) -> WalletError {
@@ -568,12 +677,19 @@ fn target(provider: &[u8; 32], quote_id: &str) -> Result<RecordTarget, WalletErr
 
 /// The quote message a record's `quote` frame carries.
 fn quote_of(frame: &str) -> Option<Chained<Quote>> {
-    let doc: FrameDoc = serde_json::from_slice(&unb64(frame).ok()?).ok()?;
+    let bytes = unb64(frame).ok()?;
+    // A frame is strict JSON of at most 12,288 bytes (Section 4.2 step 0 and 1).
+    if bytes.len() > MAX_FRAME {
+        return None;
+    }
+    let doc: FrameDoc = pubky_dispatch_core::json::parse_json(&bytes).ok()?;
     // The record keeps the frame without its bearer invite code (Section 6, "Kept messages").
     if doc.v != 1 || doc.kind != "swap.frame" || doc.invite.is_some() {
         return None;
     }
-    Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()
+    let quote = Chained::<Quote>::parse(&unb64(&doc.message).ok()?).ok()?;
+    quote.body.check_bounds().ok()?;
+    Some(quote)
 }
 
 /// The app's own message, kept as the swap's record keeps it before it is sent.
@@ -631,7 +747,8 @@ fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
         quote_id: parsed.quote_id,
         json: String::from_utf8(json.clone()).ok()?,
         doubtful: record.doubtful,
-        not_taken: record.not_taken || record.flagged,
+        not_taken: record.not_taken,
+        flagged: record.flagged,
         divergent: record.divergent,
     })
 }

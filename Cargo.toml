@@ -28,8 +28,8 @@ pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev =
 pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "de85a1f3da1438e8ffa9027d288c789ae12a8497" }
 pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "de85a1f3da1438e8ffa9027d288c789ae12a8497" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
-# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above: the head of
-# its pull request #147 until that merges, then the merged commit.
+# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above: until its
+# pull request #147 merges, a commit merging #147 with its main branch, then #147's merge.
 swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "2d3581d28a00c4f42abbeefc8dbeae1b99d435a1" }
 
 [patch.crates-io]
