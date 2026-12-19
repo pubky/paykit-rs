@@ -577,6 +577,18 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
         .await?;
     assert!(reply_granted(&wallet, provider).await?);
 
+    // A request queues locally, the grant left to the outbox: it is held even while the
+    // Dispatch can't take a write.
+    world.unreachable("POST", "/ops");
+    let sent = wallet
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
+    assert!(wallet
+        .swap_held()
+        .await?
+        .iter()
+        .any(|held| held.hash == sent.hash));
+
     Ok(())
 }
 
