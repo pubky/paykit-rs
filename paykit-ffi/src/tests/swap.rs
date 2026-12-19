@@ -406,6 +406,33 @@ async fn record_writes_merge(world: &World) -> TestResult {
         }
     );
 
+    // Built on the current version, the same change is a conflict too, and a cleared flag
+    // stays set (Section 6, Several devices).
+    let current = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    assert!(!current.doubtful && !current.flagged && !current.not_taken && !current.divergent);
+    let mut other: Value = serde_json::from_str(&current.json)?;
+    other["swap_id"] = json!("7c9e6679-7425-40de-944b-e07fc1f90ae8");
+    assert_eq!(
+        wallet
+            .swap_write_record(Some(current.json.clone()), other.to_string(), None)
+            .await?,
+        SwapWrite::Conflict {
+            member: "swap_id".into()
+        }
+    );
+    let mut cleared: Value = serde_json::from_str(&current.json)?;
+    cleared["funding_started"] = json!(false);
+    let SwapWrite::Written { json } = wallet
+        .swap_write_record(Some(current.json), cleared.to_string(), None)
+        .await?
+    else {
+        return Err("the write clearing a flag wasn't written".into());
+    };
+    assert!(serde_json::from_str::<SwapRecord>(&json)?.funding_started);
+
     // A fenced write past its fence is refused with no newer record.
     let read = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
@@ -710,6 +737,14 @@ async fn write_before_upload(world: &World) -> TestResult {
     // The new Dispatch holds nothing yet: the read gives the wallet's own copy as an
     // upload, and a write over it is marked as one.
     let (wallet, provider) = lost_wallet(world, None).await?;
+    // Until the wallet moves to the new Dispatch, the lost one is unreachable: the read
+    // asks to retry later.
+    assert!(matches!(
+        wallet
+            .swap_read_record(pubky_id(&provider), QID.into())
+            .await,
+        Err(WalletError::RetryLater { .. })
+    ));
     // Its upload fails once: the wallet reads at the new Dispatch with its own copy.
     world.unreachable("POST", "/recovery/upload");
     let _ = Box::pin(wallet.receive()).await;
@@ -752,6 +787,11 @@ async fn corrupt_held(world: &World) -> TestResult {
         .ok_or("no held slot")?
         .hash
         .clone();
+    // A take for a hash nothing holds writes nothing.
+    assert!(matches!(
+        wallet.swap_take("09".repeat(32), SwapRole::Contract).await,
+        Err(WalletError::InvalidInput { .. })
+    ));
     let key = format!("held/{hash}").into_bytes();
     let slot = wallet
         .with_wallet({

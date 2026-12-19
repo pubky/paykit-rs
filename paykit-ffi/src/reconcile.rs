@@ -200,8 +200,7 @@ impl NativeWallet {
     /// a funded swap in progress brings back. Every `swap.commit` the restore held was
     /// withdrawn already, by the restore or the next load (`withdraw_swap_commits`); one it
     /// didn't hold that both stores owed stays if the restore stopped before withdrawing it.
-    /// Outside
-    /// reconcile mode it changes nothing, and while the restore question is open
+    /// Outside reconcile mode it changes nothing, and while the restore question is open
     /// (`RestoreQuestionOpen`) or a provider loss's evidence upload is owed it is refused
     /// before it changes anything. A wallet that doesn't run `swap` refuses it as invalid
     /// input.

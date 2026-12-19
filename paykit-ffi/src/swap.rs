@@ -378,14 +378,15 @@ impl NativeWallet {
             SwapRole::Refusal => Role::Refusal,
             SwapRole::Answer => Role::Answer,
         };
-        self.swap_local(vec![client::take(&hash, role)]).await
+        self.swap_local(Some(hash), vec![client::take(&hash, role)])
+            .await
     }
 
     /// Forget the held commit or request `hash` and every answer kept for it: later answers
     /// to it are consumed with no effect.
     pub async fn swap_release(&self, hash: String) -> Result<(), WalletError> {
         let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
-        self.swap_local(client::release(&hash).to_vec()).await
+        self.swap_local(None, client::release(&hash).to_vec()).await
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
@@ -490,7 +491,8 @@ impl NativeWallet {
                         && stored
                             .as_ref()
                             .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
-                    if over_upload && stored == read && !carries_pair {
+                    let merges = stored != read || carries_pair;
+                    if over_upload && !merges {
                         // Nothing newer: only the upload's rule applies, as the merge applies
                         // it. A late `unfunded` and `timed_out` pair is dropped, with the time
                         // it would have made final.
@@ -501,7 +503,7 @@ impl NativeWallet {
                                 mine.final_at = stored.final_at.clone();
                             }
                         }
-                    } else if stored != read || carries_pair {
+                    } else if merges {
                         if let Some(stored) = &stored {
                             mine = match merged(read.as_ref(), stored, &mine) {
                                 Ok(merged) => merged,
@@ -513,6 +515,17 @@ impl NativeWallet {
                             };
                         }
                         read = stored.clone();
+                    }
+                    if let (false, Some(stored)) = (merges, &stored) {
+                        // Built on the current version: the host's change stands as given, but
+                        // never changes a set-once member or clears a flag (Section 6, Several
+                        // devices), whatever version it was built on.
+                        if let Err(SetOnceConflict(member)) = merged(read.as_ref(), stored, &mine) {
+                            return Ok(SwapWrite::Conflict {
+                                member: member.into(),
+                            });
+                        }
+                        keep_flags(&mut mine, stored);
                     }
                     let value =
                         serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
@@ -584,11 +597,27 @@ impl NativeWallet {
     }
 
     /// Commit `writes` to the swap protocol's local state.
-    async fn swap_local(&self, writes: Vec<LocalWrite>) -> Result<(), WalletError> {
+    /// Commit `writes` to swap's local state; with `held`, only while that hash is held, so a
+    /// take leaves no slot for a hash nothing holds.
+    async fn swap_local(
+        &self,
+        held: Option<[u8; 32]>,
+        writes: Vec<LocalWrite>,
+    ) -> Result<(), WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
+                if let Some(hash) = held {
+                    if app
+                        .app()
+                        .protocol_get(PROTOCOL, &client::held_key(&hash))
+                        .await?
+                        .is_none()
+                    {
+                        return Err(WalletError::invalid("hash"));
+                    }
+                }
                 app.app_mut().protocol_commit(PROTOCOL, &writes).await?;
                 Ok(())
             })
@@ -740,6 +769,16 @@ fn own_kept(
 }
 
 /// `mine` merged into `stored`, built on `read` when it was.
+/// The flags a record never clears once set (Section 6): `mine` keeps each `stored` holds.
+fn keep_flags(mine: &mut SwapRecord, stored: &SwapRecord) {
+    mine.funding_started |= stored.funding_started;
+    mine.unfunded |= stored.unfunded;
+    mine.timed_out |= stored.timed_out;
+    mine.failed_back |= stored.failed_back;
+    mine.user_resolved |= stored.user_resolved;
+    mine.uploaded |= stored.uploaded;
+}
+
 fn merged(
     read: Option<&SwapRecord>,
     stored: &SwapRecord,
