@@ -536,6 +536,23 @@ async fn reply_granted(wallet: &NativeWallet, peer: [u8; 32]) -> Res<bool> {
         .await?)
 }
 
+/// Another own app prunes the wallet's reply grant for `provider`.
+async fn prune(wallet: &NativeWallet, provider: [u8; 32]) -> Result<(), WalletError> {
+    wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut()
+                    .submit_batch(OpBatch::new().op(OpKind::AllowDelete {
+                        pubky: provider,
+                        reason: PeerReason::Reply,
+                    }))
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+}
+
 async fn reply_grant_every_commit(world: &World) -> TestResult {
     let scopes = WalletScopes {
         pay: true,
@@ -552,23 +569,18 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
     assert!(reply_granted(&wallet, provider).await?);
 
     // Another own app prunes the grant; the next commit writes it again (Section 4.4).
-    wallet
-        .with_wallet(move |app| {
-            Box::pin(async move {
-                app.app_mut()
-                    .submit_batch(OpBatch::new().op(OpKind::AllowDelete {
-                        pubky: provider,
-                        reason: PeerReason::Reply,
-                    }))
-                    .await?;
-                Ok(())
-            })
-        })
-        .await?;
+    prune(&wallet, provider).await?;
     assert!(!reply_granted(&wallet, provider).await?);
     let second = record_for(&wallet, provider, owner, world.now_ms(), QID2).await?;
     wallet
         .swap_commit(pubky_id(&provider), commit_for(QID2), second, None)
+        .await?;
+    assert!(reply_granted(&wallet, provider).await?);
+
+    // A status request writes it again too, so the provider's answer is admitted.
+    prune(&wallet, provider).await?;
+    wallet
+        .swap_request_status(pubky_id(&provider), QID.into())
         .await?;
     assert!(reply_granted(&wallet, provider).await?);
     Ok(())
@@ -829,7 +841,7 @@ fn test_swap_held_refuses_corrupt_slots() {
 }
 
 #[test]
-fn test_swap_commit_writes_the_reply_grant_every_time() {
+fn test_swap_commit_and_requests_write_the_reply_grant_every_time() {
     run(Backend::Scripted, reply_grant_every_commit);
 }
 

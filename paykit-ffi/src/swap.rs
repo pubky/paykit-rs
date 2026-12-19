@@ -438,10 +438,14 @@ impl NativeWallet {
 
     /// Write `mine`, the swap's record with the host's change, built on the version `read`
     /// it read (`None` when it built `mine` fresh). The bindings read the record from the
-    /// Dispatch first and write on that version, merging `mine` into a newer one with the
-    /// swap rules (`specs/swap/spec.md` Section 6, "Several devices"), where a status
-    /// `mine` only carries over from `read` is no new status. On `409 conflict` they merge
-    /// into what the Dispatch holds and write again.
+    /// Dispatch first and write on that version, keeping `mine` to the swap rules
+    /// (`specs/swap/spec.md` Section 6, "Several devices") whatever version it was built on:
+    /// merged into a newer one, where a status `mine` only carries over from `read` is no
+    /// new status, and on the current one too, where a cleared flag or set-once member, a
+    /// changed `final_at` or a timeout pair the rules refuse stays as stored. On
+    /// `409 conflict` they merge into what the Dispatch holds and write again. `Written`
+    /// returns the record as written: compare it with the change rather than take the
+    /// change as applied.
     ///
     /// `fence_end_ms`, a service time in Unix milliseconds, makes the write a fenced one
     /// (`server_time_in` ending there, Dispatch wire 6.3): the contract's write ends at the
@@ -569,10 +573,30 @@ impl NativeWallet {
                 let hash = signed.hash();
                 let hold = client::hold(&hash, &held(&provider))
                     .map_err(|_| WalletError::invalid(kind))?;
-                let msg_id = app
-                    .app_mut()
-                    .queue_signed_with(PROTOCOL, signed, &[hold])
-                    .await?;
+                let msg_id = if app.app().reconcile_mode() {
+                    // A restore writes the grant again only for a funded swap still in
+                    // progress (Section 9.3), which this request doesn't show.
+                    app.app_mut()
+                        .queue_signed_with(PROTOCOL, signed, &[hold])
+                        .await?
+                } else {
+                    // The reply grant goes with the request, as with a commit: a wallet
+                    // without `lists.read` can't see whether another own app pruned it, and
+                    // the answer would be refused (Section 4.4, "Reply grant every time").
+                    let msg_id = signed.msg_id().to_owned();
+                    app.app_mut()
+                        .submit_batch(
+                            OpBatch::for_protocol(PROTOCOL)
+                                .op(OpKind::AllowPut {
+                                    pubky: provider,
+                                    reason: PeerReason::Reply,
+                                })
+                                .local(hold)
+                                .queue(signed),
+                        )
+                        .await?;
+                    msg_id
+                };
                 Ok(SwapSent {
                     hash: hex(&hash),
                     msg_id,
@@ -582,7 +606,6 @@ impl NativeWallet {
         .await
     }
 
-    /// Commit `writes` to the swap protocol's local state.
     /// Commit `writes` to swap's local state; with `held`, only while that hash is held, so a
     /// take leaves no slot for a hash nothing holds.
     async fn swap_local(
@@ -754,7 +777,6 @@ fn own_kept(
     })
 }
 
-/// `mine` merged into `stored`, built on `read` when it was.
 /// The merged record `rules`, with what the host may choose itself in a write built on the
 /// current version `stored`: a `final_at` where `stored` has none and the merge kept the
 /// change it rests on, the transactions it saw (one replacing another, which only the host
@@ -782,6 +804,7 @@ fn own_change(mut rules: SwapRecord, mine: &SwapRecord, stored: &SwapRecord) -> 
     rules
 }
 
+/// `mine` merged into `stored`, built on `read` when it was.
 fn merged(
     read: Option<&SwapRecord>,
     stored: &SwapRecord,
