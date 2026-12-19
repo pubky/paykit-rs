@@ -483,26 +483,25 @@ impl NativeWallet {
                         None => false,
                     };
                     mine.uploaded |= over_upload;
-                    if over_upload && stored == read {
-                        // Nothing newer: only the upload's rules apply, as the merge applies
-                        // them. A late `unfunded` and `timed_out` pair is dropped, and a
-                        // timeout pair the upload carries is no longer final: the swap may
-                        // have been funded or claimed after all.
+                    // A timeout pair the upload carries is no longer final, the swap may have
+                    // been funded or claimed after all: the merge applies that, keeping the
+                    // stored messages.
+                    let carries_pair = over_upload
+                        && stored
+                            .as_ref()
+                            .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
+                    if over_upload && stored == read && !carries_pair {
+                        // Nothing newer: only the upload's rule applies, as the merge applies
+                        // it. A late `unfunded` and `timed_out` pair is dropped, with the time
+                        // it would have made final.
                         if let Some(stored) = &stored {
                             if mine.unfunded && mine.timed_out && !stored.unfunded {
                                 mine.unfunded = false;
                                 mine.timed_out = false;
-                            }
-                            if stored.unfunded
-                                && stored.timed_out
-                                && !stored.uploaded
-                                && stored.compacted.is_none()
-                            {
-                                mine.final_at = None;
-                                mine.compacted = None;
+                                mine.final_at = stored.final_at.clone();
                             }
                         }
-                    } else if stored != read {
+                    } else if stored != read || carries_pair {
                         if let Some(stored) = &stored {
                             mine = match merged(read.as_ref(), stored, &mine) {
                                 Ok(merged) => merged,

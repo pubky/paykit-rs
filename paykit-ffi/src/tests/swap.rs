@@ -13,7 +13,7 @@ type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
     NativeWallet, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment, WalletError, WalletScopes,
 };
-use pubky_dispatch_client::app::{OpBatch, RecordTarget};
+use pubky_dispatch_client::app::{LocalWrite, OpBatch, RecordTarget};
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
@@ -27,6 +27,7 @@ use swap_protocol::collection;
 use swap_protocol::frame::FrameDoc;
 use swap_protocol::kinds::uuid_bytes;
 use swap_protocol::record::{KeptMessage, SwapRecord};
+use swap_protocol::PROTOCOL;
 
 const QID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const PAYMENT_HASH: &str = "8ad1e5f1d0b8f5a39a4e1f0a6b7e4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f70";
@@ -735,6 +736,54 @@ async fn timeout_over_upload(world: &World) -> TestResult {
     assert!(written.uploaded && written.unfunded && written.timed_out);
     assert!(written.final_at.is_none());
     Ok(())
+}
+
+async fn corrupt_held(world: &World) -> TestResult {
+    let (wallet, owner) = wallet(world, "corrupter", true).await?;
+    let provider = world.identity("provider")?.public();
+    let record = record(&wallet, provider, owner, world.now_ms()).await?;
+    wallet
+        .swap_commit(pubky_id(&provider), commit_body(), record, None)
+        .await?;
+    let hash = wallet
+        .swap_held()
+        .await?
+        .first()
+        .ok_or("no held slot")?
+        .hash
+        .clone();
+    let key = format!("held/{hash}").into_bytes();
+    let slot = wallet
+        .with_wallet({
+            let key = key.clone();
+            move |app| Box::pin(async move { Ok(app.app().protocol_get(PROTOCOL, &key).await?) })
+        })
+        .await?
+        .ok_or("no slot value")?;
+    let mut bad_provider: Value = serde_json::from_slice(&slot)?;
+    bad_provider["provider"] = json!(b64(&[7; 16]));
+    // A released slot is deleted, never emptied, and a provider is a whole key: either
+    // otherwise is a corrupt store.
+    for value in [Vec::new(), serde_json::to_vec(&bad_provider)?] {
+        let key = key.clone();
+        wallet
+            .with_wallet(move |app| {
+                Box::pin(async move {
+                    app.app_mut()
+                        .protocol_commit(PROTOCOL, &[LocalWrite::Put { key, value }])
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await?;
+        assert!(wallet.swap_held().await.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_swap_held_refuses_corrupt_slots() {
+    run(Backend::Scripted, corrupt_held);
 }
 
 #[test]
