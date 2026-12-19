@@ -112,6 +112,10 @@ pub struct SwapRecordRead {
     /// The Dispatch's current write is one the app refused: `json` is the write it trusts,
     /// and the next write replaces the refused one (Dispatch spec 8.2).
     pub flagged: bool,
+    /// The current write is an upload after a provider loss, or a copy not read at the new
+    /// Dispatch since one, that no write has replaced yet: its missing members prove nothing
+    /// (`specs/swap/spec.md` Section 6, `uploaded`).
+    pub upload_current: bool,
     /// Uploads after a provider loss conflict with the current write (Dispatch spec 12.6
     /// step 3): its missing members prove nothing.
     pub divergent: bool,
@@ -186,6 +190,8 @@ impl NativeWallet {
                     || record.lockup.is_some()
                     || record.preimage.is_some()
                     || record.state.is_some()
+                    || record.detail.is_some()
+                    || record.state_at.is_some()
                     || record.observed != Default::default()
                     || record.funding_started
                     || record.unfunded
@@ -393,7 +399,11 @@ impl NativeWallet {
                 app.app_mut().pending_duty_events().await?;
                 runs_swap(app)?;
                 let records = app.app().records_of(collection::SWAPS).await?;
-                Ok(records.iter().filter_map(record_read).collect())
+                let mut out = Vec::new();
+                for record in &records {
+                    out.extend(record_read_of(app, record).await?);
+                }
+                Ok(out)
             })
         })
         .await
@@ -416,7 +426,7 @@ impl NativeWallet {
                 match fresh(app, &target).await? {
                     Some(held) => {
                         stored_record(&held)?;
-                        Ok(record_read(&held))
+                        record_read_of(app, &held).await
                     }
                     None => Ok(None),
                 }
@@ -482,7 +492,17 @@ impl NativeWallet {
                             stored.uploaded = true;
                         }
                     }
-                    if stored != read || over_upload {
+                    if over_upload && stored == read {
+                        // Nothing newer: only the upload's rule applies, as the merge applies
+                        // it, a late `unfunded` and `timed_out` pair dropped.
+                        if mine.unfunded
+                            && mine.timed_out
+                            && !stored.as_ref().is_some_and(|stored| stored.unfunded)
+                        {
+                            mine.unfunded = false;
+                            mine.timed_out = false;
+                        }
+                    } else if stored != read {
                         if let Some(stored) = &stored {
                             mine = match merged(read.as_ref(), stored, &mine) {
                                 Ok(merged) => merged,
@@ -611,10 +631,18 @@ async fn fresh(
 ) -> Result<Option<SharedRecord>, WalletError> {
     match app.app_mut().read_record_fresh(target).await? {
         RecordRead::Fresh(held) => Ok(Some(held)),
+        // The Dispatch holds none, or not yet the record the app holds, as before its upload
+        // after a provider loss: the app's own copy is what there is.
         RecordRead::Kept {
             reason: KeptReason::NotFound,
-            ..
-        } => Ok(None),
+            record,
+        } => Ok(record),
+        // A write the app refused or hasn't taken: its own copy, flagged or not taken, which
+        // the caller sees (Dispatch spec 8.2).
+        RecordRead::Kept {
+            reason: KeptReason::Refused,
+            record: Some(held),
+        } if held.flagged || held.not_taken => Ok(Some(held)),
         RecordRead::Kept {
             reason: KeptReason::Unreachable(why),
             ..
@@ -737,6 +765,21 @@ fn stored_record(record: &SharedRecord) -> Result<Option<SwapRecord>, WalletErro
     }
 }
 
+/// [`record_read`], with whether its current write is an upload or a pre-loss copy.
+async fn record_read_of(
+    app: &Paykit,
+    record: &SharedRecord,
+) -> Result<Option<SwapRecordRead>, WalletError> {
+    let upload = matches!(
+        app.app().record_condition(&record.key).await?,
+        Condition::RecordCurrent { .. }
+    );
+    Ok(record_read(record).map(|mut read| {
+        read.upload_current = upload;
+        read
+    }))
+}
+
 fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
     let RecordContent::Value(json) = &record.content else {
         return None;
@@ -750,6 +793,7 @@ fn record_read(record: &SharedRecord) -> Option<SwapRecordRead> {
         not_taken: record.not_taken,
         flagged: record.flagged,
         divergent: record.divergent,
+        upload_current: false,
     })
 }
 

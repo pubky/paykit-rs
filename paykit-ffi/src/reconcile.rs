@@ -197,8 +197,10 @@ impl NativeWallet {
     /// `swap_records`, `swap_read_record` and `swap_held`. The call settles the messages the
     /// restore held itself, as Section 9.3 says: each held `swap.status_request` and
     /// `swap.list_request` is released without its reply grant, which only a record showing
-    /// a funded swap in progress brings back. Every `swap.commit` made before the restore was
-    /// withdrawn already, by the restore or the next load (`withdraw_swap_commits`). Outside
+    /// a funded swap in progress brings back. Every `swap.commit` the restore held was
+    /// withdrawn already, by the restore or the next load (`withdraw_swap_commits`); one it
+    /// didn't hold that both stores owed stays if the restore stopped before withdrawing it.
+    /// Outside
     /// reconcile mode it changes nothing, and while the restore question is open
     /// (`RestoreQuestionOpen`) or a provider loss's evidence upload is owed it is refused
     /// before it changes anything. A wallet that doesn't run `swap` refuses it as invalid
@@ -262,10 +264,10 @@ impl NativeWallet {
 /// Withdraw the `swap.commit`s a restore carried: a restored app never funds a swap committed
 /// before its restore (`specs/swap/spec.md` Section 9.3). The restore runs it with `all` set,
 /// right after it restored, when every queued commit came from the backup, held or not. Each
-/// load in reconcile mode runs it again, in case the restore stopped before it: with `all`
-/// when no chain gap explains the mode, so it is a restore's, and otherwise only for the
-/// commits the restore held, since a feed gap or a provider loss with no restore keeps its
-/// commits (Section 9.3).
+/// load in reconcile mode runs it again without `all`, in case the restore stopped before it:
+/// then only the commits the restore held, since reconcile mode also follows a feed gap or a
+/// provider loss with no restore, whose commits Section 9.3 keeps. A commit the restore
+/// didn't hold that both stores still owed is left by a restore stopped before this ran.
 pub(crate) async fn withdraw_swap_commits(
     app: &mut paykit_sdk::Paykit,
     all: bool,

@@ -629,11 +629,12 @@ async fn write_over_upload(world: &World) -> TestResult {
     for _ in 0..8 {
         let _ = Box::pin(wallet.receive()).await;
     }
-    let read = wallet
+    let uploaded = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await?
-        .ok_or("no uploaded record")?
-        .json;
+        .ok_or("no uploaded record")?;
+    assert!(uploaded.upload_current);
+    let read = uploaded.json;
     assert!(!serde_json::from_str::<SwapRecord>(&read)?.uploaded);
 
     // The first write over the upload marks it (Section 6, `uploaded`).
@@ -648,6 +649,11 @@ async fn write_over_upload(world: &World) -> TestResult {
         return Err("the write over the upload wasn't written".into());
     };
     assert!(serde_json::from_str::<SwapRecord>(&json)?.uploaded);
+    let live = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    assert!(!live.upload_current);
     Ok(())
 }
 
