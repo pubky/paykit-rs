@@ -193,14 +193,14 @@ impl NativeWallet {
 
     /// End `swap` reconciliation, once the host has done that protocol's restore steps and
     /// the user confirmed: it read `swap.swaps` and the swaps' claims and marked uncertain any
-    /// own attempt missing from its journal (`specs/swap/spec.md` Section 9.3). These bindings
-    /// start no swap and keep no swap records yet, so the host calls this right after
-    /// [`Self::end_confirmed_reconciliation`], and the call settles the messages the restore
-    /// held itself, as Section 9.3 says: each held `swap.status_request` and
+    /// own attempt missing from its journal (`specs/swap/spec.md` Section 9.3), through
+    /// `swap_records`, `swap_read_record` and `swap_held`. The call settles the messages the
+    /// restore held itself, as Section 9.3 says: each held `swap.status_request` and
     /// `swap.list_request` is released without its reply grant, which only a record showing
-    /// a funded swap in progress brings back. Every `swap.commit` made before the restore was
-    /// withdrawn already, by the restore or the next load (`withdraw_swap_commits`). Outside
-    /// reconcile mode it changes nothing, and while the restore question is open
+    /// a funded swap in progress brings back. Every `swap.commit` the restore held was
+    /// withdrawn already, by the restore or the next load (`withdraw_swap_commits`); one it
+    /// didn't hold that both stores owed stays if the restore stopped before withdrawing it.
+    /// Outside reconcile mode it changes nothing, and while the restore question is open
     /// (`RestoreQuestionOpen`) or a provider loss's evidence upload is owed it is refused
     /// before it changes anything. A wallet that doesn't run `swap` refuses it as invalid
     /// input.
@@ -260,19 +260,20 @@ impl NativeWallet {
     }
 }
 
-/// Withdraw every `swap.commit` a restored wallet still owes, held or not: a restored app
-/// never funds a swap committed before its restore (`specs/swap/spec.md` Section 9.3). The
-/// restore runs it, and each load in reconcile mode again, in case the restore stopped before
-/// it. These bindings give a host no way to queue a swap message, so every `swap.commit`
-/// there came from a backup. Reconcile mode also follows a feed gap or a provider loss with
-/// no restore, whose commits Section 9.3 keeps: once a host can queue `swap.commit`, the
-/// load has to withdraw only the commits a restore carried.
+/// Withdraw the `swap.commit`s a restore carried: a restored app never funds a swap committed
+/// before its restore (`specs/swap/spec.md` Section 9.3). The restore runs it with `all` set,
+/// right after it restored, when every queued commit came from the backup, held or not. Each
+/// load in reconcile mode runs it again without `all`, in case the restore stopped before it:
+/// then only the commits the restore held, since reconcile mode also follows a feed gap or a
+/// provider loss with no restore, whose commits Section 9.3 keeps. A commit the restore
+/// didn't hold that both stores still owed is left by a restore stopped before this ran.
 pub(crate) async fn withdraw_swap_commits(
     app: &mut paykit_sdk::Paykit,
+    all: bool,
 ) -> Result<(), paykit_sdk::PaykitError> {
     let swap = app.app_mut();
     for queued in swap.queued_messages(swap_protocol::PROTOCOL).await? {
-        if queued.kind == "swap.commit" {
+        if queued.kind == "swap.commit" && (all || queued.restore_held) {
             swap.withdraw_message(swap_protocol::PROTOCOL, &queued.msg_id)
                 .await?;
         }
