@@ -573,30 +573,14 @@ impl NativeWallet {
                 let hash = signed.hash();
                 let hold = client::hold(&hash, &held(&provider))
                     .map_err(|_| WalletError::invalid(kind))?;
-                let msg_id = if app.app().reconcile_mode() {
-                    // A restore writes the grant again only for a funded swap still in
-                    // progress (Section 9.3), which this request doesn't show.
-                    app.app_mut()
-                        .queue_signed_with(PROTOCOL, signed, &[hold])
-                        .await?
-                } else {
-                    // The reply grant goes with the request, as with a commit: a wallet
-                    // without `lists.read` can't see whether another own app pruned it, and
-                    // the answer would be refused (Section 4.4, "Reply grant every time").
-                    let msg_id = signed.msg_id().to_owned();
-                    app.app_mut()
-                        .submit_batch(
-                            OpBatch::for_protocol(PROTOCOL)
-                                .op(OpKind::AllowPut {
-                                    pubky: provider,
-                                    reason: PeerReason::Reply,
-                                })
-                                .local(hold)
-                                .queue(signed),
-                        )
-                        .await?;
-                    msg_id
-                };
+                // The reply grant is left to the outbox, which writes it when it sees none:
+                // a request goes out offline, and a kept peer needs none. A grant another own
+                // app pruned stays unseen by a wallet without `lists.read` until its next
+                // commit, which always writes it (Section 4.4).
+                let msg_id = app
+                    .app_mut()
+                    .queue_signed_with(PROTOCOL, signed, &[hold])
+                    .await?;
                 Ok(SwapSent {
                     hash: hex(&hash),
                     msg_id,

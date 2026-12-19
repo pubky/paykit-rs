@@ -577,12 +577,6 @@ async fn reply_grant_every_commit(world: &World) -> TestResult {
         .await?;
     assert!(reply_granted(&wallet, provider).await?);
 
-    // A status request writes it again too, so the provider's answer is admitted.
-    prune(&wallet, provider).await?;
-    wallet
-        .swap_request_status(pubky_id(&provider), QID.into())
-        .await?;
-    assert!(reply_granted(&wallet, provider).await?);
     Ok(())
 }
 
@@ -841,7 +835,7 @@ fn test_swap_held_refuses_corrupt_slots() {
 }
 
 #[test]
-fn test_swap_commit_and_requests_write_the_reply_grant_every_time() {
+fn test_swap_commit_writes_the_reply_grant_every_time() {
     run(Backend::Scripted, reply_grant_every_commit);
 }
 
