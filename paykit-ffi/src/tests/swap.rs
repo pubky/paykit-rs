@@ -407,7 +407,7 @@ async fn record_writes_merge(world: &World) -> TestResult {
     );
 
     // Built on the current version, the same change is a conflict too, and a cleared flag
-    // stays set (Section 6, Several devices).
+    // or set-once member stays set (Section 6, Several devices).
     let current = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
         .await?
@@ -425,13 +425,15 @@ async fn record_writes_merge(world: &World) -> TestResult {
     );
     let mut cleared: Value = serde_json::from_str(&current.json)?;
     cleared["funding_started"] = json!(false);
+    cleared["swap_id"] = Value::Null;
     let SwapWrite::Written { json } = wallet
         .swap_write_record(Some(current.json), cleared.to_string(), None)
         .await?
     else {
         return Err("the write clearing a flag wasn't written".into());
     };
-    assert!(serde_json::from_str::<SwapRecord>(&json)?.funding_started);
+    let kept: SwapRecord = serde_json::from_str(&json)?;
+    assert!(kept.funding_started && kept.swap_id.is_some());
 
     // A fenced write past its fence is refused with no newer record.
     let read = wallet

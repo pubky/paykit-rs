@@ -21,7 +21,9 @@ use swap_protocol::client::{self, Held, HeldKind, Received, Role};
 use swap_protocol::collection;
 use swap_protocol::frame::{FrameDoc, MAX_FRAME};
 use swap_protocol::kinds::{self, Chained, Commit, Kind, Quote};
-use swap_protocol::record::{merge, merge_change, KeptMessage, SetOnceConflict, SwapRecord};
+use swap_protocol::record::{
+    merge, merge_change, KeptMessage, Observed, SetOnceConflict, SwapRecord,
+};
 use swap_protocol::PROTOCOL;
 
 /// How many times a record write rebuilds on a newer version before it gives up.
@@ -492,41 +494,25 @@ impl NativeWallet {
                             .as_ref()
                             .is_some_and(|s| s.unfunded && s.timed_out && !s.uploaded);
                     let merges = stored != read || carries_pair;
-                    if over_upload && !merges {
-                        // Nothing newer: only the upload's rule applies, as the merge applies
-                        // it. A late `unfunded` and `timed_out` pair is dropped, with the time
-                        // it would have made final.
-                        if let Some(stored) = &stored {
-                            if mine.unfunded && mine.timed_out && !stored.unfunded {
-                                mine.unfunded = false;
-                                mine.timed_out = false;
-                                mine.final_at = stored.final_at.clone();
+                    if let Some(stored) = &stored {
+                        // Every write runs the Section 6 rules: set-once members, flags that
+                        // stay set, the timeout pair. Built on the current version, the host's
+                        // own change stands where the rules leave it the choice.
+                        let rules = match merged(read.as_ref(), stored, &mine) {
+                            Ok(merged) => merged,
+                            Err(SetOnceConflict(member)) => {
+                                return Ok(SwapWrite::Conflict {
+                                    member: member.into(),
+                                })
                             }
-                        }
-                    } else if merges {
-                        if let Some(stored) = &stored {
-                            mine = match merged(read.as_ref(), stored, &mine) {
-                                Ok(merged) => merged,
-                                Err(SetOnceConflict(member)) => {
-                                    return Ok(SwapWrite::Conflict {
-                                        member: member.into(),
-                                    })
-                                }
-                            };
-                        }
-                        read = stored.clone();
+                        };
+                        mine = if merges {
+                            rules
+                        } else {
+                            own_change(rules, &mine, stored)
+                        };
                     }
-                    if let (false, Some(stored)) = (merges, &stored) {
-                        // Built on the current version: the host's change stands as given, but
-                        // never changes a set-once member or clears a flag (Section 6, Several
-                        // devices), whatever version it was built on.
-                        if let Err(SetOnceConflict(member)) = merged(read.as_ref(), stored, &mine) {
-                            return Ok(SwapWrite::Conflict {
-                                member: member.into(),
-                            });
-                        }
-                        keep_flags(&mut mine, stored);
-                    }
+                    read = stored.clone();
                     let value =
                         serde_json::to_vec(&mine).map_err(|_| WalletError::invalid("record"))?;
                     let conditions = fence_end_ms
@@ -769,14 +755,31 @@ fn own_kept(
 }
 
 /// `mine` merged into `stored`, built on `read` when it was.
-/// The flags a record never clears once set (Section 6): `mine` keeps each `stored` holds.
-fn keep_flags(mine: &mut SwapRecord, stored: &SwapRecord) {
-    mine.funding_started |= stored.funding_started;
-    mine.unfunded |= stored.unfunded;
-    mine.timed_out |= stored.timed_out;
-    mine.failed_back |= stored.failed_back;
-    mine.user_resolved |= stored.user_resolved;
-    mine.uploaded |= stored.uploaded;
+/// The merged record `rules`, with what the host may choose itself in a write built on the
+/// current version `stored`: a `final_at` where `stored` has none and the merge kept the
+/// change it rests on, the transactions it saw (one replacing another, which only the host
+/// knows), and its own values of members this version doesn't know.
+fn own_change(mut rules: SwapRecord, mine: &SwapRecord, stored: &SwapRecord) -> SwapRecord {
+    let kept_pair = !(mine.unfunded && !rules.unfunded || mine.timed_out && !rules.timed_out);
+    if stored.final_at.is_none() && rules.compacted.is_none() && kept_pair {
+        rules.final_at = mine.final_at.clone();
+    }
+    rules.observed = Observed {
+        funding_txid: mine
+            .observed
+            .funding_txid
+            .clone()
+            .or(rules.observed.funding_txid),
+        claim_txid: mine
+            .observed
+            .claim_txid
+            .clone()
+            .or(rules.observed.claim_txid),
+    };
+    for (key, value) in &mine.extra {
+        rules.extra.insert(key.clone(), value.clone());
+    }
+    rules
 }
 
 fn merged(
