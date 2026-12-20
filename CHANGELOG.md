@@ -55,7 +55,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   read uses for the app binds, and only under a certificate that may speak for the
   payee, the checks of a record used but its time, and whose endpoints fit the read's
   bound; a record the read refuses or doesn't use binds nothing, and nor does a pass of
-  the read that its last identity check discards. Once the attempt is journaled they are
+  the read that its last identity check discards. That check is made again after the
+  pass's write, and a pass found invalid then gives back the limits it bound. Once the attempt is journaled they are
   written in the commit that keeps the records seen; before that, they are carried in
   memory into its first journal write. Every check, from the one before any read to the last one before the payment
   method's call, judges them beside the planned record's own limits, so the payment is

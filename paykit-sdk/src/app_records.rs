@@ -72,7 +72,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::destination::{
     current, homeserver_window, payee_copy_usable, public_read_window, Carrier, Clocks, Need,
-    ReadBind,
+    ReadBind, ReadLimits,
 };
 use crate::error::{PaykitError, Refusal, Result};
 use crate::journal::Destination;
@@ -642,7 +642,9 @@ impl Paykit {
     /// used (Dispatch spec 4.2). A payment's destination check passes its entry in `bind`:
     /// once a pass of the read is kept, each record it uses tightens the entry's read limits,
     /// whatever that record's time, in the commit that keeps its records seen
-    /// ([`ReadBind`]); a pass discarded binds nothing.
+    /// ([`ReadBind`]); a pass discarded binds nothing. At return, the limits bound are
+    /// those of a pass that was valid at a moment after its last commit; a pass found
+    /// invalid leaves the limits as they were before it.
     pub(crate) async fn public_records(
         &mut self,
         payee: &[u8; 32],
@@ -755,15 +757,42 @@ impl Paykit {
                 // the commits that keep its records seen. The document is the one its records
                 // were judged under, as `current` compares its hash (Paykit spec 4, 7.2).
                 let judged_by = kept.then_some((&identity.doc, now));
+                let prior = bind.as_deref().map(|bind| bind.entry.read_limits);
                 self.keep_pass(writes, judged_by, bind.as_deref_mut())
                     .await?;
                 if kept {
-                    observed.offered = records
-                        .iter()
-                        .map(|r| r.record.signed().doc_hash())
-                        .collect::<std::result::Result<_, _>>()?;
-                    self.last_public_read = Some(observed);
-                    return Ok(Ok((identity, records)));
+                    // The write awaited: a Dispatch answer or the end of the observation may
+                    // have come during it. The pass is checked again after it, with nothing
+                    // awaited between this check and the return; found invalid now, it gives
+                    // back the limits it bound and the read goes on as for any pass discarded.
+                    let answered = match self.take_kept_lookup(payee).await? {
+                        Ok(answered) => answered,
+                        Err(refusal) => {
+                            self.restore_limits(bind.as_deref_mut(), prior).await?;
+                            return Ok(Err(refusal));
+                        }
+                    };
+                    if let Some(answered) = answered {
+                        identity = answered;
+                    }
+                    let checked_at = self.now();
+                    if observed.current(&identity, checked_at)
+                        && payee_copy_usable(
+                            checked_at,
+                            &identity,
+                            Need::DispatchCopy,
+                            by,
+                            confirmed,
+                        )
+                    {
+                        observed.offered = records
+                            .iter()
+                            .map(|r| r.record.signed().doc_hash())
+                            .collect::<std::result::Result<_, _>>()?;
+                        self.last_public_read = Some(observed);
+                        return Ok(Ok((identity, records)));
+                    }
+                    self.restore_limits(bind.as_deref_mut(), prior).await?;
                 }
                 failures.truncate(start);
             }
@@ -1004,6 +1033,29 @@ impl Paykit {
             }
         }
         Ok(usable_records)
+    }
+
+    /// Give the entry in `bind` back the read limits `prior` it held before a pass found
+    /// invalid after its write, journaling it again when it is journaled and they changed.
+    async fn restore_limits(
+        &mut self,
+        bind: Option<&mut ReadBind<'_>>,
+        prior: Option<Option<ReadLimits>>,
+    ) -> Result<()> {
+        let (Some(bind), Some(prior)) = (bind, prior) else {
+            return Ok(());
+        };
+        if bind.entry.read_limits == prior {
+            return Ok(());
+        }
+        bind.entry.read_limits = prior;
+        if !bind.journaled {
+            return Ok(());
+        }
+        bind.entry.check_bound(|input| self.app.blind(input))?;
+        let mut tx = Tx::default();
+        tx.put(&key::journal(&bind.entry.attempt()?), &*bind.entry)?;
+        self.local_commit(tx).await
     }
 
     /// Commit the records seen in `writes`, of a pass of a payment's read, each app's in its

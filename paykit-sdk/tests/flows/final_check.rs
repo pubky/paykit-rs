@@ -53,6 +53,8 @@ struct HookedStore {
     acceptances: Mutex<Vec<String>>,
     history_hook: Mutex<Option<Hook>>,
     seen_read_hook: Mutex<Option<Hook>>,
+    pass_write_hook: Mutex<Option<Hook>>,
+    journal_limits: Mutex<Option<bool>>,
     fail_read_limits: std::sync::atomic::AtomicBool,
     watching: std::sync::atomic::AtomicBool,
     applied: std::sync::atomic::AtomicUsize,
@@ -137,6 +139,17 @@ impl HookedStore {
     /// Run `hook` when the records seen of a payee app are next read from the store.
     fn on_seen_read(&self, hook: Hook) {
         *self.seen_read_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Run `hook` during the next commit that keeps a payee app's records seen or journals
+    /// read limits, before it applies.
+    fn on_pass_write(&self, hook: Hook) {
+        *self.pass_write_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Whether the journal entry last written holds read limits; `None` before any.
+    fn journal_limits(&self) -> Option<bool> {
+        *self.journal_limits.lock().unwrap()
     }
 
     /// Fail the next commit that journals an entry holding read limits, applying nothing.
@@ -320,6 +333,11 @@ impl HookedStore {
             |write| matches!(write, Write::Put { key, .. } if key.starts_with(b"p/paykit/ar/")),
         );
         let keeps_limits = journals(b"\"read_limits\"");
+        if keeps_history || keeps_limits {
+            if let Some(hook) = self.pass_write_hook.lock().unwrap().take() {
+                hook();
+            }
+        }
         if keeps_history {
             if let Some(hook) = self.history_hook.lock().unwrap().take() {
                 hook();
@@ -339,9 +357,15 @@ impl HookedStore {
                 .iter()
                 .any(|write| matches!(write, Write::Put { key, .. } if key == seller))
         });
+        let journaled = batch.writes().iter().any(
+            |write| matches!(write, Write::Put { key, .. } if key.starts_with(b"p/paykit/j/")),
+        );
         let applied = apply(batch)?;
         if applied != pubky_dispatch_client::store::CommitOutcome::Applied {
             return Ok(applied);
+        }
+        if journaled {
+            *self.journal_limits.lock().unwrap() = Some(keeps_limits);
         }
         if self.watching.load(std::sync::atomic::Ordering::SeqCst) {
             let at = self
@@ -6293,8 +6317,37 @@ async fn repeat_after_an_unauthorized_record(case: Unauthorized) {
     }
 }
 
+/// When a change comes in a pass of a payment's read.
+#[derive(Clone, Copy, Debug)]
+enum During {
+    /// While the pass's records are judged, before its last check.
+    Judging,
+    /// While the pass's records seen or the limits it binds are written, after its last
+    /// check before the write.
+    Write,
+}
+
+/// Run `change` in the next pass, `during` it.
+fn arm(store: &HookedStore, during: During, change: Hook) {
+    match during {
+        During::Judging => store.on_seen_read(change),
+        During::Write => store.on_pass_write(change),
+    }
+}
+
 #[tokio::test]
 async fn test_final_check_funding_not_bound_by_a_pass_discarded_after_its_records() {
+    funding_after_a_pass_discarded(During::Judging).await;
+}
+
+#[tokio::test]
+async fn test_final_check_funding_not_bound_by_a_pass_whose_copy_lapses_in_its_write() {
+    funding_after_a_pass_discarded(During::Write).await;
+}
+
+/// Alice's staged payment is funded after a pass of the check's read is discarded when
+/// her copy of bob's identity.json ages past its use, `during` that pass.
+async fn funding_after_a_pass_discarded(during: During) {
     // Alice's staged payment is planned on bob's record, which runs for a day, and her
     // wallet waits for the host to fund it, just under 10 minutes after her copy of bob's
     // identity.json was read. Bob republishes the same payload with a deadline 60 s away,
@@ -6324,19 +6377,22 @@ async fn test_final_check_funding_not_bound_by_a_pass_discarded_after_its_record
     // Her wallet's discovery reads it on the same copy, so the funding check reads again.
     assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
     w.clock.advance_ms(10_000);
-    // The check's read of the shop's record arms the change, which comes while that
-    // record is judged: after the pass's identity check, before its last one.
+    // The check's read of the shop's record arms the change, which comes `during` the pass.
     let world = Arc::clone(&w);
     let judged = Arc::clone(&store);
     reads.on_record(Box::new(move || {
-        judged.on_seen_read(Box::new(move || {
-            world.clock.advance_ms(60_000);
-            let until = Some(world.clock.now_ms() + 2 * DAY_MS);
-            crate::public::publish(&world, shop_endpoint(), until);
-        }));
+        arm(
+            &judged,
+            during,
+            Box::new(move || {
+                world.clock.advance_ms(60_000);
+                let until = Some(world.clock.now_ms() + 2 * DAY_MS);
+                crate::public::publish(&world, shop_endpoint(), until);
+            }),
+        );
     }));
     let funded = payer.fund_staged_attempt(attempt_id).await;
-    assert!(w.clock.now_ms() > sooner, "{funded:?}");
+    assert!(w.clock.now_ms() > sooner, "{during:?}: {funded:?}");
     assert!(funded.is_ok(), "{funded:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{funded:?}");
 }
@@ -6372,6 +6428,17 @@ async fn longer_window_on_reads(
 
 #[tokio::test]
 async fn test_final_check_funding_not_bound_by_a_pass_the_late_dispatch_answer_discards() {
+    funding_after_a_late_dispatch_answer(During::Judging).await;
+}
+
+#[tokio::test]
+async fn test_final_check_funding_not_bound_by_a_pass_the_dispatch_answers_in_its_write() {
+    funding_after_a_late_dispatch_answer(During::Write).await;
+}
+
+/// The late Dispatch answer closing the earlier certificate's renewal comes `during` a pass
+/// of the funding check's read.
+async fn funding_after_a_late_dispatch_answer(during: During) {
     // Bob's shop is renewed: its new certificate is listed, the earlier one still open.
     // Alice's staged payment, which she confirmed, is planned on the shop's record under the
     // new certificate, which runs for a day. Bob then publishes the same payload under the
@@ -6435,21 +6502,88 @@ async fn test_final_check_funding_not_bound_by_a_pass_the_late_dispatch_answer_d
     w.clock.set_ms(funded_at);
     let slow = held_dispatch(&w);
     let mut payer = longer_window_on_reads(&w, &store, app_id, &reads, Some(&slow)).await;
-    // The funding check's read of the shop's record arms the change, which comes while that
-    // record is judged.
+    // The funding check's read of the shop's record arms the change, which comes `during`
+    // the pass.
     let world = Arc::clone(&w);
     let judged = Arc::clone(&store);
     let release = Arc::clone(&slow);
     reads.on_record(Box::new(move || {
-        judged.on_seen_read(Box::new(move || {
-            world.clock.advance_ms(60_000);
-            let now = world.clock.now_ms();
-            serve_shop_under(&world, &renewed, now, Some(now + 2 * DAY_MS));
-            release.release();
-        }));
+        arm(
+            &judged,
+            during,
+            Box::new(move || {
+                world.clock.advance_ms(60_000);
+                let now = world.clock.now_ms();
+                serve_shop_under(&world, &renewed, now, Some(now + 2 * DAY_MS));
+                release.release();
+            }),
+        );
     }));
     let funded = payer.fund_staged_attempt(attempt_id).await;
-    assert!(w.clock.now_ms() > funded_at + 30_000, "{funded:?}");
+    assert!(
+        w.clock.now_ms() > funded_at + 30_000,
+        "{during:?}: {funded:?}"
+    );
     assert!(funded.is_ok(), "{funded:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{funded:?}");
+}
+
+#[tokio::test]
+async fn test_final_check_pass_discarded_after_its_write_leaves_the_journaled_limits() {
+    // Alice's staged payment is planned on bob's record, which runs for a day, and is
+    // journaled without read limits. Bob republishes the same payload with a deadline 60 s
+    // away, and the host funds the attempt: the check reads that record, and while its
+    // records seen are written with that deadline a minute passes, her copy of bob's
+    // identity.json ages past its use, and neither his Dispatch nor his Homeserver serves it
+    // any more. The pass is discarded after its write, so the journal holds the limits it
+    // held before, none, and the funding is refused for the identity (Paykit spec 4, 7.2;
+    // Dispatch spec 4.3).
+    let w = Arc::new(World::new());
+    let store = Arc::new(HookedStore::default());
+    let app_id = w
+        .wallet_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .app_id();
+    let mut shop = w.shop().await;
+    shop.app_mut().invite(&w.alice_id()).await.unwrap();
+    let reads = GatedOwnRead::new(&w);
+    let mut payer = longer_window_on_reads(&w, &store, app_id, &reads, None).await;
+    let t0 = w.clock.now_ms();
+    crate::public::publish(&w, shop_endpoint(), Some(t0 + DAY_MS));
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.set_ms(t0 + 9 * 60_000);
+    let attempt_id = stage_to_bob(&mut payer, &w).await;
+    assert_eq!(store.journal_limits(), Some(false));
+    w.clock.advance_ms(10_000);
+    let sooner = w.clock.now_ms() + 60_000;
+    crate::public::publish(&w, shop_endpoint(), Some(sooner));
+    assert!(payer.public_endpoints(&w.bob_id(), None).await.is_ok());
+    w.clock.advance_ms(10_000);
+    let world = Arc::clone(&w);
+    let written = Arc::clone(&store);
+    reads.on_record(Box::new(move || {
+        arm(
+            &written,
+            During::Write,
+            Box::new(move || {
+                world.clock.advance_ms(60_000);
+                world.router.remove(BOB_ORIGIN);
+                world
+                    .homeserver
+                    .put(world.bob_id(), IDENTITY_PATH, b"not a document".to_vec());
+            }),
+        );
+    }));
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(w.clock.now_ms() > sooner, "{refused:?}");
+    assert!(
+        !matches!(
+            refused.refusal(),
+            Some(paykit_sdk::Refusal::AttemptFailed(reason))
+                if matches!(reason.as_ref(), paykit_sdk::Refusal::Destination(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(store.journal_limits(), Some(false), "{refused:?}");
+    assert!(w.rail.all_executions().is_empty());
 }
