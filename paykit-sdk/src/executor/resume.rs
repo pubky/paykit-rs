@@ -123,17 +123,19 @@ pub enum ResumeUnavailable {
     )]
     ProviderLoss,
     /// A recovery notice stands (Pubky Dispatch spec, Section 12.6): the signer resolves it
-    /// first, or the user ends the Allowance and authorizes a new one.
+    /// first. This app writes nothing until then, an end included; another own app can end
+    /// the Allowance meanwhile.
     #[error(
-        "Paykit spec 8.3: a recovery notice stands: resolve it in the signer, or end the \
-         Allowance and authorize a new one"
+        "Paykit spec 8.3: a recovery notice stands: resolve it in the signer first; this app \
+         can't end the Allowance until then"
     )]
     RecoveryNotice,
     /// A rollback alarm stands (Pubky Dispatch spec, Section 10.1): the signer resolves it
-    /// first, or the user ends the Allowance and authorizes a new one.
+    /// first. This app writes nothing until then, an end included; another own app can end
+    /// the Allowance meanwhile.
     #[error(
-        "Paykit spec 8.3: a rollback alarm stands: resolve it in the signer, or end the \
-         Allowance and authorize a new one"
+        "Paykit spec 8.3: a rollback alarm stands: resolve it in the signer first; this app \
+         can't end the Allowance until then"
     )]
     RollbackAlarm,
     /// The ledger the service shows is built before the version the backup kept: the user
