@@ -1739,3 +1739,127 @@ async fn test_floor_rewrite_high_floor_not_uploaded_is_rewritten() {
         .outcome;
     assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
 }
+
+#[tokio::test]
+async fn test_floor_rewrite_lower_write_after_a_loss_found_in_the_receive_rewritten() {
+    // Paykit wire 5.6, Seen floor and permanence and Rewriting the floor: the wallet learns
+    // of the loss inside its receive, with no refresh of its identity first. The lower floor
+    // another app wrote at the replacement is ignored, and the wallet rewrites the floor up to
+    // the one it saw.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&wallet).await, Some(high));
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let bound = follow_loss(&mut phone).await + CLOCK_TOLERANCE_MS;
+    assert!(bound < high);
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(bound)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    // The lost service answers again, as one that no longer hosts the account: the wallet
+    // learns of the loss from it, inside its receive.
+    w.alice.dispatch().lose_account();
+    w.alice.dispatch().lose_mark();
+    w.router
+        .add_dispatch(crate::common::ALICE_ORIGIN, w.alice.dispatch());
+    assert_eq!(wallet.app().own_identity().body().recovery_from, None);
+    for _ in 0..6 {
+        let _ = wallet.receive(None).await;
+    }
+    assert!(wallet.app().own_identity().body().recovery_from.is_some());
+    crate::common::finish_listing(&mut wallet).await;
+    let _ = wallet.reconcile().await;
+    wallet.receive(None).await.unwrap();
+    let reader = joined_after_loss(&w, &next, "reader").await;
+    let floor = shared_floor(&reader).await;
+    assert!(
+        floor.is_some_and(|floor| floor >= high),
+        "{floor:?} below {high}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "the pinned client tells a followed loss to protocols only after its list step"]
+async fn test_floor_rewrite_lower_write_after_a_loss_found_in_the_receive_not_named() {
+    // Paykit wire 5.6, Seen floor and permanence: the wallet learns of the loss inside its
+    // receive, with no refresh of its identity first. The lower floor another app wrote at
+    // the replacement is judged with the loss the client has just followed: not named, and
+    // the wallet rewrites the floor up to the one it saw.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&wallet).await, Some(high));
+    let key = wallet.app().record_key(&floor_record(&w)).unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let bound = follow_loss(&mut phone).await + CLOCK_TOLERANCE_MS;
+    assert!(bound < high);
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(bound)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    // The lost service answers again, as one that no longer hosts the account: the wallet
+    // learns of the loss from it, inside its receive.
+    w.alice.dispatch().lose_account();
+    w.alice.dispatch().lose_mark();
+    w.router
+        .add_dispatch(crate::common::ALICE_ORIGIN, w.alice.dispatch());
+    assert_eq!(wallet.app().own_identity().body().recovery_from, None);
+    for _ in 0..6 {
+        let _ = wallet.receive(None).await;
+    }
+    assert!(wallet.app().own_identity().body().recovery_from.is_some());
+    let flagged = wallet.app().flagged_writes().await.unwrap();
+    assert!(flagged.iter().all(|write| write.key != key), "{flagged:?}");
+    crate::common::finish_listing(&mut wallet).await;
+    let _ = wallet.reconcile().await;
+    wallet.receive(None).await.unwrap();
+    let reader = joined_after_loss(&w, &next, "reader").await;
+    let floor = shared_floor(&reader).await;
+    assert!(
+        floor.is_some_and(|floor| floor >= high),
+        "{floor:?} below {high}"
+    );
+}

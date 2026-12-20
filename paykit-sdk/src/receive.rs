@@ -716,9 +716,9 @@ fn mark_blocked(
 /// Whether `stored`, a request from `sender`, may have come back after a block (`marks.rs`):
 /// its signed `created_at` is earlier than its sender's block mark's latest time, or the
 /// block floor, the identity's or the raise this app owes, plus the clock tolerance, or the
-/// floor can't be read or needs rewriting, with `continuity`'s `recovery_from`, the generation
-/// the newest own `identity.json` names lost, its refused lower floor write, and the loss
-/// bound kept (`crate::floor`). Such a request is paid only by hand: it is never paid
+/// floor can't be read or needs rewriting, with `continuity`: the loss the client follows, as
+/// it has told it in this read, and its lower floor writes refused; and the loss bound kept
+/// (`crate::floor`). Such a request is paid only by hand: it is never paid
 /// automatically, by this app or another own app's executor (`manual_only`, Paykit wire 5.3;
 /// Paykit spec 8.1, "Blocked counterparties").
 fn came_back_from_block(
@@ -749,12 +749,37 @@ fn came_back_from_block(
     // The record as the service holds it now ([`crate::floor::FloorView`]): the condition
     // the client gives tells an absence since, and the refused lower write read before the
     // step one this write still is.
-    let view = match held.as_ref() {
+    let condition = match held.as_ref() {
         Some(record) if record.flagged || !kept.absence_unlawful(lost) => {
+            Some(cx.record_condition(&cx.record_key(&target)?)?)
+        }
+        _ => None,
+    };
+    // A lower floor refused in this read is the one the client's regression check has just
+    // refused against the mark it still holds: the write at the condition's version, which
+    // the client flagged ([`crate::loss::Continuity::floor_refused_over`]). One refused before
+    // it, the version the client's flagged writes gave, counts while the condition still
+    // names it ([`crate::floor::FloorView::of`]).
+    let seen_floor = seen
+        .as_deref()
+        .and_then(|seen| paykit_lib::records::BlockFloorRecord::read(seen).ok())
+        .map(|record| record.floor_ms);
+    let refused_now = match &condition {
+        Some(pubky_dispatch_core::ops::Condition::RecordVersion { version, .. })
+            if held.as_ref().is_some_and(|record| record.flagged)
+                && seen_floor.is_some()
+                && continuity.floor_refused_over == seen_floor =>
+        {
+            Some(*version)
+        }
+        _ => None,
+    };
+    let view = match (held.as_ref(), condition.as_ref()) {
+        (Some(_), Some(condition)) => {
             crate::floor::FloorView::of(
                 held.as_ref(),
-                &cx.record_condition(&cx.record_key(&target)?)?,
-                refused_lower,
+                condition,
+                refused_now.or(refused_lower),
                 lost,
                 // Taken as listed: a write the listing may yet show counts as absent, which
                 // holds a request rather than letting one through.

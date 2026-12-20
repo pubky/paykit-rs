@@ -7046,11 +7046,60 @@ async fn test_blocked_return_unblock_over_a_divergent_floor_writes_once() {
 }
 
 #[tokio::test]
-async fn test_blocked_return_lower_write_refused_lets_a_later_request_pay() {
-    // Paykit wire 5.6, Seen floor and permanence and Final handoff authorization: a lower
-    // floor the wallet refused stays current at the service, with no loss. The read before
-    // the handoff shows that refused write; the higher floor the wallet holds governs, so a
-    // request dated after it plus the tolerance is paid automatically.
+async fn test_blocked_return_lower_write_refused_in_the_requests_receive_leaves_it_automatic() {
+    // Paykit wire 5.6, Seen floor and permanence: with no loss, a lower floor the wallet
+    // refuses is ignored and the higher floor it holds governs. A request dated after that
+    // floor plus the tolerance that arrives in the same receive as the lower write is judged
+    // by what the client knows when the request is opened, the refusal it has just made
+    // included: it is never marked for payment by hand only.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let high = w.clock.now_ms() + 10 * MINUTE_MS;
+    let mut phone = payer_app(&w, "phone").await;
+    let put = |floor: u64| {
+        paykit_lib::records::BlockFloorRecord::new(floor)
+            .to_json()
+            .unwrap()
+    };
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), &put(high), Vec::new())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(
+        high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
+    );
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), &put(1), Vec::new())
+        .await
+        .unwrap();
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let key = floor_key(&w, &wallet);
+    assert!(wallet
+        .app()
+        .shared_record(&key)
+        .await
+        .unwrap()
+        .is_some_and(|held| held.flagged));
+    let views = wallet.requests().await.unwrap();
+    let view = views
+        .iter()
+        .find(|view| view.request == later)
+        .expect("the later request");
+    assert!(!view.manual_only, "{view:?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_lower_write_refused_holds_the_handoff_read() {
+    // Paykit wire 5.6, Final handoff authorization: the client's answer to the read before
+    // a handoff, when the service shows the lower write it refused, can't be told from a
+    // refusal of an answer about another record, so it is a read that tells nothing, and the
+    // automatic handoff waits. A payment by hand goes on.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -7081,9 +7130,40 @@ async fn test_blocked_return_lower_write_refused_lets_a_later_request_pay() {
         .await
         .outcome;
     assert!(
-        matches!(paid, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        matches!(paid, Ok(paykit_sdk::PayOutcome::Pending { .. })),
         "{paid:?}"
     );
+}
+
+#[tokio::test]
+async fn test_blocked_return_rewrite_try_counted_once_per_read_of_any_pass() {
+    // Paykit wire 5.6, Raising: each read counts its own try of a rewrite left unwritten,
+    // whichever call makes the read, an Allowance proposal's included.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    floor_unwritable(&w);
+    let _ = wallet.receive(None).await;
+    assert_eq!(raise_retry(&wallet).await.map(|(tries, _)| tries), Some(1));
+    let terms = paykit_lib::allowances::AllowanceTerms::from_json(&serde_json::json!({
+        "asset": "btc",
+        "per_payment_amount": { "minimum": "0.0001", "maximum": "0.01" },
+        "period_limits": [],
+        "lifetime_amount_limit": "0.10",
+        "active_from": null,
+        "expires_at": null,
+        "allowed_payment_endpoint_identifiers": null
+    }))
+    .unwrap();
+    let _ =
+        Box::pin(wallet.propose_allowance(w.bob_id(), paykit_sdk::AllowanceRole::Allower, terms))
+            .await;
+    assert_eq!(raise_retry(&wallet).await.map(|(tries, _)| tries), Some(2));
 }
 
 #[tokio::test]

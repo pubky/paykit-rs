@@ -1472,11 +1472,12 @@ impl Paykit {
     }
 
     pub(crate) fn sync_continuity(&self) {
-        self.protocol.set_continuity(crate::loss::Continuity {
+        self.protocol.sync_continuity(crate::loss::Continuity {
             recovery_from: self.app.own_identity().body().recovery_from,
             alarm: self.app.alarm().is_some(),
             floor_refused_lower: self.floor_lower_refused_at,
             floor_seen_in: self.floor_seen_in,
+            floor_refused_over: None,
         });
     }
 
@@ -1558,9 +1559,6 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
-        // Each receive counts its own try of a raise or a rewrite left unwritten, whether or
-        // not it reads the lists ([`crate::floor::RaiseRetry`]).
-        self.raise_tried_in_read = false;
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         on_heap(|| self.after_read(read)).await
     }
@@ -1568,6 +1566,9 @@ impl Paykit {
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
     pub(crate) async fn read_before_effects(&mut self, wait: Option<u32>) -> Result<ReadResult> {
+        // Each read counts its own try of a raise or a rewrite left unwritten, whichever call
+        // makes it and whether or not it reads the lists ([`crate::floor::RaiseRetry`]).
+        self.raise_tried_in_read = false;
         // Taken first, in the poll that set it, so no other read carries it.
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
@@ -2031,6 +2032,7 @@ impl Paykit {
     pub async fn flush(&mut self) -> Result<()> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
+        // A flush is a pass of its own, with or without a read.
         self.raise_tried_in_read = false;
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;

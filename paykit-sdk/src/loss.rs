@@ -459,6 +459,11 @@ pub(crate) struct Continuity {
     /// generation, a lower floor is no regression to name (Paykit wire 5.6, Seen floor and
     /// permanence).
     pub(crate) floor_seen_in: Option<u64>,
+    /// The floor of the mark a lower write was refused against, when the newest regression
+    /// check of the floor the client asked for refused a lower floor (Paykit wire 5.6, Seen
+    /// floor and permanence): set by that check, inside the client's read, so a step later
+    /// in the same read knows the refusal the client has just made.
+    pub(crate) floor_refused_over: Option<u64>,
 }
 
 /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`

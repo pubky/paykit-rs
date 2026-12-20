@@ -790,6 +790,35 @@ fn floor_state_of(held: Option<&SharedRecord>, condition: &Condition) -> RaiseId
     RaiseId::of(&format!("floor/{base}/{held:?}"))
 }
 
+/// What the app keeps of the floor once the client takes `observation`, a readable write of
+/// the floor record, in the commit that takes it (Paykit wire 5.6, Seen floor and
+/// permanence): the floor seen with its generation, and a divergence it ends. `None` for a
+/// record that isn't this identity's floor, or when nothing kept changes.
+pub(crate) fn observe(
+    observation: &pubky_dispatch_client::app::RecordObservation<'_>,
+    cx: &pubky_dispatch_client::app::ReceiveContext<'_>,
+) -> std::result::Result<Option<FloorKept>, pubky_dispatch_client::app::StoreFailure> {
+    let corrupt = || {
+        pubky_dispatch_client::app::StoreFailure::of_entry(
+            pubky_dispatch_client::error::StoreError::Corrupt,
+        )
+    };
+    let held = observation.record;
+    if cx.record_key(&floor_target(&cx.identity())).ok() != Some(held.key) {
+        return Ok(None);
+    }
+    let kept = crate::state::cx_get::<FloorKept>(cx, key::FLOOR_KEPT)
+        .map_err(|_| corrupt())?
+        .unwrap_or_default();
+    // The generation of a write a proof or a verified stub dates; the service's word
+    // alone dates none ([`Paykit::keep_floor_view`]).
+    let generation = held.authenticated.then_some(held.version.generation);
+    let after = kept
+        .with(FloorKept::of_view(held, generation))
+        .after_view(held);
+    Ok((after != kept).then_some(after))
+}
+
 /// Whether the floor applies to `stored`: a one-time request (module docs).
 pub(crate) fn floor_applies(stored: &StoredMessage) -> bool {
     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring())
@@ -1358,26 +1387,12 @@ impl Paykit {
             }
             RecordRead::Kept {
                 record: Some(record),
-                reason: KeptReason::Refused,
-            } if record.flagged => {
-                self.keep_floor_view(&record, false).await?;
-                // The Dispatch's current write is one the client refused. A lower floor it
-                // refused is ignored with no loss since the floor seen: the higher floor the
-                // app holds governs, and is judged ([`FloorView`]). Any other refusal shows
-                // nothing the app can build on.
-                let key = self.app.record_key(&floor_target(&self.identity()))?;
-                let condition = self.app.record_condition(&key).await?;
-                let refused = self.floor_refused_lower(&key).await?;
-                let lost = self.app.own_identity().body().recovery_from;
-                FloorView::of(Some(&record), &condition, refused, lost, false)
-                    .refused_lower
-                    .then_some(Some(record))
-            }
-            RecordRead::Kept {
-                record: Some(record),
                 ..
             } => {
                 // Not the Dispatch's write, but a divergence it shows is kept all the same.
+                // A refusal tells nothing either: the client gives the same answer for a
+                // refused write of this record, the lower floor it ignores included, and for
+                // an answer about another record (`KeptReason::Refused`).
                 self.keep_floor_view(&record, false).await?;
                 None
             }

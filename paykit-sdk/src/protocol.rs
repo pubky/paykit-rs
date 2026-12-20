@@ -283,13 +283,28 @@ impl PaykitProtocol {
         *own = Some(Own { identity, cert });
     }
 
-    /// Mirror the Dispatch client's continuity state for receive-step intake checks
-    /// (Paykit spec 6, "Continuous history").
-    pub(crate) fn set_continuity(&self, continuity: crate::loss::Continuity) {
-        *self
+    /// Mirror the Dispatch client's continuity state for receive-step intake checks (Paykit
+    /// spec 6, "Continuous history"), from what Paykit holds between the client's calls,
+    /// keeping what only the client's own calls tell: a refusal its read made of a lower
+    /// floor against the mark it still holds.
+    pub(crate) fn sync_continuity(&self, continuity: crate::loss::Continuity) {
+        self.update_continuity(|kept| crate::loss::Continuity {
+            floor_refused_over: kept.floor_refused_over,
+            ..continuity
+        });
+    }
+
+    /// Change the continuity copy with `change`, inside a call of the client's: what the
+    /// client tells as it acts takes effect for every later step of the same read.
+    fn update_continuity(
+        &self,
+        change: impl FnOnce(crate::loss::Continuity) -> crate::loss::Continuity,
+    ) {
+        let mut kept = self
             .continuity
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = continuity;
+            .unwrap_or_else(PoisonError::into_inner);
+        *kept = change(*kept);
     }
 
     fn continuity(&self) -> crate::loss::Continuity {
@@ -2982,6 +2997,15 @@ impl Protocol for PaykitProtocol {
                 .map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))?;
             reply_peers.push(peer);
         }
+        // The loss counts from here, for every later step of the client's read: the
+        // replacement's records it reads next are judged with it (Paykit wire 5.6, Seen floor
+        // and permanence; Paykit spec 6, "Continuous history"). A later step only holds more
+        // with it; a read that fails before its commit leaves the copy to the next call's
+        // sync, from the client's own `identity.json`.
+        self.update_continuity(|kept| crate::loss::Continuity {
+            recovery_from: kept.recovery_from.max(Some(loss.lost_generation)),
+            ..kept
+        });
         let mut actions = LossActions {
             reply_peers,
             local: vec![local_write(
@@ -3037,6 +3061,21 @@ impl Protocol for PaykitProtocol {
             return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
                 self.settlement_id(endpoint, proof)
             });
+        }
+        if observation.record.collection == Collection::BlockFloor.name() {
+            // What the app has seen of the floor goes with the client's commit that takes
+            // it, its generation included (Paykit wire 5.6, Seen floor and permanence).
+            let Some(after) = crate::floor::observe(observation, context)? else {
+                return Ok(Vec::new());
+            };
+            self.update_continuity(|kept| crate::loss::Continuity {
+                floor_seen_in: after.seen_in,
+                floor_refused_over: None,
+                ..kept
+            });
+            return Ok(vec![after
+                .write()
+                .map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))?]);
         }
         let mut writes = crate::settlement_marks::observe(observation, context)?;
         writes.extend(crate::publish::history::observe(observation, context)?);
@@ -3290,16 +3329,27 @@ impl PaykitProtocol {
                 // floor refused has the same reason, which the floor's checks match to tell a
                 // lower write, ignored, from a write refused by any other rule
                 // (`crate::floor::FloorView`).
+                //
+                // The loss and the generation are what the client has told in this read so
+                // far (`provider_lost`, `observe_record`), and the verdict is kept for the
+                // steps after it: a lower floor refused against this mark
+                // (`Continuity::floor_refused_over`).
                 let continuity = self.continuity();
                 let lost_since = continuity.recovery_from.is_some_and(|lost| {
                     continuity
                         .floor_seen_in
                         .is_none_or(|seen_in| seen_in <= lost)
                 });
-                held.check_later_write(&later)
+                let refused = held
+                    .check_later_write(&later)
                     .err()
                     .filter(|_| !lost_since)
-                    .map(|_| LOWER_FLOOR.to_owned())
+                    .map(|_| LOWER_FLOOR.to_owned());
+                self.update_continuity(|kept| crate::loss::Continuity {
+                    floor_refused_over: refused.as_ref().map(|_| held.floor_ms),
+                    ..kept
+                });
+                refused
             }
             Collection::Allowances => {
                 let held = AllowanceRecord::read(seen, &own.identity).ok()?;
