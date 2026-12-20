@@ -295,9 +295,12 @@ impl Paykit {
         if !resume_possible(&declaration, super::declares_complete_history(&declaration)) {
             return Ok(false);
         }
+        // An app that kept the Allowance scope but not the execute scope can't execute it,
+        // so no resume is named needed (Paykit spec 3.2).
         if view.role != Some(AllowanceRole::Allower)
             || view.status != AllowanceStatus::Accepted
             || view.executor_app_id != Some(self.app_id())
+            || !self.holds("paykit_allowance_execute")
         {
             return Ok(false);
         }
@@ -423,13 +426,18 @@ impl Paykit {
         // for being behind the ledger, which a confirmation takes on: a history and a ledger
         // that don't reconcile, or a preparation left unmatched, leave usage unknown after
         // any confirmation, so none is offered (Paykit spec 8.3, Resuming the same executor).
+        // A base not established is answered only after the record and ledger checks, so a
+        // provider loss, a grant change, an inactive Allowance or a ledger not accepted that
+        // caused it reports as itself.
+        let mut not_established = false;
         let same_executor = match complete {
             Some(complete) if checkpoint.restored && checkpoint.resumed.is_none() => {
                 match Box::pin(self.executor_base_on_history(record, complete)).await? {
                     super::restore::HistoryBase::Verified => true,
                     super::restore::HistoryBase::Behind => false,
                     super::restore::HistoryBase::NotEstablished => {
-                        return no(Why::UsageNotEstablished)
+                        not_established = true;
+                        false
                     }
                 }
             }
@@ -582,6 +590,9 @@ impl Paykit {
         // ledger shown nor refused, leaves usage unknown after any confirmation: no resume is
         // offered, with or without a complete history (Paykit spec 8.3, Resuming the same
         // executor). The check reads only local state.
+        if not_established {
+            return no(Why::UsageNotEstablished);
+        }
         let Some(applied) =
             Box::pin(self.prepared_ledger(record, &accepted, &current, &exact_grant)).await?
         else {
