@@ -1280,8 +1280,8 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
-            // Its batch isn't carried by the restore, which the check after the read takes
-            // as a batch that never applied: the record is checked against the floor.
+            // Its batch isn't carried by the restore, so the check after the read finds it
+            // ended, and the record is checked by date against the floor the app holds.
             StateKey::FloorWaits(_) => {
                 state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
                 writes.push(LocalWrite::Put { key, value });

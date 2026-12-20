@@ -868,36 +868,6 @@ pub(crate) fn floor_applies(stored: &StoredMessage) -> bool {
     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring())
 }
 
-/// Where the note of a record opened while an own floor write was kept goes once the client
-/// answers what became of that write (Paykit wire 5.6, Rewriting the floor): `None` while it
-/// is still kept. The record is held only if it is dated before the floor that stood when it
-/// opened or before the floor the write wrote. A write that applied without lowering the floor
-/// leaves the higher of the two held, so the ordinary check against the floor decides (`fo/`).
-/// One that lowered it may have turned a check against the higher floor into one against the
-/// lower, so the record is settled as dated before the floor (`fh/`). One refused, dropped or
-/// no longer known, as after a restore, never applied: the ordinary check decides (`fo/`).
-pub(crate) fn floor_wait_resolved(
-    kept: bool,
-    applied: bool,
-    lowered: bool,
-) -> Option<&'static str> {
-    match (kept, applied, lowered) {
-        (true, _, _) => None,
-        (false, true, true) => Some(key::FLOOR_HELD),
-        _ => Some(key::FLOOR_OPENED),
-    }
-}
-
-/// Whether the floor held now is below the highest floor this app has seen, `seen`: an own
-/// write lowered it, as a rewrite below the loss bound does. A floor not known, or one that
-/// needs rewriting, lowered nothing the ordinary check doesn't hold already.
-pub(crate) fn floor_lowered(shared: SharedFloor, seen: Option<u64>) -> bool {
-    match (shared, seen) {
-        (SharedFloor::Known(held), Some(seen)) => held.is_none_or(|held| held < seen),
-        _ => false,
-    }
-}
-
 /// The floor as a list read takes it once for all its records ([`Paykit::floor_holds_with`]).
 pub(crate) struct FloorReads {
     shared: SharedFloor,
@@ -1460,37 +1430,30 @@ impl Paykit {
             .collect()
     }
 
-    /// Ask the client what became of the own floor write each record opened while it was kept
-    /// waits on (`fw/`), and move the note as that answers ([`floor_wait_resolved`]). The
-    /// answer comes from the client's kept batch, never from the marker the receive step
-    /// read; whether an applied write lowered the floor comes from what the app keeps: the
-    /// floor held now below the highest floor it has seen (`fk`).
+    /// Ask the client whether the own floor write each record opened while it was kept waits on
+    /// (`fw/`) has ended, and move the note of each that has to `fo/` (Paykit wire 5.6,
+    /// Rewriting the floor and Raising). The record is held only if it is dated before the
+    /// floor that stood when it opened or the floor the write wrote, and the floor this app
+    /// holds is already the higher of the two ([`shared_floor_of`] keeps the highest it has
+    /// seen), so the ordinary check against it decides, however the batch ended: applied,
+    /// refused, dropped, or no longer known, which can hide a write that applied. While the
+    /// client still keeps the batch, the note waits and the record is held. The answer comes
+    /// from the client's kept batch, never from the marker the receive step read.
     pub(crate) async fn resolve_floor_waits(&mut self) -> Result<()> {
         let waits = self.local_scan::<[u8; 16]>(key::FLOOR_WAITS).await?;
         if waits.is_empty() {
             return Ok(());
         }
-        let mut lowered = None;
         let mut tx = Tx::default();
         for (rest, batch) in waits {
-            let status = self.app.kept_batch(batch).await?;
-            let applied = matches!(
-                status,
-                Some(pubky_dispatch_client::app::KeptBatchStatus::Applied { .. })
-            );
-            if applied && lowered.is_none() {
-                let seen = self.floor_kept().await?.seen_ms;
-                lowered = Some(floor_lowered(self.shared_floor().await?, seen));
-            }
-            let kept = matches!(
-                status,
+            if matches!(
+                self.app.kept_batch(batch).await?,
                 Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
-            );
-            let Some(next) = floor_wait_resolved(kept, applied, lowered.unwrap_or(false)) else {
+            ) {
                 continue;
-            };
+            }
             tx.delete(&format!("{}{rest}", key::FLOOR_WAITS));
-            tx.put(&format!("{next}{rest}"), &true)?;
+            tx.put(&format!("{}{rest}", key::FLOOR_OPENED), &true)?;
         }
         self.local_commit(tx).await
     }
@@ -2135,7 +2098,7 @@ pub(crate) fn is_raise_unwritten(error: &crate::error::PaykitError) -> bool {
 /// ([`is_raise_unwritten`]), or still meeting `409 conflict` after its retry, no batch kept.
 /// The conflict refreshed the floor this app holds, never lowering it, and the raise owed
 /// holds what waits for it meanwhile; the raise is built anew at the next read (Paykit wire
-/// 5.6, Raising). A user's own unblock returns the conflict instead.
+/// 5.6, Raising). A user's own unblock retries once, then returns the conflict.
 pub(crate) fn is_raise_left_owed(error: &crate::error::PaykitError) -> bool {
     is_raise_unwritten(error)
         || (error.code() == Some(ErrorCode::Conflict) && error.kept_batch().is_none())
@@ -2144,44 +2107,6 @@ pub(crate) fn is_raise_left_owed(error: &crate::error::PaykitError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_floor_wait_resolved_by_what_became_of_the_write() {
-        // Still kept: it waits. Applied without lowering, refused, dropped or not known: the
-        // ordinary check decides. Applied and lowered: settled as dated before the floor.
-        assert_eq!(floor_wait_resolved(true, false, false), None);
-        assert_eq!(floor_wait_resolved(true, false, true), None);
-        assert_eq!(
-            floor_wait_resolved(false, true, false),
-            Some(key::FLOOR_OPENED)
-        );
-        assert_eq!(
-            floor_wait_resolved(false, true, true),
-            Some(key::FLOOR_HELD)
-        );
-        assert_eq!(
-            floor_wait_resolved(false, false, false),
-            Some(key::FLOOR_OPENED)
-        );
-        assert_eq!(
-            floor_wait_resolved(false, false, true),
-            Some(key::FLOOR_OPENED)
-        );
-    }
-
-    #[test]
-    fn test_floor_lowered_only_below_the_floor_seen() {
-        assert!(!floor_lowered(SharedFloor::Known(Some(70)), Some(70)));
-        assert!(!floor_lowered(SharedFloor::Known(Some(80)), Some(70)));
-        assert!(floor_lowered(SharedFloor::Known(Some(60)), Some(70)));
-        assert!(floor_lowered(SharedFloor::Known(None), Some(70)));
-        assert!(!floor_lowered(SharedFloor::Known(Some(60)), None));
-        assert!(!floor_lowered(SharedFloor::Rewrite(Some(70)), Some(80)));
-        assert!(!floor_lowered(
-            SharedFloor::Unknown(FloorUnknown::Unread),
-            Some(80)
-        ));
-    }
 
     /// The floor record as an app holds it: `content`, authenticated or not, divergent or not.
     fn held(content: RecordContent, authenticated: bool, divergent: bool) -> SharedRecord {

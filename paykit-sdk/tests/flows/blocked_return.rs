@@ -7265,6 +7265,18 @@ async fn automatic_outcome(
     (manual_only, paid)
 }
 
+/// The rail's pay calls for the attempt an automatic payment's outcome names, 0 for none.
+fn rail_calls(
+    w: &World,
+    paid: &std::result::Result<paykit_sdk::PayOutcome, paykit_sdk::PaykitError>,
+) -> u64 {
+    match paid {
+        Ok(paykit_sdk::PayOutcome::Pending { attempt_id, .. })
+        | Ok(paykit_sdk::PayOutcome::Paid { attempt_id, .. }) => w.rail.pay_calls(attempt_id),
+        _ => 0,
+    }
+}
+
 #[tokio::test]
 async fn test_blocked_return_refused_unblock_raise_leaves_later_requests_automatic() {
     // Paykit wire 5.6, Raising and Rewriting the floor: the wallet's unblock meets
@@ -7407,46 +7419,127 @@ async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settl
 }
 
 #[tokio::test]
-async fn test_blocked_return_request_past_a_kept_raise_paid_once_it_applies() {
+async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_once_it_ends() {
     // Paykit wire 5.6, Raising and Rewriting the floor: the wallet's unblock goes unanswered,
-    // so the client keeps its raise. A request signed past the floor that raise writes, plus
-    // the tolerance, opens while it is kept, and is held meanwhile. The raise then applies
-    // without lowering the floor, so the ordinary check decides: the request is paid
-    // automatically.
-    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
-    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
-        pubky_dispatch_client::testing::START_MS,
-    ));
-    let w = World::on_clocks(
-        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+    // so the client keeps its raise. Two requests open while it is kept, one signed before the
+    // floor that raise writes plus the tolerance and one past it; both are held meanwhile.
+    // Once the batch has ended, each is checked by date against the floor the wallet holds,
+    // however it ended: the raise applies; it applies but the wallet stops before its next
+    // check and is restored in place, the restore no longer knowing the batch; or it is
+    // refused, so no floor is written and both go.
+    let mut failures = Vec::new();
+    for end in ["applied", "applied then restored", "refused"] {
+        let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+        let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
             pubky_dispatch_client::testing::START_MS,
-        )),
-        Arc::clone(&shop_clock),
-    );
-    let mut wallet = contacts_wallet(&w, store()).await;
-    let mut shop = w.shop().await;
-    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
-    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
-    wallet.receive(None).await.unwrap();
-    unanswer_next(&w);
-    let kept = wallet.unblock(&w.carol_id()).await;
-    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
-    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
-    unanswer_next(&w);
-    let _ = wallet.receive(None).await;
-    let held = wallet
-        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
-        .await
-        .outcome;
-    for _ in 0..2 {
+        ));
+        let w = World::on_clocks(
+            Arc::new(pubky_dispatch_client::clock::TestClock::new(
+                pubky_dispatch_client::testing::START_MS,
+            )),
+            Arc::clone(&shop_clock),
+        );
+        let storage = store();
+        let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+        wallet.app_mut().deny(&w.carol_id()).await.unwrap();
         wallet.receive(None).await.unwrap();
+        unanswer_next(&w);
+        let _ = wallet.unblock(&w.carol_id()).await;
+        let before = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+        let past = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+        unanswer_next(&w);
+        let _ = wallet.receive(None).await;
+        let notes = wallet
+            .app()
+            .protocol_scan("paykit", b"fw/")
+            .await
+            .unwrap()
+            .len();
+        let held = wallet
+            .pay_request_automatically(&past, paykit_sdk::PayOptions::default())
+            .await
+            .outcome;
+        let mut wallet = match end {
+            "applied" => {
+                for _ in 0..2 {
+                    wallet.receive(None).await.unwrap();
+                }
+                wallet
+            }
+            "applied then restored" => {
+                // A write of the client's own sends the kept batch first, and it applies,
+                // with no check of Paykit's after it: the notes still wait.
+                wallet.app_mut().invite(&w.carol_id()).await.unwrap();
+                let waiting = wallet
+                    .app()
+                    .protocol_scan("paykit", b"fw/")
+                    .await
+                    .unwrap()
+                    .len();
+                let applied = wallet
+                    .app()
+                    .protocol_get("paykit", b"fb")
+                    .await
+                    .unwrap()
+                    .is_none();
+                if waiting != 2 || !applied {
+                    failures.push(format!(
+                        "{end}: {waiting} notes before the restore, applied {applied}"
+                    ));
+                }
+                let backup = wallet.backup().await.unwrap();
+                drop(wallet);
+                let mut restored = Box::pin(Paykit::restore(
+                    w.env(&w.alice, Arc::clone(&storage)),
+                    PaykitConfig::default(),
+                    &backup,
+                    Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+                    w.timer(),
+                ))
+                .await
+                .unwrap();
+                crate::common::finish_listing(&mut restored).await;
+                restored.receive(None).await.unwrap();
+                Box::pin(restored.reconcile()).await.unwrap();
+                Box::pin(restored.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new()))
+                    .await
+                    .unwrap();
+                restored.receive(None).await.unwrap();
+                restored
+            }
+            _ => {
+                conflict_next(&w, 1);
+                for _ in 0..2 {
+                    let _ = wallet.receive(None).await;
+                }
+                wallet
+            }
+        };
+        let floor = shared_floor(&wallet).await;
+        let (before_manual, before_paid) = automatic_outcome(&mut wallet, &before).await;
+        let (past_manual, past_paid) = automatic_outcome(&mut wallet, &past).await;
+        let before_calls = rail_calls(&w, &before_paid);
+        let past_calls = rail_calls(&w, &past_paid);
+        let floor_written = end != "refused";
+        if notes != 2
+            || held.is_ok()
+            || floor.is_some() != floor_written
+            || before_manual != floor_written
+            || (before_calls == 0) == !floor_written
+            || past_manual
+            || past_calls == 0
+        {
+            failures.push(format!(
+                "{end}: notes {notes}, held {held:?}, floor {floor:?}, before manual_only \
+                 {before_manual} {before_paid:?} calls {before_calls}, past manual_only \
+                 {past_manual} {past_paid:?} calls {past_calls}"
+            ));
+        }
     }
-    let floor = shared_floor(&wallet).await;
-    let (manual_only, paid) = automatic_outcome(&mut wallet, &later).await;
-    assert!(
-        held.is_err() && floor.is_some() && !manual_only && paid.is_ok(),
-        "kept {kept:?}, held {held:?}, floor {floor:?}, manual_only {manual_only}, {paid:?}"
-    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
