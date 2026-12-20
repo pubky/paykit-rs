@@ -532,9 +532,11 @@ impl Rail for HostRail {
     /// and another own wallet in this process checking the attempt before a new payment of
     /// its obligation, which a late `Paid` stops (Paykit spec 7.1, No new attempt once paid).
     /// Reading it never removes it: only the maker's settle lets it go, once the maker's
-    /// journal records the attempt (`wallet::settle`, `Flights::recorded`). One kept for
-    /// another maker, or one whose `pay` runs again, is not given here. While the host's `pay`
-    /// runs, its own answer is `Pending`.
+    /// journal records the attempt (`wallet::settle`, `Flights::recorded`), or, for a kept
+    /// `Failed`, a new handoff of the attempt by the maker, whose own answer replaces it; a new
+    /// handoff by the maker is answered with a kept `Paid` instead of a second `pay`. One kept
+    /// for another maker, or one whose `pay` runs again, is not given here. While the host's
+    /// `pay` runs, its own answer is `Pending`.
     fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
         let attempt = id.to_text();
         // The host's `pay` still running is the handoff's own answer: pending, which its late
