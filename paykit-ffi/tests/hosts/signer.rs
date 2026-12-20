@@ -8,7 +8,12 @@ pub(super) async fn serving(world: &World, name: &str) -> Result<Signer, Box<dyn
     let origin = format!("https://{name}.payments.test");
     world.add_dispatch(&origin, &[&id]).await?;
     let mut env = world.signer_env(&id, Arc::new(MemoryStore::new()))?;
-    env.protocols = Protocols::new(vec![Arc::new(paykit_lib::signer::PaykitProtocol)])?;
+    // It knows `swap` beside Paykit, as the bindings' own signer does; knowing a protocol
+    // grants nothing.
+    env.protocols = Protocols::new(vec![
+        Arc::new(paykit_lib::signer::PaykitProtocol),
+        Arc::new(swap_protocol::SwapSignerProtocol),
+    ])?;
     let mut signer = Signer::create(env, world.keyring(&id)?, &origin).await?;
     signer.resume().await?;
     Ok(signer)
