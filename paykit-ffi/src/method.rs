@@ -503,11 +503,17 @@ impl Rail for HostRail {
     fn payment(&self, id: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         Box::pin(async move {
             let attempt = id.to_text();
-            // In flight at the host: the host is not asked while its `pay` runs, and nothing
-            // is answered in its history's name. The running `pay` is the handoff's own
-            // answer, given by `handoff_answer`.
+            // In flight at the host: the host is not asked while its `pay` runs, so its history
+            // can't answer now, which is never "it lists nothing": that would read as the
+            // payment never made, and a resume keeps the answer for its later steps. The
+            // running `pay` is the handoff's own answer, `Pending`, given by `handoff_answer`
+            // (Paykit spec 7.2).
             if self.flights.in_flight(&attempt) {
-                return Ok(None);
+                return Err(RailError::Unavailable(
+                    "the host's pay for this attempt is still running; its history is not \
+                     asked meanwhile"
+                        .into(),
+                ));
             }
             // The host's lookup answers, never the late answer of its own `pay`: that one is
             // the method's answer to the handoff, given only by `handoff_answer`, and is no

@@ -2263,6 +2263,19 @@ fn strength(outcome: Option<&RailOutcome>) -> u8 {
     }
 }
 
+/// How [`Paykit::method_answer`] looks up the method's history of this app's attempt in a
+/// resume (Paykit spec 7.2: at most once per entry per resume).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lookup {
+    /// A step of the attempt's follow-up: the answer this resume got already, if any, else a
+    /// lookup kept for the rest of the resume.
+    Once,
+    /// A check that decides a write: asked afresh, and kept for the follow-up's later steps.
+    FreshKept,
+    /// Asked afresh and not kept: an attempt not in this resume's follow-up.
+    Fresh,
+}
+
 /// What a lookup of the method's history gave ([`combined`]).
 pub(crate) enum History {
     /// Not read: the own answer is `Paid`, or the method declares no history to read
@@ -2277,14 +2290,17 @@ pub(crate) enum History {
 /// The method's answer from its own answer to the handoff, `own`, and what its history gave,
 /// `history` ([`Paykit::method_answer`]): the stronger of the two ([`strength`]), the own
 /// answer on a tie. A `Paid` from the history is history, with the restore checks that apply
-/// to it ([`Paykit::verdict`]). A history that was to be read and couldn't be is no
-/// answer, whatever the own answer: it may show the payment made or running, so the read's
-/// error is returned and the payment stays open for the caller, nothing weaker written in
-/// its place (Paykit spec 7.2).
+/// to it ([`Paykit::verdict`]). A history that was to be read and couldn't be, or that the
+/// method didn't ask now, such as while the handoff's own call still runs, is never read as
+/// listing nothing. Beside the method's own `Pending` the payment is running, which writes
+/// nothing; beside any other own answer it is no answer: the history may show the payment
+/// made or running, so the read's error is returned and the payment stays open for the
+/// caller, nothing weaker written in its place (Paykit spec 7.2).
 ///
 /// | Own | History | Answer | Own |
 /// |---|---|---|---|
-/// | any | unreadable | the read's error | - |
+/// | `Pending` | unreadable | `Pending` | yes |
+/// | none / `Failed` | unreadable | the read's error | - |
 /// | `Paid` | not read | `Paid` | yes |
 /// | any, no history declared | not read | the own, none without one | yes, with one |
 /// | none / `Pending` / `Failed`, a history declared | read | the stronger, `Paid` over `Pending` over `Failed` over none | the own on a tie |
@@ -2295,6 +2311,7 @@ fn combined(
     let read = match history {
         History::Unread => None,
         History::Read(read) => Some(read),
+        History::Unreadable(_) if matches!(own, Some(RailOutcome::Pending)) => None,
         History::Unreadable(error) => return Err(error),
     };
     let history = match &read {
@@ -7427,12 +7444,13 @@ impl Paykit {
         }
         let attempt = entry.attempt()?;
         let verdict = self
-            .verdict(
+            .verdict_by(
                 attempt,
                 self.app_id(),
                 &entry.obligation,
                 entry.restored_for_history(),
                 entry.handoff_journaled_at(),
+                Lookup::FreshKept,
             )
             .await?;
         match verdict {
@@ -8345,16 +8363,18 @@ impl Paykit {
         &self,
         attempt_id: AttemptId,
         maker: [u8; 16],
-        once: bool,
+        lookup: Lookup,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
         let history = if reads_history(own.as_ref(), self.rail.declaration().history) {
             // The follow-up of this app's attempt asks the history at most once per resume:
-            // asked already in this resume, by a step of the follow-up or by the Allowance
-            // ledger's own lookups, it takes that answer, a failed lookup's error included,
-            // and is asked again at the next resume (`once`; Paykit spec 7.2).
-            let once = once && maker == self.app_id();
-            let cached = if once {
+            // asked already in this resume, by a step of the follow-up, the check before a
+            // `failed` over `unknown` or the Allowance ledger's own lookups, it takes that
+            // answer, a failed lookup's error included, and is asked again at the next resume
+            // (Paykit spec 7.2). The check before a write asks afresh, and its answer then
+            // stands for the follow-up's later steps ([`Lookup`]).
+            let own_app = maker == self.app_id();
+            let cached = if own_app && lookup == Lookup::Once {
                 self.resume_lookups.get(&attempt_id)
             } else {
                 None
@@ -8363,7 +8383,7 @@ impl Paykit {
                 Some(read) => read,
                 None => {
                     let read = self.rail.payment_by(attempt_id, maker).await;
-                    if once {
+                    if own_app && lookup != Lookup::Fresh {
                         self.resume_lookups.note(attempt_id, read.clone());
                     }
                     read
@@ -8399,7 +8419,28 @@ impl Paykit {
         restored: bool,
         journaled_at_ms: Option<u64>,
     ) -> Result<Verdict> {
-        let answer = self.method_answer(attempt_id, maker, false).await;
+        self.verdict_by(
+            attempt_id,
+            maker,
+            obligation,
+            restored,
+            journaled_at_ms,
+            Lookup::Fresh,
+        )
+        .await
+    }
+
+    /// [`Paykit::verdict`], with the history looked up as `lookup` says.
+    async fn verdict_by(
+        &mut self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+        obligation: &[u8; 32],
+        restored: bool,
+        journaled_at_ms: Option<u64>,
+        lookup: Lookup,
+    ) -> Result<Verdict> {
+        let answer = self.method_answer(attempt_id, maker, lookup).await;
         let own = maker == self.app_id();
         self.verdict_on(
             attempt_id,
@@ -8428,14 +8469,13 @@ impl Paykit {
         restored: bool,
         journaled_at_ms: Option<u64>,
     ) -> Result<Verdict> {
-        let answer = self.method_answer(attempt_id, maker, true).await;
-        let own = maker == self.app_id();
-        self.verdict_on(
+        self.verdict_by(
             attempt_id,
-            answer,
-            own.then_some(obligation),
+            maker,
+            obligation,
             restored,
             journaled_at_ms,
+            Lookup::Once,
         )
         .await
     }
@@ -8459,7 +8499,10 @@ impl Paykit {
             .as_ref()
             .is_some_and(JournalEntry::restored_for_history);
         let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
-        let answer = match self.method_answer(attempt_id, self.app_id(), true).await {
+        let answer = match self
+            .method_answer(attempt_id, self.app_id(), Lookup::Once)
+            .await
+        {
             Ok(answer) => answer,
             Err(error) => return Ok(Err(error)),
         };
@@ -8522,6 +8565,22 @@ impl Paykit {
                 .await?;
         }
         Ok(judged.verdict)
+    }
+
+    /// Keep that the method's history listed `attempt`, this app's attempt on the claim
+    /// `obligation`, for an attempt the journal holds ([`AttemptFacts::history_listed`]): read
+    /// from a complete history rather than a verdict ([`Paykit::keep_seen`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn keep_history_listed(
+        &mut self,
+        attempt: &AttemptId,
+        obligation: &[u8; 32],
+    ) -> Result<()> {
+        let held = self.attempt_facts(attempt).await?;
+        self.keep_seen(attempt, obligation, held, false, true).await
     }
 
     /// Keep beside this app's attempt what the method's answer showed of it: the doubt a

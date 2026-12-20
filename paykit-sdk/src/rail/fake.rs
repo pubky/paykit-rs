@@ -68,6 +68,7 @@ struct Paid {
 struct Inner {
     payments: BTreeMap<AttemptId, Paid>,
     history_payer: Option<[u8; 32]>,
+    complete_beside_retention: bool,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
     handoff_answers: BTreeMap<AttemptId, RailOutcome>,
@@ -180,6 +181,13 @@ impl FakeRail {
     /// The test wallet routes all of that payer's manual and automatic handoffs here.
     pub fn set_history_payer(&self, payer: [u8; 32]) {
         self.lock().history_payer = Some(payer);
+    }
+
+    /// Supply the payer's complete history ([`Rail::allowance_history`]) even while the
+    /// declaration gives the lookup's history a retention, as a wallet whose complete history
+    /// comes from a store of its own does.
+    pub fn keep_complete_history_beside_retention(&self) {
+        self.lock().complete_beside_retention = true;
     }
 
     /// Keep answering a lookup of `key` ([`crate::rail::Rail::payment`]) with its current
@@ -801,7 +809,7 @@ impl Rail for FakeRail {
         let complete = inner.history_payer == Some(payer)
             && declaration.history
             && declaration.history_survives_restore
-            && declaration.history_retention_ms.is_none()
+            && (declaration.history_retention_ms.is_none() || inner.complete_beside_retention)
             && inner.forgotten.is_empty()
             && !inner.lost_handoff;
         let history = complete.then(|| {
