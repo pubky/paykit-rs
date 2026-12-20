@@ -1,6 +1,6 @@
 //! Check the ordinary direct successor of the backed-up executor ledger (Paykit spec 8.3).
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 use paykit_lib::allowances::{
     check_successor, usage, AllowanceTerms, ClaimState, CompactedFailed, EntryOutcome, Ledger,
@@ -1199,6 +1199,18 @@ impl Paykit {
         let Some(inventory) = inventory else {
             return Ok(None);
         };
+        // The complete history lists these attempts: each one this installation journaled is
+        // never handed off again, as wherever the method's history shows this app's attempt
+        // (Paykit spec 7.2, No second execution). Own lookups went through the verdict, which
+        // keeps it there.
+        if !own_lookups {
+            let listed: HashSet<_> = inventory.iter().map(|d| d.attempt_id).collect();
+            for (id, obligation) in ledger_attempts(&ledger) {
+                if listed.contains(&id) {
+                    self.keep_history_listed(&id, &obligation).await?;
+                }
+            }
+        }
         let mut compactions: Vec<_> = if ledger.count == 0 {
             Vec::new()
         } else {
