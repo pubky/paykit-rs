@@ -32,8 +32,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   last read, and commits only when both reads are at one signed head, judging
   its figures at the service time of that read; a change landing after it is
   refused at the payment. `AllowanceView::resume_needed` is false for a payment
-  method without lasting history, for which no resume is offered (Paykit spec
-  8.3, Resuming on confirmation).
+  method without lasting history, for which no resume is offered. A restore in
+  place over an installation that confirmed a resume keeps that confirmation
+  and asks again, rather than losing the executor's state (Paykit spec 8.3,
+  Resuming on confirmation; 7.2, What a restore loses).
 - An Allowance resumes after a phone restore on one confirmation by the
   user (Paykit spec 8.3, Resuming on confirmation). Without a complete
   payment history from the wallet, a restored executor now refuses with

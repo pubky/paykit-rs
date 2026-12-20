@@ -334,7 +334,17 @@ impl ExecutorHistory {
             return None;
         }
         verified.sort_by_key(|(_, accepted)| accepted.application.revision);
-        for pair in verified.windows(2) {
+        // A copy holding a confirmed resume took the ledger it read then as its kept version,
+        // on its user's confirmation rather than by stepping from an earlier copy: the copies
+        // ordered before it need not lead to it step by step, and give only what their own
+        // confirmations counted spent, below. A restore in place over that installation keeps
+        // the confirmation as protective state and asks again (Paykit spec 8.3, Resuming on
+        // confirmation; 7.2, What a restore loses).
+        let anchor = verified
+            .iter()
+            .rposition(|(source, _)| source.resumed.is_some())
+            .unwrap_or(0);
+        for pair in verified.get(anchor..)?.windows(2) {
             let (older, a) = &pair[0];
             let (_, b) = &pair[1];
             let Body::AllowanceProposal(proposed) = a.record.proposal.body() else {
