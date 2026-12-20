@@ -1219,6 +1219,11 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        // The continuity copy starts from `fk`, so a read of the floor before the first
+        // observation of it judges with what the app has seen (Paykit wire 5.6, Seen floor
+        // and permanence).
+        let seen_in = self.floor_kept().await?.seen_in;
+        self.protocol.keep_floor_seen(seen_in, None);
         self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
