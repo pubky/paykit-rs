@@ -7,6 +7,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- Wallet bindings: `NativeWallet::allowance_resume` and
+  `NativeWallet::confirm_allowance_resume` expose the Allowance resume after
+  a restore, with the records `AllowanceResumeOffer`, the opaque
+  `AllowanceResumeToken`, and the enums `AllowanceResume`,
+  `ResumeUnavailable` and `ResumeOutcome`; `AllowanceView` gains
+  `resume_needed` (Paykit spec 8.3, Resuming on confirmation).
 - The Allowance resume after a restore also covers a restore that isn't
   clean: `AllowanceResumeOffer::confirms_allowance` tells the host to say the
   backup may be older than an end, and the same confirmation lifts the

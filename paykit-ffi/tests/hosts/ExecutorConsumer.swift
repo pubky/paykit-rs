@@ -32,6 +32,13 @@ private func checkExecutorCheckout(
             precondition(field == "user_confirmed")
         }
         try await wallet.confirmAllowanceExecutor(hold: view.hold, userConfirmed: true)
+        precondition(!view.resumeNeeded)
+        // Never restored: no resume waits for the user (Paykit spec 8.3, Resuming on
+        // confirmation).
+        guard case .notOffered(let reason) = try await wallet.allowanceResume(record: record),
+              reason == .notHeld else {
+            preconditionFailure("a resume offered to a wallet never restored")
+        }
         let request = try await fixture.sendCheckout()
         try await wallet.finishReceive()
         let result = try await wallet.payUnderAllowance(id: request, allowance: record)

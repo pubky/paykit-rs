@@ -416,6 +416,25 @@ pub struct AllowanceUsage {
     pub released: u64,
 }
 
+impl From<&paykit_lib::allowances::Usage> for AllowanceUsage {
+    fn from(usage: &paykit_lib::allowances::Usage) -> Self {
+        Self {
+            lifetime: usage.lifetime().as_str().into(),
+            periods: usage
+                .periods()
+                .iter()
+                .map(|period| AllowancePeriodUsage {
+                    amount: period.amount().as_str().into(),
+                    count: period.count(),
+                })
+                .collect(),
+            reserved: usage.reserved(),
+            spent: usage.spent(),
+            released: usage.released(),
+        }
+    }
+}
+
 /// Usage under one period limit from the original signed terms.
 #[derive(uniffi::Record)]
 pub struct AllowancePeriodUsage {
@@ -441,20 +460,7 @@ impl NativeWallet {
                 Ok(app
                     .reconcile_allowance(&record)
                     .await?
-                    .map(|usage| AllowanceUsage {
-                        lifetime: usage.lifetime().as_str().into(),
-                        periods: usage
-                            .periods()
-                            .iter()
-                            .map(|period| AllowancePeriodUsage {
-                                amount: period.amount().as_str().into(),
-                                count: period.count(),
-                            })
-                            .collect(),
-                        reserved: usage.reserved(),
-                        spent: usage.spent(),
-                        released: usage.released(),
-                    }))
+                    .map(|usage| AllowanceUsage::from(&usage)))
             })
         })
         .await

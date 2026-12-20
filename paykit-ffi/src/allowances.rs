@@ -331,6 +331,10 @@ pub struct AllowanceView {
     pub confirmation_needed: bool,
     /// The original hold for this view and its confirmation (Paykit spec 8.3).
     pub hold: Arc<AllowanceHold>,
+    /// Whether this app executes the Allowance and was restored without a resume confirmed
+    /// since: read `allowance_resume` for the offer or why there is none (Paykit spec 8.3,
+    /// Resuming on confirmation).
+    pub resume_needed: bool,
     /// Whether the counterparty is blocked, when the deny list is known (Paykit spec 8.1).
     pub blocked: Option<bool>,
 }
@@ -349,6 +353,7 @@ impl From<sdk::AllowanceView> for AllowanceView {
             consented: view.consented,
             confirmation_needed: view.confirmation_needed,
             hold: Arc::new(AllowanceHold(view.hold)),
+            resume_needed: view.resume_needed,
             blocked: view.blocked,
         }
     }

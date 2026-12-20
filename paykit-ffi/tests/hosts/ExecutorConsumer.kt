@@ -35,6 +35,12 @@ private suspend fun checkExecutorCheckout(
                 check(error.field == "user_confirmed")
             }
             wallet.confirmAllowanceExecutor(view.hold, true)
+            check(!view.resumeNeeded)
+        }
+        // Never restored: no resume waits for the user (Paykit spec 8.3, Resuming on
+        // confirmation).
+        wallet.allowanceResume(record).use { resume ->
+            check(resume is AllowanceResume.NotOffered && resume.reason == ResumeUnavailable.NOT_HELD)
         }
         val request = fixture.sendCheckout()
         wallet.finishReceive()
