@@ -275,6 +275,9 @@ mod backup_bytes {
         Ok((app, taken_service_ms))
     }
 
+    /// The member of the client's `AppBackup` that holds the service time the backup verified.
+    const TAKEN_SERVICE_MS: &str = "taken_service_ms";
+
     fn unread() -> AppError {
         AppError::InvalidData("the backup doesn't read".into())
     }
@@ -299,6 +302,7 @@ mod backup_bytes {
                 inner: visitor,
                 version: self.version,
                 taken_service_ms: self.taken_service_ms,
+                taken_service_position: None,
             })
         }
 
@@ -311,6 +315,9 @@ mod backup_bytes {
         where
             V: Visitor<'de>,
         {
+            // The positional form lists the members in the order the client's `AppBackup`
+            // declares them, which a new member can change: take the position from that list.
+            let taken_service_position = fields.iter().position(|field| *field == TAKEN_SERVICE_MS);
             self.inner.deserialize_struct(
                 name,
                 fields,
@@ -318,6 +325,7 @@ mod backup_bytes {
                     inner: visitor,
                     version: self.version,
                     taken_service_ms: self.taken_service_ms,
+                    taken_service_position,
                 },
             )
         }
@@ -333,6 +341,7 @@ mod backup_bytes {
         inner: V,
         version: &'a mut Option<u32>,
         taken_service_ms: &'a mut Option<u64>,
+        taken_service_position: Option<usize>,
     }
 
     impl<'de, V> Visitor<'de> for CaptureVisitor<'_, V>
@@ -365,6 +374,7 @@ mod backup_bytes {
                 inner: seq,
                 version: self.version,
                 taken_service_ms: self.taken_service_ms,
+                taken_service_position: self.taken_service_position,
                 position: 0,
             })
         }
@@ -374,6 +384,7 @@ mod backup_bytes {
         inner: A,
         version: &'a mut Option<u32>,
         taken_service_ms: &'a mut Option<u64>,
+        taken_service_position: Option<usize>,
         position: usize,
     }
 
@@ -399,7 +410,7 @@ mod backup_bytes {
                         .map(Some)
                         .map_err(de::Error::custom)
                 }
-                33 => {
+                position if Some(position) == self.taken_service_position => {
                     let Some(time) = self.inner.next_element::<Option<u64>>()? else {
                         return Ok(None);
                     };
@@ -447,7 +458,7 @@ mod backup_bytes {
             };
             self.field = match key.as_str() {
                 "v" => Field::Version,
-                "taken_service_ms" => Field::TakenServiceMs,
+                TAKEN_SERVICE_MS => Field::TakenServiceMs,
                 _ => Field::Other,
             };
             seed.deserialize(de::value::StringDeserializer::new(key))
@@ -765,6 +776,9 @@ pub struct Paykit {
     /// The payees' Dispatch lookups still running after their grace: an answer that arrives
     /// before money moves is still used (Paykit spec 4).
     pub(crate) lookups: HashMap<[u8; 32], KeptLookup>,
+    /// The method lookups a resume made, by attempt, while it runs: each attempt is asked
+    /// at most once per resume (Paykit spec 7.2). Empty outside a resume.
+    pub(crate) resume_lookups: crate::executor::ResumeLookups,
     /// The last payable public records and the source observations covering their reads.
     pub(crate) last_public_read: Option<crate::app_records::PublicRead>,
     pub(crate) config: PaykitConfig,
@@ -890,6 +904,7 @@ impl Paykit {
             rail,
             timer,
             lookups: HashMap::new(),
+            resume_lookups: Default::default(),
             last_public_read: None,
             config,
             first_read_done: false,
@@ -1625,18 +1640,24 @@ impl Paykit {
             }
             Err(error) => return Err(error.into()),
         };
-        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
-        if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
-            self.own_record_read_owed = false;
-        }
         // Keep a durable Paykit-side mark for any obligation whose claim was just observed
         // SETTLED in the feed or claim reread so a later recreated FREE claim cannot erase it
-        // (Paykit spec 7.2, Kept proofs).
+        // (Paykit spec 7.2, Kept proofs). First after the read: the client tells a claim's
+        // change once, in this report, and keeps its view settled, so a step that fails before
+        // this would lose the mark for good.
         for event in &report.events {
             if let AppEvent::ClaimChanged { claim_key } = event {
                 self.keep_settled_mark(claim_key).await?;
             }
         }
+        // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
+        if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
+            self.own_record_read_owed = false;
+        }
+        // Taken from the read itself, before any later step of this receive can finish the
+        // client's listing (`Paykit::list_records`) and with it the only mark of what the read
+        // skipped (`Paykit::mark_lists_behind_if_untold`). Neither step above lists.
+        Box::pin(self.mark_lists_behind_if_untold(&report)).await?;
         // A deny change or gap the read told takes effect before the sends that follow it.
         on_heap(|| self.take_learned_lists()).await?;
         // A successful call can stop while keys or a listing wait, before any page.
@@ -1690,6 +1711,34 @@ impl Paykit {
     async fn after_read(&mut self, read: ReadResult) -> Result<ReceiveSummary> {
         let summary = on_heap(|| self.after_read_steps(read)).await?;
         Ok(summary.with_record_latch(self.own_record_unknown))
+    }
+
+    /// Mark this app's copy of the lists behind the client's (`lf`) when the read that gave
+    /// `report` may have left untold a deny list gap or change the client owes this app,
+    /// which reads the lists, as after a read of the lists the host made through the client:
+    /// a stored request is then judged only on the lists read again (Paykit spec 8.1, "When
+    /// it is judged"; `open_requests.rs`).
+    ///
+    /// The client tells what it owes about the lists only on a read that goes past its
+    /// listing and its owed calls: not on one that stopped (an owed call or the gap held, or
+    /// the app no longer current here), nor on one whose listing is unfinished or waits for a
+    /// scope key, which leaves a listing owed and the read unstopped. The client keeps no
+    /// public mark of an owed gap, so these two are what is known, and only right after the
+    /// read: a listing this app finishes later in the receive settles the owed listing and
+    /// leaves the gap untold until the next read. A read that returned an error gives no
+    /// report, and no stored request is judged on it.
+    ///
+    /// Written under a certificate Paykit refuses too, as a deny list gap the client tells
+    /// marks the copy whatever the certificate (`deny_list_gap`): the mark only makes a
+    /// stored request wait for a read of the lists, which itself waits for a certificate
+    /// Paykit takes, and keeping it makes sure the copy isn't trusted once one comes.
+    async fn mark_lists_behind_if_untold(&mut self, report: &ReceiveReport) -> Result<()> {
+        if crate::receive::reads_lists(self.app.cert().scopes())
+            && (report.stopped || self.app.listing_owed().await?)
+        {
+            self.local_put(key::FLAGGED_BEHIND, &true).await?;
+        }
+        Ok(())
     }
 
     /// The steps of [`Paykit::after_read`].

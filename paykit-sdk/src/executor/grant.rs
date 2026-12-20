@@ -85,8 +85,10 @@ impl Paykit {
     /// for an Allowance the user confirmed before it, this writes its grant again at the
     /// current generation; automatic payments under it don't resume in this version, which
     /// doesn't repair its usage (Paykit spec 8.3, "After provider loss").
-    /// This app can renew held consent against its own already incorporated ledger. A
-    /// restored or unrecognized later ledger requires complete wallet history.
+    /// This app can renew held consent against its own already incorporated ledger. A later
+    /// ledger needs verified usage: the payer's complete wallet history, or, for an executor
+    /// never restored, its own method's lookups; a restored executor needs the complete
+    /// history (Paykit spec 8.3, Own lookups outside a restore).
     ///
     /// # Errors
     ///
@@ -220,7 +222,8 @@ impl Paykit {
             }
             // A missed inbox entry can hold an already handed off attempt. The user can
             // renew its consent against the exact ledger this installation incorporated.
-            // Every new reservation still needs the method's complete history.
+            // Every new reservation still needs verified usage: the method's complete history,
+            // or, for an executor never restored, its own lookups (Paykit spec 8.3).
             let renews_known_consent = matches!(
                 consent.consent,
                 Consent::Held {

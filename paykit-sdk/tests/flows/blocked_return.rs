@@ -39,63 +39,74 @@ fn assert_backup_error(bytes: &[u8], expected: &str) {
     assert_paykit_backup_error(bytes, expected);
 }
 
+/// The members of the client's `AppBackup`, in the order its positional form lists them.
+const BACKUP_FIELDS: [&str; 48] = [
+    "v",
+    "meta",
+    "keys",
+    "cert",
+    "cert_evidence",
+    "record",
+    "accepted",
+    "naming",
+    "naming_part",
+    "scope_keys",
+    "own_doc",
+    "receive_keys",
+    "known",
+    "rotation",
+    "device",
+    "cursor",
+    "chain",
+    "chain_at",
+    "chain_batches",
+    "departed",
+    "bundle",
+    "stored_next",
+    "waiting",
+    "deletions",
+    "put_backs",
+    "record_settlements",
+    "peers",
+    "loss_lists",
+    "loss_answers",
+    "finished_list_upload",
+    "duties",
+    "duties_left_behind",
+    "cert_refused",
+    "taken_ms",
+    "taken_service_ms",
+    "outbox",
+    "outbox_left_out",
+    "held_counterparties",
+    "held_messages",
+    "restore_held_messages",
+    "record_expiries",
+    "record_members",
+    "record_changes",
+    "layers",
+    "beyond_cursor",
+    "owed",
+    "seen_marks",
+    "seen_marks_incomplete",
+];
+
+/// The position of `field` in the positional form of a backup.
+fn backup_position(field: &str) -> usize {
+    BACKUP_FIELDS
+        .iter()
+        .position(|name| *name == field)
+        .unwrap()
+}
+
 fn backup_sequence(encoded: &serde_json::Value) -> serde_json::Value {
-    const FIELDS: [&str; 47] = [
-        "v",
-        "meta",
-        "keys",
-        "cert",
-        "record",
-        "accepted",
-        "naming",
-        "naming_part",
-        "scope_keys",
-        "own_doc",
-        "receive_keys",
-        "known",
-        "rotation",
-        "device",
-        "cursor",
-        "chain",
-        "chain_at",
-        "chain_batches",
-        "departed",
-        "bundle",
-        "stored_next",
-        "waiting",
-        "deletions",
-        "put_backs",
-        "record_settlements",
-        "peers",
-        "loss_lists",
-        "loss_answers",
-        "finished_list_upload",
-        "duties",
-        "duties_left_behind",
-        "cert_refused",
-        "taken_ms",
-        "taken_service_ms",
-        "outbox",
-        "outbox_left_out",
-        "held_counterparties",
-        "held_messages",
-        "restore_held_messages",
-        "record_expiries",
-        "record_members",
-        "record_changes",
-        "layers",
-        "beyond_cursor",
-        "owed",
-        "seen_marks",
-        "seen_marks_incomplete",
-    ];
     let object = encoded.as_object().unwrap();
     serde_json::Value::Array(
-        FIELDS
+        BACKUP_FIELDS
             .into_iter()
             .map(|field| {
                 object.get(field).cloned().unwrap_or_else(|| match field {
-                    "accepted" | "beyond_cursor" => serde_json::Value::Null,
+                    "cert_evidence" | "accepted" | "beyond_cursor" => serde_json::Value::Null,
                     "record_changes" => serde_json::json!({ "accepts": null, "policies": {} }),
                     _ => serde_json::json!([]),
                 })
@@ -1540,9 +1551,13 @@ async fn test_blocked_return_marks_and_widenings_dated_past_the_backup_bounded_a
 
     let wrong = pubky_dispatch_client::app::SCHEMA_VERSION.saturating_add(1);
     let sequence = backup_sequence(&map);
-    assert_eq!(sequence[32], serde_json::Value::from(device_ms));
-    assert_eq!(sequence[33], serde_json::Value::from(service_ms));
-    assert_ne!(sequence[32], sequence[33]);
+    let (taken, taken_service) = (
+        backup_position("taken_ms"),
+        backup_position("taken_service_ms"),
+    );
+    assert_eq!(sequence[taken], serde_json::Value::from(device_ms));
+    assert_eq!(sequence[taken_service], serde_json::Value::from(service_ms));
+    assert_ne!(sequence[taken], sequence[taken_service]);
     let sequence_bytes = serde_json::to_vec(&sequence).unwrap();
     let _: pubky_dispatch_client::app::AppBackup = serde_json::from_slice(&sequence_bytes).unwrap();
     let positional_backup = paykit_sdk::PaykitBackup::from_bytes(&sequence_bytes).unwrap();
@@ -5576,7 +5591,7 @@ async fn test_blocked_return_rebackup_preserves_unblock_cutoff_with_lagging_cloc
     let mut map = encoded.clone();
     map["taken_service_ms"] = serde_json::Value::Null;
     let mut positional = backup_sequence(&encoded);
-    positional[33] = serde_json::Value::Null;
+    positional[backup_position("taken_service_ms")] = serde_json::Value::Null;
     for (form, encoded) in [("map", map), ("positional", positional)] {
         let backup =
             paykit_sdk::PaykitBackup::from_bytes(&serde_json::to_vec(&encoded).unwrap()).unwrap();
