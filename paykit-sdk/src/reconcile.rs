@@ -1202,10 +1202,12 @@ impl Paykit {
             // Queued: what isn't sent now goes at the next receive.
             let _ = Box::pin(self.send_asks(&mut None)).await;
         }
+        // Before reconcile mode ends, so a store error here leaves it open for the host to
+        // end again, which runs the sweep again.
+        on_heap(|| self.drop_unbacked_left_out()).await?;
         self.app
             .end_reconcile_for(crate::protocol::BACKUP_NAME, confirmed)
             .await?;
-        on_heap(|| self.drop_unbacked_left_out()).await?;
         self.sync_continuity();
         Ok(())
     }

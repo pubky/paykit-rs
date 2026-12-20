@@ -435,7 +435,9 @@ impl Paykit {
     /// count spent but aren't copied into the ledger. A failure counts only from a verified
     /// claim or a recorded outcome, never from this installation's own journal. The payer
     /// records of the `done` entries in `settled` aren't read: those already count as
-    /// sighted, whatever a record shows (Paykit spec 8.3, Outcomes in the ledger).
+    /// sighted, whatever a record shows (Paykit spec 8.3, Outcomes in the ledger). Nor are
+    /// those of the compacted failures in `settled`, which a confirmed resume counted spent
+    /// whatever a proof shows (Paykit spec 8.3, Resuming on confirmation).
     pub(super) async fn allowance_outcomes(
         &mut self,
         ledger: &Ledger,
@@ -462,6 +464,7 @@ impl Paykit {
                 ledger
                     .failed
                     .iter()
+                    .filter(|e| !settled.contains(&e.attempt_id))
                     .map(|e| (e.attempt_id, (e.obligation, &e.value))),
             )
             .collect();
