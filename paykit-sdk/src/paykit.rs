@@ -1219,11 +1219,10 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
-        // The continuity copy starts from `fk`, so a read of the floor before the first
-        // observation of it judges with what the app has seen (Paykit wire 5.6, Seen floor
-        // and permanence).
-        let seen_in = self.floor_kept().await?.seen_in;
-        self.protocol.keep_floor_seen(seen_in, None);
+        // The continuity copy starts from what the app keeps, so a read of the floor before
+        // the first observation of it judges with what the app has seen (Paykit wire 5.6,
+        // Seen floor and permanence).
+        self.start_floor_seen().await?;
         self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
@@ -1310,9 +1309,8 @@ impl Paykit {
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
-            // The continuity copy starts from the `fk` the restore wrote.
-            let seen_in = paykit.floor_kept().await?.seen_in;
-            paykit.protocol.keep_floor_seen(seen_in, None);
+            // The continuity copy starts from what the restore wrote.
+            paykit.start_floor_seen().await?;
             paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
@@ -1645,12 +1643,11 @@ impl Paykit {
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
         // A read that ends well committed every write `observe_record` told the continuity
-        // copy of; one that fails may have told one its commit never applied, so the copy
-        // takes `fk` again. A store that fails that read too leaves the copy as it was.
+        // copy of, and kept the floor after it; one that fails may have told one its commit
+        // never applied, or stopped before the floor was kept, so the copy starts again from
+        // what the app keeps. A store that fails that read too leaves the copy as it was.
         if received.is_err() {
-            if let Ok(kept) = self.floor_kept().await {
-                self.protocol.keep_floor_seen_in(kept.seen_in);
-            }
+            let _ = self.start_floor_seen().await;
         }
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).

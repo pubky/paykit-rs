@@ -967,6 +967,22 @@ impl Paykit {
             .map(|flagged| flagged.version))
     }
 
+    /// Start the continuity copy of what this app has seen of the floor from what it keeps,
+    /// every member from its one source: the generation from `fk`, and the version of a lower
+    /// floor the client refused from the client's flagged write of the record it holds
+    /// ([`Paykit::floor_refused_lower`]). Used wherever the copy starts again: a load, a
+    /// restore, and a receive that failed after commits the copy may not have followed.
+    pub(crate) async fn start_floor_seen(&mut self) -> Result<()> {
+        let seen_in = self.floor_kept().await?.seen_in;
+        let key = self.app.record_key(&floor_target(&self.identity()))?;
+        let refused_lower = match self.app.shared_record(&key).await? {
+            Some(held) if held.flagged => self.floor_refused_lower(&key).await?,
+            _ => None,
+        };
+        self.protocol.keep_floor_seen(seen_in, refused_lower);
+        Ok(())
+    }
+
     /// Keep `kept` as what this app keeps of the floor (`fk`), through its one write
     /// ([`FloorKept::write`]).
     async fn keep_floor(&mut self, kept: &FloorKept) -> Result<()> {
@@ -1668,10 +1684,17 @@ impl Paykit {
         // Every waiting check against the floor is settled in the same batch
         // ([`Paykit::settle_floor_checks`]).
         let settled = self.settle_floor_checks().await?;
+        // A batch the client keeps unanswered is marked (`fb`) until it settles, whichever own
+        // write of the floor it is: a request opened meanwhile is settled at once, since the
+        // batch's writes were built before it (`receive.rs`), and the reads that wait for a
+        // kept floor write see it ([`Paykit::floor_write_is_kept`]).
+        let marker = key::FLOOR_BATCH.as_bytes().to_vec();
         Ok(Some(
             OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
                 .entry(entry)
-                .locals(settled),
+                .locals(settled)
+                .keep_id_at(marker.clone())
+                .local(pubky_dispatch_client::app::LocalWrite::Delete { key: marker }),
         ))
     }
 
@@ -1753,13 +1776,7 @@ impl Paykit {
             return self.local_commit(tx).await;
         };
         let writes = tx.into_writes();
-        let with_writes = |batch: OpBatch| {
-            let marker = key::FLOOR_BATCH.as_bytes().to_vec();
-            batch
-                .keep_id_at(marker.clone())
-                .locals(writes.iter().cloned())
-                .local(pubky_dispatch_client::app::LocalWrite::Delete { key: marker })
-        };
+        let with_writes = |batch: OpBatch| batch.locals(writes.iter().cloned());
         match self.submit_floor(with_writes(batch)).await {
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                 // A competing payer can close the same window first. submit_floor refreshed
@@ -1782,13 +1799,14 @@ impl Paykit {
         }
     }
 
-    /// A user's unblock returns an unanswered or conflicting write directly. The sender
-    /// stays denied, and the next user call starts from the current list.
+    /// A user's unblock writes its raise as a read of the lists does
+    /// ([`Paykit::write_with_floor`]): a `409 conflict` is retried once on the floor read
+    /// again, so a competing writer that wins the first write doesn't fail the unblock. An
+    /// unanswered write, or a conflict after the retry, returns directly: the sender stays
+    /// denied, and the next user call starts from the current list.
     pub(crate) async fn apply_floor_before_unblock(&mut self) -> Result<()> {
-        if let Some(batch) = self.floor_batch(Some(self.unblock_floor()?)).await? {
-            self.submit_floor(batch).await.map_err(floor_write_error)?;
-        }
-        Ok(())
+        let to_ms = self.unblock_floor()?;
+        self.write_with_floor(to_ms, Tx::default()).await
     }
 
     /// At a receive, once its reads are done: write the floor again while it needs rewriting

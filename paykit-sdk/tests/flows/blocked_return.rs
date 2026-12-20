@@ -7099,6 +7099,129 @@ async fn test_blocked_return_lower_write_refused_in_the_requests_receive_leaves_
 }
 
 #[tokio::test]
+async fn test_blocked_return_lower_write_refused_before_a_restart_leaves_a_request_automatic() {
+    // Paykit wire 5.6, Seen floor and permanence: with no loss, a lower floor the wallet
+    // refused stays ignored and the higher floor it holds governs, across a restart. After a
+    // load, a restore in place, and a receive that failed, a request dated after that floor
+    // plus the tolerance isn't marked for payment by hand, and is paid automatically where
+    // the app pays (a restore pays nothing before its reconcile ends).
+    let mut failures = Vec::new();
+    for start in ["load", "restore", "failed receive"] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = contacts_wallet(&w, Arc::clone(&storage)).await;
+        let mut shop = w.shop().await;
+        request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+        let high = w.clock.now_ms() + 10 * MINUTE_MS;
+        let mut phone = payer_app(&w, "phone").await;
+        let put = |floor: u64| {
+            paykit_lib::records::BlockFloorRecord::new(floor)
+                .to_json()
+                .unwrap()
+        };
+        phone
+            .app_mut()
+            .put_record(&floor_record(&w), &put(high), Vec::new())
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        phone
+            .app_mut()
+            .put_record(&floor_record(&w), &put(1), Vec::new())
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        let app_id = wallet.app_id();
+        let mut wallet = match start {
+            "load" => {
+                drop(wallet);
+                Box::pin(Paykit::load(
+                    w.env(&w.alice, Arc::clone(&storage)),
+                    PaykitConfig::default(),
+                    app_id,
+                    Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+                    w.timer(),
+                ))
+                .await
+                .unwrap()
+            }
+            "restore" => {
+                drop(wallet);
+                let mut restored = Box::pin(Paykit::restore(
+                    w.env(&w.alice, Arc::clone(&storage)),
+                    PaykitConfig::default(),
+                    &backup,
+                    Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+                    w.timer(),
+                ))
+                .await
+                .unwrap();
+                crate::common::finish_listing(&mut restored).await;
+                restored.receive(None).await.unwrap();
+                restored
+            }
+            _ => {
+                w.alice
+                    .dispatch()
+                    .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+                        path: "/feed".into(),
+                        after: 0,
+                    });
+                let _ = wallet.receive(None).await;
+                wallet
+            }
+        };
+        w.clock.advance_ms(
+            high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
+        );
+        let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        wallet.receive(None).await.unwrap();
+        let manual_only = request_view(&wallet, &later).await.manual_only;
+        let paid = wallet
+            .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+            .await
+            .outcome;
+        // A restore pays nothing before its reconcile ends; the request is judged the same.
+        if manual_only || (start != "restore" && paid.is_err()) {
+            failures.push(format!("{start}: manual_only {manual_only}, {paid:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_unblock_retries_a_floor_write_another_app_won() {
+    // Paykit wire 5.6, Raising: the wallet's unblock writes its raise, and another own app's
+    // write of the floor wins first, so the wallet's meets `409 conflict`. The unblock reads
+    // the floor again and writes once more over it, as a read of the lists does: the sender
+    // leaves the deny list.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Conflict,
+            current: serde_json::Value::Null,
+        });
+    let unblocked = wallet.unblock(&w.carol_id()).await;
+    let denied = wallet
+        .app_mut()
+        .allow_list()
+        .await
+        .unwrap()
+        .deny
+        .contains(&w.carol_id());
+    assert!(
+        unblocked.is_ok() && !denied,
+        "{unblocked:?}, denied {denied}"
+    );
+}
+
+#[tokio::test]
 async fn test_blocked_return_lower_write_refused_holds_the_handoff_read() {
     // Paykit wire 5.6, Final handoff authorization: the client's answer to the read before
     // a handoff, when the service shows the lower write it refused, can't be told from a

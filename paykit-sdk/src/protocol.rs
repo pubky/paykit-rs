@@ -324,15 +324,6 @@ impl PaykitProtocol {
         });
     }
 
-    /// [`PaykitProtocol::keep_floor_seen`] for the generation alone, the refused write left
-    /// as it is.
-    pub(crate) fn keep_floor_seen_in(&self, seen_in: Option<u64>) {
-        self.update_continuity(|kept| crate::loss::Continuity {
-            floor_seen_in: seen_in,
-            ..kept
-        });
-    }
-
     fn continuity(&self) -> crate::loss::Continuity {
         *self
             .continuity
