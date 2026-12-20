@@ -304,6 +304,12 @@ impl PaykitProtocol {
         *kept = change(*kept);
     }
 
+    /// The generation the floor was seen in, as the client's commits of this read told it
+    /// (`observe_record`).
+    pub(crate) fn floor_seen_in(&self) -> Option<u64> {
+        self.continuity().floor_seen_in
+    }
+
     fn continuity(&self) -> crate::loss::Continuity {
         *self
             .continuity
@@ -1253,7 +1259,7 @@ pub(crate) fn restore_paykit_layer(
             StateKey::ServiceTime => continue,
             // A read's records to check against the block floor belong to the read: the
             // restore holds every open request (`hold.rs`).
-            StateKey::FloorOpened(_) => continue,
+            StateKey::FloorOpened(_) | StateKey::FloorHeld(_) => continue,
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).

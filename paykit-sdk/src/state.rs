@@ -979,6 +979,7 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
+            | StateKey::FloorHeld(_)
             | StateKey::LeftOut { .. }
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
@@ -2543,6 +2544,9 @@ pub(crate) mod key {
     /// The request records this read opened without `manual_only`, to check against the
     /// block floor once it is done (`crate::floor`).
     pub(crate) const FLOOR_OPENED: &str = "fo/";
+    /// The request records an own write of the block floor settled as dated before it,
+    /// marked `manual_only` by the next check (`crate::floor`).
+    pub(crate) const FLOOR_HELD: &str = "fh/";
     pub(crate) const KEY_WAITS: &str = "kw/";
     pub(crate) const DIVERGENT: &str = "dv/";
     pub(crate) const DIVERGENT_WRITES: &str = "dw/";
@@ -2900,6 +2904,10 @@ pub(crate) mod key {
 
     pub(crate) fn floor_opened(record_key: &[u8; 32]) -> String {
         format!("{FLOOR_OPENED}{}", b64(record_key))
+    }
+
+    pub(crate) fn floor_held(record_key: &[u8; 32]) -> String {
+        format!("{FLOOR_HELD}{}", b64(record_key))
     }
 
     /// The index of counted request records (`open_requests.rs`).
@@ -3309,6 +3317,9 @@ pub(crate) enum StateKey {
     /// `fo/<record key>`: a request record a read opened without `manual_only`, to check
     /// against the block floor once the read is done.
     FloorOpened([u8; 32]),
+    /// `fh/<record key>`: a request record opened without `manual_only` whose check against
+    /// the block floor this app's own write of the floor settled as dated before it.
+    FloorHeld([u8; 32]),
     /// `oc/<window>/<record key>`: a request record that counts, in its window.
     OpenRequest {
         window: u64,
@@ -3623,6 +3634,7 @@ impl StateKey {
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
+                    "fh" => Self::FloorHeld(b64_32(rest)?),
                     "oc" => {
                         let (window, record) = rest.split_once('/')?;
                         Self::OpenRequest {
@@ -4940,6 +4952,7 @@ mod tests {
             (key::BLOCK_FLOOR.into(), StateKey::BlockFloor),
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
             (key::floor_opened(&pubky), StateKey::FloorOpened(pubky)),
+            (key::floor_held(&pubky), StateKey::FloorHeld(pubky)),
             (
                 key::open_request(3, &pubky),
                 StateKey::OpenRequest {
