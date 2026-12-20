@@ -617,6 +617,10 @@ impl Rail for RecordingRail {
         self.inner.handoff_answer(idempotency_key, maker)
     }
 
+    fn handoff_running(&self, idempotency_key: AttemptId) -> bool {
+        self.inner.handoff_running(idempotency_key)
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],

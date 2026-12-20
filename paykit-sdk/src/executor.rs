@@ -73,10 +73,12 @@ pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailErro
 /// [`ResumeLookupsGuard`], whose drop clears them however the resume ends, a cancelled one
 /// included, so no later call takes an answer from it. It also keeps the entries
 /// the ledger's own lookups learned paid meanwhile, for the recheck to report in the same
-/// resume.
+/// resume, and the attempts a check that decides a write asked about afresh, whose answers
+/// are kept for no other step: the recheck doesn't ask them again in that resume.
 #[derive(Clone, Default)]
 pub(crate) struct ResumeLookups(
     std::sync::Arc<std::sync::Mutex<Option<HashMap<AttemptId, LookupAnswer>>>>,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AttemptId>>>,
     std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AttemptId>>>,
 );
 
@@ -87,6 +89,7 @@ impl Drop for ResumeLookupsGuard {
     fn drop(&mut self) {
         *self.0.held() = None;
         self.0.learned().clear();
+        self.0.checked().clear();
     }
 }
 
@@ -103,10 +106,30 @@ impl ResumeLookups {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn checked(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<AttemptId>> {
+        self.2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Mark `attempt` asked about afresh by a check that decides a write, while a resume runs;
+    /// nothing outside one. Its answer is not kept.
+    pub(crate) fn check(&self, attempt: AttemptId) {
+        if self.active() {
+            self.checked().insert(attempt);
+        }
+    }
+
+    /// Whether a check that decides a write asked about `attempt` in this resume.
+    pub(crate) fn checked_in_resume(&self, attempt: &AttemptId) -> bool {
+        self.checked().contains(attempt)
+    }
+
     /// Keep lookups from now until the returned guard drops.
     pub(crate) fn start(&self) -> ResumeLookupsGuard {
         *self.held() = Some(HashMap::new());
         self.learned().clear();
+        self.checked().clear();
         ResumeLookupsGuard(self.clone())
     }
 

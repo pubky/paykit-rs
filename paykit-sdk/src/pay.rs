@@ -2267,12 +2267,11 @@ fn strength(outcome: Option<&RailOutcome>) -> u8 {
 /// resume (Paykit spec 7.2: at most once per entry per resume).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lookup {
-    /// A step of the attempt's follow-up: the answer this resume got already, if any, else a
-    /// lookup kept for the rest of the resume.
+    /// A step of the attempt's follow-up, or the Allowance ledger's own lookups: the answer
+    /// this resume got already, if any, else a lookup kept for the rest of the resume.
     Once,
-    /// A check that decides a write: asked afresh, and kept for the follow-up's later steps.
-    FreshKept,
-    /// Asked afresh and not kept: an attempt not in this resume's follow-up.
+    /// Asked afresh and kept for no other step: a check that decides a write, and an attempt
+    /// not in this resume's follow-up.
     Fresh,
 }
 
@@ -2285,22 +2284,27 @@ pub(crate) enum History {
     Read(Option<RailOutcome>),
     /// To be read, and the read failed: no answer.
     Unreadable(RailError),
+    /// To be read, and not asked: the handoff's own call is still running
+    /// ([`Rail::handoff_running`]).
+    NotAsked,
 }
 
 /// The method's answer from its own answer to the handoff, `own`, and what its history gave,
 /// `history` ([`Paykit::method_answer`]): the stronger of the two ([`strength`]), the own
 /// answer on a tie. A `Paid` from the history is history, with the restore checks that apply
-/// to it ([`Paykit::verdict`]). A history that was to be read and couldn't be, or that the
-/// method didn't ask now, such as while the handoff's own call still runs, is never read as
-/// listing nothing. Beside the method's own `Pending` the payment is running, which writes
-/// nothing; beside any other own answer it is no answer: the history may show the payment
-/// made or running, so the read's error is returned and the payment stays open for the
-/// caller, nothing weaker written in its place (Paykit spec 7.2).
+/// to it ([`Paykit::verdict`]). Three answers of the history stay apart: one not asked while
+/// the handoff's own call still runs, one that lists nothing, and one asked that failed.
+/// Neither the first nor the last is ever read as listing nothing. A history asked that
+/// failed is no answer, whatever the own answer: it may show the payment made or running, so
+/// the read's error is returned and the payment stays open for the caller, nothing weaker
+/// written in its place. One not asked stands only beside the method's own `Pending`, the
+/// call still running; beside any other own answer it is no answer yet (Paykit spec 7.2).
 ///
 /// | Own | History | Answer | Own |
 /// |---|---|---|---|
-/// | `Pending` | unreadable | `Pending` | yes |
-/// | none / `Failed` | unreadable | the read's error | - |
+/// | any | asked, failed | the read's error | - |
+/// | `Pending` | not asked, the call running | `Pending` | yes |
+/// | none / `Failed` / `Paid` | not asked, the call running | an `Unavailable` error | - |
 /// | `Paid` | not read | `Paid` | yes |
 /// | any, no history declared | not read | the own, none without one | yes, with one |
 /// | none / `Pending` / `Failed`, a history declared | read | the stronger, `Paid` over `Pending` over `Failed` over none | the own on a tie |
@@ -2311,8 +2315,13 @@ fn combined(
     let read = match history {
         History::Unread => None,
         History::Read(read) => Some(read),
-        History::Unreadable(_) if matches!(own, Some(RailOutcome::Pending)) => None,
         History::Unreadable(error) => return Err(error),
+        History::NotAsked if matches!(own, Some(RailOutcome::Pending)) => None,
+        History::NotAsked => {
+            return Err(RailError::Unavailable(
+                "the handoff's call is still running; its history is not asked meanwhile".into(),
+            ))
+        }
     };
     let history = match &read {
         None => Shown::NotRead,
@@ -7443,6 +7452,10 @@ impl Paykit {
             return Ok(OverUnknown::Fail);
         }
         let attempt = entry.attempt()?;
+        // Asked afresh, since the answer decides the write, and kept for no other step: the
+        // recheck of finished failures doesn't ask again in this resume (Paykit spec 7.2, at
+        // most once per entry per resume), and no other reader takes this answer.
+        self.resume_lookups.check(attempt);
         let verdict = self
             .verdict_by(
                 attempt,
@@ -7450,7 +7463,7 @@ impl Paykit {
                 &entry.obligation,
                 entry.restored_for_history(),
                 entry.handoff_journaled_at(),
-                Lookup::FreshKept,
+                Lookup::Fresh,
             )
             .await?;
         match verdict {
@@ -8366,13 +8379,19 @@ impl Paykit {
         lookup: Lookup,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
-        let history = if reads_history(own.as_ref(), self.rail.declaration().history) {
+        let history = if !reads_history(own.as_ref(), self.rail.declaration().history) {
+            History::Unread
+        } else if self.rail.handoff_running(attempt_id) {
+            // The call still running is the handoff being made: its history isn't asked, and
+            // nothing is kept for the resume, so a later step asks it once the call is done.
+            History::NotAsked
+        } else {
             // The follow-up of this app's attempt asks the history at most once per resume:
-            // asked already in this resume, by a step of the follow-up, the check before a
-            // `failed` over `unknown` or the Allowance ledger's own lookups, it takes that
+            // asked already in this resume, by a step of the follow-up or the Allowance
+            // ledger's own lookups, it takes that
             // answer, a failed lookup's error included, and is asked again at the next resume
-            // (Paykit spec 7.2). The check before a write asks afresh, and its answer then
-            // stands for the follow-up's later steps ([`Lookup`]).
+            // (Paykit spec 7.2). A check that decides a write asks afresh, and its answer is
+            // kept for no other step ([`Lookup`]).
             let own_app = maker == self.app_id();
             let cached = if own_app && lookup == Lookup::Once {
                 self.resume_lookups.get(&attempt_id)
@@ -8383,7 +8402,7 @@ impl Paykit {
                 Some(read) => read,
                 None => {
                     let read = self.rail.payment_by(attempt_id, maker).await;
-                    if own_app && lookup != Lookup::Fresh {
+                    if own_app && lookup == Lookup::Once {
                         self.resume_lookups.note(attempt_id, read.clone());
                     }
                     read
@@ -8393,8 +8412,6 @@ impl Paykit {
                 Ok(read) => History::Read(read),
                 Err(error) => History::Unreadable(error),
             }
-        } else {
-            History::Unread
         };
         combined(own, history)
     }
@@ -8568,7 +8585,8 @@ impl Paykit {
     }
 
     /// Keep that the method's history listed `attempt`, this app's attempt on the claim
-    /// `obligation`, for an attempt the journal holds ([`AttemptFacts::history_listed`]): read
+    /// `obligation`, for an attempt the journal holds on that claim
+    /// ([`AttemptFacts::history_listed`]): read
     /// from a complete history rather than a verdict ([`Paykit::keep_seen`]).
     ///
     /// # Errors
@@ -8604,12 +8622,14 @@ impl Paykit {
                 obligation: *obligation,
             });
         }
+        // Kept only for an entry on this claim: a listing of the same attempt ID on another
+        // claim, as an account-wide history could give, is no word of this entry's handoff.
         if listed
             && !held.history_listed
             && self
                 .local_get::<state::StoredEntry>(&key::journal(attempt))
                 .await?
-                .is_some()
+                .is_some_and(|entry| entry.obligation() == *obligation)
         {
             next.history_listed = true;
         }
@@ -8881,7 +8901,7 @@ impl Paykit {
                     .await?;
                 continue;
             }
-            if !asked.insert(attempt_id) {
+            if !asked.insert(attempt_id) || self.resume_lookups.checked_in_resume(&attempt_id) {
                 continue;
             }
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
@@ -12046,8 +12066,8 @@ mod method_answer_table {
     /// history that can't be read, and what [`Paykit::method_answer`] returns: the history is
     /// read where one is declared, unless the own answer is `Paid`; the
     /// stronger answer stands, `Paid` over `Pending` over `Failed` over none, the own one on a
-    /// tie; a history to be read that can't be is the read's error, except beside the own
-    /// `Pending`, which stands. The rows are the table of
+    /// tie; a history to be read that can't be is the read's error; one not asked while the
+    /// handoff's call runs stands only beside the own `Pending`. The rows are the table of
     /// [`combined`].
     #[test]
     fn test_method_answer_table_every_own_and_history_answer() {
@@ -12060,20 +12080,27 @@ mod method_answer_table {
                     reads,
                     "declared {declared} own {own_name}"
                 );
-                // The history can't be read: beside the own `Pending` the payment runs, else
-                // an error where it is to be read.
+                // The history asked and failed: an error where it is to be read, whatever
+                // the own answer. Not asked while the handoff's call runs: beside the own
+                // `Pending` the payment runs, else an error.
                 if reads {
                     let unreadable = History::Unreadable(RailError::Unavailable("down".into()));
-                    let got = combined(answer(own_name), unreadable);
+                    assert!(
+                        combined(answer(own_name), unreadable).is_err(),
+                        "declared {declared} own {own_name} unreadable"
+                    );
+                    let not_asked = combined(answer(own_name), History::NotAsked);
                     if *own_name == "Pending" {
-                        let got = got.unwrap_or_else(|_| panic!("declared {declared} own Pending"));
+                        let got = not_asked.unwrap_or_else(|_| {
+                            panic!("declared {declared} own Pending not asked")
+                        });
                         assert_eq!(got.outcome, Some(RailOutcome::Pending));
                         assert!(got.own);
                         assert_eq!(got.history, Shown::NotRead);
                     } else {
                         assert!(
-                            got.is_err(),
-                            "declared {declared} own {own_name} unreadable"
+                            not_asked.is_err(),
+                            "declared {declared} own {own_name} not asked"
                         );
                     }
                 }
@@ -12188,7 +12215,7 @@ mod method_answer_table {
     /// `Failed` where it vouches; without it, `NotMade` on a `Failed` that settles or the
     /// silence of a vouching history within its retention; the doubt for a `Paid` that
     /// doesn't settle and for anything else once kept; `NoWord` otherwise; no verdict where
-    /// the history was to be read and couldn't be, except `Running` beside the own `Pending`.
+    /// the history was to be read and couldn't be.
     #[test]
     fn test_verdict_table_every_cell() {
         let owns = ["none", "Failed", "Pending", "Paid"];
@@ -12232,8 +12259,7 @@ mod method_answer_table {
                                      {running_seen} time {time:?}"
                                 );
                                 if history == Some("unreadable") {
-                                    let expected = (own == "Pending").then_some("Running");
-                                    assert_eq!(got, expected, "{case}");
+                                    assert_eq!(got, None, "{case}");
                                     continue;
                                 }
                                 let rank = |name: &str| owns.iter().position(|n| *n == name);
