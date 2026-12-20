@@ -1110,15 +1110,22 @@ impl Paykit {
             notes.push((note.message.order()?, note_key, note, message));
         }
         notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let judged_on_lists = notes.iter().any(|(_, _, note, stored)| {
-            !note.placed
-                && match stored.body() {
-                    Body::PaymentRequest(_) => true,
-                    Body::PaymentProof(_) => stored.message().refs.is_empty(),
-                    _ => false,
-                }
+        let requests = notes.iter().any(|(_, _, note, stored)| {
+            !note.placed && matches!(stored.body(), Body::PaymentRequest(_))
         });
-        self.read_lists_if_behind(judged_on_lists).await?;
+        let proofs = notes.iter().any(|(_, _, note, stored)| {
+            !note.placed
+                && matches!(stored.body(), Body::PaymentProof(_))
+                && stored.message().refs.is_empty()
+        });
+        // A stored request reads the lists now even after a read that stopped, so it is
+        // judged in this receive; a proof without a request waits for the next receive's
+        // read then (`Paykit::read_lists_if_behind`).
+        if requests {
+            self.read_lists_if_behind_now().await?;
+        } else {
+            self.read_lists_if_behind(proofs).await?;
+        }
         for (order, note_key, mut note, stored) in notes {
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
@@ -1240,11 +1247,21 @@ impl Paykit {
     ///
     /// A store failure or an alarm.
     pub(crate) async fn read_lists_if_behind(&mut self, waiting: bool) -> Result<()> {
-        if !waiting
-            || !self.lists_copy_behind().await?
-            || self.protocol.delivery.has_failed()
-            || self.read_stopped
-        {
+        if !waiting || self.read_stopped {
+            return Ok(());
+        }
+        self.read_lists_if_behind_now().await
+    }
+
+    /// [`Paykit::read_lists_if_behind`] for an item that waits, after a read that stopped
+    /// too: a stored request, which is judged as soon as the lists read (Paykit spec 8.1,
+    /// "When it is judged").
+    ///
+    /// # Errors
+    ///
+    /// A store failure or an alarm.
+    pub(crate) async fn read_lists_if_behind_now(&mut self) -> Result<()> {
+        if !self.lists_copy_behind().await? || self.protocol.delivery.has_failed() {
             return Ok(());
         }
         match Box::pin(self.read_lists_now()).await {
@@ -1451,17 +1468,20 @@ impl Paykit {
     /// A store failure, or a kept batch that doesn't read.
     pub(crate) async fn sweep_batch_markers(&mut self) -> Result<()> {
         let mut markers = self.held_write_markers().await?;
-        for (rest, opening) in self
-            .local_scan::<crate::waiting::OpeningBatch>(key::OPENING_BATCHES)
-            .await?
-        {
-            let batch = self
-                .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
-                .await?;
-            markers.push((
-                format!("{}{rest}", key::OPENING_BATCHES),
-                batch.map(|batch| batch.id()),
-            ));
+        // A marker whose value doesn't read or bind to its key names no batch: it goes as one
+        // whose batch the client keeps no more, so a damaged marker never holds the receive.
+        // Local state that fails its check is dropped, never partly applied (Paykit spec 8.1,
+        // Stored entries); the marker only told which batch to wait on, and its proof is
+        // judged again at the next pass.
+        for (marker, opening) in self.opening_batch_markers().await? {
+            let batch = match opening {
+                Some(opening) => self
+                    .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
+                    .await?
+                    .map(|batch| batch.id()),
+                None => None,
+            };
+            markers.push((marker, batch));
         }
         let mut gone = Tx::default();
         let mut any = false;
@@ -1648,7 +1668,11 @@ impl Paykit {
             let pick = self
                 .local_get::<crate::waiting::PayerPick>(&key::payer_pick(&gone.record))
                 .await?;
-            writes.extend(crate::receive::evicted_reply_writes(gone, pick.as_ref()));
+            writes.extend(crate::receive::evicted_reply_writes(
+                gone,
+                pick.as_ref(),
+                self.service_time().unwrap_or(0),
+            )?);
             match self
                 .app
                 .forget_processed(
@@ -1690,13 +1714,19 @@ impl Paykit {
             .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
             .await?
             .is_some();
+        let picked = self
+            .local_get::<crate::waiting::PayerPick>(&key::payer_pick(record))
+            .await?
+            .is_some_and(|pick| pick.confirmed && pick.names(sender, msg_id));
         crate::receive::opens_record_now(
+            record,
             reply,
             || Ok(holds),
             |marker| {
                 Ok(match marker {
                     OpeningMarker::HeldWrite(_) => held,
                     OpeningMarker::OpeningBatch(_) => batch,
+                    OpeningMarker::Picked(_) => picked,
                 })
             },
         )

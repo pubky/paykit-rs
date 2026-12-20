@@ -621,9 +621,17 @@ pub struct FailingRecordReads {
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
+    /// How many scans of the retained receipts (`rc/`) were made.
+    retained_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
+    /// How many scans of the retained receipts (`rc/`) were made so far.
+    pub fn retained_scans(&self) -> usize {
+        self.retained_scans
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn limit_next_record(&self, key: &[u8; 32]) {
         *self.limited_key.lock().unwrap() =
             Some(format!("rec/{}", pubky_dispatch_core::enc::b64(key)));
@@ -757,6 +765,10 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix.ends_with(b"/rc/") {
+            self.retained_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if prefix.starts_with(b"rec/") && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);

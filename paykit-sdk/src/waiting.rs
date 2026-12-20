@@ -119,6 +119,15 @@ pub(crate) struct PayerPick {
     #[serde(with = "serde_b64")]
     pub(crate) sender: [u8; 32],
     pub(crate) msg_id: String,
+    /// The picked proof's hash, which names it in the notice that the pick ended
+    /// ([`crate::SettlementSubject::PickEnded`]), wherever it ends.
+    #[serde(with = "serde_b64")]
+    pub(crate) proof: [u8; 32],
+    /// Whether the method confirmed the payment at the pick, and no pass has tried the opening
+    /// or found the payment unconfirmed since: such a pick's proof is the one the next pass
+    /// opens its record with, outside the bounds on kept replies until then
+    /// ([`crate::receive::opens_record_now`]).
+    pub(crate) confirmed: bool,
 }
 
 impl PayerPick {
@@ -210,6 +219,32 @@ impl Standing {
     }
 }
 
+/// The key and value of the notice that `pick`, of who paid for `record`, ended
+/// ([`crate::NoticeKind::PayerPickEnded`]), told at `now`: built from the pick alone, so the
+/// receive step's eviction writes it as any other path does.
+pub(crate) fn pick_ended_notice(
+    record: &[u8; 32],
+    pick: &PayerPick,
+    now: u64,
+) -> (String, crate::notices::KeptNotice) {
+    let subject = crate::SettlementSubject::PickEnded {
+        record: *record,
+        proof: pick.proof,
+    };
+    let at = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
+    (
+        at,
+        crate::notices::KeptNotice::settlement(subject, Some(pick.sender), now),
+    )
+}
+
+/// Whether an opening's outcome decides its settlement for the pass that sent it: only one
+/// placed ([`crate::stored::Placed::Done`]). One refused, or one that only waits without
+/// sending anything, leaves the settlement's next record to be judged in the same pass.
+fn decides_settlement(placed: crate::stored::Placed) -> bool {
+    placed == crate::stored::Placed::Done
+}
+
 /// One proof waiting for its record: kept before it (`pr/`), or a stored entry's
 /// (`se/`) that isn't placed.
 #[derive(Clone, Debug)]
@@ -221,6 +256,11 @@ pub(crate) struct Waiting {
     pub(crate) record: [u8; 32],
     pub(crate) target: ActivityTarget,
     pub(crate) settlement: Vec<u8>,
+    /// Whether the app holds its record key, readable or not: such a proof isn't listed,
+    /// picked or opened, but is asked about when who paid its settlement is judged (Paykit
+    /// spec 8.4, "Who paid": the app "asks the method about every proof it keeps of that
+    /// settlement").
+    pub(crate) held: bool,
 }
 
 impl Waiting {
@@ -246,8 +286,8 @@ impl Waiting {
 }
 
 /// The method's answers about the kept proofs of payments without a request, kept for one
-/// receive: the pass before the read and the one after it judge every proof, and ask the
-/// method once per proof between them. Errors aren't kept: they are asked again.
+/// receive or one credit: every judgement, pick and credit in it asks the method once per
+/// proof. Errors aren't kept: they are asked again.
 #[derive(Default)]
 pub(crate) struct MethodAnswers {
     /// By proof hash: the settlement the method names, `None` for none.
@@ -259,6 +299,9 @@ pub(crate) struct MethodAnswers {
     /// By settlement: who it stands for ([`Standing`]), cleared whenever this app opens a
     /// record.
     standing: std::collections::BTreeMap<Vec<u8>, Standing>,
+    /// The retained receipts (`rc/`), read once ([`Paykit::retained_index`]), cleared with
+    /// the standing and by every write of a retained receipt.
+    retained: Option<Vec<crate::deletions::RetainedEntry>>,
 }
 
 /// Where a handle keeps the method's answers during a receive ([`MethodAnswers`]).
@@ -388,7 +431,7 @@ impl Paykit {
     pub async fn waiting_proofs(&mut self) -> Result<Vec<WaitingProof>> {
         let all = self.waiting().await?;
         let mut out = Vec::with_capacity(all.len());
-        for one in &all {
+        for one in all.iter().filter(|w| !w.held) {
             let wait = self.judge(one, &all).await?;
             let Some(proof) = one.proof() else {
                 continue;
@@ -437,7 +480,8 @@ impl Paykit {
         // A proof is named by its sender and `msg_id` together: each sender chooses its own
         // message IDs, so another sender's proof may carry the same one.
         let Some(one) = all.iter().find(|w| {
-            w.record == *record
+            !w.held
+                && w.record == *record
                 && w.stored.sender() == *sender
                 && w.stored.message().msg_id == msg_id
         }) else {
@@ -462,9 +506,17 @@ impl Paykit {
         if self.stated_other(one, &all).await? == Some(true) {
             return Err(Refusal::Rejected.into());
         }
+        // Asked now, so the pick's proof is kept out of the bounds only while the method
+        // confirms its payment.
+        let confirmed = match one.check() {
+            Some(check) => matches!(self.confirms(one, check).await, Ok(true)),
+            None => false,
+        };
         let pick = PayerPick {
             sender: one.stored.sender(),
             msg_id: msg_id.to_owned(),
+            proof: one.stored.hash(),
+            confirmed,
         };
         // A pick is of the settlement: it replaces a pick on any of its records.
         let mut tx = Tx::default();
@@ -476,15 +528,14 @@ impl Paykit {
         }
         tx.put(&key::payer_pick(record), &pick)?;
         self.local_commit(tx).await?;
-        // The pick may let its proof open: the next pass before a read runs.
-        self.proofs_waiting = None;
+        // The pick lets its proof open at the next receive's pass after its read.
         Ok(())
     }
 
     /// Every proof waiting for its record ([`Waiting`]): kept before it (`pr/`), and stored
     /// entries' not placed (`se/`), whose record key, as the method reads the proof now,
-    /// is the one it was kept for and the app holds nothing at. Sorted by the order the
-    /// inbox accepted them.
+    /// is the one it was kept for, each marked when the app holds that key
+    /// ([`Waiting::held`]). Sorted by the order the inbox accepted them.
     pub(crate) async fn waiting(&self) -> Result<Vec<Waiting>> {
         let own = self.identity();
         let mut out = Vec::new();
@@ -538,9 +589,7 @@ impl Paykit {
             return Ok(None);
         }
         let held = self.app.shared_record(&record).await?;
-        if crate::receive::holds_activity(held.as_ref()) {
-            return Ok(None);
-        }
+        let held = crate::receive::holds_activity(held.as_ref());
         Ok(Some(Waiting {
             kept_key,
             stored,
@@ -548,6 +597,7 @@ impl Paykit {
             record,
             target,
             settlement,
+            held,
         }))
     }
 
@@ -712,7 +762,10 @@ impl Paykit {
     /// write is followed by a read of the record; and the receive's read, which imports the
     /// records other own apps wrote and sends again the batches the client keeps.
     pub(crate) fn standing_changed(&self) {
-        self.with_answers(|a| a.standing.clear());
+        self.with_answers(|a| {
+            a.standing.clear();
+            a.retained = None;
+        });
     }
 
     /// Whether `one`'s settlement is credited already to another sender, for good: a record,
@@ -739,12 +792,30 @@ impl Paykit {
         if self.opened_for_other(one).await? {
             return Ok(Some(true));
         }
+        self.method_states_other(&one.settlement, &one.stored.sender(), all)
+            .await
+    }
+
+    /// Whether the method states, of a kept proof of `settlement` from another sender than
+    /// `sender`, that its sender paid: every kept proof is asked, one kept for a record key
+    /// the app holds included ([`Waiting::held`]), and none past its 30 days. `None` when the
+    /// method can't answer now. A statement learnt here ends every pick of another sender
+    /// than the one stated, there ([`Paykit::end_overruled_picks`]). Asked by every
+    /// judgement ([`Paykit::judge`]), every pick and every credit of a record opened without
+    /// a request ([`Paykit::confirm_payment`]), so all ask one question (Paykit spec 8.4,
+    /// "Who paid").
+    pub(crate) async fn method_states_other(
+        &mut self,
+        settlement: &[u8],
+        sender: &[u8; 32],
+        all: &[Waiting],
+    ) -> Result<Option<bool>> {
         if !self.rail.declaration().states_payer {
             return Ok(Some(false));
         }
         for other in all
             .iter()
-            .filter(|o| o.settlement == one.settlement && o.stored.sender() != one.stored.sender())
+            .filter(|o| o.settlement == settlement && o.stored.sender() != *sender)
         {
             // A proof past its 30 days opens nothing any more, so says nothing of who paid;
             // none here has a kept batch, which the callers judged first.
@@ -835,6 +906,27 @@ impl Paykit {
     pub(crate) fn begin_method_answers(&self) -> AnswersGuard {
         *self.method_answers.lock() = Some(MethodAnswers::default());
         AnswersGuard(self.method_answers.clone())
+    }
+
+    /// [`Paykit::begin_method_answers`] for one credit outside a receive
+    /// ([`Paykit::confirm_payment`], [`Paykit::verify_payment`]), so the call reads the
+    /// settlement's standing and the retained receipts once and asks the method once per
+    /// proof. `None` inside a receive, whose guard keeps them already.
+    pub(crate) fn begin_call_answers(&self) -> Option<AnswersGuard> {
+        if self.method_answers.lock().is_some() {
+            return None;
+        }
+        Some(self.begin_method_answers())
+    }
+
+    /// The retained receipts kept for this receive or call, if read already.
+    pub(crate) fn kept_retained(&self) -> Option<Vec<crate::deletions::RetainedEntry>> {
+        self.with_answers(|a| a.retained.clone()).flatten()
+    }
+
+    /// Keep `index`, the retained receipts just read, for this receive or call.
+    pub(crate) fn keep_retained(&self, index: &[crate::deletions::RetainedEntry]) {
+        self.with_answers(|a| a.retained = Some(index.to_vec()));
     }
 
     /// Whether a record of `one`'s settlement other than its own is open for another sender
@@ -931,7 +1023,7 @@ impl Paykit {
         }
         let mut senders: Vec<[u8; 32]> = all
             .iter()
-            .filter(|o| o.settlement == one.settlement)
+            .filter(|o| o.settlement == one.settlement && !o.held)
             .map(|o| o.stored.sender())
             .collect();
         senders.sort_unstable();
@@ -955,29 +1047,19 @@ impl Paykit {
         Ok(false)
     }
 
-    /// The pass over the waiting proofs a receive makes before it reads the feed
-    /// ([`Paykit::open_waiting_proofs`]): not while the payer side waits for its scope keys
-    /// or its listing, as after the read.
-    pub(crate) async fn open_proofs_before_read(&mut self) -> Result<()> {
-        let keys = self.scope_keys_awaited().await?;
-        if self.payer_waits(keys).await? {
-            return Ok(());
-        }
-        Box::pin(self.open_waiting_proofs()).await
-    }
-
     /// Open each record whose earliest waiting proof may open it, with that proof alone, and
-    /// tell the user of the payments that wait for a pick (Paykit spec 8.4). Run in each
-    /// receive before the read, so every proof that can open its record has opened before
-    /// the read's steps admit later replies under the bounds, and after the read, before the
-    /// kept replies are placed, so a record opened here takes the later proofs kept for it
-    /// in the same pass. A stored entry's proof is opened by its own placement
-    /// (`stored.rs`), through [`Paykit::may_open`].
+    /// tell the user of the payments that wait for a pick (Paykit spec 8.4). Run after each
+    /// receive's read, never before it: a proof opens only under the lists that read left,
+    /// so a block or flag told by the read, or a copy it marks behind, holds the opening
+    /// (Paykit spec 8.4, "Opened once verified": the app "asks the method again after each
+    /// later receive"). It runs before the kept replies are placed, so a record opened here
+    /// takes the later proofs kept for it in the same pass, and before the pool of kept
+    /// replies is brought back within its bounds. A stored entry's proof is opened by its own
+    /// placement (`stored.rs`), through [`Paykit::may_open`].
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
         let waiting = self.waiting().await?;
         // A proof isn't judged on a copy of the lists behind them: one read comes first.
         self.read_lists_if_behind(!waiting.is_empty()).await?;
-        self.proofs_waiting = Some(!waiting.is_empty());
         self.clear_stale_picks(&waiting).await?;
         let all = waiting;
         // One record of a settlement opens per pass: the others are judged against it at the
@@ -986,7 +1068,7 @@ impl Paykit {
         // Whether each record judged still asks the user who paid, decided once all its
         // proofs are judged ([`Paykit::settle_pick_notices`]).
         let mut choices = std::collections::BTreeMap::<[u8; 32], PickChoice>::new();
-        for one in &all {
+        for one in all.iter().filter(|w| !w.held) {
             if decided.contains(&one.settlement) {
                 continue;
             }
@@ -1008,10 +1090,17 @@ impl Paykit {
                         continue;
                     };
                     // The settlement is decided for this pass only once an opening of it
-                    // is sent and not refused: a refused one leaves the next record of the
-                    // settlement to be judged.
-                    if self.open_alone(one, kept_key).await? != crate::stored::Placed::Not {
+                    // is placed: one refused, or one that only waits, leaves the next record
+                    // of the settlement to be judged.
+                    let placed = self.open_alone(one, kept_key).await?;
+                    if decides_settlement(placed) {
                         decided.insert(one.settlement.clone());
+                    } else {
+                        // Its opening was tried: a batch the client keeps holds the proof
+                        // outside the bounds by its own marker, and a refused one leaves it
+                        // counted like any reply until a pass finds it able to open again
+                        // (`crate::receive::opens_record_now`).
+                        self.unmark_pick(one).await?;
                     }
                 }
                 ProofWait::OpeningPending => {
@@ -1035,6 +1124,9 @@ impl Paykit {
                 // is.
                 ProofWait::NotConfirmed | ProofWait::SenderHeld => {
                     choices.entry(one.record).or_insert(PickChoice::NoneAsked);
+                    // A pick of a proof the method no longer confirms counts in the bounds
+                    // again.
+                    self.unmark_pick(one).await?;
                 }
                 ProofWait::MethodUnavailable => {}
             }
@@ -1080,20 +1172,30 @@ impl Paykit {
     /// opened otherwise, such as by a stored entry's proof or another own app, or whose
     /// proofs all went, given up or dropped (Paykit spec 8.4, "Who paid").
     pub(crate) async fn clear_stale_picks(&mut self, waiting: &[Waiting]) -> Result<()> {
-        // A pick names one proof: it goes once that proof no longer waits, whatever else
-        // waits for the record, so a re-sent copy is never taken as picked.
+        // A pick names one proof: it goes once that proof no longer waits, or waits behind a
+        // record key the app now holds, whatever else waits for the record, so a re-sent copy
+        // is never taken as picked. It goes quietly only when the record held names the
+        // picked sender (fulfilled); otherwise the host is told in the same commit.
         for (rest, pick) in self.local_scan::<PayerPick>(key::PAYER_PICKS).await? {
             let at = format!("{}{rest}", key::PAYER_PICKS);
             let Some(StateKey::PayerPick(record)) = StateKey::parse(at.as_bytes()) else {
                 return Err(PaykitError::corrupt());
             };
-            if !waiting.iter().any(|w| {
-                w.record == record
+            if waiting.iter().any(|w| {
+                !w.held
+                    && w.record == record
                     && w.stored.sender() == pick.sender
                     && w.stored.message().msg_id == pick.msg_id
             }) {
-                self.local_delete(&at).await?;
+                continue;
             }
+            let mut tx = Tx::default();
+            if self.held_names(&record).await? == Some(pick.sender) {
+                tx.delete(&at);
+            } else {
+                self.end_pick_in(&mut tx, &record, &pick).await?;
+            }
+            self.local_commit(tx).await?;
         }
         // The notice that a record waits for a pick goes once it no longer waits.
         let notices = format!("{}pick/", key::SETTLEMENT_NOTICES);
@@ -1107,7 +1209,7 @@ impl Paykit {
             else {
                 return Err(PaykitError::corrupt());
             };
-            if !waiting.iter().any(|w| w.record == record) {
+            if !waiting.iter().any(|w| w.record == record && !w.held) {
                 self.local_delete(&at).await?;
             }
         }
@@ -1204,8 +1306,7 @@ impl Paykit {
         if !pick.names(one.stored.sender(), &one.stored.message().msg_id) {
             return Ok(());
         }
-        tx.delete(&at);
-        self.pick_ended(tx, &one.record, &one.stored).await
+        self.end_pick_in(tx, &one.record, &pick).await
     }
 
     /// End the picks of `record`'s settlement in `tx`, the commit or batch that opens
@@ -1240,41 +1341,54 @@ impl Paykit {
             let Some(pick) = self.local_get::<PayerPick>(&at).await? else {
                 continue;
             };
+            // Fulfilled: the picked sender's own opening, whichever of its proofs opens.
             if pick.sender == opener.sender() {
                 continue;
             }
-            let picked = all.iter().find(|w| {
-                w.record == at_record
-                    && w.stored.sender() == pick.sender
-                    && w.stored.message().msg_id == pick.msg_id
-            });
-            // A picked proof no longer kept names nothing the host could act on.
-            if let Some(picked) = picked {
-                self.pick_ended(tx, &at_record, &picked.stored).await?;
+            self.end_pick_in(tx, &at_record, &pick).await?;
+        }
+        Ok(())
+    }
+
+    /// The sender `record`, a `payee_activity` record this app holds, names, when it reads.
+    async fn held_names(&self, record: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+        let Some(held) = self.app.shared_record(record).await? else {
+            return Ok(None);
+        };
+        Ok(match self.bound_payee_record(&held) {
+            Ok((_, bound)) => Some(bound.counterparty),
+            Err(error) if says_nothing(&error) => None,
+            Err(error) => return Err(error),
+        })
+    }
+
+    /// Mark the pick of `one`, if it names `one` and is marked confirmed, no longer
+    /// confirmed: its proof counts in the bounds again.
+    pub(crate) async fn unmark_pick(&mut self, one: &Waiting) -> Result<()> {
+        let at = key::payer_pick(&one.record);
+        if let Some(mut pick) = self.local_get::<PayerPick>(&at).await? {
+            if pick.confirmed && pick.names(one.stored.sender(), &one.stored.message().msg_id) {
+                pick.confirmed = false;
+                self.local_put(&at, &pick).await?;
             }
         }
         Ok(())
     }
 
-    /// The notice that the pick of `picked`'s sender for `record` ended, put in `tx` unless
-    /// kept already.
-    async fn pick_ended(
+    /// End `pick`, the pick of who paid for `record`, in `tx`, with the host's notice that it
+    /// ended ([`crate::NoticeKind::PayerPickEnded`]) in the same commit, unless kept already.
+    /// The one way a pick ends other than by its own sender's opening (fulfilled) or the
+    /// user's own later pick (Paykit spec 8.4, "Who paid": "a pick of another sender ends,
+    /// the user told"): whoever ends it, a stop after the commit leaves both or neither.
+    async fn end_pick_in(
         &mut self,
         tx: &mut Tx,
         record: &[u8; 32],
-        picked: &StoredMessage,
+        pick: &PayerPick,
     ) -> Result<()> {
-        let subject = crate::SettlementSubject::PickEnded {
-            record: *record,
-            proof: picked.hash(),
-        };
-        let at = format!("{}{}", key::SETTLEMENT_NOTICES, subject.path());
+        tx.delete(&key::payer_pick(record));
+        let (at, notice) = pick_ended_notice(record, pick, self.service_time().unwrap_or(0));
         if self.kept_notice(&at).await?.is_none() {
-            let notice = crate::notices::KeptNotice::settlement(
-                subject,
-                Some(picked.sender()),
-                self.service_time().unwrap_or(0),
-            );
             tx.put(&at, &notice)?;
         }
         Ok(())
@@ -1288,6 +1402,7 @@ impl Paykit {
         let msg_id = &stored.message().msg_id;
         let Some(index) = all.iter().position(|w| {
             w.kept_key.is_none()
+                && !w.held
                 && &w.stored.message().msg_id == msg_id
                 && w.stored.sender() == stored.sender()
         }) else {
@@ -1318,7 +1433,7 @@ impl Paykit {
     ) -> Result<std::result::Result<Waiting, ProofWait>> {
         let all = self.waiting().await?;
         let mut first_wait = None;
-        for one in all.iter().filter(|w| w.record == *record) {
+        for one in all.iter().filter(|w| w.record == *record && !w.held) {
             match self.judge(one, &all).await? {
                 // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
                 ProofWait::Opens { .. } if self.past_its_window(one).await? => {}
@@ -1396,6 +1511,15 @@ mod tests {
         let verdict = standing.verdict(&record, &carol);
         assert!(!verdict.credited_to_other_sender);
         assert!(verdict.credited_elsewhere);
+    }
+
+    #[test]
+    fn test_waiting_proofs_only_a_placed_opening_decides_its_settlement() {
+        use crate::stored::Placed;
+        assert!(super::decides_settlement(Placed::Done));
+        // Refused, or only waiting with nothing sent: the next record is judged.
+        assert!(!super::decides_settlement(Placed::Not));
+        assert!(!super::decides_settlement(Placed::Waits));
     }
 
     #[test]

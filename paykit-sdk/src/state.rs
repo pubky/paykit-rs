@@ -289,6 +289,34 @@ impl Paykit {
             .collect())
     }
 
+    /// Every marker of a receipt batch that opens a record with a proof
+    /// ([`key::opening_batch`]), by its key, with the marker, `None` for one that doesn't read
+    /// or bind to its key (`stored.rs`, [`Paykit::sweep_batch_markers`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn opening_batch_markers(
+        &self,
+    ) -> Result<Vec<(String, Option<crate::waiting::OpeningBatch>)>> {
+        let held = self
+            .app
+            .protocol_scan(
+                crate::protocol::BACKUP_NAME,
+                key::OPENING_BATCHES.as_bytes(),
+            )
+            .await?;
+        self.binding(|binder| {
+            Ok(held
+                .iter()
+                .filter_map(|(key, value)| {
+                    let at = String::from_utf8(key.clone()).ok()?;
+                    Some((at, bound(key, value, binder).ok()))
+                })
+                .collect())
+        })
+    }
+
     /// [`Paykit::local_scan`], leaving out a value that doesn't read or bind to its key: for
     /// a scan that gathers hints across counterparties, where one entry's damage must not
     /// stop the action for another.

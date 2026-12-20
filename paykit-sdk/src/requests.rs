@@ -1020,6 +1020,9 @@ impl Paykit {
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        // One read of the settlement's standing and one answer of the method per proof for
+        // the whole call.
+        let _answers = self.begin_call_answers();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.verify_payment_inner(record)).await
     }
@@ -1348,9 +1351,31 @@ impl Paykit {
                 }
                 RetainedCredit::None => {}
             }
+            // A payment without a request asks who may be credited for its settlement now, as
+            // every judgement and pick does: while the method states another kept proof's
+            // sender paid, the credit of a record open for this one waits for the user
+            // (Paykit spec 8.4, "Who paid"). A request's credit never asks: its proof is
+            // credited to the request on the method's confirmation alone.
+            let unrequested = matches!(
+                bound.binding(),
+                Ok(paykit_lib::records::RecordBinding::Unrequested)
+            );
+            let stated_other = match settlement_id.as_deref() {
+                Some(settlement) if unrequested => {
+                    let all = self.waiting().await?;
+                    self.method_states_other(settlement, &bound.counterparty, &all)
+                        .await?
+                        != Some(false)
+                }
+                _ => false,
+            };
             if let Some(settlement) = settlement_id.as_ref() {
+                let other = OtherAsked {
+                    unrequested,
+                    stated_other,
+                };
                 match on_heap(|| {
-                    self.other_credit(record, &bound.counterparty, settlement, &standing)
+                    self.other_credit(record, &bound.counterparty, settlement, &standing, other)
                 })
                 .await?
                 {
@@ -1509,10 +1534,12 @@ impl Paykit {
     /// is credited to ([`Paykit::settlement_standing`], Paykit spec 6 and 8.1 step 4), by its
     /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
     /// its copy may lack records, it cannot tell whether another occurrence was credited. A
-    /// record of the settlement open for another sender, not credited, leaves the credit to
+    /// record of the settlement open for another sender, not credited, or the method stating
+    /// another kept proof's sender paid, leaves the credit of a payment without a request to
     /// the user, shown both senders (Paykit spec 8.4, "Who paid": an app that can read both
     /// "shows its user both senders, and which one is credited, before the user credits
-    /// either"). A record holding a different write at its held
+    /// either"); a request's credit is not held by either (8.4: a request's proof is
+    /// "credited to that request on the method's confirmation alone"). A record holding a different write at its held
     /// version refuses the credit, unless its key fixes it to another payer or settlement.
     async fn other_credit(
         &self,
@@ -1520,6 +1547,7 @@ impl Paykit {
         payer: &[u8; 32],
         settlement: &[u8],
         standing: &crate::waiting::Standing,
+        asked: OtherAsked,
     ) -> Result<OtherCredit> {
         let verdict = standing.verdict(record, payer);
         if verdict.credited_elsewhere {
@@ -1551,10 +1579,10 @@ impl Paykit {
         // while the copy may lack records; held here all the same, a copy that may lack
         // records can't tell.
         Ok(
-            if self.side_unlisted(crate::hold::RecordSide::Payee).await?
-                || verdict.uncertain
-                || verdict.open_for_other_sender
-            {
+            if asked.leaves_to_user(
+                self.side_unlisted(crate::hold::RecordSide::Payee).await?,
+                &verdict,
+            ) {
                 OtherCredit::CantTell
             } else {
                 OtherCredit::None
@@ -1661,6 +1689,9 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
+        // One read of the settlement's standing and one answer of the method per proof for
+        // the whole call, its retries included: a submitted batch forgets the standing.
+        let _answers = self.begin_call_answers();
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;
         // The sender whose proof this confirmation opens the record for, once a pass found
@@ -1753,6 +1784,10 @@ impl Paykit {
                 let Some(kept_key) = &one.kept_key else {
                     return Ok(None);
                 };
+                // The opening is tried now: from here a batch the client keeps holds the
+                // proof outside the bounds by its own marker, and a refused one leaves it
+                // counted like any reply (`crate::receive::opens_record_now`).
+                self.unmark_pick(one).await?;
                 let mut tx = Tx::default();
                 tx.delete(kept_key);
                 self.end_pick(&mut tx, record, &one.stored).await?;
@@ -3165,6 +3200,32 @@ enum Answer {
     Cancel,
 }
 
+/// What a credit of a record asks of who else may stand for its settlement, beside the
+/// standing ([`Paykit::other_credit`]).
+#[derive(Clone, Copy)]
+struct OtherAsked {
+    /// The record is of a payment without a request: who paid is judged for it (Paykit spec
+    /// 8.4, "Who paid"). A request's credit isn't held by a record a proof without a request
+    /// opened for another sender.
+    unrequested: bool,
+    /// The method states, or can't say now whether, another kept proof's sender paid
+    /// ([`Paykit::method_states_other`]).
+    stated_other: bool,
+}
+
+impl OtherAsked {
+    /// Whether a credit waits for the user, shown both senders, on `verdict`: with the
+    /// copy's record side not fully listed (`side_unlisted`), another record whose credit
+    /// can't be told, or, for a payment without a request, a record of the settlement open
+    /// for another sender or the method stating another kept proof's sender paid (Paykit
+    /// spec 8.4, "Who paid"). A request's credit is held by neither of the last two.
+    fn leaves_to_user(self, side_unlisted: bool, verdict: &crate::waiting::Verdict) -> bool {
+        side_unlisted
+            || verdict.uncertain
+            || (self.unrequested && (verdict.open_for_other_sender || self.stated_other))
+    }
+}
+
 /// What the payee's other records say of a settlement ([`Paykit::other_credit`]).
 enum OtherCredit {
     /// No other record credits it.
@@ -3307,6 +3368,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_requests_other_sender_holds_only_an_unrequested_credit() {
+        // A record of the settlement open for another sender, or the method stating another
+        // kept proof's sender paid, leaves a payment without a request to the user; a
+        // request's credit stands on the method's confirmation alone (Paykit spec 8.4, "Who
+        // paid"). A copy not fully listed, or a record whose credit can't be told, holds
+        // either.
+        let open = crate::waiting::Verdict {
+            open_for_other_sender: true,
+            ..Default::default()
+        };
+        let clear = crate::waiting::Verdict::default();
+        let requested = OtherAsked {
+            unrequested: false,
+            stated_other: true,
+        };
+        let unrequested = OtherAsked {
+            unrequested: true,
+            stated_other: false,
+        };
+        assert!(!requested.leaves_to_user(false, &open));
+        assert!(!requested.leaves_to_user(false, &clear));
+        assert!(unrequested.leaves_to_user(false, &open));
+        assert!(!unrequested.leaves_to_user(false, &clear));
+        assert!(OtherAsked {
+            stated_other: true,
+            ..unrequested
+        }
+        .leaves_to_user(false, &clear));
+        let uncertain = crate::waiting::Verdict {
+            uncertain: true,
+            ..Default::default()
+        };
+        assert!(requested.leaves_to_user(false, &uncertain));
+        assert!(requested.leaves_to_user(true, &clear));
+    }
 
     /// Bob's payee request record of his request to alice, and a payee period record of it,
     /// as another own app wrote them: the period record holds no request.

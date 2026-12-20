@@ -306,6 +306,7 @@ impl RetainedScan {
 
 /// A retained receipt (`rc/`) as one read of them holds it, not yet checked
 /// ([`Paykit::retained_index`]).
+#[derive(Clone)]
 pub(crate) struct RetainedEntry {
     evidence: ReceiptEvidence,
     /// Its signed roles, read.
@@ -481,6 +482,7 @@ impl Paykit {
         };
         if was_pending {
             self.local_put(&evidence.key(), evidence).await?;
+            self.standing_changed();
         }
         Ok(Some(checked))
     }
@@ -539,6 +541,9 @@ impl Paykit {
     ///
     /// A store failure.
     pub(crate) async fn retained_index(&self) -> Result<Vec<RetainedEntry>> {
+        if let Some(kept) = self.kept_retained() {
+            return Ok(kept);
+        }
         let own = self.identity();
         let mut out = Vec::new();
         for (_, evidence) in self
@@ -553,6 +558,7 @@ impl Paykit {
             };
             out.push(RetainedEntry { evidence, activity });
         }
+        self.keep_retained(&out);
         Ok(out)
     }
 

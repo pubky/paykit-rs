@@ -3157,7 +3157,8 @@ pub(crate) fn make_room_for_reply(
             Err(error) => return Err(error.into()),
         }
         let pick = state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(&gone.record))?;
-        for write in evicted_reply_writes(gone, pick.as_ref()) {
+        let now = cx.highest_service_time().unwrap_or(0);
+        for write in evicted_reply_writes(gone, pick.as_ref(), now).map_err(|_| Fail::corrupt())? {
             keep_local(cx, write);
         }
         marks.push((gone.sender, (gone.at.0, gone.at.0)));
@@ -3173,23 +3174,27 @@ pub(crate) fn make_room_for_reply(
 /// The local writes that evict `gone`, a kept reply dropped for the bounds, with what hangs
 /// on it: its copy (`pr/`), and the user's pick of who paid (`wp/<record>`) when `pick`, the
 /// record's, names it, so a re-sent copy of the same sender and message ID is never taken
-/// as picked (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid"; 9). The one
-/// eviction both the receive step's admission ([`make_room_for_reply`]) and the trim after a
-/// read (`Paykit::keep_replies_in_bounds`) commit with the processed pair forgotten.
+/// as picked, with the host's notice that the pick ended, told at `now`, in the same writes
+/// (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid"; 9). The one eviction
+/// both the receive step's admission ([`make_room_for_reply`]) and the trim after a read
+/// (`Paykit::keep_replies_in_bounds`) commit with the processed pair forgotten.
 pub(crate) fn evicted_reply_writes(
     gone: &PoolEntry,
     pick: Option<&crate::waiting::PayerPick>,
-) -> Vec<LocalWrite> {
+    now: u64,
+) -> crate::error::Result<Vec<LocalWrite>> {
     let kept_key = &gone.key;
     let mut writes = vec![LocalWrite::Delete {
         key: kept_key.as_bytes().to_vec(),
     }];
-    if pick.is_some_and(|pick| pick.names(gone.sender, &gone.msg_id)) {
+    if let Some(pick) = pick.filter(|pick| pick.names(gone.sender, &gone.msg_id)) {
         writes.push(LocalWrite::Delete {
             key: key::payer_pick(&gone.record).into_bytes(),
         });
+        let (at, notice) = crate::waiting::pick_ended_notice(&gone.record, pick, now);
+        writes.push(state::local_put(&at, &notice)?);
     }
-    writes
+    Ok(writes)
 }
 
 /// One kept reply as the bounds on kept replies count it ([`pool_drops`]), read by whichever
@@ -3366,6 +3371,9 @@ pub(crate) enum OpeningMarker {
     HeldWrite(String),
     /// A receipt's batch naming the proof (`ob/`, [`crate::waiting::OpeningBatch`]).
     OpeningBatch(String),
+    /// The user's pick of the proof's record (`wp/`, [`crate::waiting::PayerPick`]): it
+    /// counts when it names the proof and the method confirmed the payment when last asked.
+    Picked(String),
 }
 
 /// Whether `reply` is the proof that opens its record now, so is outside the bounds on kept
@@ -3378,12 +3386,15 @@ pub(crate) enum OpeningMarker {
 /// own view of the same state.
 ///
 /// Which proof can open a record is the judgement of the pass over the waiting proofs
-/// ([`Paykit::open_waiting_proofs`]), which runs before each read: every proof it finds able
-/// to open its record opens then, so the only one still kept is the proof whose opening batch
-/// the client keeps. A picked proof the method doesn't confirm counts like any reply, and so
-/// does a later write to a record already open, which updates it. Neither view asks the
-/// method, nor the client about the batch, so a marker that names one counts as kept.
+/// ([`Paykit::open_waiting_proofs`]), which runs after each read, never before it: a proof
+/// it found able to open opened then, so the proofs still kept that will open are the one
+/// whose opening batch the client keeps and the one the user picked while the method
+/// confirms its payment, which the next pass opens under the lists that read leaves. A picked
+/// proof the method doesn't confirm counts like any reply, and so does a later write to a
+/// record already open, which updates it. Neither view asks the method, nor the client about
+/// the batch, so a marker that names one counts as kept.
 pub(crate) fn opens_record_now<E>(
+    record: &[u8; 32],
     reply: &StoredMessage,
     record_holds: impl FnOnce() -> Result<bool, E>,
     mut marked: impl FnMut(OpeningMarker) -> Result<bool, E>,
@@ -3399,7 +3410,8 @@ pub(crate) fn opens_record_now<E>(
         marked(OpeningMarker::HeldWrite(key::held_write(&sender, msg_id)))?
             || marked(OpeningMarker::OpeningBatch(key::opening_batch(
                 &sender, msg_id,
-            )))?,
+            )))?
+            || marked(OpeningMarker::Picked(key::payer_pick(record)))?,
     )
 }
 
@@ -3410,7 +3422,9 @@ fn opens_record_in_step(
     reply: &StoredMessage,
 ) -> Result<bool, Fail> {
     let holds = holds_activity(cx.record_at(record)?.as_ref());
+    let (sender, msg_id) = (reply.sender(), reply.message().msg_id.clone());
     opens_record_now(
+        record,
         reply,
         || Ok(holds),
         |marker| {
@@ -3419,62 +3433,11 @@ fn opens_record_in_step(
                 OpeningMarker::OpeningBatch(at) => {
                     state::cx_get::<crate::waiting::OpeningBatch>(cx, &at)?.is_some()
                 }
+                OpeningMarker::Picked(at) => state::cx_get::<crate::waiting::PayerPick>(cx, &at)?
+                    .is_some_and(|pick| pick.confirmed && pick.names(sender, &msg_id)),
             })
         },
     )
-}
-
-/// The rule for the pass that opens waiting proofs before a receive reads the feed: nothing
-/// it meets keeps the read from running, but what would stop the read itself, an alarm or
-/// a failed store, which the receive's answer is. Anything else is left to the read, which
-/// meets the same Dispatch and follows it, a recovery, a move or an erasure included, as it
-/// does without the pass (Dispatch spec 12.4 to 12.7): the opening waits for the next pass,
-/// its proof kept, neither dropped nor marked, and a batch the client keeps goes again with
-/// the read.
-pub(crate) fn before_read(result: crate::error::Result<()>) -> crate::error::Result<()> {
-    match result {
-        Err(error) if stops_the_read(&error) => Err(error),
-        _ => Ok(()),
-    }
-}
-
-/// Whether `error` would stop the read too: an alarm or a store failure, also one met by a
-/// call whose batch the client keeps ([`AppError::unkept`]).
-fn stops_the_read(error: &crate::PaykitError) -> bool {
-    use crate::PaykitError;
-    match error {
-        PaykitError::Client(error) | PaykitError::PublicEndpointChangePending(error) => {
-            client_stops_the_read(error)
-        }
-        PaykitError::SettlementNoticeUnavailable {
-            submission,
-            storage,
-            ..
-        } => client_stops_the_read(submission) || stops_the_read(storage),
-        PaykitError::Lib(_)
-        | PaykitError::Rail(_)
-        | PaykitError::Homeserver(_)
-        | PaykitError::Refused(_)
-        | PaykitError::Conflict(_) => false,
-    }
-}
-
-fn client_stops_the_read(error: &AppError) -> bool {
-    match error.unkept() {
-        AppError::Alarm(_) | AppError::Store(_) => true,
-        AppError::ExpiredUnsent
-        | AppError::Dispatch(_)
-        | AppError::Transport(_)
-        | AppError::PushRelay(_)
-        | AppError::Protocol(_)
-        | AppError::InvalidData(_)
-        | AppError::Refused(_)
-        | AppError::NotAnsweringAsAccount { .. }
-        | AppError::Kept { .. }
-        | AppError::Ahead { .. } => false,
-        // A kind the client adds later is left to the read, which meets it as its own.
-        _ => false,
-    }
 }
 
 /// Count the drops from one receive effect together. Each victim is selected against the
@@ -5288,15 +5251,16 @@ mod tests {
     /// held proposal when `answers`.
     #[test]
     fn test_kept_replies_eviction_takes_the_pick_naming_the_reply() {
-        // An evicted reply goes with the pick that names it, in the same writes, and leaves
-        // a pick of another proof of its record alone (Paykit spec 8.4, "Who paid").
+        // An evicted reply goes with the pick that names it and the notice that the pick
+        // ended, in the same writes, and leaves a pick of another proof of its record alone
+        // (Paykit spec 8.4, "Who paid").
         let gone = entry(1, 10, 7, false);
         let pick_key = key::payer_pick(&[7; 32]).into_bytes();
-        let deletes = |writes: Vec<LocalWrite>| -> Vec<Vec<u8>> {
+        let keys = |writes: Vec<LocalWrite>| -> Vec<Vec<u8>> {
             writes
                 .into_iter()
                 .map(|w| match w {
-                    LocalWrite::Delete { key } => key,
+                    LocalWrite::Delete { key } | LocalWrite::Put { key, .. } => key,
                     other => panic!("{other:?}"),
                 })
                 .collect()
@@ -5304,18 +5268,23 @@ mod tests {
         let naming = crate::waiting::PayerPick {
             sender: [1; 32],
             msg_id: "1-10".into(),
+            proof: [9; 32],
+            confirmed: true,
         };
+        let (ended, _) = crate::waiting::pick_ended_notice(&[7; 32], &naming, 5);
         assert_eq!(
-            deletes(evicted_reply_writes(&gone, Some(&naming))),
-            vec![gone.key.as_bytes().to_vec(), pick_key]
+            keys(evicted_reply_writes(&gone, Some(&naming), 5).unwrap()),
+            vec![gone.key.as_bytes().to_vec(), pick_key, ended.into_bytes()]
         );
         let other = crate::waiting::PayerPick {
             sender: [2; 32],
             msg_id: "1-10".into(),
+            proof: [9; 32],
+            confirmed: true,
         };
         for pick in [None, Some(&other)] {
             assert_eq!(
-                deletes(evicted_reply_writes(&gone, pick)),
+                keys(evicted_reply_writes(&gone, pick, 5).unwrap()),
                 vec![gone.key.as_bytes().to_vec()]
             );
         }
