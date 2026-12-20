@@ -592,6 +592,42 @@ pub trait Rail: Send + Sync {
         self.payment(idempotency_key)
     }
 
+    /// The method's own answer to the handoff of `idempotency_key`, which the own app `maker`
+    /// made, such as the late answer of its [`Rail::pay`] call kept since it came, and not one
+    /// read from its history (Paykit spec 7.2).
+    ///
+    /// The SDK asks this before any lookup of the attempt. `None` sends the SDK to
+    /// [`Rail::payment_by`], whose answer it reads as history. `Some` is the method's own
+    /// answer: only a `Paid` ends the question; after a `Pending` or a `Failed`, a method that
+    /// declares a history ([`RailDeclaration::history`]) is still asked there, for a payment
+    /// completed or running since, and the stronger answer stands, `Paid` over `Pending` over
+    /// `Failed` (Paykit spec 7.1, 7.2). A method's own answer to a handoff is definitive even for an attempt
+    /// a restore left in doubt, while its history is not when it doesn't survive a restore of
+    /// the paying device ([`RailDeclaration::history_survives_restore`]; Dispatch spec 12.4).
+    /// The default, `None`, reads every answer as history, so a method that keeps no answer of
+    /// its own needs nothing here. A `Rail` that wraps another forwards this too, or the inner
+    /// method's own answers read as history.
+    fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        let _ = (idempotency_key, maker);
+        None
+    }
+
+    /// Whether the handoff of `idempotency_key` is still being made by a [`Rail::pay`] call
+    /// running in this process, so that its history can't answer for it now: the method's
+    /// own answer to that handoff is the call itself, and [`Rail::handoff_answer`] gives it
+    /// (`Pending` while it runs). While this is `true` the SDK doesn't ask
+    /// [`Rail::payment_by`] about the attempt, and reads that as neither a listing nor an
+    /// empty history: beside the method's own `Pending` the payment is running; beside any
+    /// other own answer it is no answer yet (Paykit spec 7.2).
+    ///
+    /// A lookup that was asked and failed is not this: [`Rail::payment_by`] returns its error,
+    /// which is no answer whatever the own answer says. The default, `false`, suits a method
+    /// whose lookups can always be asked. A `Rail` that wraps another forwards this too.
+    fn handoff_running(&self, idempotency_key: AttemptId) -> bool {
+        let _ = idempotency_key;
+        false
+    }
+
     /// Read the complete history of this payer's wallet accounts, across installations,
     /// methods and manual or automatic paths (Paykit spec 8.3). Start at the accounts'
     /// creation and include closed accounts, unresolved handoffs and later corrections

@@ -503,19 +503,54 @@ impl Rail for HostRail {
     fn payment(&self, id: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
         Box::pin(async move {
             let attempt = id.to_text();
-            // In flight at the host: pending, and the host is not asked while its `pay` runs.
+            // In flight at the host: the host is not asked while its `pay` runs, so its history
+            // can't answer now, which is never "it lists nothing": that would read as the
+            // payment never made, and a resume keeps the answer for its later steps. The
+            // running `pay` is the handoff's own answer, `Pending`, given by `handoff_answer`
+            // (Paykit spec 7.2).
             if self.flights.in_flight(&attempt) {
-                return Ok(Some(RailOutcome::Pending));
+                return Err(RailError::Unavailable(
+                    "the host's pay for this attempt is still running; its history is not \
+                     asked meanwhile"
+                        .into(),
+                ));
             }
-            // The method's own late answer, kept until the journal records it.
-            if let Some(outcome) = self.flights.late(&attempt) {
-                return outcome.into_rail().map(Some);
-            }
+            // The host's lookup answers, never the late answer of its own `pay`: that one is
+            // the method's answer to the handoff, given only by `handoff_answer`, and is no
+            // word of its history (Paykit spec 7.2).
             bounded(self.lookup_limit, self.method.payment(attempt))
                 .await?
                 .map(MethodOutcome::into_rail)
                 .transpose()
         })
+    }
+
+    /// The late answer of the host's own `pay` for this attempt, kept for the app that made it
+    /// (`maker`) until that app's journal records it, is the method's answer to that handoff,
+    /// not its history: it finishes the attempt even after a restore in this process (Paykit
+    /// spec 7.2). It is given to whoever judges that maker's attempt: the maker's own steps,
+    /// and another own wallet in this process checking the attempt before a new payment of
+    /// its obligation, which a late `Paid` stops (Paykit spec 7.1, No new attempt once paid).
+    /// Reading it never removes it: only the maker's settle lets it go, once the maker's
+    /// journal records the attempt (`wallet::settle`, `Flights::recorded`). One kept for
+    /// another maker, or one whose `pay` runs again, is not given here. While the host's `pay`
+    /// runs, its own answer is `Pending`.
+    fn handoff_answer(&self, id: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {
+        let attempt = id.to_text();
+        // The host's `pay` still running is the handoff's own answer: pending, which its late
+        // answer ends.
+        if self.flights.in_flight(&attempt) {
+            return Some(RailOutcome::Pending);
+        }
+        self.flights.own_late(&attempt, &maker)?.into_rail().ok()
+    }
+
+    /// The host's `pay` for this attempt still running is the handoff being made: its history
+    /// isn't asked meanwhile, and the SDK reads that as no word of the history, never as an
+    /// empty one (Paykit spec 7.2). A host can't say this: only the bindings' own record of the
+    /// calls in flight does.
+    fn handoff_running(&self, id: AttemptId) -> bool {
+        self.flights.in_flight(&id.to_text())
     }
 
     fn allowance_history(

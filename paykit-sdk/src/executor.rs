@@ -73,10 +73,12 @@ pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailErro
 /// [`ResumeLookupsGuard`], whose drop clears them however the resume ends, a cancelled one
 /// included, so no later call takes an answer from it. It also keeps the entries
 /// the ledger's own lookups learned paid meanwhile, for the recheck to report in the same
-/// resume.
+/// resume, and the attempts a check that decides a write asked about afresh, whose answers
+/// are kept for no other step: the recheck doesn't ask them again in that resume.
 #[derive(Clone, Default)]
 pub(crate) struct ResumeLookups(
     std::sync::Arc<std::sync::Mutex<Option<HashMap<AttemptId, LookupAnswer>>>>,
+    std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AttemptId>>>,
     std::sync::Arc<std::sync::Mutex<std::collections::HashSet<AttemptId>>>,
 );
 
@@ -87,6 +89,7 @@ impl Drop for ResumeLookupsGuard {
     fn drop(&mut self) {
         *self.0.held() = None;
         self.0.learned().clear();
+        self.0.checked().clear();
     }
 }
 
@@ -103,10 +106,30 @@ impl ResumeLookups {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn checked(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<AttemptId>> {
+        self.2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Mark `attempt` asked about afresh by a check that decides a write, while a resume runs;
+    /// nothing outside one. Its answer is not kept.
+    pub(crate) fn check(&self, attempt: AttemptId) {
+        if self.active() {
+            self.checked().insert(attempt);
+        }
+    }
+
+    /// Whether a check that decides a write asked about `attempt` in this resume.
+    pub(crate) fn checked_in_resume(&self, attempt: &AttemptId) -> bool {
+        self.checked().contains(attempt)
+    }
+
     /// Keep lookups from now until the returned guard drops.
     pub(crate) fn start(&self) -> ResumeLookupsGuard {
         *self.held() = Some(HashMap::new());
         self.learned().clear();
+        self.checked().clear();
         ResumeLookupsGuard(self.clone())
     }
 
@@ -200,26 +223,36 @@ impl crate::Paykit {
         let mut unjournaled = Vec::new();
         let mut answered = true;
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
-            let answer = match self.resume_lookups.get(&attempt_id) {
-                Some(answer) => answer,
-                None => {
-                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
-                    self.resume_lookups.note(attempt_id, answer.clone());
-                    answer
-                }
-            };
-            let Ok(answer) = answer else {
+            // The method's answer goes through the one verdict on a handoff, as every reader's
+            // does ([`Paykit::own_verdict`]): a resume's lookup of the attempt is taken from
+            // its cache there, at most one per attempt per resume (Paykit spec 7.2).
+            let Ok((verdict, shown)) = self.own_verdict(attempt_id, &obligation).await? else {
                 answered = false;
                 continue;
             };
-            if let Some(RailOutcome::Paid(paid)) = &answer {
-                if !self
-                    .keep_own_paid(attempt_id, obligation, paid.clone())
-                    .await?
-                {
-                    unjournaled.push((attempt_id, obligation));
+            let answer = match verdict {
+                crate::pay::Verdict::Paid(paid) => {
+                    if !self
+                        .keep_own_paid(attempt_id, obligation, paid.clone())
+                        .await?
+                    {
+                        unjournaled.push((attempt_id, obligation));
+                    }
+                    Some(RailOutcome::Paid(paid))
                 }
-            }
+                // Shown running, or maybe made: the money may have moved, and the attempt
+                // stays counted until a word that decides (Paykit spec 8.3).
+                crate::pay::Verdict::Running | crate::pay::Verdict::Doubt => {
+                    Some(RailOutcome::Pending)
+                }
+                // Authoritative evidence it wasn't made: failed, or not listed.
+                crate::pay::Verdict::NotMade => {
+                    shown.filter(|shown| matches!(shown, RailOutcome::Failed))
+                }
+                // No word that decides: an outcome shown stays counted, and nothing shown is
+                // the attempt not listed (Paykit spec 8.3, Own lookups outside a restore).
+                crate::pay::Verdict::NoWord => shown.map(|_| RailOutcome::Pending),
+            };
             if let Some(outcome) = answer {
                 handoffs.push(AllowanceHandoff {
                     attempt_id,
