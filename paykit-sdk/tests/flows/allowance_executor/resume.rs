@@ -2382,6 +2382,62 @@ async fn test_allowance_resume_copies_a_counted_attempts_outcome_into_the_ledger
 }
 
 #[tokio::test]
+async fn test_allowance_resume_reads_a_counted_attempts_outcome_while_its_claim_is_unreachable() {
+    // An open attempt the confirmation counted spent is completed by the installation that
+    // opened it, which writes its outcome into the ledger and sends a proof the payee lists.
+    // The restored executor reads that single-entry outcome change while the claim can't be
+    // reached and its method reports the payment pending: the unreachable claim of a counted
+    // attempt is no read, so the read still answers, counting the payment once, keeps the
+    // dated proof as the payment seen made, and a payment by hand is refused (Paykit spec
+    // 7.1, No new attempt once paid; 8.3, Outcomes in the ledger and Resuming on
+    // confirmation).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let (open, request) = Box::pin(paid_and_open(&world, &mut payer, &mut shop, &key)).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(shop.identity());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    let offer = offered(&mut restored, &key).await;
+    Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+        .await
+        .unwrap();
+    let obligation = obligation_of(&restored, &open).await;
+    world.rail.settle(&open, true);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    drop(payer);
+    world.rail.set_history_payer(restored.identity());
+    world.rail.report_history_pending(&open);
+    for _ in 0..2 {
+        for _ in 0..3 {
+            world
+                .alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: format!("/claims/{}", pubky_dispatch_core::enc::b64(&obligation)),
+                    after: 0,
+                });
+        }
+        assert_eq!(lifetime(&mut restored, &key).await, "12");
+    }
+    let (ledger, _) = super::only_ledger(&restored).await;
+    let entry = ledger.entries.iter().find(|e| e.attempt_id == open);
+    assert_eq!(
+        entry.and_then(|e| e.outcome),
+        Some(paykit_lib::allowances::EntryOutcome::Done),
+        "{ledger:?}"
+    );
+    let facts = crate::local_state::held_json(&restored, &format!("jf/{}", open.to_text())).await;
+    assert_eq!(
+        facts["d"]["paid_seen"]["obligation"],
+        serde_json::json!(pubky_dispatch_core::enc::b64(&obligation)),
+        "{facts}"
+    );
+    let before = world.rail.all_executions();
+    let by_hand = Box::pin(restored.pay_request(&request, paykit_sdk::PayOptions::default())).await;
+    assert!(by_hand.outcome.is_err(), "{by_hand:?}");
+    assert_eq!(world.rail.all_executions(), before);
+}
+
+#[tokio::test]
 async fn test_allowance_resume_offers_nothing_once_the_service_lost_the_ledger() {
     // The service lost the ledger the backup kept, in a history with no provider loss since:
     // the read that first finds it confirmed absent raises the rollback alarm the ledger
