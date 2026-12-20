@@ -2264,6 +2264,24 @@ async fn test_allowance_resume_keeps_a_payment_seen_made_of_a_counted_attempt() 
     let again = Box::pin(restored.pay_request(&request, paykit_sdk::PayOptions::default())).await;
     assert!(again.outcome.is_err(), "{again:?}");
     assert_eq!(world.rail.all_executions(), before);
+    // A second backup, restored into a fresh store: the sighting travels with it, so the
+    // attempt still shows paid there and nothing pays the obligation again, by hand or
+    // automatically.
+    let second = Box::pin(restored.backup()).await.unwrap();
+    drop(restored);
+    let mut fresh = Box::pin(restored_from(&world, &second)).await;
+    let facts = crate::local_state::held_json(&fresh, &format!("jf/{}", open.to_text())).await;
+    assert_eq!(
+        facts["d"]["paid_seen"]["obligation"],
+        serde_json::json!(pubky_dispatch_core::enc::b64(&obligation)),
+        "{facts}"
+    );
+    let by_hand = Box::pin(fresh.pay_request(&request, paykit_sdk::PayOptions::default())).await;
+    assert!(by_hand.outcome.is_err(), "{by_hand:?}");
+    world.clock.advance_ms(360_001);
+    let automatic = Box::pin(fresh.pay_under_allowance(&request, &key)).await;
+    assert!(automatic.outcome.is_err(), "{automatic:?}");
+    assert_eq!(world.rail.all_executions(), before);
 }
 
 #[tokio::test]
