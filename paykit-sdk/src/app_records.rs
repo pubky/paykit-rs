@@ -71,8 +71,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
 use crate::destination::{
-    current, homeserver_window, payee_copy_usable, public_read_window, Carrier, Clocks, Need,
-    ReadBind, ReadLimits,
+    current, homeserver_window, payee_copy_usable, public_read_window, Carrier, Clocks,
+    Confirmation, Need, ReadBind, ReadLimits,
 };
 use crate::error::{PaykitError, Refusal, Result};
 use crate::journal::Destination;
@@ -180,7 +180,7 @@ impl std::fmt::Display for PublicAppFailure {
 }
 
 /// One payee app's records seen, judged in a payment's read and committed once the pass
-/// is kept or discarded.
+/// is kept, discarded or ended by an error.
 pub(crate) struct SeenWrite {
     /// The key of the app's records seen.
     key: String,
@@ -642,7 +642,9 @@ impl Paykit {
     /// used (Dispatch spec 4.2). A payment's destination check passes its entry in `bind`:
     /// once a pass of the read is kept, each record it uses tightens the entry's read limits,
     /// whatever that record's time, in the commit that keeps its records seen
-    /// ([`ReadBind`]); a pass discarded binds nothing. At return, the limits bound are
+    /// ([`ReadBind`]); a pass discarded binds nothing. Every pass keeps the records seen it
+    /// judged, whatever ends it, an error or a refusal included. `confirmed` stands only for
+    /// the version of the payee's `identity.json` it covers ([`Confirmation`]). At return, the limits bound are
     /// those of a pass that was valid at a moment after its last commit; a pass found
     /// invalid, or ended by an error after its write, leaves the entry's limits as they were
     /// before it, in memory always and in the journal unless that write fails too, which
@@ -652,7 +654,7 @@ impl Paykit {
         payee: &[u8; 32],
         app: Option<[u8; 16]>,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         failures: &mut Vec<PublicAppFailure>,
         mut bind: Option<&mut ReadBind<'_>>,
     ) -> Result<std::result::Result<(PeerIdentity, Vec<UsableRecord>), Refusal>> {
@@ -731,7 +733,10 @@ impl Paykit {
             {
                 let start = failures.len();
                 let mut writes = Vec::new();
-                let records = self
+                // Nothing returns between the judging and the write below: every exit of the
+                // pass, an error or a refusal included, keeps the records seen it judged, and
+                // only a pass kept binds (Paykit spec 4; Dispatch spec 4.2).
+                let judging = self
                     .judge_public_records(
                         payee,
                         &identity.doc,
@@ -740,27 +745,41 @@ impl Paykit {
                         failures,
                         bind.is_some().then_some(&mut writes),
                     )
-                    .await?;
+                    .await;
                 let mut observed = fetched.observed;
-                let answered = match self.take_kept_lookup(payee).await? {
-                    Ok(answered) => answered,
-                    Err(refusal) => {
-                        self.keep_pass(writes, None, bind.as_deref_mut()).await?;
-                        return Ok(Err(refusal));
-                    }
+                let looked = match judging {
+                    Err(error) => Err(error),
+                    Ok(records) => match self.take_kept_lookup(payee).await {
+                        Err(error) => Err(error),
+                        Ok(Err(refusal)) => Ok(Err(refusal)),
+                        Ok(Ok(answered)) => {
+                            if let Some(answered) = answered {
+                                identity = answered;
+                            }
+                            Ok(Ok(records))
+                        }
+                    },
                 };
-                if let Some(answered) = answered {
-                    identity = answered;
-                }
                 let used_at = self.now();
-                let kept = observed.current(&identity, used_at)
+                let kept = matches!(looked, Ok(Ok(_)))
+                    && observed.current(&identity, used_at)
                     && payee_copy_usable(used_at, &identity, Need::DispatchCopy, by, confirmed);
                 // The pass's last check is behind it: only a pass kept binds a payment, in
                 // the commits that keep its records seen. The document is the one its records
                 // were judged under, as `current` compares its hash (Paykit spec 4, 7.2).
                 let judged_by = kept.then_some((&identity.doc, now));
                 let prior = bind.as_deref().map(|bind| bind.entry.read_limits);
+                // The one place the pass's records seen are committed.
                 let written = self.keep_pass(writes, judged_by, bind.as_deref_mut()).await;
+                // The first error is the one told; a pass not kept bound nothing.
+                let records = match looked {
+                    Err(error) => return Err(error),
+                    Ok(Err(refusal)) => {
+                        written?;
+                        return Ok(Err(refusal));
+                    }
+                    Ok(Ok(records)) => records,
+                };
                 // Every exit from here but the return of a pass checked again gives the
                 // entry back `prior`: in memory first, which can't fail, then in the journal.
                 let refused = match written {
@@ -1157,7 +1176,14 @@ impl Paykit {
         self.refresh_own()?;
         let mut failures = Vec::new();
         let (_, records) = self
-            .public_records(payee, None, Initiator::User, confirmed, &mut failures, None)
+            .public_records(
+                payee,
+                None,
+                Initiator::User,
+                confirmed.map(Confirmation::any),
+                &mut failures,
+                None,
+            )
             .await??;
         let endpoints = records
             .iter()

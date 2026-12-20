@@ -56,7 +56,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   payee, the checks of a record used but its time, and whose endpoints fit the read's
   bound; a record the read refuses or doesn't use binds nothing, and nor does a pass of
   the read that its last identity check discards. That check is made again after the
-  pass's write, and a pass found invalid then gives back the limits it bound. Once the attempt is journaled they are
+  pass's write, and a pass found invalid then, or ended by an error, gives back the
+  limits it bound. Every pass keeps the records seen it judged, whatever ends it. A
+  user's confirmation of the payee's unconfirmed `identity.json` stands only for the
+  version it was given for: a staged attempt meeting another version the Dispatch hasn't
+  confirmed stays pending, and nothing read under that version binds it. Once the attempt is journaled they are
   written in the commit that keeps the records seen; before that, they are carried in
   memory into its first journal write. Every check, from the one before any read to the last one before the payment
   method's call, judges them beside the planned record's own limits, so the payment is

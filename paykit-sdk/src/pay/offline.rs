@@ -39,7 +39,9 @@ impl Paykit {
                 &mut entry,
                 &carrier,
                 Initiator::User,
-                options.unconfirmed_identity_confirmed,
+                options
+                    .unconfirmed_identity_confirmed
+                    .map(Confirmation::any),
                 true,
             )
             .await??;
@@ -161,7 +163,9 @@ impl Paykit {
                 carrier,
                 peer,
                 Initiator::User,
-                options.unconfirmed_identity_confirmed,
+                options
+                    .unconfirmed_identity_confirmed
+                    .map(Confirmation::any),
                 now,
             )
         {

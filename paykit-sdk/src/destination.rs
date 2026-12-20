@@ -115,16 +115,57 @@ fn public_action(identity: &PeerIdentity, now: u64, by: Initiator) -> MayAct {
     }
 }
 
+/// The user's confirmation to act on a payee's `identity.json` the payee's Dispatch didn't
+/// confirm (Paykit spec 7.2 step 1; Dispatch spec 4.3): for the copy the call reads, or,
+/// once given for one version of the document, for that version alone. A confirmation for
+/// one version never stands for another.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Confirmation {
+    /// The host's word that the user confirmed.
+    _user: UserConfirmed,
+    /// The hash of the one document the confirmation was given for, when it names one.
+    version: Option<[u8; 32]>,
+}
+
+impl Confirmation {
+    /// The user's confirmation for the copy the call reads.
+    pub(crate) fn any(user: UserConfirmed) -> Self {
+        Self {
+            _user: user,
+            version: None,
+        }
+    }
+
+    /// The user's confirmation for the document whose hash is `version`, and no other.
+    pub(crate) fn of(user: UserConfirmed, version: [u8; 32]) -> Self {
+        Self {
+            _user: user,
+            version: Some(version),
+        }
+    }
+
+    /// Whether the confirmation stands for `identity`'s document.
+    fn covers(&self, identity: &PeerIdentity) -> bool {
+        self.version
+            .is_none_or(|version| version == identity.doc.hash())
+    }
+}
+
+/// Whether `confirmed` stands for the user's confirmation of `identity`'s document.
+fn confirms(confirmed: Option<Confirmation>, identity: &PeerIdentity) -> bool {
+    confirmed.is_some_and(|confirmed| confirmed.covers(identity))
+}
+
 /// The payee's copy of `identity.json` may still be acted on now, on the clock (Paykit
 /// spec 4, 7.2; Dispatch spec 4.3): read in the last 10 minutes, for a destination a
 /// verified message carries; for a public endpoint, as the Dispatch's rules let `by`
-/// act, `confirmed` standing for the user's confirmation.
+/// act, `confirmed` standing for the user's confirmation when it covers that copy.
 pub(crate) fn payee_copy_usable(
     now: u64,
     identity: &PeerIdentity,
     need: Need,
     by: Initiator,
-    confirmed: Option<UserConfirmed>,
+    confirmed: Option<Confirmation>,
 ) -> bool {
     match need {
         Need::FreshCopy => identity
@@ -133,7 +174,7 @@ pub(crate) fn payee_copy_usable(
             .is_some_and(|age| age < DOC_CACHE_MS),
         Need::DispatchCopy => match public_action(identity, now, by) {
             MayAct::Now => true,
-            MayAct::IfUserConfirms => confirmed.is_some(),
+            MayAct::IfUserConfirms => confirms(confirmed, identity),
             _ => false,
         },
     }
@@ -148,7 +189,7 @@ impl Paykit {
         payee: &[u8; 32],
         need: Need,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
         let (identity, _) = self
             .payee_identity_with::<()>(payee, need, by, confirmed, |_| None)
@@ -172,7 +213,7 @@ impl Paykit {
         payee: &[u8; 32],
         need: Need,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         reads: impl FnOnce(&PeerIdentity) -> Option<BoxFuture<'static, R>>,
     ) -> Result<(std::result::Result<PeerIdentity, Refusal>, Option<R>)> {
         let mut reads = Some(reads);
@@ -270,7 +311,9 @@ impl Paykit {
             }
             match public_action(&identity, self.now(), by) {
                 MayAct::Now => return Ok((Ok(identity), read)),
-                MayAct::IfUserConfirms if confirmed.is_some() => return Ok((Ok(identity), read)),
+                MayAct::IfUserConfirms if confirms(confirmed, &identity) => {
+                    return Ok((Ok(identity), read))
+                }
                 MayAct::IfUserConfirms => return Ok((Err(Refusal::IdentityUnconfirmed), read)),
                 MayAct::No | MayAct::LookUpAgain | MayAct::WaitForLookup | MayAct::WaitUntil(_)
                     if !refresh =>
@@ -302,15 +345,17 @@ impl Paykit {
     ///
     /// The destination, its carrier and its obligation are `entry`'s, judged with its
     /// [`ReadLimits`] from the first check, before any read. A public endpoint's record this
-    /// check reads again tightens them while the read is judged, before its time is (see
-    /// [`ReadBind`]); once the attempt is recorded, they are committed with the records seen
-    /// that read keeps.
+    /// check reads again tightens them once the pass of the read that judged it is kept,
+    /// after the pass's identity check and before the record's time is judged, and the pass
+    /// is checked again after that write (see [`ReadBind`]); once the attempt is recorded,
+    /// they are committed with the records seen that pass keeps. `confirmed` covers only the
+    /// version of the payee's `identity.json` it names, if it names one ([`Confirmation`]).
     pub(crate) async fn check_destination(
         &mut self,
         entry: &mut JournalEntry,
         carrier: &Carrier,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         before_attempt: bool,
     ) -> Result<std::result::Result<PeerIdentity, Refusal>> {
         let payee = &entry.payee.clone();
@@ -1079,11 +1124,13 @@ impl ReadLimits {
 
 /// A payment's journal entry while a destination check reads its public endpoint's app
 /// again (Paykit spec 4, 7.2; Dispatch spec 4.2). The record the reader uses for that app,
-/// when it names the endpoint with its payload, tightens the entry's [`ReadLimits`] as it is
-/// judged, before its time is: a deadline it signs binds the payment even when it has passed
+/// when it names the endpoint with its payload, tightens the entry's [`ReadLimits`] once the
+/// pass of the read that judged it is kept, after the pass's last identity check and before
+/// the record's time is judged: a deadline it signs binds the payment even when it has passed
 /// by then. An entry already `journaled` is committed in the same commit as the records seen
-/// the read keeps, or alone when it keeps none, so no later check sees the read without its
-/// limits.
+/// the pass keeps, or alone when it keeps none, so no later check sees the read without its
+/// limits. The pass is checked again after that write; found invalid then, or ended by an
+/// error, it gives the entry back the limits it held before it.
 pub(crate) struct ReadBind<'a> {
     /// The payment's entry.
     pub(crate) entry: &'a mut JournalEntry,

@@ -64,7 +64,7 @@ use serde_json::{Map, Value};
 use crate::activity::{self, ActivityTarget, Role};
 use crate::app_records::PublicAppFailure;
 use crate::conversion::{self, Priced, PricedPayment, RateSource};
-use crate::destination::{payee_copy_usable, Carrier, Need};
+use crate::destination::{payee_copy_usable, Carrier, Confirmation, Need};
 use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::journal::{
@@ -2814,7 +2814,9 @@ impl Paykit {
                         payee,
                         Need::FreshCopy,
                         pricing.by,
-                        options.unconfirmed_identity_confirmed,
+                        options
+                            .unconfirmed_identity_confirmed
+                            .map(Confirmation::any),
                     )
                     .await??,
                 );
@@ -2910,7 +2912,9 @@ impl Paykit {
                         payee,
                         Need::FreshCopy,
                         pricing.by,
-                        options.unconfirmed_identity_confirmed,
+                        options
+                            .unconfirmed_identity_confirmed
+                            .map(Confirmation::any),
                     )
                     .await??,
                 );
@@ -4289,7 +4293,9 @@ impl Paykit {
                 payee,
                 Need::FreshCopy,
                 Initiator::User,
-                options.unconfirmed_identity_confirmed,
+                options
+                    .unconfirmed_identity_confirmed
+                    .map(Confirmation::any),
             )
             .await?
         {
@@ -4447,7 +4453,9 @@ impl Paykit {
                 payee,
                 app,
                 pricing_by,
-                options.unconfirmed_identity_confirmed,
+                options
+                    .unconfirmed_identity_confirmed
+                    .map(Confirmation::any),
                 public_failures,
                 None,
             )
@@ -4620,7 +4628,9 @@ impl Paykit {
                     payee,
                     Need::FreshCopy,
                     pricing_by,
-                    options.unconfirmed_identity_confirmed,
+                    options
+                        .unconfirmed_identity_confirmed
+                        .map(Confirmation::any),
                 )
                 .await?
             {
@@ -5556,9 +5566,16 @@ impl Paykit {
         // payee's Dispatch couldn't confirm it needs the user's confirmation first, and an
         // automatic one isn't made (Paykit spec 7.2 step 1, Dispatch spec 4.3).
         // A record it reads again tightens the entry's read limits, journaled with the entry.
-        let identity =
-            on_heap(|| self.check_destination(&mut entry, &carrier, by, unconfirmed, true))
-                .await??;
+        let identity = on_heap(|| {
+            self.check_destination(
+                &mut entry,
+                &carrier,
+                by,
+                unconfirmed.map(Confirmation::any),
+                true,
+            )
+        })
+        .await??;
         self.current_rate_details(&entry, &identity)??;
         self.activity_write_base(&self.activity_key(&record)?)
             .await?;
@@ -5780,6 +5797,10 @@ impl Paykit {
             wall_ms: answered_wall_ms,
             at: answered_at,
         };
+        // The user's confirmation over an unconfirmed Dispatch lookup covers the payee version
+        // the check before the write judged, and no other, from here on (Paykit spec 7.2
+        // step 1).
+        let unconfirmed = unconfirmed.map(|user| Confirmation::of(user, identity.doc.hash()));
         let doc =
             match on_heap(|| self.pay_gate(&mut entry, &carrier, &claim, by, unconfirmed, false))
                 .await?
@@ -5982,7 +6003,10 @@ impl Paykit {
         let carrier = entry.kept_carrier(&self.identity())?;
         let blocked_confirmed = entry.staged_blocked_confirmed;
         let confirmed_for = entry.staged_identity_confirmed()?;
-        let unconfirmed = confirmed_for.map(|_| UserConfirmed::new());
+        // The confirmation stands for the version it was given for alone: another version
+        // the Dispatch hasn't confirmed holds the attempt waiting (Paykit spec 7.2 step 1).
+        let unconfirmed =
+            confirmed_for.map(|version| Confirmation::of(UserConfirmed::new(), version));
         // `commit_pending` and the staged confirmations stay on disk through the pay gate and
         // the checks before the handoff, so a cancellation, a transient error or a hold leaves
         // the attempt waiting; [`Paykit::handoff`] clears them on `Paying` or on `failed`.
@@ -5991,6 +6015,12 @@ impl Paykit {
                 .await?
             {
                 Ok(doc) => doc,
+                // A version of the payee's identity.json other than the one the user confirmed,
+                // that the Dispatch hasn't confirmed yet: the attempt stays waiting, for a
+                // later funding once the Dispatch answers (Paykit spec 7.2 step 1).
+                Err(Held::Check(Refusal::IdentityUnconfirmed)) if confirmed_for.is_some() => {
+                    return Ok(PayOutcome::Pending { attempt_id })
+                }
                 Err(held) => {
                     return match first_handoff_hold(held) {
                         FirstHold::Return(error) => Err(error),
@@ -6438,7 +6468,7 @@ impl Paykit {
         mut entry: JournalEntry,
         mut payee: PeerIdentity,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         kind: Handoff,
         acceptance: Option<SignedMessage>,
         claim: Option<&ClaimView>,
@@ -8575,7 +8605,7 @@ impl Paykit {
         entry: &mut JournalEntry,
         payee: PeerIdentity,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         kind: Handoff,
     ) -> Result<(FinalCheck, PeerIdentity)> {
         // No automatic payment to a blocked payee (Paykit spec 8.1), nor of a request its
@@ -9280,7 +9310,7 @@ impl Paykit {
         entry: &JournalEntry,
         mut payee: PeerIdentity,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         kind: Handoff,
     ) -> Result<FinalCheck> {
         let mut may_take_answer = matches!(kind, Handoff::First { .. });
@@ -9435,7 +9465,7 @@ impl Paykit {
         carrier: &Carrier,
         payee: &PeerIdentity,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         now: u64,
     ) -> bool {
         (!matches!(carrier, Carrier::Record(_))
@@ -9473,7 +9503,7 @@ impl Paykit {
         entry: &JournalEntry,
         payee: &PeerIdentity,
         by: Initiator,
-        confirmed: Option<UserConfirmed>,
+        confirmed: Option<Confirmation>,
         kind: Handoff,
     ) -> Result<FinalCheck> {
         if !self.holds("paykit_pay")
@@ -9692,7 +9722,7 @@ impl Paykit {
         carrier: &Carrier,
         claim: &ClaimView,
         by: Initiator,
-        unconfirmed: Option<UserConfirmed>,
+        unconfirmed: Option<Confirmation>,
         refresh: bool,
     ) -> Result<std::result::Result<PeerIdentity, Held>> {
         if let Err(refusal) = self.app.may_attempt(by == Initiator::Automatic) {
