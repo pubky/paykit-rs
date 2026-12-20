@@ -12046,7 +12046,8 @@ mod method_answer_table {
     /// history that can't be read, and what [`Paykit::method_answer`] returns: the history is
     /// read where one is declared, unless the own answer is `Paid`; the
     /// stronger answer stands, `Paid` over `Pending` over `Failed` over none, the own one on a
-    /// tie; a history to be read that can't be is the read's error. The rows are the table of
+    /// tie; a history to be read that can't be is the read's error, except beside the own
+    /// `Pending`, which stands. The rows are the table of
     /// [`combined`].
     #[test]
     fn test_method_answer_table_every_own_and_history_answer() {
@@ -12059,13 +12060,22 @@ mod method_answer_table {
                     reads,
                     "declared {declared} own {own_name}"
                 );
-                // The history can't be read: an error where it is to be read.
+                // The history can't be read: beside the own `Pending` the payment runs, else
+                // an error where it is to be read.
                 if reads {
                     let unreadable = History::Unreadable(RailError::Unavailable("down".into()));
-                    assert!(
-                        combined(answer(own_name), unreadable).is_err(),
-                        "declared {declared} own {own_name} unreadable"
-                    );
+                    let got = combined(answer(own_name), unreadable);
+                    if *own_name == "Pending" {
+                        let got = got.unwrap_or_else(|_| panic!("declared {declared} own Pending"));
+                        assert_eq!(got.outcome, Some(RailOutcome::Pending));
+                        assert!(got.own);
+                        assert_eq!(got.history, Shown::NotRead);
+                    } else {
+                        assert!(
+                            got.is_err(),
+                            "declared {declared} own {own_name} unreadable"
+                        );
+                    }
                 }
                 for (history_rank, history_name) in names.iter().enumerate() {
                     let history = if reads {
@@ -12178,7 +12188,7 @@ mod method_answer_table {
     /// `Failed` where it vouches; without it, `NotMade` on a `Failed` that settles or the
     /// silence of a vouching history within its retention; the doubt for a `Paid` that
     /// doesn't settle and for anything else once kept; `NoWord` otherwise; no verdict where
-    /// the history was to be read and couldn't be.
+    /// the history was to be read and couldn't be, except `Running` beside the own `Pending`.
     #[test]
     fn test_verdict_table_every_cell() {
         let owns = ["none", "Failed", "Pending", "Paid"];
@@ -12222,7 +12232,8 @@ mod method_answer_table {
                                      {running_seen} time {time:?}"
                                 );
                                 if history == Some("unreadable") {
-                                    assert_eq!(got, None, "{case}");
+                                    let expected = (own == "Pending").then_some("Running");
+                                    assert_eq!(got, expected, "{case}");
                                     continue;
                                 }
                                 let rank = |name: &str| owns.iter().position(|n| *n == name);
