@@ -32,7 +32,7 @@
 //! Only the payee's yes counts: a receipt settles an attempt; nothing from the payee shows an
 //! attempt wasn't paid (Paykit spec 7.3).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use paykit_lib::bodies::RequestDestination;
 use paykit_lib::collections::Collection;
@@ -52,9 +52,9 @@ use crate::error::{PaykitError, Refusal, Result};
 use crate::heap::on_heap;
 use crate::hold::RestoreHold;
 use crate::journal::{Destination, JournalEntry, KeptAmount, KeptPeriod, Stage};
-use crate::pay::{own_deadline, PayOutcome, Written};
+use crate::pay::{history_vouches, own_deadline, PayOutcome, Verdict, Written};
 use crate::paykit::Paykit;
-use crate::rail::{RailOutcome, RailPaid};
+use crate::rail::RailPaid;
 use crate::records::KeptMessage;
 use crate::requests::{cancelled, rejected, request_of};
 use crate::state::key;
@@ -113,6 +113,15 @@ pub struct ReconcileReport {
     /// provider loss leaves in doubt. After a restore, no new attempt is made until a
     /// reconcile under `paykit_pay` runs the pass, also after [`Paykit::end_reconcile`].
     pub payer_skipped: bool,
+}
+
+/// What a claim read showed, for the doubts it may retire ([`Paykit::retire_doubts`]).
+#[derive(Clone)]
+pub(crate) struct ClaimSeen {
+    /// The claim is settled.
+    settled: bool,
+    /// The attempts it lists.
+    attempts: Vec<[u8; 16]>,
 }
 
 /// An obligation of the payer's records.
@@ -349,7 +358,9 @@ impl Paykit {
             doubtful: Vec::new(),
             payer_skipped: !payer_pass,
         };
-        let journal = self.journal().await?;
+        // The journal, and the facts no entry holds, whose doubts this pass may retire.
+        let (journal, loose) = self.journal_and_loose_facts().await?;
+        let journal: Vec<JournalEntry> = journal.into_iter().map(|(entry, _)| entry).collect();
         let journaled: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open())
@@ -358,6 +369,23 @@ impl Paykit {
         let restored_uncertain: HashSet<[u8; 16]> = journal
             .iter()
             .filter(|e| e.open() && e.restored && e.rail_proof.is_none())
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
+        // Whether a restore left each journaled attempt in doubt, finished ones included: the
+        // entry's own mark, never the restore hold, which stays after the restore it was made for.
+        let entry_restored: HashMap<[u8; 16], bool> = journal
+            .iter()
+            .filter_map(|e| {
+                e.attempt()
+                    .ok()
+                    .map(|id| (id.to_bytes(), e.restored_for_history()))
+            })
+            .collect();
+        // Attempts that ended their wait before the handoff: never handed to the method, so
+        // it is never asked about them; the resume writes their `failed`.
+        let ended_unfunded: HashSet<[u8; 16]> = journal
+            .iter()
+            .filter(|e| e.ended_unfunded)
             .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
             .collect();
         // Without `paykit_pay` the app reads no claim (the service refuses it without
@@ -369,10 +397,13 @@ impl Paykit {
             Vec::new()
         };
         let me = self.app_id();
-        let restored = restore_hold.is_some()
+        // An attempt the journal doesn't hold may be one a restore lost.
+        let unjournaled_restored = restore_hold.is_some()
             || self.app.restore_held_cursor().is_some()
             || self.payer_pass_owed().await?;
-        let history_survives_restore = self.rail.declaration().history_survives_restore;
+        let declaration = self.rail.declaration();
+        // Each claim this pass read, for the doubts it may retire.
+        let mut claims_read: HashMap<[u8; 32], Option<ClaimSeen>> = HashMap::new();
         for obligation in self.obligations(&records)? {
             let mut read = self.app.read_claim(&obligation.claim_key).await?;
             let attempts = read
@@ -383,36 +414,44 @@ impl Paykit {
             let mut doubtful = Vec::new();
             for attempt in &attempts {
                 let open = matches!(attempt.outcome, Outcome::Open | Outcome::Unknown);
+                let id = AttemptId::from_bytes(attempt.attempt_id);
                 if !open {
                     continue;
                 }
-                let id = AttemptId::from_bytes(attempt.attempt_id);
                 if journaled.contains(&attempt.attempt_id) {
-                    if !history_survives_restore && restored_uncertain.contains(&attempt.attempt_id)
+                    if !history_vouches(&declaration, true)
+                        && restored_uncertain.contains(&attempt.attempt_id)
                     {
                         doubtful.push(id);
                     }
                     continue;
                 }
-                if attempt.owner == me {
+                if attempt.owner == me && !ended_unfunded.contains(&attempt.attempt_id) {
                     // An own attempt the journal doesn't hold, such as one made after the
                     // backup a restore came from: the method's history decides, and the
                     // outcome goes the normal way, `done` with the activity record and the
                     // proof in one batch, then the proof to the payee (Paykit spec 7.2 steps 3
                     // and 4). A payment whose destination the records can't tell stays
-                    // doubtful: its proof can't be written. After a restore, so does Paid
-                    // history the method declares does not survive one.
-                    let outcome = self.rail.payment_by(id, me).await?;
-                    match outcome {
-                        Some(RailOutcome::Paid(_) | RailOutcome::Pending) | None
-                            if restored && !history_survives_restore =>
-                        {
-                            // The durable restore hold keeps this answer doubtful on later
-                            // passes too; unresolved history itself writes no journal entry.
-                        }
-                        Some(RailOutcome::Paid(RailPaid {
+                    // doubtful: its proof can't be written. After a restore, so does any
+                    // answer the method's history can't vouch for, a Failed one included: it
+                    // would free the claim for a second payment of what may be paid, or turn
+                    // the user's `unknown` into `failed` (Paykit spec 7.2, 7.3; Dispatch spec
+                    // 12.4). The method's own answer to the handoff still finishes it.
+                    let restored = entry_restored
+                        .get(&attempt.attempt_id)
+                        .copied()
+                        .unwrap_or(unjournaled_restored);
+                    // The claim may show the attempt `unknown`: a kept failure is no reason to
+                    // skip a history that shows it paid since.
+                    // Judged as the claim shows the attempt, with no journaling time: the
+                    // history's silence decides nothing here, as past its retention.
+                    let verdict = self
+                        .verdict(id, me, &obligation.claim_key, restored, None)
+                        .await?;
+                    match verdict {
+                        Verdict::Paid(RailPaid {
                             proof, paid_at_ms, ..
-                        })) => {
+                        }) => {
                             // That the payment was made is kept for its obligation first,
                             // whether or not an entry can be rebuilt: a doubt left for want
                             // of a destination never lets a confirmed payment go again. It is
@@ -439,7 +478,7 @@ impl Paykit {
                             )
                             .await?;
                             if let RebuiltEntry::Entry(mut entry) =
-                                self.rebuilt_entry(&obligation, id).await?
+                                self.rebuilt_entry(&obligation, id, restored).await?
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
@@ -450,7 +489,7 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        Some(RailOutcome::Failed) => {
+                        Verdict::NotMade => {
                             // Reported failed by the method, so asked again while its history
                             // keeps the handoff, and a payment that completed after all sends
                             // its proof (Paykit spec 7.2): only with an entry that can do it.
@@ -458,7 +497,7 @@ impl Paykit {
                             // payment while a late success could never be reported: the
                             // attempt stays doubtful, for a receipt or the user.
                             if let RebuiltEntry::Entry(mut entry) =
-                                self.rebuilt_entry(&obligation, id).await?
+                                self.rebuilt_entry(&obligation, id, restored).await?
                             {
                                 // Kept first: a report whose write fails leaves it for a
                                 // resume, as [`PayOutcome::PaidOutcomeUnwritten`] says.
@@ -469,7 +508,9 @@ impl Paykit {
                                 continue;
                             }
                         }
-                        _ => {}
+                        // A payment running or in doubt stays doubtful; the verdict kept
+                        // the doubt beside the attempt for every later pass.
+                        Verdict::Running | Verdict::Doubt | Verdict::NoWord => {}
                     }
                 }
                 doubtful.push(id);
@@ -482,6 +523,13 @@ impl Paykit {
             let settled = read
                 .as_ref()
                 .is_some_and(|read| read.view.status == ClaimStatus::Settled);
+            claims_read.insert(
+                obligation.claim_key,
+                read.as_ref().map(|read| ClaimSeen {
+                    settled,
+                    attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
+                }),
+            );
             // A claim read SETTLED keeps its mark, after this obligation's own work, as the
             // feed's read of it does: it outlasts the claim and the client's evidence of it
             // (Paykit spec 7.2, Kept proofs).
@@ -532,6 +580,8 @@ impl Paykit {
                 before_loss: None,
             });
         }
+        // The doubts no reader can consult any more go (Paykit spec 7.2).
+        self.retire_doubts(loose, claims_read, payer_pass).await?;
         // Every own attempt on the payer's obligations was read: new attempts may follow
         // once reconcile mode ends.
         if payer_pass {
@@ -541,6 +591,101 @@ impl Paykit {
         Ok(report)
     }
 
+    /// Retire each doubt a running payment left that no reader can consult any more
+    /// ([`crate::journal::AttemptFacts::running_seen`]), for an attempt no journal entry
+    /// holds (`loose`, read with the journal): its claim is settled, by this app's settled
+    /// mark or a claim read, or no longer lists the attempt, or is gone. A doubt raised later
+    /// in the same pass is on an attempt the claim shows open or `unknown`, which no end
+    /// retires yet. `read` holds the claims this pass read; any other
+    /// claim a doubt names is read here, where the app may read claims (`may_read`).
+    /// Nothing else ends a doubt: not age, and not the attempt showing `failed` on a claim
+    /// not settled, which the check before a new payment still judges with it (Paykit spec
+    /// 7.2; Dispatch spec 6.3). An attempt a journal entry holds keeps its doubt with the
+    /// entry, and the entry's prune leaves it here.
+    pub(crate) async fn retire_doubts(
+        &mut self,
+        loose: Vec<crate::journal::AttemptFacts>,
+        mut read: HashMap<[u8; 32], Option<ClaimSeen>>,
+        may_read: bool,
+    ) -> Result<()> {
+        // Only which attempts held a doubt, and on which claim, is taken from the facts read
+        // with the journal: the facts themselves are read again where a doubt is retired, after
+        // this pass's own writes ([`Paykit::retire_doubt`]).
+        let doubts: Vec<(String, [u8; 32])> = loose
+            .into_iter()
+            .filter_map(|facts| {
+                let claim = facts.running_seen?.obligation;
+                Some((facts.attempt_id, claim))
+            })
+            .collect();
+        for (attempt, claim) in doubts {
+            let attempt = AttemptId::parse(&attempt).map_err(|_| PaykitError::corrupt())?;
+            let marked = self
+                .local_get::<crate::state::SettledObligation>(&key::settled_obligation(&claim))
+                .await?
+                .is_some();
+            let ended = if marked {
+                true
+            } else {
+                let seen = match read.get(&claim) {
+                    Some(seen) => seen.clone(),
+                    None if may_read => {
+                        let seen = self.app.read_claim(&claim).await?.map(|read| ClaimSeen {
+                            settled: read.view.status == ClaimStatus::Settled,
+                            attempts: read.view.attempts.iter().map(|a| a.attempt_id).collect(),
+                        });
+                        read.insert(claim, seen.clone());
+                        seen
+                    }
+                    None => continue,
+                };
+                seen.is_none_or(|seen| seen.settled || !seen.attempts.contains(&attempt.to_bytes()))
+            };
+            if ended {
+                self.retire_doubt(&attempt, &claim).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear `attempt`'s doubt on the claim `claim` in its facts as they are now, the writes
+    /// this reconcile made to them included (a sighting, a proof), and delete the facts only
+    /// where no journal entry holds the attempt, nothing else in them still guards it with no
+    /// entry ([`crate::journal::AttemptFacts::guards_without_entry`]) and no record of the
+    /// obligation seen paid names it. Facts that no longer hold that doubt are left as they
+    /// are.
+    async fn retire_doubt(&mut self, attempt: &AttemptId, claim: &[u8; 32]) -> Result<()> {
+        let Some(facts) = self.attempt_facts(attempt).await? else {
+            return Ok(());
+        };
+        if facts.running_seen.map(|seen| seen.obligation) != Some(*claim) {
+            return Ok(());
+        }
+        let journaled = self
+            .local_get::<crate::state::StoredEntry>(&key::journal(attempt))
+            .await?
+            .is_some();
+        let next = crate::journal::AttemptFacts {
+            running_seen: None,
+            ..facts
+        };
+        let named = match self
+            .local_get::<crate::state::ObligationPaidSeen>(&key::obligation_paid_seen(claim))
+            .await?
+        {
+            Some(record) => record.attempt_ids()?.contains(attempt),
+            None => false,
+        };
+        let mut tx = crate::state::Tx::default();
+        if journaled || next.guards_without_entry() || named {
+            next.check()?;
+            tx.put(&key::attempt_facts(attempt), &next)?;
+        } else {
+            tx.delete(&key::attempt_facts(attempt));
+        }
+        self.local_commit(tx).await
+    }
+
     /// The journal entry of an own attempt on `obligation` the journal doesn't hold, rebuilt
     /// from the payer's request record and the payee's lists, enough for its outcome and its
     /// proof (Paykit spec 7.2, Paykit wire 4.10): the request's amount, label and deadline,
@@ -548,11 +693,15 @@ impl Paykit {
     /// request's own endpoints leave more than one usable, a list endpoint was
     /// not marked used by this attempt at the version held, a later Billing Period of a
     /// request with `per_period_endpoints` paid to its period details' destination, or a
-    /// payment without a request has no record of the amount its proof states.
+    /// payment without a request has no record of the amount its proof states. The entry is
+    /// restored, so it is never handed off again, and vouched for by the method's history as
+    /// the reconcile judged the attempt (`restored`, [`JournalEntry::history_vouched`]), so its
+    /// later verdicts apply the rule the one that rebuilt it did ([`Paykit::verdict`]).
     async fn rebuilt_entry(
         &mut self,
         obligation: &Obligation,
         attempt: AttemptId,
+        restored: bool,
     ) -> Result<RebuiltEntry> {
         let (Some(request_hash), Some((stored, body))) =
             (obligation.request_hash, request_of(&obligation.record))
@@ -717,7 +866,10 @@ impl Paykit {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            // Never handed off again, whatever the reconcile judged; the history vouches as
+            // that judgement says.
             restored: true,
+            history_vouched: !restored,
             journaled_at_ms: self.now(),
             allowance_expires_at_ms: None,
             carrier: None,
@@ -885,6 +1037,8 @@ impl Paykit {
                     }
                     // Only a failure is refused this way; this writes a payment made.
                     Written::PaidSeen => Err(Refusal::AlreadyPaid.into()),
+                    // Only a failure holds this way; this writes a payment made.
+                    Written::Unsettled => Err(Refusal::AlreadyPaid.into()),
                 };
             }
         }

@@ -21,7 +21,7 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use super::checkpoint::{
     ledger_target, needs_resume_confirmation, ExecutorCheckpoint, ExecutorHistory,
 };
-use super::restore::restored_behind;
+use super::restore::{ledger_behind_kept, restored_behind};
 use super::wallet_history;
 use crate::allowances::allowance_target;
 use crate::state::{key, Tx};
@@ -138,13 +138,6 @@ pub enum ResumeUnavailable {
          can't end the Allowance until then"
     )]
     RollbackAlarm,
-    /// The ledger the service shows is built before the version the backup kept: the user
-    /// ends the Allowance and authorizes a new one.
-    #[error(
-        "Paykit spec 8.3: the ledger shown is behind the backup's: end the Allowance and \
-         authorize a new one"
-    )]
-    LedgerBehind,
     /// The ledger the service shows isn't accepted as built on the version the backup kept
     /// (Paykit spec 8.3, Building on a version accepts it): the user ends the Allowance and
     /// authorizes a new one.
@@ -184,6 +177,10 @@ pub enum ResumeOutcome {
     Changed(AllowanceResume),
 }
 
+/// How many times [`Paykit::settled_resume_read`] reads before writes that keep landing
+/// between its two reads refuse it for now.
+const RESUME_READS: usize = 3;
+
 /// What a confirmation keeps, read with the offer.
 struct Prepared {
     checkpoint: ExecutorCheckpoint,
@@ -206,7 +203,7 @@ impl Paykit {
     pub async fn allowance_resume(&mut self, record: &[u8; 32]) -> Result<AllowanceResume> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        Ok(Box::pin(self.resume_read(record)).await?.0)
+        Ok(Box::pin(self.settled_resume_read(record)).await?.0)
     }
 
     /// Take the user's confirmation of `offer` (Paykit spec 8.3, Resuming on confirmation):
@@ -242,15 +239,13 @@ impl Paykit {
     ) -> Result<ResumeOutcome> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        let (now, prepared) = Box::pin(self.resume_read(&offer.record)).await?;
+        let (now, prepared) = Box::pin(self.settled_resume_read(&offer.record)).await?;
         let (AllowanceResume::Offered(shown), Some(prepared)) = (&now, prepared) else {
             return Ok(ResumeOutcome::Changed(now));
         };
         // The user confirmed the figures shown, for their periods: any difference, the
-        // figures included, refuses it with what stands now.
-        // Something written between the two reads, an end or a ledger write included,
-        // refuses it too: the user is asked again on reads made at one head.
-        if **shown != *offer || !prepared.settled {
+        // figures included, refuses it with what stands now, read at one head.
+        if **shown != *offer {
             return Ok(ResumeOutcome::Changed(now));
         }
         let mut tx = Tx::default();
@@ -299,6 +294,29 @@ impl Paykit {
             }))
     }
 
+    /// [`Self::resume_read`] at one signed head: something written between the Allowance
+    /// record's read and the ledger's, an end or a ledger write included, is read again, so
+    /// what is offered or refused is what stands now (Paykit spec 8.3, Resuming on
+    /// confirmation: it "refuses and shows the new figures"). A read that nothing changes
+    /// between its two reads is taken; writes that keep landing between them, after
+    /// [`RESUME_READS`] reads, refuse with [`Refusal::NotNow`], to be called again.
+    async fn settled_resume_read(
+        &mut self,
+        record: &[u8; 32],
+    ) -> Result<(AllowanceResume, Option<Prepared>)> {
+        for _ in 0..RESUME_READS {
+            let (now, prepared) = Box::pin(self.resume_read(record)).await?;
+            if prepared.as_ref().is_some_and(|prepared| !prepared.settled) {
+                continue;
+            }
+            return Ok((now, prepared));
+        }
+        Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
+            "Paykit spec 8.3: the Allowance record or its ledger changed during each read",
+        ))
+        .into())
+    }
+
     /// The resume the Allowance at `record` stands at now, and what a confirmation of it
     /// keeps. Every read is fresh, so the offer and the confirmation decide alike.
     async fn resume_read(
@@ -317,6 +335,15 @@ impl Paykit {
         self.refresh_own()?;
         if let Err(refusal) = Box::pin(self.own_identity_read_now()).await? {
             return Err(refusal.into());
+        }
+        // The read can adopt a renewed certificate, a provider loss or a recovery notice:
+        // the Paykit checks and the stops are judged again on what it read.
+        self.refresh_own()?;
+        if self.app.alarm().is_some() {
+            return no(Why::RollbackAlarm);
+        }
+        if self.app.recovery_required().is_some() {
+            return no(Why::RecoveryNotice);
         }
         let Some(history) = self
             .local_get::<ExecutorHistory>(&key::executor_checkpoint(record))
@@ -389,7 +416,11 @@ impl Paykit {
         // Two reads, each dated by the signed head it was verified at: the Allowance record,
         // then the ledger as the last network step. Equal heads mean nothing was written
         // between them, so both answers hold at the last read.
-        let (fresh, _, record_head) = Box::pin(self.current_executor_record_at(&allow)).await?;
+        let Some((fresh, _, record_head)) =
+            Box::pin(self.current_executor_record_at(&allow)).await?
+        else {
+            return Err(super::grant::held().into());
+        };
         // The record write the backup kept, whose last grant entry the ledger is bound to:
         // any later write of the record, a grant, a handoff or an end, changes that.
         let Some(entry) = accepted.record.grants.last() else {
@@ -415,7 +446,22 @@ impl Paykit {
             .collect();
         #[cfg(feature = "test-support")]
         pause_point().await;
-        let (current, kept, ledger_head) = Box::pin(self.current_executor_record_at(&led)).await?;
+        let shown = Box::pin(self.current_executor_record_at(&led)).await?;
+        // The ledger shown against the version kept, by the one judgement the payment read
+        // takes: in a history uninterrupted since that version (no provider loss, above), a
+        // confirmed absence or a write built before it raises the rollback alarm (Paykit spec
+        // 8.3, Last ledger version; Paykit wire 5.5).
+        if let Some(reason) = ledger_behind_kept(
+            shown
+                .as_ref()
+                .map(|(current, _, _)| (current.revision, current.expected)),
+            accepted.application.revision,
+        ) {
+            return Err(self.ledger_rollback(reason).await);
+        }
+        let Some((current, kept, ledger_head)) = shown else {
+            return Err(crate::PaykitError::corrupt());
+        };
         let settled =
             self.app.received_order(record_head, ledger_head) == Some(std::cmp::Ordering::Equal);
         // Service time is the highest the app has verified, so taken now it is at least the
@@ -455,10 +501,8 @@ impl Paykit {
         } else {
             // The kept write, or one this executor signed as built on it or a later version,
             // under the same grant, that passes the ledger's successor checks from it
-            // (Paykit spec 8.3, Last ledger version; Building on a version accepts it).
-            if current.expected < accepted.application.version() {
-                return no(Why::LedgerBehind);
-            }
+            // (Paykit spec 8.3, Last ledger version; Building on a version accepts it). One
+            // built before it raised the alarm above.
             let Ok(next) = bind_ledger(
                 &current.value,
                 &self.identity(),

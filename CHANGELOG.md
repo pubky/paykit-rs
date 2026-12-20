@@ -46,7 +46,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the history is complete but the ledger's continuation can't be verified.
   The offer decides on one read of the wallet's history, and a history that
   can't be read offers none. `resume_needed` turns true again once a read no
-  longer verifies a restore resumed without a confirmation. An attempt or obligation a confirmation counted spent is never handed off
+  longer verifies a restore resumed without a confirmation. Counting an
+  attempt spent at a confirmation affects usage only: its claim and payer
+  record are still read, a `done` claim or dated proof is copied into the
+  ledger, and a payment seen made is kept as seen; an unreachable claim of it
+  holds nothing. The resume read raises the rollback alarm the payment read
+  raises for a ledger the service lost or one built before the kept version,
+  and reads again when a write lands between its two reads, refusing with
+  `Refusal::NotNow` if writes keep landing. Another installation's later
+  attempt stays reserved under a complete history too, and a rounded
+  compacted payment is matched by its transfer. An attempt or obligation a confirmation counted spent is never handed off
   automatically again, whatever the payment method declares (Paykit spec
   8.3, Resuming on confirmation; Resuming the same executor; 7.2, What a
   restore loses).
@@ -104,6 +113,32 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   first attempt (`attempt_failed` for `destination`) instead of leaving it pending, and a
   public endpoint replaced or withdrawn before any attempt is refused with
   `public_endpoint_changed` or `no_destination`, not `destination` (Paykit spec 7.2, 8.4).
+- After a restore, a payment method's history that doesn't survive a restore
+  no longer finishes a restored attempt with a `Failed` record, in the resume,
+  the offline and reduced-scope lookups and the reconcile, so a stale failure
+  frees no claim for a second payment and doesn't turn the user's `unknown`
+  into `failed` (Paykit spec 7.2; Dispatch spec 12.4). An attempt with a
+  journal entry counts as restored only when its entry does. The `Rail` trait
+  gains `handoff_answer`, default `None`, which returns the method's own answer
+  to the handoff, asked before any lookup of its history; the bindings return
+  the late answer of the host's `pay` kept for this wallet, which still
+  finishes the attempt after a restore in the same process. It also gains
+  `handoff_running`, default `false`: while the handoff's own call still runs,
+  the SDK doesn't ask the method's history, and beside the method's own
+  `Pending` the payment reads running; the bindings report the host's `pay`
+  calls in flight.
+- Every lookup of a handoff's outcome follows one rule: the method's history is
+  read wherever the method declares one, unless its own answer is `Paid`, and
+  the stronger answer stands, `Paid` over `Pending` over `Failed` over none. A
+  history that was asked and couldn't answer is no answer, whatever the own
+  answer: the payment stays open. Every reader
+  of the answer (the resume, the offline and reduced-scope steps, the recheck,
+  the reconcile, the check before a new payment and a `failed` over `unknown`)
+  then judges it by one rule: only authoritative evidence lets `failed` go,
+  and once the method showed the payment running, or made on a record that
+  can't vouch for it after a restore, only its history's own `Failed` does.
+  That doubt is kept beside the attempt, journaled or not, and an idempotent
+  method is never asked to repeat a payment under it (Paykit spec 7.2, 7.3).
 - A public payment keeps the time limits of every record of its payee app read again
   after it was planned that still offers the same payload, one past its deadline by then
   included: the soonest `expires_at` and the earliest `updated_at`. Only the record a

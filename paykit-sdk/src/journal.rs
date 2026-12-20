@@ -408,6 +408,12 @@ pub(crate) struct JournalEntry {
     pub(crate) ended_unfunded: bool,
     /// The entry came back from a backup.
     pub(crate) restored: bool,
+    /// A reconcile rebuilt this entry, which stays `restored` (never handed off again), for an
+    /// attempt no restore left in doubt: the method's history vouches for it as for an entry
+    /// not restored ([`JournalEntry::restored_for_history`]). Only with `restored`; a restore
+    /// clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) history_vouched: bool,
     /// Device time when journaled: the earliest a handoff could start.
     pub(crate) journaled_at_ms: u64,
     /// The verified message carrying the destination, for the destination check before a
@@ -596,7 +602,9 @@ impl PaidSeen {
 /// ([`JournalEntry::with_facts`]). It names its attempt, as the entry does, and is read only
 /// at that attempt's key. It also keeps where the payment was first seen made, which an
 /// attempt this installation didn't journal can hold too, and which outlives the entry.
-/// Deleted with its entry; holding a strong sighting, once the entry is gone, the
+/// Facts holding a running payment's doubt are never pruned by age, and outlive their entry:
+/// the doubt goes only once nothing can read it ([`AttemptFacts::running_seen`]). Otherwise
+/// deleted with its entry; holding a strong sighting, once the entry is gone, the
 /// Allowance ledger no longer lists the attempt and no record of its obligation seen paid
 /// names it (Paykit spec 7.1, 7.2, 8.3).
 ///
@@ -638,6 +646,49 @@ pub(crate) struct AttemptFacts {
     /// sighting is needed no more once the entry goes. Set in the commit that accepts that
     /// read, never by a batch. Never cleared.
     pub(crate) ledger_dropped: bool,
+    /// The method showed this app's payment still running, or made on a record that
+    /// couldn't vouch for it after a restore, before any word that it failed: a doubt only
+    /// the method's history, showing the handoff failed, ends (Paykit spec 7.2, 7.3). It
+    /// names the claim of the attempt's obligation.
+    ///
+    /// Who reads it, each through the verdict ([`crate::Paykit`]'s `verdict`), and only for
+    /// an attempt this app made:
+    /// - the steps of the attempt's journal entry, while the entry is held: the resume's
+    ///   journal and own steps, the offline and reduced-scope steps, the recheck of failures
+    ///   and the check before a `failed` over `unknown`;
+    /// - the reconcile, for an attempt no entry holds that the claim shows open or
+    ///   `unknown`;
+    /// - the check before a new payment of the obligation, for an attempt the claim shows
+    ///   `failed`, entry or not.
+    ///
+    /// No reader is left once the claim is settled (a claim read, or the settled mark this
+    /// app keeps), or no longer lists the attempt, or is gone: no new payment of a settled
+    /// obligation is made, and an attempt no claim lists is judged by nobody. Those are the
+    /// only ends (`Paykit::retire_doubts`): never age, never the attempt showing `failed` on
+    /// a claim not settled, which is when the check before a new payment needs it most. A
+    /// claim the Dispatch keeps for as long as an attempt on it is open or `unknown`
+    /// (Dispatch spec 6.3), so one such record is kept per own attempt shown running whose
+    /// claim the Dispatch still keeps and has not settled. Retiring it clears it; the facts
+    /// then go if nothing else in them guards the attempt. Another app's attempt keeps none:
+    /// only its maker's history answers for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) running_seen: Option<RunningSeen>,
+    /// The method's history itself listed this app's attempt (failed, running or made),
+    /// whichever answer stood: the attempt is resolved from that record and never handed off
+    /// again, idempotent method or not, even once the history no longer lists it and the
+    /// method's own answer is lost (Paykit spec 7.2, No second execution). Read only before a
+    /// repeat, which only an entry makes, so it goes with the entry. Never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) history_listed: bool,
+}
+
+/// The doubt a running payment left ([`AttemptFacts::running_seen`]), with the claim it is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunningSeen {
+    /// The claim key of the attempt's obligation.
+    #[serde(with = "serde_b64")]
+    pub(crate) obligation: [u8; 32],
 }
 
 /// Combine two optional immutable values: equal or one-sided values merge, while unequal
@@ -673,6 +724,17 @@ impl AttemptFacts {
             && !self.ledger_dropped
     }
 
+    /// Whether these facts still guard the attempt with no journal entry to go with: a strong
+    /// sighting the Allowance ledger may still list ([`AttemptFacts::keeps_sighting`]), or
+    /// the doubt a running payment left ([`AttemptFacts::running_seen`]), which stops a
+    /// `failed` from the history's silence or the method's own `Failed` (Paykit spec 7.2).
+    /// What a restore writes back without an entry, what the end of the `ps/` record naming
+    /// them leaves, and what retiring the doubt leaves; the doubt goes only by its own ends
+    /// (`Paykit::retire_doubts`).
+    pub(crate) fn guards_without_entry(&self) -> bool {
+        self.keeps_sighting() || self.running_seen.is_some()
+    }
+
     /// Whether `next` keeps everything `self` holds: the same attempt, the same proof, its
     /// time and the `msg_id` it was sent under once each is held, and the method's failure
     /// once said, and the sighting, which only a strong one may replace where a weak one is
@@ -691,6 +753,8 @@ impl AttemptFacts {
                 (Some(_), None) => false,
             }
             && (!self.ledger_dropped || next.ledger_dropped)
+            && (self.running_seen.is_none() || next.running_seen == self.running_seen)
+            && (!self.history_listed || next.history_listed)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
@@ -726,6 +790,7 @@ impl AttemptFacts {
         let proof = merge_immutable(self.proof, other.proof)?;
         let paid_at_ms = merge_immutable(self.paid_at_ms, other.paid_at_ms)?;
         let proof_msg_id = other.proof_msg_id.or(self.proof_msg_id);
+        let running_seen = merge_immutable(self.running_seen, other.running_seen)?;
         Ok(Self {
             attempt_id: self.attempt_id,
             ask_again: (self.ask_again || other.ask_again) && proof.is_none(),
@@ -736,6 +801,8 @@ impl AttemptFacts {
             failed_on_claim: self.failed_on_claim || other.failed_on_claim,
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
+            running_seen,
+            history_listed: self.history_listed || other.history_listed,
         })
     }
 
@@ -1003,7 +1070,8 @@ impl JournalEntry {
     ///   them ([`JournalEntry::ended_unfunded_holds`]); staged confirmations only on a user's
     ///   waiting payment;
     /// - the member rules ([`members_hold`]);
-    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again.
+    /// - no transfer bound only on a reconcile's rebuilt entry, never handed off again;
+    /// - `history_vouched` only on a restored entry.
     pub(crate) fn state_holds(&self) -> bool {
         let acceptance = self.acceptance_msg_id.is_some() == self.acceptance_plaintext.is_some()
             && (self.acceptance_msg_id.is_none() || self.acceptance_owed)
@@ -1044,6 +1112,27 @@ impl JournalEntry {
             && staged
             && members_hold(&self.members())
             && bound
+            && (!self.history_vouched || self.restored)
+    }
+
+    /// Whether a restore left this entry's handoff in doubt for the method's history (Paykit
+    /// spec 7.2; Dispatch spec 12.4): a restored entry, unless a reconcile rebuilt it for an
+    /// attempt no restore left in doubt ([`JournalEntry::history_vouched`]). The verdict on the
+    /// method's answer judges by this; everything else by `restored`.
+    pub(crate) fn restored_for_history(&self) -> bool {
+        self.restored && !self.history_vouched
+    }
+
+    /// When this installation journaled the attempt before its handoff, for the method's
+    /// retentions (Paykit spec 7.2, "What a payment method declares"): `None` for an entry a
+    /// reconcile rebuilt from a claim, whose `journaled_at_ms` is only when it was rebuilt,
+    /// after the handoff, so a silent history decides nothing for it. Only such an entry has
+    /// no transfer bound ([`JournalEntry::state_holds`]), and nothing clears or sets one later, so
+    /// a save, a backup and a restore keep the difference. The verdict judges by this.
+    pub(crate) fn handoff_journaled_at(&self) -> Option<u64> {
+        self.transfer_bound
+            .is_some()
+            .then_some(self.journaled_at_ms)
     }
 
     /// Whether [`JournalEntry::ended_unfunded`] holds with the rest of the entry, as its
@@ -1808,6 +1897,7 @@ pub(crate) mod tests {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            history_vouched: false,
             restored: false,
             journaled_at_ms: 0,
             allowance_expires_at_ms: None,
@@ -2664,5 +2754,119 @@ pub(crate) mod tests {
             asset: "btc".into(),
         };
         assert!(bad.amount().is_err());
+    }
+
+    /// The doubt a running payment leaves ([`AttemptFacts::running_seen`]) only grows: a
+    /// write that would clear it is refused, and one that sets it is a growth.
+    #[test]
+    fn test_journal_facts_running_seen_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: Some(RunningSeen {
+                obligation: [3; 32],
+            }),
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.grows_to(&seen));
+        assert!(!seen.grows_to(&none));
+        assert!(seen.grows_to(&seen));
+        // The doubt names its claim, which a write never changes.
+        let elsewhere = AttemptFacts {
+            running_seen: Some(RunningSeen {
+                obligation: [4; 32],
+            }),
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(!seen.grows_to(&elsewhere));
+        seen.check().unwrap();
+    }
+
+    /// That the history listed the attempt ([`AttemptFacts::history_listed`]) only grows, and
+    /// an in-place restore keeps it where either copy holds it; it is no reason to keep the
+    /// facts without their entry.
+    #[test]
+    fn test_journal_facts_history_listed_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let listed = AttemptFacts {
+            history_listed: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.grows_to(&listed));
+        assert!(!listed.grows_to(&none));
+        assert!(listed.clone().merged(none.clone()).unwrap().history_listed);
+        assert!(none.merged(listed.clone()).unwrap().history_listed);
+        assert!(!listed.guards_without_entry());
+        listed.check().unwrap();
+    }
+
+    /// An in-place restore keeps the doubt where either copy holds it.
+    #[test]
+    fn test_journal_facts_running_seen_merged_from_either_copy() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let seen = AttemptFacts {
+            running_seen: Some(RunningSeen {
+                obligation: [3; 32],
+            }),
+            ..AttemptFacts::of(&attempt)
+        };
+        assert_eq!(
+            none.clone().merged(seen.clone()).unwrap().running_seen,
+            seen.running_seen
+        );
+        assert_eq!(
+            seen.clone().merged(none.clone()).unwrap().running_seen,
+            seen.running_seen
+        );
+        assert!(none.clone().merged(none).unwrap().running_seen.is_none());
+        // Two copies naming different claims for one attempt are a corrupt store.
+        let elsewhere = AttemptFacts {
+            running_seen: Some(RunningSeen {
+                obligation: [4; 32],
+            }),
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(seen.merged(elsewhere).is_err());
+    }
+
+    /// The doubt is written only where held, so facts without it read and write as before
+    /// it existed, and facts holding it survive a backup's bytes and a restore's read.
+    #[test]
+    fn test_journal_facts_running_seen_survives_serialization() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let written = serde_json::to_value(&none).unwrap();
+        assert!(written.get("running_seen").is_none(), "{written}");
+        let read: AttemptFacts = serde_json::from_value(written).unwrap();
+        assert!(read.running_seen.is_none());
+        let seen = AttemptFacts {
+            running_seen: Some(RunningSeen {
+                obligation: [3; 32],
+            }),
+            ..AttemptFacts::of(&attempt)
+        };
+        let bytes = serde_json::to_vec(&seen).unwrap();
+        let read: AttemptFacts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read, seen);
+        read.check().unwrap();
+    }
+
+    /// A rebuilt entry vouched for by the method's history stays restored for everything but
+    /// the verdict, and only a restored entry holds the mark.
+    #[test]
+    fn test_journal_history_vouched_only_on_a_restored_entry() {
+        let mut entry = an_entry(Stage::Finished);
+        entry.restored = true;
+        let restored_holds = entry.state_holds();
+        assert!(entry.restored_for_history());
+        entry.history_vouched = true;
+        assert!(!entry.restored_for_history());
+        assert!(entry.restored);
+        assert_eq!(entry.state_holds(), restored_holds);
+        entry.restored = false;
+        assert!(!entry.state_holds());
+        assert!(!entry.restored_for_history());
     }
 }

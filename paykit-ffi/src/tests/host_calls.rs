@@ -155,19 +155,27 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let waited = within(rail.flights().handoff(id.to_text(), None, never, limit)).await;
     assert!(matches!(waited, Waited::StillRunning));
-    // Until its bound, the running attempt's lookup is pending without asking the host,
-    // whose lookup would never answer here.
+    // Until its bound, the running attempt's own answer is pending, and its history lookup
+    // can't answer now, without asking the host, whose lookup would never answer here: never
+    // "the history lists nothing", which would read as the payment never made.
     let bound = limit * STALE_AFTER;
     tokio::time::sleep(bound - limit - std::time::Duration::from_millis(1)).await;
     assert!(rail.flights().in_flight(&id.to_text()));
+    // The SDK asks no history while the call runs: the bindings say so themselves.
+    assert!(rail.handoff_running(id));
     assert!(matches!(
         within(rail.payment(id)).await,
-        Ok(Some(paykit_sdk::RailOutcome::Pending))
+        Err(paykit_sdk::rail::RailError::Unavailable(_))
+    ));
+    assert!(matches!(
+        rail.handoff_answer(id, [0; 16]),
+        Some(paykit_sdk::RailOutcome::Pending)
     ));
     // At its bound the host's lookup decides, as the method contract makes it authoritative:
     // the host is asked, and this one doesn't answer within the lookup's own limit.
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     assert!(!rail.flights().in_flight(&id.to_text()));
+    assert!(!rail.handoff_running(id));
     assert!(matches!(
         within(rail.payment(id)).await,
         Err(RailError::Unavailable(_))
@@ -225,11 +233,17 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     let never = std::future::pending::<Result<MethodOutcome, MethodError>>();
     let limit = std::time::Duration::from_secs(1);
     within(first.flights().handoff(attempt.clone(), None, never, limit)).await;
-    // Another host in the same process sees the attempt in flight and never asks its method.
+    // Another host in the same process sees the attempt in flight and never asks its method:
+    // the handoff's own answer is pending, and nothing is answered in its history's name.
     assert!(second.flights().in_flight(&attempt));
+    let id = AttemptId::parse(&attempt).unwrap();
     assert!(matches!(
-        within(second.payment(AttemptId::parse(&attempt).unwrap())).await,
-        Ok(Some(paykit_sdk::RailOutcome::Pending))
+        within(second.payment(id)).await,
+        Err(paykit_sdk::rail::RailError::Unavailable(_))
+    ));
+    assert!(matches!(
+        second.handoff_answer(id, [0; 16]),
+        Some(paykit_sdk::RailOutcome::Pending)
     ));
 }
 
