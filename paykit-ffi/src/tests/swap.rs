@@ -11,7 +11,8 @@ use std::error::Error;
 /// A result whose error is any error.
 type Res<T> = Result<T, Box<dyn Error>>;
 use crate::{
-    NativeWallet, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment, WalletError, WalletScopes,
+    NativeWallet, SwapHeldKind, SwapRole, SwapWrite, WalletEnrollment, WalletError, WalletHost,
+    WalletScopes,
 };
 use pubky_dispatch_client::app::{LocalWrite, OpBatch, RecordTarget};
 use pubky_dispatch_core::admission::PeerReason;
@@ -187,6 +188,15 @@ fn refused_not_now(error: &WalletError) -> bool {
     format!("{error:?}").contains("client_not_now")
 }
 
+/// The value swap's local store holds at `key`.
+async fn local(wallet: &NativeWallet, key: Vec<u8>) -> Res<Option<Vec<u8>>> {
+    Ok(wallet
+        .with_wallet(move |app| {
+            Box::pin(async move { Ok(app.app().protocol_get(PROTOCOL, &key).await?) })
+        })
+        .await?)
+}
+
 async fn commit_and_record(world: &World) -> TestResult {
     let (wallet, owner) = wallet(world, "swapper", true).await?;
     let provider = world.identity("provider")?.public();
@@ -321,12 +331,16 @@ async fn commit_and_record(world: &World) -> TestResult {
     assert!(held
         .iter()
         .any(|h| h.hash == status.hash && h.kind == SwapHeldKind::StatusRequest));
+    let sent = format!("sent/{}", status.hash).into_bytes();
+    assert!(local(&wallet, sent.clone()).await?.is_some());
     wallet.swap_release(status.hash.clone()).await?;
     assert!(!wallet
         .swap_held()
         .await?
         .iter()
         .any(|h| h.hash == status.hash));
+    // A release forgets the request as kept too.
+    assert!(local(&wallet, sent).await?.is_none());
     let list = wallet
         .swap_request_list(pubky_id(&provider), None, Some(10))
         .await?;
@@ -651,7 +665,7 @@ async fn concurrent_writes_retry(world: &World) -> TestResult {
 async fn lost_wallet(
     world: &World,
     before: Option<fn(&mut Value)>,
-) -> Result<(Arc<NativeWallet>, [u8; 32]), Box<dyn std::error::Error>> {
+) -> Result<(Arc<NativeWallet>, [u8; 32], Arc<WalletHost>, Vec<u8>), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(root.path(), world.clock().clone()));
     let scopes = WalletScopes {
@@ -692,7 +706,8 @@ async fn lost_wallet(
     ))
     .await?;
     std::mem::forget(root);
-    Ok((wallet_host.load(app_id).await?, provider))
+    let wallet = wallet_host.load(app_id.clone()).await?;
+    Ok((wallet, provider, wallet_host, app_id))
 }
 
 /// Runs the wallet's receive loop until its records are uploaded.
@@ -732,7 +747,7 @@ fn in_transit(record: &mut Value) {
 }
 
 async fn write_over_upload(world: &World) -> TestResult {
-    let (wallet, provider) = lost_wallet(world, None).await?;
+    let (wallet, provider, ..) = lost_wallet(world, Some(contract)).await?;
     upload(&wallet).await;
     let read = wallet
         .swap_read_record(pubky_id(&provider), QID.into())
@@ -756,7 +771,7 @@ async fn write_over_upload(world: &World) -> TestResult {
 async fn write_before_upload(world: &World) -> TestResult {
     // The new Dispatch holds nothing yet: the read gives the wallet's own copy as an
     // upload, and a write over it is marked as one.
-    let (wallet, provider) = lost_wallet(world, None).await?;
+    let (wallet, provider, ..) = lost_wallet(world, Some(contract)).await?;
     // Until the wallet moves to the new Dispatch, the lost one is unreachable: the read
     // asks to retry later.
     assert!(matches!(
@@ -773,7 +788,14 @@ async fn write_before_upload(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A contract recorded before the loss; any kept message serves, the bindings don't verify it.
+fn contract(record: &mut Value) {
+    record["contract"] = record["commit"].clone();
+    record["recovered"] = json!(false);
+}
+
 fn timed_out(record: &mut Value) {
+    contract(record);
     record["unfunded"] = json!(true);
     record["timed_out"] = json!(true);
     record["final_at"] = json!("2026-12-18T12:00:04.000Z");
@@ -782,7 +804,7 @@ fn timed_out(record: &mut Value) {
 async fn timeout_over_upload(world: &World) -> TestResult {
     // A timeout pair from before the loss is final no longer once uploaded: the swap may
     // have been funded after all.
-    let (wallet, provider) = lost_wallet(world, Some(timed_out)).await?;
+    let (wallet, provider, ..) = lost_wallet(world, Some(timed_out)).await?;
     upload(&wallet).await;
     let written = write_change(&wallet, provider, |record| {
         record["state_at"] = json!("2026-12-18T12:00:05.000Z");
@@ -790,6 +812,152 @@ async fn timeout_over_upload(world: &World) -> TestResult {
     .await?;
     assert!(written.uploaded && written.unfunded && written.timed_out);
     assert!(written.final_at.is_none());
+    Ok(())
+}
+
+/// Writes `change` over the record read now, expecting it refused for `member`.
+async fn awaits(
+    wallet: &NativeWallet,
+    provider: [u8; 32],
+    member: &str,
+    change: impl FnOnce(&mut Value),
+) -> TestResult {
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    let mut mine: Value = serde_json::from_str(&read.json)?;
+    change(&mut mine);
+    let written = wallet
+        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .await?;
+    assert_eq!(
+        written,
+        SwapWrite::AwaitsRecovery {
+            member: member.into()
+        }
+    );
+    Ok(())
+}
+
+async fn contractless_upload(world: &World) -> TestResult {
+    let (wallet, provider, host, app_id) = lost_wallet(world, None).await?;
+    upload(&wallet).await;
+
+    // Recovery asks the provider first; the request is kept beside its hold, for a refusal to
+    // be recorded with it, also after a restart (Section 6, `refusal`).
+    let status = wallet
+        .swap_request_status(pubky_id(&provider), QID.into())
+        .await?;
+    wallet.shutdown().await?;
+    let wallet = host.load(app_id).await?;
+    let held = wallet.swap_held().await?;
+    let request = held
+        .iter()
+        .find(|h| h.hash == status.hash)
+        .ok_or("request not held")?;
+    let kept: KeptMessage = serde_json::from_str(request.kept.as_deref().ok_or("not kept")?)?;
+    kept.check()?;
+    assert_eq!(kept.accepted_at, None);
+    let msg: Value = serde_json::from_slice(&unb64(&kept.msg)?)?;
+    assert_eq!(msg["kind"], "swap.status_request");
+    assert_eq!(msg["body"]["quote_id"], QID);
+    assert!(held
+        .iter()
+        .any(|h| h.kind == SwapHeldKind::Commit && h.kept.is_none()));
+
+    // Before recovery, the record takes no status, final_at, refusal or plain contract
+    // (Section 6, "Several devices").
+    awaits(&wallet, provider, "detail", in_transit).await?;
+    awaits(&wallet, provider, "refusal", |r| {
+        r["refusal"] = json!({"message": r["commit"].clone(), "request": kept_json(&kept)});
+    })
+    .await?;
+    awaits(&wallet, provider, "contract", |r| {
+        r["contract"] = r["commit"].clone();
+    })
+    .await?;
+    awaits(&wallet, provider, "final_at", |r| {
+        r["final_at"] = json!("2026-12-18T12:00:06.000Z");
+    })
+    .await?;
+    // A write the merge leaves with no change of its own doesn't make the record live.
+    awaits(&wallet, provider, "uploaded", |_| {}).await?;
+
+    // The user confirms the swap never ran; then the record may be final, and still takes a
+    // contract recovered later.
+    let resolved = write_change(&wallet, provider, |r| r["user_resolved"] = json!(true)).await?;
+    assert!(resolved.user_resolved && resolved.uploaded);
+    awaits(&wallet, provider, "detail", in_transit).await?;
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    let mut mine: Value = serde_json::from_str(&read.json)?;
+    mine["final_at"] = json!("2026-12-18T12:00:06.000Z");
+    let SwapWrite::Written { .. } = wallet
+        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .await?
+    else {
+        return Err("final_at wasn't written".into());
+    };
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    let mut mine: Value = serde_json::from_str(&read.json)?;
+    mine["contract"] = mine["commit"].clone();
+    mine["recovered"] = json!(true);
+    let SwapWrite::Written { json } = wallet
+        .swap_write_record(Some(read.json), mine.to_string(), None)
+        .await?
+    else {
+        return Err("the recovered contract wasn't written".into());
+    };
+    let recovered: SwapRecord = serde_json::from_str(&json)?;
+    assert!(recovered.contract.is_some() && recovered.recovered == Some(true));
+    Ok(())
+}
+
+fn kept_json(kept: &KeptMessage) -> Value {
+    serde_json::to_value(kept).unwrap_or_default()
+}
+
+fn final_without_contract(record: &mut Value) {
+    record["final_at"] = json!("2026-12-18T12:00:04.000Z");
+}
+
+async fn recovered_contract(world: &World) -> TestResult {
+    // A contract recovered first makes the record a live write again: other changes follow.
+    // One final with no contract before the loss takes it too, no longer final.
+    let (wallet, provider, ..) = lost_wallet(world, Some(final_without_contract)).await?;
+    upload(&wallet).await;
+    awaits(&wallet, provider, "state", |r| {
+        r["contract"] = r["commit"].clone();
+        r["recovered"] = json!(true);
+        r["state"] = json!("in_transit");
+        r["state_at"] = json!("2026-12-18T12:00:05.000Z");
+    })
+    .await?;
+    let written = write_change(&wallet, provider, |r| {
+        r["contract"] = r["commit"].clone();
+        r["recovered"] = json!(true);
+    })
+    .await?;
+    assert!(written.uploaded && written.recovered == Some(true));
+    assert!(written.final_at.is_none());
+    let read = wallet
+        .swap_read_record(pubky_id(&provider), QID.into())
+        .await?
+        .ok_or("no record")?;
+    let mut mine: Value = serde_json::from_str(&read.json)?;
+    in_transit(&mut mine);
+    assert!(matches!(
+        wallet
+            .swap_write_record(Some(read.json), mine.to_string(), None)
+            .await?,
+        SwapWrite::Written { .. }
+    ));
     Ok(())
 }
 
@@ -838,7 +1006,38 @@ async fn corrupt_held(world: &World) -> TestResult {
             .await?;
         assert!(wallet.swap_held().await.is_err());
     }
+    // A request kept that doesn't parse is a corrupt store too.
+    wallet
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                app.app_mut()
+                    .protocol_commit(
+                        PROTOCOL,
+                        &[
+                            LocalWrite::Put { key, value: slot },
+                            LocalWrite::Put {
+                                key: format!("sent/{hash}").into_bytes(),
+                                value: b"{}".to_vec(),
+                            },
+                        ],
+                    )
+                    .await?;
+                Ok(())
+            })
+        })
+        .await?;
+    assert!(wallet.swap_held().await.is_err());
     Ok(())
+}
+
+#[test]
+fn test_swap_contractless_upload_takes_only_recovery_writes() {
+    run(Backend::Scripted, contractless_upload);
+}
+
+#[test]
+fn test_swap_recovered_contract_makes_the_record_live() {
+    run(Backend::Scripted, recovered_contract);
 }
 
 #[test]

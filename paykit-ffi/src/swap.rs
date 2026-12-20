@@ -91,6 +91,12 @@ pub struct SwapHeld {
     pub provider: String,
     /// Another own app wrote the commit: its contract is that app's to record.
     pub other_app: bool,
+    /// A request as kept before it was sent, `{"app_id", "sig", "msg", "cert",
+    /// "accepted_at"}` JSON with `accepted_at` null: a `not_found` refusal to a
+    /// `swap.status_request` goes into the record's `refusal` with it as `request`
+    /// (`specs/swap/spec.md` Section 6, `refusal`). `None` for a commit, which its record
+    /// keeps.
+    pub kept: Option<String>,
     /// The answers kept for it, each slot once.
     pub answers: Vec<SwapAnswer>,
 }
@@ -137,6 +143,16 @@ pub enum SwapWrite {
     FenceClosed,
     /// The write would change a member set once: stop acting on the swap and tell the user.
     Conflict {
+        /// The member.
+        member: String,
+    },
+    /// The record is an upload after a provider loss with no contract, and the write changes
+    /// `member`, which only recovery may write first: nothing was written. Until the contract
+    /// is written with `recovered: true`, the record takes only `user_resolved: true`, and
+    /// after that `final_at`; a refusal never goes into it (`specs/swap/spec.md` Section 6,
+    /// "Several devices"). Keep the change in the app's own store and write it once the
+    /// record holds a contract.
+    AwaitsRecovery {
         /// The member.
         member: String,
     },
@@ -326,6 +342,17 @@ impl NativeWallet {
                     };
                     // A released slot is deleted, never emptied: an empty one is corrupt.
                     let held = serde_json::from_slice::<Held>(&value).map_err(|_| corrupt())?;
+                    let kept = match swap.protocol_get(PROTOCOL, &sent_key(&hash)).await? {
+                        Some(value) => {
+                            let kept = serde_json::from_slice::<KeptMessage>(&value)
+                                .map_err(|_| corrupt())?;
+                            Some(
+                                serde_json::to_string(&kept)
+                                    .map_err(|_| WalletError::invalid("kept"))?,
+                            )
+                        }
+                        None => None,
+                    };
                     let prefix = client::answer_prefix(&hash);
                     let mut answers = Vec::new();
                     for (key, value) in swap.protocol_scan(PROTOCOL, &prefix).await? {
@@ -359,6 +386,7 @@ impl NativeWallet {
                             .map(|p| pubky_dispatch_core::enc::pubky_id(&p))
                             .ok_or_else(corrupt)?,
                         other_app: held.other_app,
+                        kept,
                         answers,
                     });
                 }
@@ -384,11 +412,15 @@ impl NativeWallet {
             .await
     }
 
-    /// Forget the held commit or request `hash` and every answer kept for it: later answers
-    /// to it are consumed with no effect.
+    /// Forget the held commit or request `hash`, the request as kept and every answer kept
+    /// for it: later answers to it are consumed with no effect.
     pub async fn swap_release(&self, hash: String) -> Result<(), WalletError> {
         let hash = unhex(&hash).ok_or_else(|| WalletError::invalid("hash"))?;
-        self.swap_local(None, client::release(&hash).to_vec()).await
+        let mut writes = client::release(&hash).to_vec();
+        writes.push(LocalWrite::Delete {
+            key: sent_key(&hash),
+        });
+        self.swap_local(None, writes).await
     }
 
     /// Every `swap.swaps` record the wallet holds, without reading the Dispatch.
@@ -446,6 +478,8 @@ impl NativeWallet {
     /// `409 conflict` they merge into what the Dispatch holds and write again. `Written`
     /// returns the record as written: compare it with the change rather than take the
     /// change as applied.
+    /// An upload after a provider loss with no contract takes only recovery's writes
+    /// ([`SwapWrite::AwaitsRecovery`]).
     ///
     /// `fence_end_ms`, a service time in Unix milliseconds, makes the write a fenced one
     /// (`server_time_in` ending there, Dispatch wire 6.3): the contract's write ends at the
@@ -515,6 +549,9 @@ impl NativeWallet {
                         } else {
                             own_change(rules, &mine, stored)
                         };
+                        if let Some(member) = awaits_recovery(stored, &mine, over_upload) {
+                            return Ok(SwapWrite::AwaitsRecovery { member });
+                        }
                     }
                     read = stored.clone();
                     let value =
@@ -573,13 +610,20 @@ impl NativeWallet {
                 let hash = signed.hash();
                 let hold = client::hold(&hash, &held(&provider))
                     .map_err(|_| WalletError::invalid(kind))?;
+                // Kept beside the hold, so a refusal to it can be recorded with the request it
+                // answers, also after a restart (Section 6, `refusal`).
+                let kept = LocalWrite::Put {
+                    key: sent_key(&hash),
+                    value: serde_json::to_vec(&own_kept(app, signed.plaintext())?)
+                        .map_err(|_| WalletError::invalid(kind))?,
+                };
                 // The reply grant is left to the outbox, which writes it when it sees none:
                 // a request goes out offline, and a kept peer needs none. A grant another own
                 // app pruned stays unseen by a wallet without `lists.read` until its next
                 // commit, which always writes it (Section 4.4).
                 let msg_id = app
                     .app_mut()
-                    .queue_signed_with(PROTOCOL, signed, &[hold])
+                    .queue_signed_with(PROTOCOL, signed, &[hold, kept])
                     .await?;
                 Ok(SwapSent {
                     hash: hex(&hash),
@@ -617,6 +661,57 @@ impl NativeWallet {
         })
         .await
     }
+}
+
+/// The local key of a request as kept before it was sent: `sent/<hash>`, the hash in
+/// lowercase hex as under [`client::HELD_PREFIX`].
+fn sent_key(hash: &[u8; 32]) -> Vec<u8> {
+    [b"sent/".as_slice(), hex(hash).as_bytes()].concat()
+}
+
+/// The member a write of `mine` over `stored` changes that only recovery may write first, when
+/// `stored` is an upload after a provider loss with no contract (`specs/swap/spec.md`
+/// Section 6, "Several devices"): before a recovered contract, the record takes only
+/// `user_resolved: true`, and once that is set, `final_at` too; a contract only as
+/// `recovered: true`, with what it brings (`swap_id`, `lockup`) and the end of a `final_at`
+/// from before the loss; never a refusal. Such a
+/// record holding `user_resolved: true` still counts as an upload, and is never compacted.
+fn awaits_recovery(stored: &SwapRecord, mine: &SwapRecord, over_upload: bool) -> Option<String> {
+    if stored.holds_contract()
+        || stored.holds_refusal()
+        || stored.compacted.is_some()
+        || !(over_upload || stored.uploaded || stored.user_resolved)
+    {
+        return None;
+    }
+    let (Ok(Value::Object(old)), Ok(Value::Object(new))) =
+        (serde_json::to_value(stored), serde_json::to_value(mine))
+    else {
+        return Some("record".into());
+    };
+    let recovered = mine.contract.is_some() && mine.recovered == Some(true);
+    let mut members: Vec<&String> = old.keys().chain(new.keys()).collect();
+    members.sort();
+    members.dedup();
+    for member in members {
+        if old.get(member) == new.get(member) {
+            continue;
+        }
+        let allowed = match member.as_str() {
+            // The upload is marked only by recovery's own write: one the merge emptied of
+            // the rest would turn the record live with no contract.
+            "uploaded" => recovered || mine.user_resolved,
+            "user_resolved" => true,
+            "contract" | "recovered" | "swap_id" | "lockup" => recovered,
+            // A recovered contract ends a `final_at` set before the loss, as the merge does.
+            "final_at" => mine.user_resolved || recovered && mine.final_at.is_none(),
+            _ => false,
+        };
+        if !allowed {
+            return Some(member.clone());
+        }
+    }
+    None
 }
 
 /// Refuse a wallet that doesn't run `swap`.
@@ -707,7 +802,7 @@ fn fence_closed(error: &AppError) -> bool {
 }
 
 fn is_conflict(error: &AppError) -> bool {
-    paykit_sdk::PaykitError::from(error.clone()).code() == Some(ErrorCode::Conflict)
+    error.code() == Some(ErrorCode::Conflict)
 }
 
 fn parse_record(json: &str) -> Result<SwapRecord, WalletError> {
