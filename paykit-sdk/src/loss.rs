@@ -459,11 +459,31 @@ pub(crate) struct Continuity {
     /// generation, a lower floor is no regression to name (Paykit wire 5.6, Seen floor and
     /// permanence).
     pub(crate) floor_seen_in: Option<u64>,
-    /// The floor of the mark a lower write was refused against, when the newest regression
-    /// check of the floor the client asked for refused a lower floor (Paykit wire 5.6, Seen
-    /// floor and permanence): set by that check, inside the client's read, so a step later
-    /// in the same read knows the refusal the client has just made.
-    pub(crate) floor_refused_over: Option<u64>,
+    /// The highest floor seen, as the app last kept its view of the floor
+    /// (`FloorKept::seen_ms`), `None` where it can't tell: the mark of the floor's own record,
+    /// which tells the regression check of that record from one of another record of the
+    /// collection (Paykit wire 5.6, Seen floor and permanence).
+    pub(crate) floor_seen_ms: Option<u64>,
+    /// The outcome of the newest regression check of the floor's own record the client asked
+    /// for in this read ([`FloorVerdict`]): set by that check, inside the client's read, so a
+    /// step later in the same read knows what the client has just judged. Each read starts
+    /// with none.
+    pub(crate) floor_verdict: Option<FloorVerdict>,
+}
+
+/// The outcome of a regression check of the block floor (Paykit wire 5.6, Seen floor and
+/// permanence), with the write it judged as the check can name it: the mark it was judged
+/// against and the version it builds on. The check is given no version of the write itself;
+/// a write builds on the version before it, so one built on the version the app holds is the
+/// first write after it, and a later write over a write refused builds on that one instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FloorVerdict {
+    /// The floor of the mark the write was judged against.
+    pub(crate) over: u64,
+    /// The version the write builds on: the `expected_version` its operation signed.
+    pub(crate) built_on: pubky_dispatch_core::ops::RecordVersion,
+    /// Whether the check refused it as a lower floor ([`crate::protocol::LOWER_FLOOR`]).
+    pub(crate) refused_lower: bool,
 }
 
 /// Whether the history at an absent `paykit.payment_lists` key is continuous for `list`

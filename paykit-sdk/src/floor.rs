@@ -594,7 +594,7 @@ impl FloorKept {
 /// | gone | the condition at version none (a `404` the client took as current) | no record |
 /// | the revision and its generation | the condition `RecordCurrent`, with the lost generation and the payer listing | no record, for a write at or before the lost generation once the payer records are listed |
 /// | the kept reason | [`Paykit::floor_read_now`]'s answer | `NotFound`: alarm or no record as above; any other, `Refused` included, which the client also gives for an answer about another record: nothing read |
-/// | the flagged write and its version | inside a read, the client's regression check of it in that read (`Continuity::floor_refused_over`); otherwise `App::flagged_writes`, the newest for the key | `refused_lower` when its reason is [`crate::protocol::LOWER_FLOOR`] at the condition's version. The client keeps no value of a refused write: with a loss bound, a refused lower write counts as below it |
+/// | the flagged write and its version | inside a read, the outcome of the client's newest regression check of the floor in that read, when it names the write the client flagged: one built on the version the app holds, judged against the mark the step reads (`Continuity::floor_verdict`); otherwise `App::flagged_writes`, the newest for the key | `refused_lower` when its reason is [`crate::protocol::LOWER_FLOOR`] at the condition's version. The client keeps no value of a refused write: with a loss bound, a refused lower write counts as below it |
 /// | the loss and its bound | the newest own `identity.json`, [`FloorKept::loss_bound_ms`] | with the view, in [`needs_rewriting`]: a loss since the floor seen, or a floor below the bound, is rewritten |
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FloorView<'a> {
@@ -807,8 +807,13 @@ pub(crate) fn observe(
     if cx.record_key(&floor_target(&cx.identity())).ok() != Some(held.key) {
         return Ok(None);
     }
+    // A store failure keeps its own class, as for the receive step: one that fails for now
+    // holds the client's commit to a later read; only a value that doesn't read is corrupt.
     let kept = crate::state::cx_get::<FloorKept>(cx, key::FLOOR_KEPT)
-        .map_err(|_| corrupt())?
+        .map_err(|fail| match fail {
+            crate::receive::Fail::Store(failure) => failure,
+            _ => corrupt(),
+        })?
         .unwrap_or_default();
     // The generation of a write a proof or a verified stub dates; the service's word
     // alone dates none ([`Paykit::keep_floor_view`]).
@@ -996,6 +1001,7 @@ impl Paykit {
             self.keep_floor(&after).await?;
         }
         self.floor_seen_in = after.seen_in;
+        self.floor_seen_ms = after.seen_ms;
         // For the receive step, which can't read the client's refused writes.
         self.floor_lower_refused_at = if held.flagged {
             self.floor_refused_lower(&held.key).await?
@@ -1089,6 +1095,7 @@ impl Paykit {
         if let Some(event) = self.pending_floor_report(&key).await? {
             self.keep_floor_divergent(&event).await?;
         }
+        self.floor_keep_owed = false;
         Ok(())
     }
 
@@ -1711,11 +1718,18 @@ impl Paykit {
         };
         match written {
             Ok(()) => {}
-            Err(error) if error.code() == Some(ErrorCode::Conflict) => {}
-            Err(error) if is_raise_unwritten(&error) => {
+            // A rewrite left unwritten, by a floor that doesn't read or by `409 conflict`
+            // after its retry with no batch kept, is a try: the host is told the floor waits
+            // while it still needs rewriting, and the wait counts from it (Paykit wire 5.6,
+            // Rewriting the floor and Raising). The conflict refreshed the floor this app
+            // holds, so the settling below drops the notice when another app's write has
+            // already rewritten it.
+            Err(error) if is_raise_left_owed(&error) => {
                 self.raise_unwritten = true;
                 self.note_raise_unwritten().await?;
             }
+            // A batch the client keeps is retried by the client: nothing waits on a try.
+            Err(error) if error.code() == Some(ErrorCode::Conflict) => {}
             Err(error) => return Err(error),
         }
         self.settle_raise_waiting().await

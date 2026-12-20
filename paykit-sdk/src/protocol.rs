@@ -284,14 +284,11 @@ impl PaykitProtocol {
     }
 
     /// Mirror the Dispatch client's continuity state for receive-step intake checks (Paykit
-    /// spec 6, "Continuous history"), from what Paykit holds between the client's calls,
-    /// keeping what only the client's own calls tell: a refusal its read made of a lower
-    /// floor against the mark it still holds.
+    /// spec 6, "Continuous history"), from what Paykit holds between the client's calls. It
+    /// runs before and after each of the client's reads, so no floor verdict of one read is
+    /// left for another ([`crate::loss::Continuity::floor_verdict`]).
     pub(crate) fn sync_continuity(&self, continuity: crate::loss::Continuity) {
-        self.update_continuity(|kept| crate::loss::Continuity {
-            floor_refused_over: kept.floor_refused_over,
-            ..continuity
-        });
+        self.update_continuity(|_| continuity);
     }
 
     /// Change the continuity copy with `change`, inside a call of the client's: what the
@@ -3070,7 +3067,8 @@ impl Protocol for PaykitProtocol {
             };
             self.update_continuity(|kept| crate::loss::Continuity {
                 floor_seen_in: after.seen_in,
-                floor_refused_over: None,
+                floor_seen_ms: after.seen_ms,
+                floor_verdict: None,
                 ..kept
             });
             return Ok(vec![after
@@ -3222,7 +3220,7 @@ impl Protocol for PaykitProtocol {
             );
         }
         // Nothing seen of the record yet, as at its first read: nothing to go back on.
-        self.regression(collection, seen?, value, base.held)
+        self.regression(collection, seen?, value, base.held, base.expected_version)
     }
 }
 
@@ -3272,13 +3270,14 @@ impl PaykitProtocol {
     }
 
     /// [`Protocol::record_regression`]'s rules; `built_on` when the write builds on the
-    /// version this app holds.
+    /// version this app holds, `expected` the version it builds on.
     fn regression(
         &self,
         collection: &str,
         seen: &[u8],
         value: Option<&[u8]>,
         built_on: bool,
+        expected: pubky_dispatch_core::ops::RecordVersion,
     ) -> Option<String> {
         let own = self.own()?;
         let value = value?;
@@ -3319,7 +3318,32 @@ impl PaykitProtocol {
             }
             Collection::BlockFloor => {
                 let held = BlockFloorRecord::read(seen).ok()?;
+                // Every outcome of a check of the floor's own record is kept for the steps
+                // after it in this read, each refusal included, with the write it judged
+                // (`Continuity::floor_verdict`). The check is given no key: the floor's own
+                // record is the one whose mark is the floor the app keeps as seen, or any
+                // while the app can't tell it, so a write to another record of the collection
+                // leaves the verdict as it was. A step matches the verdict to the write it
+                // reads; one it can't match counts as a write that needs rewriting, which
+                // holds a request rather than letting one through.
+                let continuity = self.continuity();
+                let own_record = continuity
+                    .floor_seen_ms
+                    .is_none_or(|seen_ms| seen_ms == held.floor_ms);
+                let judged = |refused_lower: bool| {
+                    if own_record {
+                        self.update_continuity(|kept| crate::loss::Continuity {
+                            floor_verdict: Some(crate::loss::FloorVerdict {
+                                over: held.floor_ms,
+                                built_on: expected,
+                                refused_lower,
+                            }),
+                            ..kept
+                        });
+                    }
+                };
                 let Ok(later) = BlockFloorRecord::read(value) else {
+                    judged(false);
                     return Some("Paykit wire 5.6: a block_floor record that doesn't read".into());
                 };
                 // Wire 5.6: the floor only rises, and a lower floor is shown with its writer
@@ -3331,10 +3355,7 @@ impl PaykitProtocol {
                 // (`crate::floor::FloorView`).
                 //
                 // The loss and the generation are what the client has told in this read so
-                // far (`provider_lost`, `observe_record`), and the verdict is kept for the
-                // steps after it: a lower floor refused against this mark
-                // (`Continuity::floor_refused_over`).
-                let continuity = self.continuity();
+                // far (`provider_lost`, `observe_record`).
                 let lost_since = continuity.recovery_from.is_some_and(|lost| {
                     continuity
                         .floor_seen_in
@@ -3345,10 +3366,7 @@ impl PaykitProtocol {
                     .err()
                     .filter(|_| !lost_since)
                     .map(|_| LOWER_FLOOR.to_owned());
-                self.update_continuity(|kept| crate::loss::Continuity {
-                    floor_refused_over: refused.as_ref().map(|_| held.floor_ms),
-                    ..kept
-                });
+                judged(refused.is_some());
                 refused
             }
             Collection::Allowances => {
@@ -3518,7 +3536,13 @@ mod tests {
             None
         );
         assert_eq!(
-            p.regression(Collection::PayerActivity.name(), b"{}", Some(b"{}"), false),
+            p.regression(
+                Collection::PayerActivity.name(),
+                b"{}",
+                Some(b"{}"),
+                false,
+                pubky_dispatch_core::ops::RecordVersion::NONE
+            ),
             None
         );
     }

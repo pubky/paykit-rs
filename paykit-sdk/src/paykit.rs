@@ -841,6 +841,16 @@ pub struct Paykit {
     /// The generation the app saw its highest floor in, as it last kept its view of the
     /// floor, for the regression check ([`crate::loss::Continuity::floor_seen_in`]).
     pub(crate) floor_seen_in: Option<u64>,
+    /// The highest floor seen, as the app last kept its view of the floor, for the
+    /// regression check ([`crate::loss::Continuity::floor_seen_ms`]).
+    pub(crate) floor_seen_ms: Option<u64>,
+    /// Whether a keep of the floor the client holds is owed: set as the client's read starts,
+    /// cleared by every keep that completes ([`Paykit::keep_held_floor`]). A read whose keep
+    /// at its end didn't complete leaves it set, and the next read keeps the floor before the
+    /// client reads anything, so a floor the client took without telling it, as from a
+    /// recovery upload, is kept as seen before a later write is judged (Paykit wire 5.6,
+    /// Seen floor and permanence).
+    pub(crate) floor_keep_owed: bool,
     /// The latest device time this handle's retry check saw since its last unwritten try, so
     /// a clock put back, part of the way included, ends a wait ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_clock_seen: std::sync::atomic::AtomicU64,
@@ -934,6 +944,8 @@ impl Paykit {
             raise_tried_in_read: false,
             floor_lower_refused_at: None,
             floor_seen_in: None,
+            floor_seen_ms: None,
+            floor_keep_owed: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1477,7 +1489,8 @@ impl Paykit {
             alarm: self.app.alarm().is_some(),
             floor_refused_lower: self.floor_lower_refused_at,
             floor_seen_in: self.floor_seen_in,
-            floor_refused_over: None,
+            floor_seen_ms: self.floor_seen_ms,
+            floor_verdict: None,
         });
     }
 
@@ -1638,6 +1651,12 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        // A keep the last read owes goes first: the client may hold a floor it took without
+        // telling it ([`Paykit::floor_keep_owed`]).
+        if self.floor_keep_owed {
+            on_heap(|| self.keep_held_floor()).await?;
+        }
+        self.floor_keep_owed = true;
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
         self.sync_continuity();

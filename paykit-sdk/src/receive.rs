@@ -756,19 +756,24 @@ fn came_back_from_block(
         _ => None,
     };
     // A lower floor refused in this read is the one the client's regression check has just
-    // refused against the mark it still holds: the write at the condition's version, which
-    // the client flagged ([`crate::loss::Continuity::floor_refused_over`]). One refused before
-    // it, the version the client's flagged writes gave, counts while the condition still
-    // names it ([`crate::floor::FloorView::of`]).
+    // judged, against the mark it still holds, when the verdict names the write the client
+    // flagged: the first write after the version the app holds, at the condition's version
+    // ([`crate::loss::Continuity::floor_verdict`]). One refused before it, the version the
+    // client's flagged writes gave, counts while the condition still names it
+    // ([`crate::floor::FloorView::of`]). Any other flagged write needs rewriting.
     let seen_floor = seen
         .as_deref()
         .and_then(|seen| paykit_lib::records::BlockFloorRecord::read(seen).ok())
         .map(|record| record.floor_ms);
-    let refused_now = match &condition {
-        Some(pubky_dispatch_core::ops::Condition::RecordVersion { version, .. })
-            if held.as_ref().is_some_and(|record| record.flagged)
-                && seen_floor.is_some()
-                && continuity.floor_refused_over == seen_floor =>
+    let refused_now = match (&condition, held.as_ref(), continuity.floor_verdict) {
+        (
+            Some(pubky_dispatch_core::ops::Condition::RecordVersion { version, .. }),
+            Some(record),
+            Some(verdict),
+        ) if record.flagged
+            && verdict.refused_lower
+            && verdict.built_on == record.version
+            && seen_floor == Some(verdict.over) =>
         {
             Some(*version)
         }
