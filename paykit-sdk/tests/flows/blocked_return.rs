@@ -6252,13 +6252,17 @@ async fn test_blocked_return_conflicting_unblock_raise_retries_before_any_ask() 
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
     dropped_for_the_block(&w, &mut wallet, &mut shop).await;
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Conflict,
-            current: serde_json::Value::Null,
-        });
+    // The unblock's raise retries one `409 conflict` on the floor read again (Paykit wire
+    // 5.6, Raising); a conflict on that retry too is the caller's.
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
     assert_eq!(
         wallet.unblock(&w.bob_id()).await.unwrap_err().code(),
         Some(pubky_dispatch_core::http::ErrorCode::Conflict)
