@@ -30,6 +30,36 @@ use pubky_dispatch_core::ops::{IdInputs, OpKind, RecordPut, RecordVersion};
 use pubky_dispatch_core::sealed::SealedValue;
 use serde_json::Value;
 
+/// Put a floor check note for `request`'s payer record into `app`'s own state, as the app
+/// keeps one: `fo/`, a record waiting for its check against the block floor, or `fh/`, one an
+/// own write of the floor settled as dated before it.
+pub async fn put_floor_note(app: &mut Paykit, prefix: &str, request: &RequestRef) {
+    let collection = paykit_lib::collections::Collection::PayerActivity;
+    let target = RecordTarget::new(
+        pubky_dispatch_client::app::Collection::new(collection.name(), collection.policy(None)),
+        &paykit_lib::derive::natural_key::request_record(&request.payee, &request.request_hash),
+    );
+    let record_key = app.app().record_key(&target).unwrap();
+    // The store's version, as another value the app wrote carries it.
+    let (_, held) = app
+        .app()
+        .protocol_scan("paykit", b"")
+        .await
+        .unwrap()
+        .remove(0);
+    let version = serde_json::from_slice::<Value>(&held).unwrap()["v"].clone();
+    app.app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: format!("{prefix}{}", pubky_dispatch_core::enc::b64(&record_key)).into_bytes(),
+                value: serde_json::to_vec(&serde_json::json!({ "v": version, "d": true })).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
 /// Write `value` at `target` as `writer`, bypassing the SDK's own record checks while keeping
 /// the operation's key derivation, expected version, certificate and sealing authentic. The
 /// current service version makes this an update; `RecordVersion::NONE` creates the record.

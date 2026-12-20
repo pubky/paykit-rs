@@ -2107,8 +2107,9 @@ async fn test_blocked_return_observed_unblock_and_a_later_own_block_survive_a_lo
     let expected = w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
     w.alice
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
             path: "/ops".into(),
+            after: 0,
         });
     let result = payer.receive(None).await;
     assert!(result.unwrap_err().kept_batch().is_some());
@@ -2203,8 +2204,9 @@ async fn test_blocked_return_own_unblock_waits_for_applied_evidence_after_a_lost
     wallet.block(&w.bob_id()).await.unwrap();
     w.alice
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
             path: "/ops".into(),
+            after: 0,
         });
     let result = wallet.unblock(&w.bob_id()).await;
     assert!(wallet
@@ -6074,8 +6076,9 @@ async fn test_blocked_return_floor_write_kept_by_the_client_names_its_batch() {
     dropped_for_the_block(&w, &mut wallet, &mut shop).await;
     w.alice
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
             path: "/ops".into(),
+            after: 0,
         });
     let error = wallet.unblock(&w.bob_id()).await.unwrap_err();
     assert!(error.kept_batch().is_some(), "{error}");
@@ -6103,8 +6106,9 @@ async fn test_blocked_return_floor_write_kept_at_unblock_is_asked_once_after_suc
     dropped_for_the_block(&w, &mut wallet, &mut shop).await;
     w.alice
         .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::LoseAnswer {
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
             path: "/ops".into(),
+            after: 0,
         });
     assert!(wallet
         .unblock(&w.bob_id())
@@ -7565,33 +7569,7 @@ async fn test_blocked_return_own_raise_settles_a_waiting_floor_check_as_held() {
         let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
         wallet.receive(None).await.unwrap();
         assert!(!request_view(&wallet, &later).await.manual_only);
-        let collection = paykit_lib::collections::Collection::PayerActivity;
-        let target = pubky_dispatch_client::app::RecordTarget::new(
-            pubky_dispatch_client::app::Collection::new(collection.name(), collection.policy(None)),
-            &paykit_lib::derive::natural_key::request_record(&later.payee, &later.request_hash),
-        );
-        let record_key = wallet.app().record_key(&target).unwrap();
-        let note = format!("fo/{}", pubky_dispatch_core::enc::b64(&record_key));
-        // The store's version, as another value the wallet wrote carries it.
-        let (_, held) = wallet
-            .app()
-            .protocol_scan("paykit", b"")
-            .await
-            .unwrap()
-            .remove(0);
-        let version = serde_json::from_slice::<serde_json::Value>(&held).unwrap()["v"].clone();
-        wallet
-            .app_mut()
-            .protocol_commit(
-                "paykit",
-                &[pubky_dispatch_client::app::LocalWrite::Put {
-                    key: note.into_bytes(),
-                    value: serde_json::to_vec(&serde_json::json!({ "v": version, "d": true }))
-                        .unwrap(),
-                }],
-            )
-            .await
-            .unwrap();
+        crate::common::put_floor_note(&mut wallet, "fo/", &later).await;
         if own_unblock {
             wallet.unblock(&w.carol_id()).await.unwrap();
         } else {
@@ -7615,6 +7593,186 @@ async fn test_blocked_return_own_raise_settles_a_waiting_floor_check_as_held() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A wallet that can block and a contacts app with no `paykit_pay`, carol denied, and a
+/// one-time request from bob signed `4T` ahead of the wallet's clock, opened without
+/// `manual_only`, whose check against the floor still waits (`fo/`).
+async fn wallet_with_a_waiting_floor_check(
+    storage: Arc<dyn StateStore>,
+) -> (World, Paykit, Paykit, Paykit, paykit_sdk::RequestRef) {
+    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = contacts_wallet(&w, storage).await;
+    let laptop = w
+        .join_with(
+            &w.alice,
+            "laptop",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert!(!request_view(&wallet, &later).await.manual_only);
+    crate::common::put_floor_note(&mut wallet, "fo/", &later).await;
+    (w, wallet, laptop, shop, later)
+}
+
+#[tokio::test]
+async fn test_blocked_return_settled_request_shown_held_and_refused_up_front() {
+    // Paykit wire 5.6, Rewriting the floor: the wallet's own raise for an unblock settles a
+    // request whose check against the floor waits as dated before the floor. Before the check
+    // after a read marks it, the request shows as held from automatic payment, and an
+    // automatic payment of it is refused before any journal entry, claim or attempt.
+    let (w, mut wallet, _laptop, _shop, later) = wallet_with_a_waiting_floor_check(store()).await;
+    wallet.unblock(&w.carol_id()).await.unwrap();
+    let shown = request_view(&wallet, &later).await.manual_only;
+    let paid = wallet
+        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    let payments = wallet.payments().await.unwrap();
+    assert!(
+        shown && paid.is_err() && payments.is_empty() && w.rail.all_executions().is_empty(),
+        "shown held {shown}, {paid:?}, payments {payments:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_restore_keeps_a_settled_floor_check() {
+    // Paykit wire 5.6, Rewriting the floor; Paykit spec 7.2: a backup taken between the own
+    // write of the floor that settled a request as dated before it and the check that marks
+    // it carries that note. A clean restore, on a fresh device or in place, lifts its hold
+    // with no raise of the floor: the request still isn't paid automatically, and the next
+    // check marks it for payment by hand.
+    let mut failures = Vec::new();
+    for in_place in [false, true] {
+        let storage = store();
+        let (w, mut wallet, _laptop, _shop, later) =
+            wallet_with_a_waiting_floor_check(Arc::clone(&storage)).await;
+        wallet.unblock(&w.carol_id()).await.unwrap();
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(
+                &w.alice,
+                if in_place {
+                    Arc::clone(&storage)
+                } else {
+                    store()
+                },
+            ),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn paykit_sdk::Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        crate::common::finish_listing(&mut restored).await;
+        restored.receive(None).await.unwrap();
+        let paid = restored
+            .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+            .await
+            .outcome;
+        restored.receive(None).await.unwrap();
+        let manual_only = request_view(&restored, &later).await.manual_only;
+        let executed = w.rail.all_executions().values().sum::<u64>();
+        if executed != 0 || !manual_only {
+            failures.push(format!(
+                "in place {in_place}: {executed} executions, manual_only {manual_only}, {paid:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_request_waits_while_a_floor_write_is_kept() {
+    // Paykit wire 5.6, Rewriting the floor: the wallet's raise for an unblock another app
+    // made goes unanswered, so the client keeps the batch to send again, and its resend goes
+    // unanswered too. A one-time request that arrives meanwhile isn't opened: the read
+    // defers it until the lists are known again, so no check against the floor is noted
+    // while that write is kept.
+    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut laptop = w
+        .join_with(
+            &w.alice,
+            "laptop",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    laptop.receive(None).await.unwrap();
+    laptop.unblock(&w.carol_id()).await.unwrap();
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+                path: "/ops".into(),
+                after: 0,
+            });
+        if wallet.requests().await.unwrap().len() == 1 {
+            shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+        }
+        let _ = wallet.receive(None).await;
+        if wallet.requests().await.unwrap().len() == 1 {
+            request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        }
+    }
+    let kept = wallet
+        .app()
+        .protocol_get("paykit", b"fb")
+        .await
+        .unwrap()
+        .is_some();
+    let opened = wallet.requests().await.unwrap().len();
+    let notes = wallet
+        .app()
+        .protocol_scan("paykit", b"fo/")
+        .await
+        .unwrap()
+        .len()
+        + wallet
+            .app()
+            .protocol_scan("paykit", b"fh/")
+            .await
+            .unwrap()
+            .len();
+    assert!(
+        kept && opened == 1 && notes == 0,
+        "kept {kept}, opened {opened}, notes {notes}"
+    );
 }
 
 /// A write of the floor by `phone` built on the write it holds, whose value doesn't open:

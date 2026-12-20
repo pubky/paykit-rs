@@ -264,8 +264,17 @@ pub(crate) fn effect(
                     // read is done: a raise of the block floor the read took before this
                     // entry isn't committed yet, so this step doesn't see it
                     // (`crate::floor`).
+                    // While an own write of the floor is kept to be applied later, the
+                    // record is settled as dated before it at once (`fh/`): that write
+                    // carries only the records waiting when it was built, and must not answer
+                    // this one's check when it applies (Paykit wire 5.6, Rewriting the floor).
                     if held.is_none() && one_time {
-                        keep_local(cx, local(&key::floor_opened(&record_key), &true)?);
+                        let note = if state::cx_get::<[u8; 16]>(cx, key::FLOOR_BATCH)?.is_some() {
+                            key::floor_held(&record_key)
+                        } else {
+                            key::floor_opened(&record_key)
+                        };
+                        keep_local(cx, local(&note, &true)?);
                     }
                 }
                 if opens && cx.len() > ops {

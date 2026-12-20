@@ -287,8 +287,11 @@ impl PaykitProtocol {
     /// spec 6, "Continuous history"), from what Paykit holds between the client's calls. It
     /// runs before and after each of the client's reads, so no floor verdict of one read is
     /// left for another ([`crate::loss::Continuity::floor_verdict`]).
-    pub(crate) fn sync_continuity(&self, continuity: crate::loss::Continuity) {
-        self.update_continuity(|_| continuity);
+    pub(crate) fn sync_continuity(
+        &self,
+        change: impl FnOnce(crate::loss::Continuity) -> crate::loss::Continuity,
+    ) {
+        self.update_continuity(change);
     }
 
     /// Change the continuity copy with `change`, inside a call of the client's: what the
@@ -304,10 +307,30 @@ impl PaykitProtocol {
         *kept = change(*kept);
     }
 
-    /// The generation the floor was seen in, as the client's commits of this read told it
-    /// (`observe_record`).
-    pub(crate) fn floor_seen_in(&self) -> Option<u64> {
-        self.continuity().floor_seen_in
+    /// Keep what the app has seen of the floor in the continuity copy, its one owner: the
+    /// generation the floor was seen in and the version of a lower floor the client refused
+    /// (`Paykit::keep_floor_view`, `Paykit::keep_held_floor`, `observe_record`). The
+    /// regression check and the receive step read them from here, so a read of the floor
+    /// outside a receive judges with what the app keeps now.
+    pub(crate) fn keep_floor_seen(
+        &self,
+        seen_in: Option<u64>,
+        refused_lower: Option<pubky_dispatch_core::ops::RecordVersion>,
+    ) {
+        self.update_continuity(|kept| crate::loss::Continuity {
+            floor_seen_in: seen_in,
+            floor_refused_lower: refused_lower,
+            ..kept
+        });
+    }
+
+    /// [`PaykitProtocol::keep_floor_seen`] for the generation alone, the refused write left
+    /// as it is.
+    pub(crate) fn keep_floor_seen_in(&self, seen_in: Option<u64>) {
+        self.update_continuity(|kept| crate::loss::Continuity {
+            floor_seen_in: seen_in,
+            ..kept
+        });
     }
 
     fn continuity(&self) -> crate::loss::Continuity {
@@ -1257,9 +1280,15 @@ pub(crate) fn restore_paykit_layer(
             // Nor the service time the delivery hook judges by: the restore's first read
             // writes it again, and until then the device clock alone judges.
             StateKey::ServiceTime => continue,
-            // A read's records to check against the block floor belong to the read: the
-            // restore holds every open request (`hold.rs`).
-            StateKey::FloorOpened(_) | StateKey::FloorHeld(_) => continue,
+            // The records waiting for their check against the block floor, and those an own
+            // write of the floor settled as dated before it, are kept: a clean restore lifts
+            // its hold with no raise of the floor, so the note is what still holds them
+            // (`crate::floor`).
+            StateKey::FloorOpened(_) | StateKey::FloorHeld(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
@@ -2148,6 +2177,19 @@ pub(crate) fn restore_paykit_layer(
             state::local_put(key::BLOCK_FLOOR, &pending)
                 .map_err(|_| "the pending unblocks cannot be written")?,
         );
+    }
+    // The installation's records waiting for their check against the floor, or settled as
+    // dated before it, are kept beside the backup's, as the backup's are: a note taken after
+    // the backup still holds its request.
+    for prefix in [key::FLOOR_OPENED, key::FLOOR_HELD] {
+        for (key, value) in restoring
+            .previous_local_scan(prefix.as_bytes())
+            .map_err(|_| "the installation's floor checks cannot be read")?
+        {
+            state::restored::<bool>(&key, &value, &binder)
+                .map_err(|_| "the installation's floor checks cannot be read")?;
+            writes.push(LocalWrite::Put { key, value });
+        }
     }
     // Nothing kept by either is nothing to write: the store held no `fk` before.
     if !floor_kept.is_empty() {

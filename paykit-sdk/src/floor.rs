@@ -868,6 +868,13 @@ pub(crate) fn floor_applies(stored: &StoredMessage) -> bool {
     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring())
 }
 
+/// The floor as a list read takes it once for all its records ([`Paykit::floor_holds_with`]).
+pub(crate) struct FloorReads {
+    shared: SharedFloor,
+    owed: Option<u64>,
+    settled: std::collections::BTreeSet<[u8; 32]>,
+}
+
 /// Whether `stored`, a one-time request, is dated before the floor (module docs): its signed
 /// `created_at` is earlier than the higher of `shared` and `owed`, the raise this app owes,
 /// plus the clock tolerance. An unknown floor holds every one.
@@ -1038,13 +1045,14 @@ impl Paykit {
         if after != kept {
             self.keep_floor(&after).await?;
         }
-        self.floor_seen_in = after.seen_in;
-        // For the receive step, which can't read the client's refused writes.
-        self.floor_lower_refused_at = if held.flagged {
+        // For the receive step, which can't read the client's refused writes, and the
+        // regression check: kept in the continuity copy, their one owner.
+        let refused_lower = if held.flagged {
             self.floor_refused_lower(&held.key).await?
         } else {
             None
         };
+        self.protocol.keep_floor_seen(after.seen_in, refused_lower);
         let lost = self.app.own_identity().body().recovery_from;
         // Never false where the full check (`floor_of_read`) is true: every case after a loss,
         // where the client's loss adds to the bound kept, is read again, and a write the app
@@ -1111,8 +1119,7 @@ impl Paykit {
             // The continuity copy follows `fk` with no record held too, as `keep_floor_view`
             // keeps it with one.
             let kept = self.floor_kept().await?;
-            self.floor_seen_in = kept.seen_in;
-            self.floor_lower_refused_at = None;
+            self.protocol.keep_floor_seen(kept.seen_in, None);
             let lost = self.app.own_identity().body().recovery_from;
             self.floor_rewrite_due = lost.is_some();
             if self.holds("paykit_pay")
@@ -1335,30 +1342,76 @@ impl Paykit {
         Ok(())
     }
 
-    /// Whether `stored` is a one-time request dated before the floor, shared or owed, as this
-    /// app holds them now ([`dated_before`]): it is paid only by hand.
+    /// Whether `stored` is a one-time request the floor holds from automatic payment, as this
+    /// app holds the floor now: settled as dated before it by an own write of the floor
+    /// ([`Paykit::floor_settled`]), or dated before the floor, shared or owed
+    /// ([`dated_before`]). It is paid only by hand.
     pub(crate) async fn floor_holds(&self, stored: &StoredMessage) -> Result<bool> {
         self.floor_holds_with(&mut None, stored).await
     }
 
-    /// [`Paykit::floor_holds`], with the floor and the raise owed taken from `floor`, read
-    /// into it once when first needed: a list read shares it across its records.
+    /// [`Paykit::floor_holds`], with the floor, the raise owed and the settled records taken
+    /// from `floor`, read into it once when first needed: a list read shares it across its
+    /// records.
     pub(crate) async fn floor_holds_with(
         &self,
-        floor: &mut Option<(SharedFloor, Option<u64>)>,
+        floor: &mut Option<FloorReads>,
         stored: &StoredMessage,
     ) -> Result<bool> {
-        if !matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring()) {
+        if !floor_applies(stored) {
             return Ok(false);
         }
         if floor.is_none() {
-            let owed = self.owed_floor().await?;
-            *floor = Some((self.shared_floor().await?, owed));
+            *floor = Some(FloorReads {
+                owed: self.owed_floor().await?,
+                shared: self.shared_floor().await?,
+                settled: self.floor_settled_records().await?,
+            });
         }
-        let Some((shared, owed)) = *floor else {
+        let Some(reads) = floor.as_ref() else {
             return Ok(true);
         };
-        Ok(dated_before(stored, shared, owed))
+        if reads.settled.contains(&self.request_record_key(stored)?) {
+            return Ok(true);
+        }
+        Ok(dated_before(stored, reads.shared, reads.owed))
+    }
+
+    /// Whether an own write of the floor settled `stored`'s record as dated before the floor
+    /// (`fh/`, [`Paykit::settle_floor_checks`]): until the check after a read marks it
+    /// `manual_only`, the note is what holds it from automatic payment. Every reader of the
+    /// floor's hold asks this ([`Paykit::floor_holds_with`], [`Paykit::floor_holds_read`],
+    /// the wait of an automatic attempt).
+    pub(crate) async fn floor_settled(&self, stored: &StoredMessage) -> Result<bool> {
+        if !floor_applies(stored) {
+            return Ok(false);
+        }
+        let record_key = self.request_record_key(stored)?;
+        Ok(self
+            .local_get::<bool>(&key::floor_held(&record_key))
+            .await?
+            .is_some())
+    }
+
+    /// The record keys an own write of the floor settled (`fh/`), read once for a list.
+    async fn floor_settled_records(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        self.local_scan::<bool>(key::FLOOR_HELD)
+            .await?
+            .into_iter()
+            .map(|(rest, _)| {
+                pubky_dispatch_core::enc::unb64_array::<32>(&rest)
+                    .map_err(|_| crate::error::PaykitError::corrupt())
+            })
+            .collect()
+    }
+
+    /// The key of the payer's record of `stored`, a request.
+    fn request_record_key(&self, stored: &StoredMessage) -> Result<[u8; 32]> {
+        let request = crate::activity::ActivityTarget::payer(natural_key::request_record(
+            &stored.sender(),
+            &stored.hash(),
+        ));
+        Ok(self.app.record_key(&request.record_target())?)
     }
 
     /// The floor record as the Dispatch holds it now (`GET /records/{key}`, Dispatch wire 7.4.9):
@@ -1459,18 +1512,7 @@ impl Paykit {
         if !floor_applies(stored) {
             return Ok(false);
         }
-        // A request an own write of the floor settled as dated before it
-        // ([`Paykit::settle_floor_checks`]) is withheld until the user pays it.
-        let request = crate::activity::ActivityTarget::payer(natural_key::request_record(
-            &stored.sender(),
-            &stored.hash(),
-        ));
-        let record_key = self.app.record_key(&request.record_target())?;
-        if self
-            .local_get::<bool>(&key::floor_held(&record_key))
-            .await?
-            .is_some()
-        {
+        if self.floor_settled(stored).await? {
             return Ok(true);
         }
         let key = self.app.record_key(&floor_target(&self.identity()))?;

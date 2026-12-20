@@ -834,13 +834,6 @@ pub struct Paykit {
     /// Whether the read of the lists in progress already left a raise unwritten: one read
     /// counts one try, however many raises it leaves unwritten ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_tried_in_read: bool,
-    /// The version of the floor's current write when the client refused it as a lower floor,
-    /// as this app last kept its view of the floor ([`Paykit::keep_floor_view`]), for the
-    /// receive step's floor checks ([`crate::loss::Continuity::floor_refused_lower`]).
-    pub(crate) floor_lower_refused_at: Option<pubky_dispatch_core::ops::RecordVersion>,
-    /// The generation the app saw its highest floor in, as it last kept its view of the
-    /// floor, for the regression check ([`crate::loss::Continuity::floor_seen_in`]).
-    pub(crate) floor_seen_in: Option<u64>,
     /// The latest device time this handle's retry check saw since its last unwritten try, so
     /// a clock put back, part of the way included, ends a wait ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_clock_seen: std::sync::atomic::AtomicU64,
@@ -932,8 +925,6 @@ impl Paykit {
             floor_rewrite_due: false,
             lists_read_this_pass: false,
             raise_tried_in_read: false,
-            floor_lower_refused_at: None,
-            floor_seen_in: None,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
             #[cfg(feature = "test-support")]
@@ -1315,7 +1306,8 @@ impl Paykit {
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
             // The continuity copy starts from the `fk` the restore wrote.
-            paykit.floor_seen_in = paykit.floor_kept().await?.seen_in;
+            let seen_in = paykit.floor_kept().await?.seen_in;
+            paykit.protocol.keep_floor_seen(seen_in, None);
             paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
@@ -1473,14 +1465,20 @@ impl Paykit {
         Ok(())
     }
 
+    /// Tell the continuity copy what the client holds now: the loss the newest own
+    /// `identity.json` names and the alarm, and no floor verdict outside a read. What the app
+    /// has seen of the floor has its one owner there and is left as it is
+    /// ([`PaykitProtocol::keep_floor_seen`]).
     pub(crate) fn sync_continuity(&self) {
-        self.protocol.sync_continuity(crate::loss::Continuity {
-            recovery_from: self.app.own_identity().body().recovery_from,
-            alarm: self.app.alarm().is_some(),
-            floor_refused_lower: self.floor_lower_refused_at,
-            floor_seen_in: self.floor_seen_in,
-            floor_verdict: None,
-        });
+        let recovery_from = self.app.own_identity().body().recovery_from;
+        let alarm = self.app.alarm().is_some();
+        self.protocol
+            .sync_continuity(|kept| crate::loss::Continuity {
+                recovery_from,
+                alarm,
+                floor_verdict: None,
+                ..kept
+            });
     }
 
     /// Note a counterparty with Paykit activity, for re-sends after a `missed` item or a
@@ -1596,9 +1594,8 @@ impl Paykit {
         // cannot be made leaves the first read owed (Dispatch spec 12.4, "The held cursor").
         let first_read = self.first_read_pending();
         if first_read && self.certificate_refused().is_none() {
-            let refreshed = self.app.refresh_identity().await;
             // The refresh can take a renewal into the own record.
-            self.note_own_record_write(&refreshed);
+            let refreshed = self.refresh_own_identity().await;
             match refreshed {
                 Ok(IdentityRefresh::Current { .. } | IdentityRefresh::Newer { .. }) => {}
                 Ok(_) | Err(AppError::Transport(_)) => {
@@ -1642,17 +1639,14 @@ impl Paykit {
         let keys_held_before = self.holds_scope_keys();
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
-        // The generation the floor was seen in has one owner after the read, `fk`: a read
-        // that ends well committed every write `observe_record` told the protocol's copy of,
-        // so that copy is it; one that fails may have told one its commit never applied, so
-        // `fk` is read again. A store that fails that read too leaves the copy as it was.
-        self.floor_seen_in = match &received {
-            Ok(_) => self.protocol.floor_seen_in(),
-            Err(_) => match self.floor_kept().await {
-                Ok(kept) => kept.seen_in,
-                Err(_) => self.floor_seen_in,
-            },
-        };
+        // A read that ends well committed every write `observe_record` told the continuity
+        // copy of; one that fails may have told one its commit never applied, so the copy
+        // takes `fk` again. A store that fails that read too leaves the copy as it was.
+        if received.is_err() {
+            if let Ok(kept) = self.floor_kept().await {
+                self.protocol.keep_floor_seen_in(kept.seen_in);
+            }
+        }
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received

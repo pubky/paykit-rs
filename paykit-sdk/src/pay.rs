@@ -2463,7 +2463,14 @@ impl Paykit {
         }
         // No automatic one-time payment while the block floor needs rewriting (Paykit wire
         // 5.6, Rewriting the floor).
+        // Nor of one an own write of the floor settled as dated before it, which the floor holds
+        // for good ([`Paykit::floor_settled`]): refused before any journal entry or claim.
         if by == Initiator::Automatic {
+            if self.floor_settled(&stored).await? {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
+                );
+            }
             let floor = self.shared_floor().await?;
             if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
                 return Err(AutomaticHold::Floor(floor).refusal().into());
@@ -6130,9 +6137,8 @@ impl Paykit {
             // confirmation held still counts if it is fresh once the read is over. An error
             // is more: a copy that doesn't verify, a store that fails, or an alarm, such as
             // the own identity.json equivocating (Dispatch wire 3.3), and it stops the payment.
-            let refreshed = self.app.refresh_identity().await;
             // The refresh can take a renewal into the own record.
-            self.note_own_record_write(&refreshed);
+            let refreshed = self.refresh_own_identity().await;
             // A wallet-wide stop is returned as it is ([`unless_stop`]); any other failure
             // refuses this payment.
             if let Err(error) = refreshed {
@@ -8911,15 +8917,19 @@ impl Paykit {
         // request kept with the attempt, as the deadline is, so a record that is missing or
         // doesn't read can't hide it (Paykit spec 7.2; wire 5.6). A recurring request, the
         // one a Billing Period's attempt keeps, has no floor ([`crate::floor::floor_applies`]).
+        // So is one an own write of the floor settled as dated before it
+        // ([`Paykit::floor_settled`]).
         let floor_holds = match (&entry.request, entry.user_started) {
             (Some(kept), false) => {
+                let stored = kept.stored(&self.identity())?;
                 let floor = self.floor_kept().await?.seen_ms;
-                floor.is_some()
+                (floor.is_some()
                     && crate::floor::dated_before(
-                        &kept.stored(&self.identity())?,
+                        &stored,
                         crate::floor::SharedFloor::Known(floor),
                         None,
-                    )
+                    ))
+                    || self.floor_settled(&stored).await?
             }
             _ => false,
         };

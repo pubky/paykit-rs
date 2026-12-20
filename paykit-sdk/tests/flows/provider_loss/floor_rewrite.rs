@@ -1834,6 +1834,177 @@ async fn test_floor_rewrite_lower_write_after_a_restore_named_in_continuous_hist
 }
 
 #[tokio::test]
+async fn test_floor_rewrite_lower_write_read_after_a_load_named_in_continuous_history() {
+    // Paykit wire 5.6, Seen floor and permanence: after a loss, the wallet sees a floor
+    // written in the new generation. Loaded again, its first read of the floor is a direct
+    // one, the read before the raise of an unblock, before any receive: it refuses the
+    // phone's lower write, above the loss bound, in continuous history, and names it.
+    let w = World::new();
+    let storage = store();
+    let mut wallet = w
+        .join_with(
+            &w.alice,
+            "wallet",
+            paykit_sdk::AppScopes::new()
+                .pay()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            Arc::clone(&storage),
+        )
+        .await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    let mut phone = w.wallet("phone").await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    let bound = follow_loss(&mut phone).await + CLOCK_TOLERANCE_MS;
+    follow_loss(&mut wallet).await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    assert!(bound + 3_600_000 < high);
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_eq!(floor_seen_kept(&wallet).await, Some(high));
+    let app_id = wallet.app_id();
+    drop(wallet);
+    let mut loaded = Box::pin(Paykit::load(
+        w.env(&w.alice, storage),
+        PaykitConfig::default(),
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high - 3_600_000)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let _ = loaded.unblock(&w.carol_id()).await;
+    let key = loaded.app().record_key(&floor_record(&w)).unwrap();
+    let flagged = loaded.app().flagged_writes().await.unwrap();
+    assert!(flagged.iter().any(|write| write.key == key), "{flagged:?}");
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_loss_learnt_before_a_payment_leaves_an_honest_lower_write_unnamed() {
+    // Paykit wire 5.6, Seen floor and permanence: the wallet saw a floor before a loss. The
+    // phone follows the loss and writes a lower floor, as an app that never saw the higher one
+    // would. The wallet learns of the loss when an automatic payment reads its own
+    // `identity.json` again; the read of the floor before the handoff then takes the lower
+    // write with a loss since the floor seen, so its writer isn't named. The request is
+    // signed past the floor, so nothing holds it before that read.
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = w.wallet("wallet").await;
+    let mut phone = w.wallet("phone").await;
+    let mut shop = w.shop().await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    shop_clock.set_ms(high + 3 * CLOCK_TOLERANCE_MS);
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let key = wallet.app().record_key(&floor_record(&w)).unwrap();
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    let bound = follow_loss(&mut phone).await + CLOCK_TOLERANCE_MS;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(bound)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    w.clock.advance_ms(10 * 60_000);
+    let paid = wallet
+        .pay_request_automatically(&request, PayOptions::default())
+        .await
+        .outcome;
+    let flagged = wallet.app().flagged_writes().await.unwrap();
+    assert!(
+        flagged.iter().all(|write| write.key != key),
+        "{flagged:?}, {paid:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_window_kept_without_its_declaration_time_takes_it() {
+    // Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor: a loss window kept before the
+    // client gave the loss's declaration time lacks it, which the loss bound needs. Once the
+    // client gives it, the window kept takes it, even where the bound kept already covers it.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    w.clock.advance_ms(60_000);
+    declare_loss(&w);
+    follow_loss(&mut wallet).await;
+    let kept = kept_loss(&wallet).await;
+    assert!(kept.declared_at_ms() > 0);
+    let bytes = wallet
+        .app()
+        .protocol_get("paykit", b"pl")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    value["d"]["declared_at_ms"] = 0.into();
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[pubky_dispatch_client::app::LocalWrite::Put {
+                key: b"pl".to_vec(),
+                value: serde_json::to_vec(&value).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept_loss(&wallet).await.declared_at_ms(), 0);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        kept_loss(&wallet).await.declared_at_ms(),
+        kept.declared_at_ms()
+    );
+}
+
+#[tokio::test]
 async fn test_floor_rewrite_high_floor_not_uploaded_is_rewritten() {
     // Paykit wire 5.6, Rewriting the floor: the wallet saw a floor ahead of its loss bound,
     // and the replacement service refuses its evidence upload, so it never holds that floor.

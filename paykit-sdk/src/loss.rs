@@ -684,12 +684,14 @@ impl Paykit {
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
         let floor = self.floor_kept().await?;
         // Kept already, the loss bound included: a window an in-place restore brought back
-        // over one an added app kept may lack the bound.
+        // over one an added app kept may lack the bound, and one kept before the client gave
+        // the declaration time lacks that time, which the bound needs.
         let bound_kept = floor.loss_bound_ms >= following.over(kept.as_ref()).bound_ms();
         if bound_kept
             && kept.is_some_and(|kept| {
                 kept.generation > following.generation
                     || (kept.generation == following.generation
+                        && kept.declared_at_ms > 0
                         && kept.uncertain_until_ms >= following.uncertain_until_ms)
             })
         {
