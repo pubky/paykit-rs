@@ -1492,7 +1492,7 @@ mod gate_tests {
         const GATE: &str = "self.held_change_settled_before_read()";
         const UNGATED: [&str; 3] = ["outbound.rs", "pay.rs", "reports.rs"];
         const REACHES_DISPATCH: [&str; 4] = [
-            ".refresh_identity(",
+            ".refresh_own_identity(",
             "self.align_accepts()",
             "self.refresh_lists_when_due()",
             "self.send_own_blocks_again()",
@@ -1502,6 +1502,7 @@ mod gate_tests {
         for (file, before) in calls_of(&[
             "self.app.receive(",
             ".refresh_identity(",
+            ".refresh_own_identity(",
             ".list_collection(",
             ".list_collections(",
             ".flush_message(",
@@ -1532,7 +1533,7 @@ mod gate_tests {
             ("paykit.rs".to_owned(), 2),
             ("pay.rs".to_owned(), 1),
             ("publish.rs".to_owned(), 1),
-            ("reports.rs".to_owned(), 1),
+            ("reports.rs".to_owned(), 2),
             ("restore_held.rs".to_owned(), 1),
         ]);
         assert_eq!(counts, expected);

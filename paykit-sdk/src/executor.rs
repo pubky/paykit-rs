@@ -69,6 +69,18 @@ async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<A
     rail.allowance_history(payer).await.ok()
 }
 
+impl crate::Paykit {
+    /// The wallet's complete history ([`wallet_history`]), keeping in memory whether it gave
+    /// one, for the view (`complete_history_answer`).
+    async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
+        let read = wallet_history(&*self.rail, self.identity()).await;
+        if let Some(answer) = &read {
+            self.complete_history_answer = Some(answer.is_some());
+        }
+        read
+    }
+}
+
 /// Whether a method that declares `declaration` gives the payer's complete history across a
 /// restore ([`wallet_history`]): it keeps a history, and that history survives the restore.
 fn declares_complete_history(declaration: &crate::rail::RailDeclaration) -> bool {

@@ -273,6 +273,7 @@ impl Paykit {
                 &obligation.claim_key,
                 Some(stored),
                 obligation.period.map(PeriodRef::from),
+                pubky_dispatch_client::app::Initiator::User,
             )
             .await?
             .real_boundary())
