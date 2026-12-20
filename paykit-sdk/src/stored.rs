@@ -199,9 +199,6 @@ pub(crate) fn holding(batch: OpBatch, stored: &StoredMessage) -> OpBatch {
         .local(pubky_dispatch_client::app::LocalWrite::Delete { key: marker })
 }
 
-/// What the client reports of the batch it kept of a kept message's later write
-/// ([`Paykit::held_write`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// What a proof's opening marker (`ob/`) says ([`Paykit::opening_batch_id`]).
 enum OpeningMark {
     /// No marker, or one that names no batch any more.
@@ -212,6 +209,9 @@ enum OpeningMark {
     Pending,
 }
 
+/// What the client reports of the batch it kept of a kept message's later write
+/// ([`Paykit::held_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeldWrite {
     /// No batch of it held: none kept, or one dropped or with no status any more.
     None,
@@ -2230,8 +2230,10 @@ impl Paykit {
             self.local_commit(tx).await?;
             return Ok(Placed::Done);
         }
-        let batch = holding(batch.locals(tx.into_writes()), &stored);
-        submitted(self.submit(batch).await)
+        submitted(
+            self.submit_holding(batch.locals(tx.into_writes()), &stored)
+                .await,
+        )
     }
 
     /// Write `stored` into its record at `target`, in its role or, when `reflect_only`, by
@@ -2274,7 +2276,39 @@ impl Paykit {
         let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
             .entry(entry)
             .locals(tx.into_writes());
-        submitted(self.submit(holding(batch, &held)).await)
+        submitted(self.submit_holding(batch, &held).await)
+    }
+
+    /// Submit `batch`, the later write of `stored`, with the client saving its ID at the
+    /// message's later-write marker ([`holding`]). The marker lives exactly as long as the
+    /// client keeps the batch, at every outcome:
+    /// - applied: the batch's own local write removes it, in the batch's commit;
+    /// - kept, to send again (a quota refusal, a Dispatch that didn't answer): it stays;
+    /// - refused for good (a conflict, too large, a permission missing) or dropped unsent:
+    ///   it goes here, in its own commit, once the client says the batch is dropped
+    ///   ([`Paykit::retire_refused_receipt_batch`]);
+    /// - refused before the client kept anything: no marker was written.
+    ///
+    /// A store failure while retiring it leaves it for the next sweep, which finds the batch
+    /// not kept ([`Paykit::sweep_batch_markers`]); the submission's own error is returned.
+    /// A marker left in place would keep its proof outside the bounds on kept replies as an
+    /// opening still pending (`receive::opens_record_now`; Paykit spec 8.1, "Replies before
+    /// their record").
+    pub(crate) async fn submit_holding(
+        &mut self,
+        batch: OpBatch,
+        stored: &StoredMessage,
+    ) -> std::result::Result<pubky_dispatch_client::client::Submitted, AppError> {
+        let submitted = self.submit(holding(batch, stored)).await;
+        if let Err(error) = &submitted {
+            if error.kept_batch().is_none() {
+                let marker = held_write(stored);
+                // The submission's error is the one to report; the sweep retires a marker
+                // this can't.
+                let _ = self.retire_refused_receipt_batch(Some(&marker)).await;
+            }
+        }
+        submitted
     }
 }
 

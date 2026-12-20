@@ -84,6 +84,7 @@ struct Inner {
     lookups_failing: u64,
     history_unavailable: bool,
     unavailable_lookups: Vec<AttemptId>,
+    unanswered_payers: Vec<[u8; 32]>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
     lookups: Vec<AttemptId>,
@@ -157,6 +158,16 @@ impl FakeRail {
     /// answered as if never told.
     pub fn forget_payer(&self, key: &AttemptId) {
         self.lock().stated_payers.remove(key);
+    }
+
+    /// Make every question of whether `sender` paid ([`Rail::paid_by`]) fail as the method
+    /// unavailable now, until `unanswered` is false again.
+    pub fn set_paid_by_unanswered(&self, sender: [u8; 32], unanswered: bool) {
+        let mut inner = self.lock();
+        inner.unanswered_payers.retain(|s| *s != sender);
+        if unanswered {
+            inner.unanswered_payers.push(sender);
+        }
     }
 
     /// Whether the rail states no sender as who paid, for a payment no
@@ -888,6 +899,14 @@ impl Rail for FakeRail {
         // A payment with no stated payer was made by whoever sends its proof, unless the
         // rail was told it states no one ([`FakeRail::state_no_payer`]).
         let mut inner = self.lock();
+        if inner.unanswered_payers.contains(&sender) {
+            drop(inner);
+            return Box::pin(async {
+                Err(RailError::Unavailable(
+                    "the method can't say now who paid".into(),
+                ))
+            });
+        }
         let asked = inner.paid_by_asked.entry(check.attempt_id).or_insert(0);
         *asked += 1;
         let asked = *asked;

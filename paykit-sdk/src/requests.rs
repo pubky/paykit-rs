@@ -1793,11 +1793,7 @@ impl Paykit {
                 let held = crate::stored::held_write(&one.stored);
                 match &delivery_marker {
                     None => {
-                        batch = batch.keep_id_at(held.as_bytes().to_vec()).local(
-                            pubky_dispatch_client::app::LocalWrite::Delete {
-                                key: held.as_bytes().to_vec(),
-                            },
-                        );
+                        batch = crate::stored::holding(batch, &one.stored);
                         kept_at = Some(held);
                     }
                     Some(marker) => {
@@ -1834,14 +1830,27 @@ impl Paykit {
                 }
                 None => self.submit(batch).await.map_err(PaykitError::from),
             };
-            if let (Err(error), Some(marker)) = (&submitted, &delivery_marker) {
-                if let Some(batch) = error.kept_batch() {
+            if let Err(error) = &submitted {
+                match (error.kept_batch(), &delivery_marker) {
                     // Preserve the original submission's ID even if saving its evidence fails.
-                    let _ =
-                        on_heap(|| self.remember_receipt_application(&target, marker, batch)).await;
-                } else {
-                    self.retire_refused_receipt_batch(Some(marker)).await?;
+                    (Some(batch), Some(marker)) => {
+                        let _ =
+                            on_heap(|| self.remember_receipt_application(&target, marker, batch))
+                                .await;
+                    }
+                    // Kept: its ID stays where the client saved it, with the batch.
+                    (Some(_), None) => {}
+                    // Not kept: the ID goes from where it was saved, the receipt's delivery
+                    // marker or, for a receipt only stored, the opening proof's later-write
+                    // marker, which would otherwise keep that proof outside the bounds on
+                    // kept replies (`Paykit::submit_holding`, the same rule).
+                    (None, _) => {
+                        self.retire_refused_receipt_batch(kept_at.as_deref())
+                            .await?
+                    }
                 }
+            }
+            if let (Err(_), Some(marker)) = (&submitted, &delivery_marker) {
                 // The opening marker goes only once the batch is known not kept: its ID gone
                 // with a definite refusal. An error that leaves the outcome uncertain keeps
                 // the batch, and the marker with it (`ob/`).

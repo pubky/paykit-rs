@@ -2736,10 +2736,11 @@ impl Paykit {
         for message in queue {
             batch = batch.queue(message);
         }
-        if let Some(stored) = held {
-            batch = crate::stored::holding(batch, stored);
-        }
-        match Box::pin(self.submit(batch)).await {
+        let submitted = match held {
+            Some(stored) => Box::pin(self.submit_holding(batch, stored)).await,
+            None => Box::pin(self.submit(batch)).await,
+        };
+        match submitted {
             Ok(_) => Ok(()),
             Err(error) if kept_as_written(&error, held.is_some()) => Ok(()),
             Err(error) => {
