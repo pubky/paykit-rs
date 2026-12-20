@@ -1730,6 +1730,7 @@ impl Paykit {
             staged_unconfirmed_identity: None,
             staged_doubt_confirmed: Vec::new(),
             ended_unfunded: false,
+            history_vouched: false,
             proof_msg_id: None,
             restored: false,
             journaled_at_ms: self.now(),

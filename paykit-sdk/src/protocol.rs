@@ -1968,6 +1968,7 @@ pub(crate) fn restore_paykit_layer(
             }
         }
         entry.restored = true;
+        entry.history_vouched = false;
         entry.never_dispatched = false;
         // What the restore writes holds as the journal's writers leave an entry, the
         // method's word laid over it included: a state the journal refuses is never written.
@@ -2037,6 +2038,7 @@ pub(crate) fn restore_paykit_layer(
         }
         journaled.insert(attempt);
         entry.restored = true;
+        entry.history_vouched = false;
         entry.never_dispatched = false;
         entry.check().map_err(|_| {
             format!(
@@ -2062,10 +2064,12 @@ pub(crate) fn restore_paykit_layer(
     )
     .map_err(|_| "the pending Allowance replies cannot be retained")?;
     for (attempt, kept) in facts {
-        // Facts go with their entry, as pruning deletes them with it; a strong sighting of
-        // the payment goes without one too, as the Allowance ledger may still list the
-        // attempt.
-        if journaled.contains(&attempt) || kept.facts().keeps_sighting() || named.contains(&attempt)
+        // Facts go with their entry, as pruning deletes them with it; facts that still
+        // guard the attempt go without one too: a strong sighting the Allowance ledger may
+        // still list, and the doubt a running payment left.
+        if journaled.contains(&attempt)
+            || kept.facts().guards_without_entry()
+            || named.contains(&attempt)
         {
             writes.push(
                 state::local_put(&key::attempt_facts(&attempt), kept.facts())
