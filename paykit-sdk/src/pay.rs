@@ -9161,6 +9161,9 @@ impl Paykit {
         kind: Handoff,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
+        if self.counted_by_a_resume(entry).await? {
+            return Ok(true);
+        }
         let Some(judged) =
             on_heap(|| self.shared_collect(entry, kind, true, crossing_payee)).await?
         else {
