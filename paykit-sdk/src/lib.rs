@@ -84,7 +84,7 @@ mod refusal_reasons;
 #[cfg(feature = "test-support")]
 pub use executor::with_early_ledger_compaction;
 #[cfg(feature = "test-support")]
-pub use executor::{with_pause_in_resume_read, ResumeReadPause};
+pub use executor::with_pause_before_last_resume_read;
 pub use executor::{
     AllowanceResume, AllowanceResumeOffer, AllowanceResumeToken, ResumeOutcome, ResumeUnavailable,
 };

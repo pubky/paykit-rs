@@ -34,6 +34,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   history gives no own lookups, so no resume is offered for it:
   `ResumeUnavailable::NoLastingLookups` (Paykit spec 8.3, Resuming on
   confirmation; Own lookups outside a restore).
+- A resume confirmation reads the Allowance record and then the ledger, as its
+  last read, and commits only when both reads are at one signed head, judging
+  its figures at the service time of that read; a change landing after it is
+  refused at the payment. `AllowanceView::resume_needed` is false for a payment
+  method without lasting history, for which no resume is offered (Paykit spec
+  8.3, Resuming on confirmation).
 - An Allowance resumes after a phone restore on one confirmation by the
   user (Paykit spec 8.3, Resuming on confirmation). Without a complete
   payment history from the wallet, a restored executor now refuses with

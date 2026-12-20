@@ -56,6 +56,39 @@ impl Paykit {
             .ok_or_else(|| held().into())
     }
 
+    /// [`Self::current_executor_record`], with the position of the signed head the read was
+    /// verified at (Dispatch wire 6.7, 7.4.9), and the local evidence gathered before the
+    /// read: a write this app already holds is matched against it, so nothing is awaited
+    /// after the Dispatch answers; only a write new to this app gathers it again.
+    pub(super) async fn current_executor_record_at(
+        &mut self,
+        target: &RecordTarget,
+    ) -> Result<(
+        AppliedRecord,
+        KeptOp,
+        pubky_dispatch_client::app::FeedPosition,
+    )> {
+        let held_before = self.app.shared_evidence().await?;
+        let (read, head) = self.app.read_record_fresh_with_head(target).await?;
+        let record = match read {
+            RecordRead::Fresh(record) => record,
+            RecordRead::Kept { reason, .. } => {
+                return Err(crate::pay::kept_read_stop(&reason).unwrap_or_else(|| held().into()))
+            }
+            _ => return Err(held().into()),
+        };
+        let head = head.ok_or_else(held)?;
+        let matched = |ops: Vec<KeptOp>| {
+            ops.into_iter()
+                .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
+        };
+        if let Some((applied, op)) = matched(held_before.ops) {
+            return Ok((applied, op, head));
+        }
+        let (applied, op) = matched(self.app.shared_evidence().await?.ops).ok_or_else(held)?;
+        Ok((applied, op, head))
+    }
+
     /// Complete this app's previously authorized first grant after the original reply,
     /// including after reopening, and record the consent once the grant has applied. A grant
     /// whose answer was lost is sent again first, so the host retries this call until it
