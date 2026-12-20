@@ -618,7 +618,7 @@ fn first_kept_stop(
 pub(crate) struct ListReads {
     hold: crate::hold::HoldReads,
     denied: Option<std::collections::HashSet<[u8; 32]>>,
-    floor: Option<(crate::floor::SharedFloor, Option<u64>)>,
+    floor: Option<crate::floor::FloorReads>,
 }
 
 /// The request in a record, with its body.

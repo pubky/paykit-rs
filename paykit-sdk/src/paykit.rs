@@ -823,6 +823,17 @@ pub struct Paykit {
     /// Whether a floor raise this app owes was tried and left unwritten
     /// ([`Paykit::settle_raise_waiting`]).
     pub(crate) raise_unwritten: bool,
+    /// Whether the floor may need rewriting, as the last view of it this app kept showed
+    /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
+    /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
+    /// floor).
+    pub(crate) floor_rewrite_due: bool,
+    /// Whether the continuity copy of what this app has seen of the floor may hold what a
+    /// read told it of a commit that never applied: set before every client read, cleared
+    /// once the read ends well or the copy started again from what the app keeps
+    /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
+    /// leaves it set, and the next read starts the copy again first.
+    pub(crate) floor_seen_unsettled: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
@@ -923,6 +934,8 @@ impl Paykit {
             capability_snapshot: None,
             identity_told: Vec::new(),
             raise_unwritten: false,
+            floor_rewrite_due: false,
+            floor_seen_unsettled: false,
             lists_read_this_pass: false,
             read_stopped: false,
             method_answers: crate::waiting::AnswersCell::default(),
@@ -1076,6 +1089,11 @@ impl Paykit {
             // `Paykit::unlisted`) and a call that reads them lists first or is refused.
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // An app added after a provider loss takes its window from the service time of
+            // the first answer it verified, the join's, before any later answer raises it
+            // (Paykit spec 7.3). A store failure here leaves it to the next keep, at a later
+            // time, which only lengthens the window; the joined app is returned either way.
+            let _kept = Box::pin(paykit.keep_added_app_loss()).await;
             // The app is joined and kept: an error here would hide it from the host, which
             // could join again or lose it. A failed update stays owed instead, for the next
             // receive or `update_own_record`, after a reload if the store result was unknown
@@ -1084,9 +1102,6 @@ impl Paykit {
             paykit.capability_snapshot = snapshot;
             let _owed = Box::pin(paykit.tend_own_record()).await;
             paykit.capability_snapshot = None;
-            // The host hears at once of what holds the identity for good, as at a load; one that
-            // can't be told now is told at the first receive's end.
-            let _told = paykit.tell_identity_notices().await;
             Ok(paykit)
         })
         .await
@@ -1219,14 +1234,16 @@ impl Paykit {
     }
 
     async fn finish_load(mut self) -> Result<Self> {
+        // The continuity copy starts from what the app keeps, so a read of the floor before
+        // the first observation of it judges with what the app has seen (Paykit wire 5.6,
+        // Seen floor and permanence).
+        self.start_floor_seen().await?;
         self.sync_continuity();
         // The first edit of the record reads the feed first (`crate::own_record`).
         self.own_record_read_owed = true;
         // A divergent record pauses even when a crash came before the receive's events
         // were taken: look at each held record once (`divergent.rs`).
         on_heap(|| self.sweep_divergent()).await?;
-        // The host hears again, at each load, of what holds the identity for good.
-        on_heap(|| self.tell_identity_notices()).await?;
         // A change the client held aside at this load is told before anything can sign.
         on_heap(|| self.settle_held_change_at_open()).await;
         // A crash between the restore's commit and clock clamp leaves the clamp for the
@@ -1297,7 +1314,6 @@ impl Paykit {
             // whole journal (`PaykitProtocol::restore_layer`), before anything is written; then
             // both go in one commit: on an error, neither is in the store.
             check_orphan_window(&config, rail.as_ref())?;
-            crate::protocol::check_restored_loss(&backup.app)?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
             if let Some(taken_service_ms) = backup.taken_service_ms() {
                 protocol.set_restore_unblock_bound(
@@ -1308,11 +1324,12 @@ impl Paykit {
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // The continuity copy starts from what the restore wrote.
+            paykit.start_floor_seen().await?;
             paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
             // An app restored opens as one loaded does.
-            paykit.tell_identity_notices().await?;
             paykit.settle_held_change_at_open().await;
             Ok(paykit)
         })
@@ -1466,11 +1483,20 @@ impl Paykit {
         Ok(())
     }
 
+    /// Tell the continuity copy what the client holds now: the loss the newest own
+    /// `identity.json` names and the alarm, and no floor verdict outside a read. What the app
+    /// has seen of the floor has its one owner there and is left as it is
+    /// ([`PaykitProtocol::keep_floor_seen`]).
     pub(crate) fn sync_continuity(&self) {
-        self.protocol.set_continuity(crate::loss::Continuity {
-            recovery_from: self.app.own_identity().body().recovery_from,
-            alarm: self.app.alarm().is_some(),
-        });
+        let recovery_from = self.app.own_identity().body().recovery_from;
+        let alarm = self.app.alarm().is_some();
+        self.protocol
+            .sync_continuity(|kept| crate::loss::Continuity {
+                recovery_from,
+                alarm,
+                floor_verdict: None,
+                ..kept
+            });
     }
 
     /// Note a counterparty with Paykit activity, for re-sends after a `missed` item or a
@@ -1563,6 +1589,9 @@ impl Paykit {
     /// Complete the client's read before a caller's already-recorded block is sent.
     /// That block must precede the outgoing recovery work in `after_read`.
     pub(crate) async fn read_before_effects(&mut self, wait: Option<u32>) -> Result<ReadResult> {
+        // Each read counts its own try of a raise or a rewrite left unwritten, whichever call
+        // makes it and whether or not it reads the lists ([`crate::floor::RaiseRetry`]).
+        self.raise_tried_in_read = false;
         // Taken first, in the poll that set it, so no other read carries it.
         let for_record_edit = std::mem::take(&mut self.read_for_record_edit);
         // A held message's deadline waits for nothing Paykit reads: one too old is given up
@@ -1588,9 +1617,8 @@ impl Paykit {
         // cannot be made leaves the first read owed (Dispatch spec 12.4, "The held cursor").
         let first_read = self.first_read_pending();
         if first_read && self.certificate_refused().is_none() {
-            let refreshed = self.app.refresh_identity().await;
             // The refresh can take a renewal into the own record.
-            self.note_own_record_write(&refreshed);
+            let refreshed = self.refresh_own_identity().await;
             match refreshed {
                 Ok(IdentityRefresh::Current { .. } | IdentityRefresh::Newer { .. }) => {}
                 Ok(_) | Err(AppError::Transport(_)) => {
@@ -1632,8 +1660,22 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        // A read that failed or was dropped before may have told the copy of a commit that
+        // never applied: it starts again from what the app keeps before this read judges
+        // with it, and this read's failure is the call's if that can't be read.
+        if self.floor_seen_unsettled {
+            self.start_floor_seen().await?;
+        }
+        self.floor_seen_unsettled = true;
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
+        // A read that ends well committed every write `observe_record` told the continuity
+        // copy of; one that fails may have told one its commit never applied, so the copy
+        // starts again from what the app keeps, now or, if that read fails too, before the
+        // next read.
+        if received.is_ok() || self.start_floor_seen().await.is_ok() {
+            self.floor_seen_unsettled = false;
+        }
         // The read imports the records other own apps wrote, and sends again the batches the
         // client keeps: a credit may have changed (Paykit spec 8.4).
         self.standing_changed();
@@ -1888,8 +1930,8 @@ impl Paykit {
         // a narrower one included: they are listed now, or stay unlisted for the next
         // receive or write (`Paykit::list_under_new_cert`).
         let records_unlisted = on_heap(|| self.list_under_new_cert()).await?;
-        // A `missed` item this read took waits for its read of the lists, with or without the
-        // divergence hold and whatever the app's scopes: it is made now, its records listed,
+        // A `missed` item this read took waits for its read of the lists, whether or not its
+        // raise can be written and whatever the app's scopes: it is made now, its records listed,
         // before any ask (Paykit wire 5.6, Raising).
         if on_heap(|| self.missed_widening_unread()).await? {
             on_heap(|| self.refresh_lists_when_due()).await?;
@@ -1929,12 +1971,16 @@ impl Paykit {
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
         on_heap(|| self.keep_held_floor()).await?;
-        // A loss followed in this read is told as at a load (`crate::loss`).
-        on_heap(|| self.tell_identity_notices()).await?;
+        // The records opened in this read are checked against the floor as the read left it:
+        // one opened while the floor needed rewriting counts as dated before it (Paykit wire
+        // 5.6, Rewriting the floor). Then a floor that needs rewriting is written again; that
+        // write, as every own write over a floor that needs rewriting, settles the records
+        // still waiting for their check as dated before it (`crate::floor`).
         let payer_waits = on_heap(|| self.payer_waits(keys)).await?;
         if !payer_waits {
             on_heap(|| self.sweep_floor()).await?;
         }
+        on_heap(|| self.rewrite_floor()).await?;
         // The replies and period details kept for requests whose record wasn't held yet,
         // unless the payer's side waits (`Paykit::payer_waits`), as above; each record they
         // go into that is absent while its side isn't listed waits on its own. The proofs
@@ -2040,6 +2086,8 @@ impl Paykit {
     pub async fn flush(&mut self) -> Result<()> {
         let _delivery = self.delivery_operation();
         self.lists_read_this_pass = false;
+        // A flush is a pass of its own, with or without a read.
+        self.raise_tried_in_read = false;
         self.refresh_own()?;
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;

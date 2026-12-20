@@ -567,9 +567,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             reason: HeldForUserKind::RecordUnreadable,
         },
         RefusalKind::HeldForUser {
-            reason: HeldForUserKind::FloorRecordUnreadable,
-        },
-        RefusalKind::HeldForUser {
             reason: HeldForUserKind::AllowanceNotResumed,
         },
         RefusalKind::HeldForUser {
@@ -605,7 +602,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
         RefusalKind::HeldForUser {
             reason: HeldForUserKind::PublicEndpointChanged,
         },
-        RefusalKind::FloorHeld,
         RefusalKind::Usage,
         RefusalKind::RecordHeld,
         RefusalKind::CertificateRefused,
@@ -669,7 +665,6 @@ fn every_refusal_kind() -> Vec<RefusalKind> {
             | K::NotNow { .. }
             | K::HeldForUser { .. }
             | K::RecoveryNeeded { .. }
-            | K::FloorHeld
             | K::Usage
             | K::RecordHeld
             | K::CertificateRefused
@@ -1089,7 +1084,6 @@ fn every_recovery_kind() -> Vec<RecoveryNeededKind> {
             | HeldForUserKind::CancellationOrderUnknown
             | HeldForUserKind::PublicationConflict
             | HeldForUserKind::RecordUnreadable
-            | HeldForUserKind::FloorRecordUnreadable
             | HeldForUserKind::AllowanceNotResumed
             | HeldForUserKind::AllowanceNotResumedAfterRestore
             | HeldForUserKind::AllowanceExecutionHeld
@@ -1427,7 +1421,11 @@ fn test_wallet_errors_sdk_refusals_take_the_table_code_through_the_conversion() 
     // The guide's table is built from the refusal kinds; the conversion a host's errors take
     // must land on the same code and case.
     for (refusal, case, code) in [
-        (Refusal::FloorHeld, "needs_user", "floor_held"),
+        (
+            Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic),
+            "needs_user",
+            "held_from_automatic",
+        ),
         (Refusal::NotFound, "permanent", "not_found"),
         (Refusal::Rejected, "permanent", "rejected"),
         (

@@ -38,10 +38,10 @@ use paykit_lib::records::{
 use paykit_lib::scopes::{acts_as_payee, check_certificate, PaykitScope, ScopeName};
 use paykit_lib::{Label, PaykitKindRules};
 use pubky_dispatch_client::app::{
-    decode_local_state, AppBackup, AppError, Collection as DispatchCollection, Effect, LocalView,
-    LocalWrite, LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer,
-    ProviderLoss, PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry,
-    RecordMarkContext, ResendNeeded, RestoreContext, StoreFailure, WriteBase,
+    decode_local_state, Collection as DispatchCollection, Effect, LocalView, LocalWrite,
+    LossActions, MissedEntries, OpaqueRule, Outcome, Protocol, ProtocolLayer, ProviderLoss,
+    PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
+    ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
 use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
 use pubky_dispatch_client::error::StoreError;
@@ -63,6 +63,11 @@ use crate::rail::Rail;
 use crate::receive::{self, Fail, QueuedAnswer};
 use crate::records::KeptMessage;
 use crate::state::{self, key, StateKey};
+
+/// The reason this app's client keeps for a later `block_floor` write it refused because it
+/// lowers the floor (Paykit wire 5.6, Seen floor and permanence): a lower floor the app
+/// ignores, told apart from a write refused by any other rule.
+pub(crate) const LOWER_FLOOR: &str = "Paykit wire 5.6: a later write lowers the block floor";
 
 /// The kinds this SDK handles (Paykit wire 4.3): the one-time request flow, recurring
 /// requests' acceptance and period details, payments without a request, Private Payment Lists,
@@ -278,13 +283,45 @@ impl PaykitProtocol {
         *own = Some(Own { identity, cert });
     }
 
-    /// Mirror the Dispatch client's continuity state for receive-step intake checks
-    /// (Paykit spec 6, "Continuous history").
-    pub(crate) fn set_continuity(&self, continuity: crate::loss::Continuity) {
-        *self
+    /// Mirror the Dispatch client's continuity state for receive-step intake checks (Paykit
+    /// spec 6, "Continuous history"), from what Paykit holds between the client's calls. It
+    /// runs before and after each of the client's reads, so no floor verdict of one read is
+    /// left for another ([`crate::loss::Continuity::floor_verdict`]).
+    pub(crate) fn sync_continuity(
+        &self,
+        change: impl FnOnce(crate::loss::Continuity) -> crate::loss::Continuity,
+    ) {
+        self.update_continuity(change);
+    }
+
+    /// Change the continuity copy with `change`, inside a call of the client's: what the
+    /// client tells as it acts takes effect for every later step of the same read.
+    fn update_continuity(
+        &self,
+        change: impl FnOnce(crate::loss::Continuity) -> crate::loss::Continuity,
+    ) {
+        let mut kept = self
             .continuity
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = continuity;
+            .unwrap_or_else(PoisonError::into_inner);
+        *kept = change(*kept);
+    }
+
+    /// Keep what the app has seen of the floor in the continuity copy, its one owner: the
+    /// generation the floor was seen in and the version of a lower floor the client refused
+    /// (`Paykit::keep_floor_view`, `Paykit::keep_held_floor`, `observe_record`). The
+    /// regression check and the receive step read them from here, so a read of the floor
+    /// outside a receive judges with what the app keeps now.
+    pub(crate) fn keep_floor_seen(
+        &self,
+        seen_in: Option<u64>,
+        refused_lower: Option<pubky_dispatch_core::ops::RecordVersion>,
+    ) {
+        self.update_continuity(|kept| crate::loss::Continuity {
+            floor_seen_in: seen_in,
+            floor_refused_lower: refused_lower,
+            ..kept
+        });
     }
 
     fn continuity(&self) -> crate::loss::Continuity {
@@ -515,6 +552,27 @@ fn previous_loss_recorded(
     Ok(recorded)
 }
 
+/// The provider loss window the installation an in-place restore replaces keeps (`pl`), if
+/// any. A fresh destination has none.
+fn previous_loss_boundary(
+    restoring: &RestoreContext<'_>,
+    binder: &state::Binder<'_>,
+) -> Result<Option<crate::LossBoundary>, String> {
+    let mut kept = None;
+    for (k, value) in restoring
+        .previous_local_scan(key::LOSS_BOUNDARY.as_bytes())
+        .map_err(|_| "the installation's provider loss cannot be read")?
+    {
+        if k == key::LOSS_BOUNDARY.as_bytes() {
+            kept = Some(
+                state::restored::<crate::LossBoundary>(&k, &value, binder)
+                    .map_err(|_| "invalid provider loss boundary")?,
+            );
+        }
+    }
+    Ok(kept)
+}
+
 /// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
 /// A fresh destination has none.
 fn previous_pending_unblocks(
@@ -538,7 +596,7 @@ fn previous_pending_unblocks(
 
 /// What the installation an in-place restore replaces keeps of the block floor: its kept
 /// floor (`fk`) with its held floor record's floor and divergence, so a backup taken before
-/// either never lowers the floor or drops the hold (Paykit wire 5.6, Divergent floor). A fresh
+/// either never lowers the floor or drops the hold (Paykit wire 5.6, Rewriting the floor). A fresh
 /// destination has none.
 fn previous_floor_kept(
     restoring: &RestoreContext<'_>,
@@ -804,15 +862,19 @@ pub(crate) fn restore_paykit_layer(
     let mut journaled = std::collections::BTreeSet::new();
     let mut acknowledged = Vec::new();
     let mut writes = crate::reply_asks::restore(restoring, &binder, &state)?;
-    // An in-place restore from an earlier backup keeps the installation's divergence hold
-    // and highest floor seen, its held floor record's included (Paykit wire 5.6).
+    // An in-place restore from an earlier backup keeps the installation's divergence seen and
+    // highest floor seen, its held floor record's included (Paykit wire 5.6).
     let mut floor_kept = previous_floor_kept(restoring, &binder)?;
     // Keep the installation's owed unblock raises and merge any the backup carries too: the
     // later cutoff covers both, and either copy's senders stay held until the raise applies.
     let mut pending_unblocks = previous_pending_unblocks(restoring, &binder)?;
-    // And its recorded loss: an in-place restore keeps the shared post-loss hold's evidence
-    // (Paykit spec 8.1, wire 5.6).
+    // And its recorded loss: an in-place restore keeps it (Paykit spec 7.3).
     let mut loss_recorded = previous_loss_recorded(restoring, &binder)?;
+    // And its loss window, which never moves earlier (Paykit spec 7.3): the backup's merged
+    // over it below, and the backup's statements kept only for the loss that window is of.
+    let previous_loss = previous_loss_boundary(restoring, &binder)?;
+    let mut backup_loss = None;
+    let mut statements = Vec::new();
     // The installation's stops: a restore in place keeps the store's unacknowledged
     // reports under their IDs, so the decision taken on them stays with them (Paykit spec
     // 8.1, 9).
@@ -1214,9 +1276,15 @@ pub(crate) fn restore_paykit_layer(
             // Nor the service time the delivery hook judges by: the restore's first read
             // writes it again, and until then the device clock alone judges.
             StateKey::ServiceTime => continue,
-            // A read's records to check against the block floor belong to the read: the
-            // restore holds every open request (`hold.rs`).
-            StateKey::FloorOpened(_) => continue,
+            // The records waiting for their check against the block floor, and those an own
+            // write of the floor settled as dated before it, are kept: a clean restore lifts
+            // its hold with no raise of the floor, so the note is what still holds them
+            // (`crate::floor`).
+            StateKey::FloorOpened(_) | StateKey::FloorHeld(_) => {
+                state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
@@ -1257,9 +1325,10 @@ pub(crate) fn restore_paykit_layer(
                 continue;
             }
             StateKey::LossBoundary => {
-                state::restored::<crate::LossBoundary>(&key, &value, &binder)
-                    .map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                backup_loss = Some(
+                    state::restored::<crate::LossBoundary>(&key, &value, &binder)
+                        .map_err(|_| unread())?,
+                );
                 continue;
             }
             StateKey::LossRecorded => {
@@ -1269,7 +1338,7 @@ pub(crate) fn restore_paykit_layer(
             }
             StateKey::NotPaidBeforeLoss(_) => {
                 state::restored::<bool>(&key, &value, &binder).map_err(|_| unread())?;
-                writes.push(LocalWrite::Put { key, value });
+                statements.push(LocalWrite::Put { key, value });
                 continue;
             }
             StateKey::SettledObligation(_) => {
@@ -2077,6 +2146,26 @@ pub(crate) fn restore_paykit_layer(
             );
         }
     }
+    let restored_window = crate::loss::restored_loss(previous_loss, backup_loss);
+    // The bound kept is never below the window kept, at an app that keeps one
+    // (`crate::loss::raised_bound`).
+    let floor_kept = match restored_window
+        .as_ref()
+        .and_then(|window| crate::loss::raised_bound(floor_kept, window))
+    {
+        Some(raised) => raised,
+        None => floor_kept,
+    };
+    if let Some(loss) = restored_window {
+        // The user's statements are of the backup's loss: none count for a newer one.
+        if backup_loss.is_some_and(|backup| backup.generation == loss.generation) {
+            writes.extend(statements);
+        }
+        writes.push(
+            state::local_put(key::LOSS_BOUNDARY, &loss)
+                .map_err(|_| "the provider loss boundary cannot be written")?,
+        );
+    }
     if let Some(recorded) = loss_recorded {
         writes.push(
             state::local_put(key::LOSS_RECORDED, &recorded)
@@ -2089,9 +2178,24 @@ pub(crate) fn restore_paykit_layer(
                 .map_err(|_| "the pending unblocks cannot be written")?,
         );
     }
+    // The installation's records waiting for their check against the floor, or settled as
+    // dated before it, are kept beside the backup's, as the backup's are: a note taken after
+    // the backup still holds its request.
+    for prefix in [key::FLOOR_OPENED, key::FLOOR_HELD] {
+        for (key, value) in restoring
+            .previous_local_scan(prefix.as_bytes())
+            .map_err(|_| "the installation's floor checks cannot be read")?
+        {
+            state::restored::<bool>(&key, &value, &binder)
+                .map_err(|_| "the installation's floor checks cannot be read")?;
+            writes.push(LocalWrite::Put { key, value });
+        }
+    }
+    // Nothing kept by either is nothing to write: the store held no `fk` before.
     if !floor_kept.is_empty() {
         writes.push(
-            state::local_put(key::FLOOR_KEPT, &floor_kept)
+            floor_kept
+                .write()
                 .map_err(|_| "the block floor hold cannot be written")?,
         );
     }
@@ -2448,75 +2552,6 @@ fn keep_installation_stops(
                 }
             }
         }
-    }
-    Ok(())
-}
-
-/// Refuses `backup` when the provider loss its Paykit layer keeps (`pl`) was recovered at a
-/// later generation than the one its client follows (Paykit spec 7.3): the protocol's loss
-/// step writes the boundary of the loss the client follows, in the commit that follows it,
-/// so no run keeps one above it, and one above would leave every later loss's step writing
-/// nothing ([`crate::loss::loss_writes`]). Checked before the restore writes anything. A
-/// layer with repeated keys or a value that doesn't read is left to the layer's own check
-/// ([`restore_paykit_layer`]), which refuses it.
-///
-/// The client offers no reading of the generation a backup's client follows before the
-/// restore's one commit, which writes Paykit's layer too, so this reads it from the
-/// backup's bytes as the client writes them (`meta`): a backup in which it can't be read
-/// is refused, never restored unchecked.
-///
-/// # Errors
-///
-/// [`pubky_dispatch_client::app::AppError::InvalidData`] for such a backup, and for one
-/// keeping a loss whose client's generation can't be read; the client's errors for one
-/// whose bytes don't read.
-pub(crate) fn check_restored_loss(backup: &AppBackup) -> crate::error::Result<()> {
-    /// The part of the client's backup this check reads: the identity and the generation
-    /// its client follows.
-    #[derive(Deserialize)]
-    struct Followed {
-        meta: FollowedMeta,
-    }
-    #[derive(Deserialize)]
-    struct FollowedMeta {
-        #[serde(with = "serde_b64")]
-        identity: [u8; 32],
-        generation: u64,
-    }
-    let Some(layer) = backup
-        .layers()?
-        .into_iter()
-        .find(|layer| layer.protocol == BACKUP_NAME)
-    else {
-        return Ok(());
-    };
-    let Some(state) = decode_local_state(&layer.data) else {
-        return Ok(());
-    };
-    let Some((at, value)) = state
-        .iter()
-        .find(|(at, _)| at.as_slice() == key::LOSS_BOUNDARY.as_bytes())
-    else {
-        return Ok(());
-    };
-    let followed: Followed = serde_json::from_slice(&backup.to_bytes()?).map_err(|_| {
-        AppError::InvalidData(
-            "the backup: Paykit spec 7.3: the generation its client follows can't be read, \
-             so its provider loss can't be checked"
-                .into(),
-        )
-    })?;
-    let binder = state::Binder::unblinded(followed.meta.identity);
-    let Ok(kept) = state::restored::<crate::loss::LossBoundary>(at, value, &binder) else {
-        return Ok(());
-    };
-    if kept.generation > followed.meta.generation {
-        return Err(AppError::InvalidData(
-            "the backup: Paykit spec 7.3: its provider loss is of a later generation than \
-             its client follows"
-                .into(),
-        )
-        .into());
     }
     Ok(())
 }
@@ -3017,6 +3052,15 @@ impl Protocol for PaykitProtocol {
                 .map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))?;
             reply_peers.push(peer);
         }
+        // The loss counts from here, for every later step of the client's read: the
+        // replacement's records it reads next are judged with it (Paykit wire 5.6, Seen floor
+        // and permanence; Paykit spec 6, "Continuous history"). A later step only holds more
+        // with it; a read that fails before its commit leaves the copy to the next call's
+        // sync, from the client's own `identity.json`.
+        self.update_continuity(|kept| crate::loss::Continuity {
+            recovery_from: kept.recovery_from.max(Some(loss.lost_generation)),
+            ..kept
+        });
         let mut actions = LossActions {
             reply_peers,
             local: vec![local_write(
@@ -3072,6 +3116,25 @@ impl Protocol for PaykitProtocol {
             return crate::deletions::observe_receipt(observation, context, &|endpoint, proof| {
                 self.settlement_id(endpoint, proof)
             });
+        }
+        if observation.record.collection == Collection::BlockFloor.name() {
+            // What the app has seen of the floor goes with the client's commit that takes
+            // it, its generation included (Paykit wire 5.6, Seen floor and permanence).
+            let Some((after, changed)) = crate::floor::observe(observation, context)? else {
+                return Ok(Vec::new());
+            };
+            // The continuity copy follows `fk`, changed or not.
+            self.update_continuity(|kept| crate::loss::Continuity {
+                floor_seen_in: after.seen_in,
+                floor_verdict: None,
+                ..kept
+            });
+            if !changed {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![after
+                .write()
+                .map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))?]);
         }
         let mut writes = crate::settlement_marks::observe(observation, context)?;
         writes.extend(crate::publish::history::observe(observation, context)?);
@@ -3129,6 +3192,7 @@ impl Protocol for PaykitProtocol {
                 Collection::PayerActivity | Collection::PayeeActivity => {
                     "Paykit wire 5.3: an activity record that belongs at another key"
                 }
+                Collection::BlockFloor => "Paykit wire 5.6: a block floor at another key",
                 _ => "Paykit wire 5.4: a record that belongs at another key",
             }
             .into())
@@ -3158,7 +3222,21 @@ impl Protocol for PaykitProtocol {
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }
-            (Collection::BlockFloor, Some(v)) => BlockFloorRecord::read(v).is_ok(),
+            (Collection::BlockFloor, Some(v)) => {
+                // The mark of the floor is the highest floor seen: a lower write the client
+                // takes, as after a provider loss, leaves it, so what the client replaces is
+                // never lost (Paykit wire 5.6, Seen floor and permanence).
+                let Ok(later) = BlockFloorRecord::read(v) else {
+                    return seen.map(<[u8]>::to_vec);
+                };
+                let higher_seen = seen
+                    .and_then(|seen| BlockFloorRecord::read(seen).ok())
+                    .is_some_and(|held| held.floor_ms > later.floor_ms);
+                if higher_seen {
+                    return seen.map(<[u8]>::to_vec);
+                }
+                true
+            }
             (Collection::Allowances, Some(v)) => AllowanceRecord::read(v, &own.identity).is_ok(),
             _ => false,
         };
@@ -3218,7 +3296,7 @@ impl Protocol for PaykitProtocol {
             );
         }
         // Nothing seen of the record yet, as at its first read: nothing to go back on.
-        self.regression(collection, seen?, value, base.held)
+        self.regression_on(collection, seen?, value, base.held, base.expected_version)
     }
 }
 
@@ -3267,14 +3345,33 @@ impl PaykitProtocol {
         Ok(mark)
     }
 
-    /// [`Protocol::record_regression`]'s rules; `built_on` when the write builds on the
-    /// version this app holds.
+    /// [`PaykitProtocol::regression_on`] for a write built on no version kept.
+    #[cfg(test)]
     fn regression(
         &self,
         collection: &str,
         seen: &[u8],
         value: Option<&[u8]>,
         built_on: bool,
+    ) -> Option<String> {
+        self.regression_on(
+            collection,
+            seen,
+            value,
+            built_on,
+            pubky_dispatch_core::ops::RecordVersion::NONE,
+        )
+    }
+
+    /// [`Protocol::record_regression`]'s rules; `built_on` when the write builds on the
+    /// version this app holds, `expected` the version it builds on.
+    fn regression_on(
+        &self,
+        collection: &str,
+        seen: &[u8],
+        value: Option<&[u8]>,
+        built_on: bool,
+        expected: pubky_dispatch_core::ops::RecordVersion,
     ) -> Option<String> {
         let own = self.own()?;
         let value = value?;
@@ -3315,11 +3412,50 @@ impl PaykitProtocol {
             }
             Collection::BlockFloor => {
                 let held = BlockFloorRecord::read(seen).ok()?;
+                // Every outcome of a check of the floor is kept for the steps after it in this
+                // read, each refusal included, with the write it judged as the check can name
+                // it (`Continuity::floor_verdict`). The collection has one record: a write at
+                // any other key is refused by its binding before it comes here
+                // (`qualify_record_mark`). A step matches the verdict to the write it reads;
+                // one it can't match counts as a write that needs rewriting, which holds a
+                // request rather than letting one through.
+                let continuity = self.continuity();
+                let judged = |refused_lower: bool| {
+                    self.update_continuity(|kept| crate::loss::Continuity {
+                        floor_verdict: Some(crate::loss::FloorVerdict {
+                            over: held.floor_ms,
+                            built_on: expected,
+                            refused_lower,
+                        }),
+                        ..kept
+                    });
+                };
                 let Ok(later) = BlockFloorRecord::read(value) else {
+                    judged(false);
                     return Some("Paykit wire 5.6: a block_floor record that doesn't read".into());
                 };
-                // Wire 5.6: the floor only rises.
-                held.check_later_write(&later).err().map(|e| e.to_string())
+                // Wire 5.6: the floor only rises, and a lower floor is shown with its writer
+                // only with no provider loss since the floor seen, in its generation or one
+                // the app can't tell: after one, the lower write is taken, and the floor seen,
+                // which the app keeps, has it rewritten (Rewriting the floor). Every lower
+                // floor refused has the same reason, which the floor's checks match to tell a
+                // lower write, ignored, from a write refused by any other rule
+                // (`crate::floor::FloorView`).
+                //
+                // The loss and the generation are what the client has told in this read so
+                // far (`provider_lost`, `observe_record`).
+                let lost_since = continuity.recovery_from.is_some_and(|lost| {
+                    continuity
+                        .floor_seen_in
+                        .is_none_or(|seen_in| seen_in <= lost)
+                });
+                let refused = held
+                    .check_later_write(&later)
+                    .err()
+                    .filter(|_| !lost_since)
+                    .map(|_| LOWER_FLOOR.to_owned());
+                judged(refused.is_some());
+                refused
             }
             Collection::Allowances => {
                 let held = AllowanceRecord::read(seen, &own.identity).ok()?;
@@ -3658,6 +3794,29 @@ mod receive_tests {
         let p = PaykitProtocol::new();
         p.set_own(own.id(), own.cert.clone());
         p
+    }
+
+    #[test]
+    fn test_protocol_floor_mark_keeps_the_highest_floor_seen() {
+        // Paykit wire 5.6, Seen floor and permanence: the mark of the floor only rises.
+        let payer = Party::new("alice", "wallet", &["paykit_pay"]);
+        let p = protocol_of(&payer);
+        let floor = |ms: u64| BlockFloorRecord::new(ms).to_json().unwrap();
+        let name = Collection::BlockFloor.name();
+        assert_eq!(
+            p.record_seen(name, Some(&floor(20)), Some(&floor(10))),
+            Some(floor(20))
+        );
+        assert_eq!(
+            p.record_seen(name, Some(&floor(10)), Some(&floor(20))),
+            Some(floor(20))
+        );
+        assert_eq!(p.record_seen(name, None, Some(&floor(10))), Some(floor(10)));
+        // A value that doesn't read leaves the mark.
+        assert_eq!(
+            p.record_seen(name, Some(&floor(20)), Some(b"{}")),
+            Some(floor(20))
+        );
     }
 
     #[test]

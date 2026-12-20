@@ -11,6 +11,7 @@ use paykit_lib::records::AllowanceRecord;
 use paykit_sdk::{AllowanceStatus, AppScopes, Paykit, Refusal};
 use pubky_dispatch_client::app::UserConfirmed;
 use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::{first_grant_in, terms};
 use crate::common::{draft, request_from, store, World};
@@ -154,18 +155,30 @@ async fn test_allowance_regrant_after_a_provider_loss_writes_the_current_generat
 
 #[tokio::test]
 async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() {
-    // The shared post-loss hold on one-time payments answers first, before and after the
-    // regrant (Paykit spec 8.1, 8.3).
+    // After the loss a one-time request under the Allowance pays nothing: before the regrant
+    // the Allowance asks for the user's confirmation, and after it, it doesn't resume
+    // (Paykit spec 8.3).
     let (w, mut payer, mut shop, key) = Box::pin(granted_then_lost()).await;
-    let held_for_good = Refusal::NotAutomatic(
-        "Paykit spec 8.1: automatic one-time payments are held for good after a provider loss"
-            .into(),
-    );
+    let not_resumed = Refusal::HeldForUser(paykit_sdk::HeldForUserReason::AllowanceNotResumed);
+    // Dated past the loss's window and the floor rewritten to the loss bound, so neither
+    // holds it (Paykit spec 7.3; Paykit wire 5.6, Rewriting the floor).
+    let loss = crate::provider_loss::kept_loss(&payer).await;
+    let bound = (loss.uncertain_until_ms() + CLOCK_TOLERANCE_MS)
+        .max(loss.declared_at_ms() + 120_000 + 5 * CLOCK_TOLERANCE_MS);
+    w.clock
+        .advance_ms((bound + 2 * CLOCK_TOLERANCE_MS).saturating_sub(w.clock.now_ms()));
     let one_time = |w: &World| draft("1", w.clock.now_ms());
     let request = Box::pin(request_from(&mut shop, payer.identity(), one_time(&w))).await;
     Box::pin(payer.receive(None)).await.unwrap();
     let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
-    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&held_for_good));
+    let refused = paid.outcome.unwrap_err();
+    assert!(
+        matches!(
+            refused.refusal(),
+            Some(Refusal::AllowanceConfirmationNeeded { .. })
+        ),
+        "{refused}"
+    );
     let hold = payer.allowance(&key).await.unwrap().hold;
     Box::pin(payer.confirm_allowance_executor(&hold, UserConfirmed::new()))
         .await
@@ -176,7 +189,7 @@ async fn test_allowance_regrant_one_time_requests_stay_held_after_the_regrant() 
     );
     assert!(!payer.allowance(&key).await.unwrap().confirmation_needed);
     let paid = Box::pin(payer.pay_under_allowance(&request, &key)).await;
-    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&held_for_good));
+    assert_eq!(paid.outcome.unwrap_err().refusal(), Some(&not_resumed));
     assert!(w.rail.all_executions().is_empty());
 }
 

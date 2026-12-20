@@ -45,8 +45,8 @@
 //! | `rsc/<record key>` | an Allowance whose consent this restore marked for confirmation, until the held cursor settles it | |
 //! | `xr/<record key>` | an approval for execution a restore carried, which counts once its verdict is clean | |
 //! | `xa/<record key>/<hold identifier>` | the user approved automatic execution of an Allowance under that hold; only the current hold's approval lets a first grant go without a new confirmation | |
-//! | `pl` | the latest provider-loss boundary followed, retained across restore (`loss.rs`, Paykit spec 7.3) | |
-//! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; the shared post-loss hold stands while it is set (`loss.rs`, Paykit spec 8.1) | |
+//! | `pl` | the latest provider-loss boundary followed, kept from the registration that measured its window, retained across restore; an in-place restore keeps the newer of the backup's and the installation's, its window the later (`loss.rs`, Paykit spec 7.3) | |
+//! | `rl` | the newest provider loss this app recorded, by the generation recovered at: written with `pl`, never lowered, and kept from the installation over an in-place restore; one no `pl` covers leaves history unverified (`loss.rs`, Paykit spec 6, 7.3) | |
 //! | `ps/<obligation>` | the payments of this obligation seen made by a strong source (`ObligationPaidSeen`), each with its facts' strong sighting written in the same commit: every one the Allowance inventory sees, a signed `done` included; one the method's history shows paid that this installation didn't journal, or a reconciliation finds; and one whose proof is learned while its claim shows the attempt `failed` (an own attempt the claim shows `unknown`, learned paid, names nothing: its journal entry holds the proof); the obligation is paid; pruned from the claim's deadline plus 30 days, kept for good without one; an in-place restore keeps every attempt either copy names | |
 //! | `pn/<obligation>` | the user states this obligation was not paid before the kept loss; a newer loss clears these statements | |
 //! | `mh` | the hold a `missed` item set on the open requests, bounded by a time: the item's last acceptance time, or, for an item whose end isn't known, a service time verified after the read that handed it (`hold.rs`) | |
@@ -75,9 +75,10 @@
 //! | `dl` | the deny list as the app last read it, with this app's blocks kept unanswered (`bk/`), for the views and a payment the user starts (Paykit spec 8.1) | |
 //! | `fg` | the flagged senders as the app last read them, at most `MAX_FLAGGED_COPY`; absent while not known, which holds the asks of block marks (`marks.rs`); never restored | |
 //! | `bf` | the raise of the identity's block floor this app owes: the latest of the latest times of the block marks gone for the bound or their own expiry, and of a restore's first read of the lists; written to the shared `block_floor` record before the block marks ask and with any ask, and deleted in that batch; applied as a floor meanwhile (`crate::floor`) | yes |
-//! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and whether it has seen the record divergent, the durable divergence hold; both only grow, and an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
-//! | `rr` | the block floor raises this app owes, tried and left unwritten for a cause other than the divergence hold: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
-//! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); never restored | |
+//! | `fk` | what this app keeps of the identity's block floor: the highest floor it has seen and the generation it saw it in, the newest generation it saw the record live in, the write it held when it last saw the record divergent, and its loss bound, the highest the losses it followed give, which never goes down; an in-place restore keeps the higher of the backup's and the installation's (`crate::floor::FloorKept`, Paykit wire 5.6) | yes |
+//! | `rr` | the block floor raises this app owes, tried and left unwritten: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
+//! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); kept by a restore, fresh or in place, since a clean restore lifts its hold with no raise of the floor | |
+//! | `fh/<record key>` | a request record an own write of the block floor settled as dated before it, in that write's batch: held from automatic payment until the check after a read marks it `manual_only` (`crate::floor`); kept by a restore, as `fo/` is | |
 //! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
 //! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
 //! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
@@ -1068,6 +1069,7 @@ impl Stored for bool {
             | StateKey::RestoreApproval(_)
             | StateKey::NotPaidBeforeLoss(_)
             | StateKey::FloorOpened(_)
+            | StateKey::FloorHeld(_)
             | StateKey::LeftOut { .. }
             | StateKey::FlaggedBehind
             | StateKey::PeriodRecorded { .. }
@@ -2564,7 +2566,7 @@ pub(crate) mod key {
     pub(crate) const MISSED_HOLD: &str = "mh";
     pub(crate) const LOSS_BOUNDARY: &str = "pl";
     /// The newest provider loss this app recorded, by the generation recovered at
-    /// (`crate::loss`, the shared post-loss hold).
+    /// (`crate::loss`).
     pub(crate) const LOSS_RECORDED: &str = "rl";
     /// A floor raise tried and left unwritten (`crate::floor::RaiseRetry`).
     pub(crate) const RAISE_RETRY: &str = "rr";
@@ -2634,6 +2636,9 @@ pub(crate) mod key {
     /// The request records this read opened without `manual_only`, to check against the
     /// block floor once it is done (`crate::floor`).
     pub(crate) const FLOOR_OPENED: &str = "fo/";
+    /// The request records an own write of the block floor settled as dated before it,
+    /// marked `manual_only` by the next check (`crate::floor`).
+    pub(crate) const FLOOR_HELD: &str = "fh/";
     pub(crate) const KEY_WAITS: &str = "kw/";
     pub(crate) const DIVERGENT: &str = "dv/";
     pub(crate) const DIVERGENT_WRITES: &str = "dw/";
@@ -2991,6 +2996,10 @@ pub(crate) mod key {
 
     pub(crate) fn floor_opened(record_key: &[u8; 32]) -> String {
         format!("{FLOOR_OPENED}{}", b64(record_key))
+    }
+
+    pub(crate) fn floor_held(record_key: &[u8; 32]) -> String {
+        format!("{FLOOR_HELD}{}", b64(record_key))
     }
 
     /// The index of counted request records (`open_requests.rs`).
@@ -3419,6 +3428,9 @@ pub(crate) enum StateKey {
     /// `fo/<record key>`: a request record a read opened without `manual_only`, to check
     /// against the block floor once the read is done.
     FloorOpened([u8; 32]),
+    /// `fh/<record key>`: a request record opened without `manual_only` whose check against
+    /// the block floor this app's own write of the floor settled as dated before it.
+    FloorHeld([u8; 32]),
     /// `oc/<window>/<record key>`: a request record that counts, in its window.
     OpenRequest {
         window: u64,
@@ -3741,6 +3753,7 @@ impl StateKey {
                     "so" => Self::SettledObligation(b64_32(rest)?),
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
+                    "fh" => Self::FloorHeld(b64_32(rest)?),
                     "oc" => {
                         let (window, record) = rest.split_once('/')?;
                         Self::OpenRequest {
@@ -4235,19 +4248,29 @@ mod tests {
     #[test]
     fn test_floor_kept_binds_to_its_key_and_is_never_empty() {
         use crate::floor::FloorKept;
-        let kept = serde_json::json!({ "seen_ms": 70, "live_in": 2, "divergent": true });
+        let kept = serde_json::json!({
+            "seen_ms": 70, "seen_in": 2, "loss_bound_ms": 2, "live_in": 2, "divergent_at": [2, 3],
+            "divergent_event": null
+        });
         assert!(reads::<FloorKept>(key::FLOOR_KEPT, kept.clone()));
-        assert!(reads::<FloorKept>(
-            key::FLOOR_KEPT,
-            serde_json::json!({ "seen_ms": null, "live_in": null, "divergent": true })
-        ));
+        let none = serde_json::json!({
+            "seen_ms": null, "seen_in": null, "loss_bound_ms": null, "live_in": null, "divergent_at": null,
+            "divergent_event": null
+        });
+        let mut divergent = none.clone();
+        divergent["divergent_at"] = serde_json::json!([0, 0]);
+        assert!(reads::<FloorKept>(key::FLOOR_KEPT, divergent));
         assert!(!reads::<FloorKept>(key::BLOCK_FLOOR, kept.clone()));
-        assert!(!reads::<FloorKept>(
-            key::FLOOR_KEPT,
-            serde_json::json!({ "seen_ms": null, "live_in": null, "divergent": false })
-        ));
+        assert!(!reads::<FloorKept>(key::FLOOR_KEPT, none));
         // Every member is present: none missing, none unknown.
-        for member in ["seen_ms", "live_in", "divergent"] {
+        for member in [
+            "seen_ms",
+            "seen_in",
+            "loss_bound_ms",
+            "live_in",
+            "divergent_at",
+            "divergent_event",
+        ] {
             let mut missing = kept.clone();
             missing.as_object_mut().unwrap().remove(member);
             assert!(!reads::<FloorKept>(key::FLOOR_KEPT, missing), "{member}");
@@ -5043,16 +5066,8 @@ mod tests {
             ),
             (key::FLOOR_KEPT.into(), StateKey::FloorKept),
             (
-                key::identity_notice(crate::notices::NoticeKind::BlockFloorHeld),
-                StateKey::IdentityNotice(crate::notices::NoticeKind::BlockFloorHeld),
-            ),
-            (
                 key::identity_notice(crate::notices::NoticeKind::FloorRaiseWaiting),
                 StateKey::IdentityNotice(crate::notices::NoticeKind::FloorRaiseWaiting),
-            ),
-            (
-                key::identity_notice(crate::notices::NoticeKind::AutomaticPaymentsHeld),
-                StateKey::IdentityNotice(crate::notices::NoticeKind::AutomaticPaymentsHeld),
             ),
             (
                 key::endpoint_change_notice(&[6; 32]),
@@ -5064,6 +5079,7 @@ mod tests {
             (key::BLOCK_FLOOR.into(), StateKey::BlockFloor),
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
             (key::floor_opened(&pubky), StateKey::FloorOpened(pubky)),
+            (key::floor_held(&pubky), StateKey::FloorHeld(pubky)),
             (
                 key::open_request(3, &pubky),
                 StateKey::OpenRequest {

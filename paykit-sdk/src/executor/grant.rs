@@ -424,7 +424,8 @@ impl Paykit {
     /// (Paykit spec 8.3, "After provider loss"). The write is conditioned on the exact
     /// Allowance record read here, so an end or another change in between refuses it. It
     /// establishes no complete usage authority: automatic payment under the Allowance waits
-    /// for its usage to be repaired, and the shared hold on one-time payments stays.
+    /// for its usage to be repaired, and a one-time request the loss leaves in doubt stays
+    /// held (Paykit spec 7.3).
     async fn regrant_after_loss(
         &mut self,
         record: &[u8; 32],

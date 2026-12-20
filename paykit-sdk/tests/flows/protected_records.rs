@@ -2382,13 +2382,14 @@ async fn test_protected_disappeared_live_records_held_under_missing_history() {
 }
 
 #[tokio::test]
-async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_over_unverified_doubt()
+async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_over_its_window_doubt()
 {
     // An app joined AFTER a provider loss sees `recovery_from` on `identity.json` with no
-    // local `LossBoundary` (`LossDoubt::Unverified { real: None }`): automatic payment is
-    // refused, and manual payment of a one-time request first returns `Refusal::MayBePaid`
-    // carrying a confirmable `PaymentDoubt { unverified_history: true, before_loss: None }`
-    // that succeeds once confirmed via `with_may_be_paid_confirmed` (Paykit spec 7.3).
+    // recorded loss covering it: it keeps the window from its first verified service time
+    // (Paykit spec 7.3). A one-time request dated inside it is refused automatically, and its
+    // manual payment first returns `Refusal::MayBePaid` carrying a confirmable `PaymentDoubt`
+    // placed against that window, which succeeds once confirmed via
+    // `with_may_be_paid_confirmed`.
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let mut shop = w.shop().await;
@@ -2445,8 +2446,9 @@ async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_ove
     let request2 = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
     laptop.receive(None).await.unwrap();
 
-    // First manual payment returns `Refusal::MayBePaid { doubt: Some(doubt) }` with
-    // `unverified_history == true` and `before_loss == None`.
+    // First manual payment returns `Refusal::MayBePaid { doubt: Some(doubt) }` placed
+    // against the window the laptop keeps from its first verified service time (Paykit spec
+    // 7.3).
     let err = laptop
         .pay_request(&request2, PayOptions::default())
         .await
@@ -2458,8 +2460,18 @@ async fn test_protected_post_loss_joined_app_can_pay_onetime_request_by_hand_ove
     else {
         panic!("expected confirmable MayBePaid doubt on post-loss newly joined app, got {err:?}");
     };
-    assert!(doubt.unverified_history);
-    assert!(doubt.before_loss.is_none());
+    assert!(!doubt.unverified_history);
+    assert_eq!(
+        doubt
+            .before_loss
+            .as_ref()
+            .map(|loss| loss.uncertain_until_ms()),
+        Some(
+            crate::provider_loss::kept_loss(&laptop)
+                .await
+                .uncertain_until_ms()
+        )
+    );
 
     // Confirming that exact doubt pays the one-time request by hand.
     let outcome = laptop

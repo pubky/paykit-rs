@@ -1118,22 +1118,26 @@ impl AutomaticHold {
     /// it.
     pub(crate) fn refusal(self) -> Refusal {
         match self {
-            // A floor not read yet: a later read tells it. One that doesn't read, or is gone,
-            // is no wait: the request is paid by hand, as under any hold below.
+            // A floor not read yet: a later read tells it. One that is gone is no wait: the
+            // request is paid by hand, as under any hold below.
             Self::Floor(crate::floor::SharedFloor::Unknown(crate::floor::FloorUnknown::Unread)) => {
                 Refusal::NotNow(crate::NotNowReason::ReadAgain(
                     "this request is held from automatic payment while the block floor isn't \
                      known",
                 ))
             }
-            // Held for good (Paykit wire 5.6, Divergent floor): the refusal that names it.
-            Self::Floor(crate::floor::SharedFloor::Divergent) => Refusal::FloorHeld,
+            // Rewritten at the next receive of an app holding `paykit_pay` (Paykit wire 5.6,
+            // Rewriting the floor).
+            Self::Floor(crate::floor::SharedFloor::Rewrite(_)) => {
+                Refusal::NotNow(crate::NotNowReason::ReadAgain(
+                    "this request is held from automatic payment until the block floor is \
+                     rewritten",
+                ))
+            }
             Self::Blocked
             | Self::Floor(
                 crate::floor::SharedFloor::Known(_)
-                | crate::floor::SharedFloor::Unknown(
-                    crate::floor::FloorUnknown::Unreadable | crate::floor::FloorUnknown::Gone,
-                ),
+                | crate::floor::SharedFloor::Unknown(crate::floor::FloorUnknown::Gone),
             )
             | Self::Restore
             | Self::Paused => Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic),
@@ -1337,7 +1341,6 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::NotCurrent(_)
         | Refusal::HeldForUser(_)
         | Refusal::RecoveryNeeded(_)
-        | Refusal::FloorHeld
         | Refusal::Usage(_)
         | Refusal::RecordHeld(_)
         | Refusal::CertificateRefused(_)
@@ -2603,8 +2606,8 @@ impl Paykit {
     /// [`Refusal::AllowanceEnded`] (ended, or its terms expired), [`Refusal::AllowanceConflicted`],
     /// [`Refusal::Rejected`], [`Refusal::Usage`] (this app isn't its executor, or the request
     /// is another counterparty's) and [`Refusal::NotAutomatic`] (outside its terms, its
-    /// lifetime limit used up with nothing reserved that could come back, set up before a provider
-    /// loss and never granted here, or a one-time request after a provider loss) stop
+    /// lifetime limit used up with nothing reserved that could come back, or set up before a
+    /// provider loss and never granted here) stop
     /// automatic payment for good; [`Refusal::ScopeMissing`] stops it
     /// until the signer renews this app's certificate with the scope;
     /// [`Refusal::AllowanceConfirmationNeeded`] waits for the
@@ -2748,10 +2751,6 @@ impl Paykit {
         if body.is_recurring() {
             return Err(Refusal::Recurring.into());
         }
-        // No automatic one-time payment under the shared post-loss hold (Paykit spec 8.1).
-        if by == Initiator::Automatic && self.shared_loss_hold().await? {
-            return Err(Refusal::NotAutomatic(crate::loss::SHARED_LOSS_HOLD.into()).into());
-        }
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -2769,6 +2768,22 @@ impl Paykit {
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if self.obligation_seen_paid(&obligation).await? {
             return Err(Refusal::AlreadyPaid.into());
+        }
+        // No automatic one-time payment while the block floor needs rewriting (Paykit wire
+        // 5.6, Rewriting the floor), nor of one an own write of the floor settled as dated
+        // before it, which the floor holds for good ([`Paykit::floor_settled`]). Refused after
+        // the terminal refusals, which answer first as in `wait_ended` and `requests()`, and
+        // before any journal entry, claim or reservation.
+        if by == Initiator::Automatic {
+            if self.floor_settled(&stored).await? {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
+                );
+            }
+            let floor = self.shared_floor().await?;
+            if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
+                return Err(AutomaticHold::Floor(floor).refusal().into());
+            }
         }
         // Held after a restore: paid only once the user has seen the payee may have
         // cancelled it, which ends the hold (Paykit spec 7.2, "What a restore loses").
@@ -4336,7 +4351,10 @@ impl Paykit {
         let (pending_at_method, other_app_failed) =
             self.pending_at_method(obligation, view.as_ref()).await?;
         // A SETTLED claim is refused above.
-        let loss_doubt = self.loss_doubt(obligation, Some(request), period).await?;
+        // An automatic payment is judged without the user's statement (Paykit spec 7.3).
+        let loss_doubt = self
+            .loss_doubt(obligation, Some(request), period, by)
+            .await?;
         if period.is_some() && loss_doubt.is_doubtful() {
             return Err(Refusal::MayBePaid {
                 reason: "Paykit spec 7.3, 8.2: the Billing Period may have been paid early before the provider loss".into(),
@@ -6418,9 +6436,8 @@ impl Paykit {
             // confirmation held still counts if it is fresh once the read is over. An error
             // is more: a copy that doesn't verify, a store that fails, or an alarm, such as
             // the own identity.json equivocating (Dispatch wire 3.3), and it stops the payment.
-            let refreshed = self.app.refresh_identity().await;
             // The refresh can take a renewal into the own record.
-            self.note_own_record_write(&refreshed);
+            let refreshed = self.refresh_own_identity().await;
             // A wallet-wide stop is returned as it is ([`unless_stop`]); any other failure
             // refuses this payment.
             if let Err(error) = refreshed {
@@ -9107,6 +9124,24 @@ impl Paykit {
         Ok(Some(PayOutcome::Uncertain { attempt_id }))
     }
 
+    /// Whether a provider loss leaves `entry`'s one-time request in doubt for an automatic
+    /// payment ([`Paykit::loss_doubt`], the user's statement not counting; Paykit spec 7.3).
+    /// A Billing Period's doubt is [`Paykit::period_recovery_held`]; a payment without a
+    /// request has none.
+    async fn automatic_loss_held(&self, entry: &JournalEntry) -> Result<bool> {
+        if entry.period()?.is_some() {
+            return Ok(false);
+        }
+        let Some(request) = entry.request.as_ref() else {
+            return Ok(false);
+        };
+        let stored = request.stored(&self.identity())?;
+        Ok(self
+            .loss_doubt(&entry.obligation, Some(&stored), None, Initiator::Automatic)
+            .await?
+            .is_doubtful())
+    }
+
     /// Whether a repeat of `entry`'s handoff is withheld because its request may no longer
     /// be paid (Paykit spec 8.1): this app keeps a stop for it, or the request record the
     /// Dispatch holds, read again, shows it cancelled or rejected, or isn't there (a `404`
@@ -9551,15 +9586,19 @@ impl Paykit {
         // request kept with the attempt, as the deadline is, so a record that is missing or
         // doesn't read can't hide it (Paykit spec 7.2; wire 5.6). A recurring request, the
         // one a Billing Period's attempt keeps, has no floor ([`crate::floor::floor_applies`]).
+        // So is one an own write of the floor settled as dated before it
+        // ([`Paykit::floor_settled`]).
         let floor_holds = match (&entry.request, entry.user_started) {
             (Some(kept), false) => {
+                let stored = kept.stored(&self.identity())?;
                 let floor = self.floor_kept().await?.seen_ms;
-                floor.is_some()
+                (floor.is_some()
                     && crate::floor::dated_before(
-                        &kept.stored(&self.identity())?,
+                        &stored,
                         crate::floor::SharedFloor::Known(floor),
                         None,
-                    )
+                    ))
+                    || self.floor_settled(&stored).await?
             }
             _ => false,
         };
@@ -9948,16 +9987,16 @@ impl Paykit {
             }));
         }
         let stored = stored.clone();
-        // The shared post-loss hold, judged at both collects by the newest own `identity.json`
-        // verified, holds every automatic handoff of a one-time request, a repeat included
-        // (Paykit spec 8.1).
-        if self.shared_loss_hold().await? {
-            return Ok(None);
-        }
         let Some(floor) = on_heap(|| self.floor_read_now()).await? else {
             return Ok(None);
         };
-        if judge && self.floor_holds_read(&stored, floor.as_ref()).await? {
+        // A floor that can't be read or needs rewriting, judged at both collects by the newest
+        // own `identity.json` verified, holds every automatic handoff of a one-time request, a
+        // repeat included (Paykit spec 8.1; Paykit wire 5.6, Final handoff authorization).
+        if self
+            .floor_holds_read(&stored, floor.as_ref(), judge)
+            .await?
+        {
             return Ok(None);
         }
         Ok(Some(SharedState {
@@ -9990,6 +10029,13 @@ impl Paykit {
                 return Ok(stop);
             }
             if on_heap(|| self.period_recovery_held(entry)).await? {
+                return Ok(FinalCheck::Hold);
+            }
+            // A one-time request a provider loss leaves in doubt goes only by hand: an
+            // automatic handoff and a resume's repeat, the repeat of an attempt the user
+            // started over that doubt included, are held, whatever the user stated (Paykit
+            // spec 7.3, Consent to one attempt).
+            if by == Initiator::Automatic && self.automatic_loss_held(entry).await? {
                 return Ok(FinalCheck::Hold);
             }
             // Whether the Dispatch's answer confirms the document checked, and whether it learned
@@ -11439,27 +11485,23 @@ mod tests {
     }
 
     #[test]
-    fn test_pay_automatic_hold_names_a_divergent_floor() {
-        assert_eq!(
-            AutomaticHold::Floor(crate::floor::SharedFloor::Divergent).refusal(),
-            Refusal::FloorHeld
-        );
-    }
-
-    #[test]
     fn test_pay_automatic_hold_waits_for_a_floor_not_known() {
         use crate::floor::{FloorUnknown, SharedFloor};
-        assert!(matches!(
-            AutomaticHold::Floor(SharedFloor::Unknown(FloorUnknown::Unread)).refusal(),
-            Refusal::NotNow(crate::NotNowReason::ReadAgain(why)) if why.contains("block floor")
-        ));
-        // A floor that doesn't read, or is gone, is no wait a read clears: paid by hand.
-        for durable in [FloorUnknown::Unreadable, FloorUnknown::Gone] {
-            assert_eq!(
-                AutomaticHold::Floor(SharedFloor::Unknown(durable)).refusal(),
-                Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic)
-            );
+        // A floor not read yet, and one that needs rewriting, are waits a receive clears.
+        for wait in [
+            SharedFloor::Unknown(FloorUnknown::Unread),
+            SharedFloor::Rewrite(Some(5)),
+        ] {
+            assert!(matches!(
+                AutomaticHold::Floor(wait).refusal(),
+                Refusal::NotNow(crate::NotNowReason::ReadAgain(why)) if why.contains("block floor")
+            ));
         }
+        // A floor that is gone is no wait a read clears: paid by hand.
+        assert_eq!(
+            AutomaticHold::Floor(SharedFloor::Unknown(FloorUnknown::Gone)).refusal(),
+            Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic)
+        );
     }
 
     #[test]

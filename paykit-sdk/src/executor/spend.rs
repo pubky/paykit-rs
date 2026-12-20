@@ -308,7 +308,8 @@ pub(crate) fn standing(app: &Paykit, view: &AllowanceView, consent: ConsentState
     // One this app executes, last confirmed before the loss, waits for the user's
     // confirmation again, which writes its grant at the current generation; that grant
     // establishes no complete usage authority, so its usage waits for a repair (Paykit spec
-    // 8.3, "After provider loss"). Neither lifts the shared hold on one-time payments.
+    // 8.3, "After provider loss"). Neither lifts the hold of a one-time request the loss
+    // leaves in doubt (Paykit spec 7.3), nor the block floor rewritten after it (spec 8.1).
     // A known wait comes first: confirming wouldn't lift it.
     // A missed item or a record not held as executing needs: a flagged record can stay so,
     // so it is shown, not waited on.
