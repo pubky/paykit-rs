@@ -373,13 +373,20 @@ impl ExecutorHistory {
         // confirmations counted spent, below. A restore in place over that installation keeps
         // the confirmation as protective state and asks again (Paykit spec 8.3, Resuming on
         // confirmation; 7.2, What a restore loses).
+        //
+        // Every pair still passes the rest of the rules from one version to the next: the
+        // same grant, one ledger for one revision, and the ledger's successor checks, which
+        // allow a jump of several writes. Only the step-by-step continuation is left out
+        // before the copy holding the last confirmation (Paykit spec 8.3, From one version to
+        // the next).
         let anchor = verified
             .iter()
             .rposition(|(source, _)| source.resumed.is_some())
             .unwrap_or(0);
-        for pair in verified.get(anchor..)?.windows(2) {
+        for (index, pair) in verified.windows(2).enumerate() {
             let (older, a) = &pair[0];
             let (_, b) = &pair[1];
+            let stepwise = index >= anchor;
             let Body::AllowanceProposal(proposed) = a.record.proposal.body() else {
                 return None;
             };
@@ -388,7 +395,8 @@ impl ExecutorHistory {
             // still need the exact predecessor between them (Paykit spec 8.3).
             if a.grant.revision != b.grant.revision
                 || a.application.revision == b.application.revision && a.ledger != b.ledger
-                || (a.application.revision != b.application.revision
+                || (stepwise
+                    && a.application.revision != b.application.revision
                     && !(b.application.follows(&a.application)
                         || older.later.is_none() && b.application.pins_write_after(&a.application)))
                 || check_successor(

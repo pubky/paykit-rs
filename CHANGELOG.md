@@ -32,7 +32,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   last read, and commits only when both reads are at one signed head, judging
   its figures at the service time of that read; a change landing after it is
   refused at the payment. `AllowanceView::resume_needed` is false for a payment
-  method without lasting history, for which no resume is offered. A restore in
+  method with neither lasting history nor a complete history that survives a
+  restore, for which no resume is offered; a complete history beside lookups
+  kept only for a time offers one. A restore in
   place over an installation that confirmed a resume keeps that confirmation
   and asks again, rather than losing the executor's state. A restored state
   that holds a confirmation asks again also where the wallet supplies a
@@ -47,8 +49,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   seen made is kept as seen; an unreachable claim of it holds nothing, also
   when the ledger's latest change is its outcome. The resume read raises the rollback alarm the payment read
   raises for a ledger the service lost or one built before the kept version,
-  and reads again when a write lands between its two reads, refusing with
-  `Refusal::NotNow` if writes keep landing. Another installation's later
+  and reads again when a write lands between its two reads, for a refusal as
+  for an offer, refusing with `Refusal::NotNow` if writes keep landing. A
+  ledger write after a confirmation is judged for acceptance before `NotHeld`
+  is answered. No resume is offered while usage can't be established
+  (`ResumeUnavailable::UsageNotEstablished`): a complete history that doesn't
+  reconcile with the ledger, or a ledger write prepared before the backup that
+  is neither matched nor refused; a matched one is resolved in the
+  confirmation's own commit. A restored copy merged beside a confirmed one
+  passes every rule from one ledger version to the next but the step-by-step
+  continuation. Another installation's later
   attempt stays reserved under a complete history too, and a rounded
   compacted payment is matched by its transfer. An attempt or obligation a confirmation counted spent is never handed off
   automatically again, whatever the payment method declares (Paykit spec

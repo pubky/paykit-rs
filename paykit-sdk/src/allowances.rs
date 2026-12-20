@@ -171,8 +171,9 @@ pub struct AllowanceView {
     /// (Paykit spec 8.3, Resuming on confirmation): always where the restored state holds an
     /// earlier confirmation, and otherwise until a read verifies Resuming the same executor,
     /// with the wallet's complete history and the ledger's continuation. False for a payment
-    /// method without lasting history, which pays nothing automatically and for which no
-    /// resume is offered ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
+    /// method with neither lasting history nor a complete history that survives a restore,
+    /// which pays nothing automatically and for which no resume is offered
+    /// ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
     /// state and the method's declaration alone, so the host can show the step from the
     /// list; [`Paykit::allowance_resume`] says whether a resume is offered and shows its
     /// figures, and where Resuming the same executor holds it answers `NotHeld` and this

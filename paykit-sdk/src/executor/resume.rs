@@ -99,8 +99,9 @@ pub enum ResumeUnavailable {
     NoExecutorState,
     /// The Allowance isn't active: ended, not accepted with this app as the Allower's
     /// executor, or outside its terms' active window, as every automatic payment judges it
-    /// (past `expires_at`, or before `active_from`, when it is offered once that comes). A
-    /// new Allowance can be authorized.
+    /// (past `expires_at`, or before `active_from`, when it is offered once that comes); or
+    /// this app's certificate no longer holds `paykit_allowance_execute`, so it executes no
+    /// Allowance. A new Allowance can be authorized.
     #[error("Paykit spec 8.3: the Allowance isn't active: authorize a new one")]
     Inactive,
     /// The Allowance record changed since the write the backup kept, or its last grant entry
@@ -147,10 +148,10 @@ pub enum ResumeUnavailable {
     )]
     LedgerNotAccepted,
     /// The payment method keeps no history of its handoffs, or keeps it only for a time, so
-    /// it gives no own lookups: an executor pays nothing automatically with it unless the
-    /// wallet supplies a complete history, restored or not, and a confirmation would change
-    /// nothing. The user pays by hand, or uses a method or wallet that keeps its history
-    /// (Paykit spec 8.3, Own lookups outside a restore).
+    /// it gives no own lookups, and the wallet supplies no complete history that survives a
+    /// restore: an executor pays nothing automatically with it, restored or not, and a
+    /// confirmation would change nothing. The user pays by hand, or uses a method or wallet
+    /// that keeps its history (Paykit spec 8.3, Own lookups outside a restore).
     #[error(
         "Paykit spec 8.3: the payment method keeps no lasting history, so the Allowance can't \
          pay automatically with it: pay by hand"
@@ -164,6 +165,20 @@ pub enum ResumeUnavailable {
          the Allowance and authorize a new one"
     )]
     HistoryUnreadable,
+    /// Usage can't be established now, so a confirmation would leave it unknown: the
+    /// wallet's complete history and the ledger don't reconcile (a handoff the history lists
+    /// that the ledger and the receipts here don't account for, a transfer that differs from
+    /// its amount, a record read the service can't answer now), or a ledger write this
+    /// installation prepared before the backup is neither matched to the ledger nor refused.
+    /// Only a ledger behind the version kept, which a confirmation takes on, offers a resume
+    /// beside a complete history. The user pays by hand, tries again later, or ends the
+    /// Allowance and authorizes a new one (Paykit spec 8.3, Resuming the same executor;
+    /// Resuming on confirmation).
+    #[error(
+        "Paykit spec 8.3: the Allowance's usage can't be established now: try again later, \
+         or end the Allowance and authorize a new one"
+    )]
+    UsageNotEstablished,
 }
 
 /// The outcome of [`Paykit::confirm_allowance_resume`].
@@ -184,9 +199,11 @@ const RESUME_READS: usize = 3;
 /// What a confirmation keeps, read with the offer.
 struct Prepared {
     checkpoint: ExecutorCheckpoint,
-    /// Whether the record and the ledger were read at one signed head, nothing written
-    /// between them: only then does the confirmation commit.
-    settled: bool,
+    /// The ledger writes this installation prepared that the ledger shown resolves
+    /// ([`super::preparation::AppliedProposals::suffixes`]): the confirmation deletes them in
+    /// the commit that keeps the ledger shown, since a later read compares preparations only
+    /// with the kept version and the current write.
+    applied: Vec<String>,
 }
 
 impl Paykit {
@@ -249,6 +266,10 @@ impl Paykit {
             return Ok(ResumeOutcome::Changed(now));
         }
         let mut tx = Tx::default();
+        for suffix in &prepared.applied {
+            tx.delete(&format!("{}{suffix}", key::LEDGER_PROPOSALS));
+            tx.delete(&format!("{}{suffix}", key::LEDGER_BATCHES));
+        }
         tx.put(
             &key::executor_checkpoint(&offer.record),
             &ExecutorHistory(vec![prepared.checkpoint]),
@@ -264,11 +285,14 @@ impl Paykit {
     }
 
     /// Whether this app executes the Allowance `view` shows and was restored without a
-    /// resume confirmed since, with a method that gives lasting own lookups
-    /// ([`crate::AllowanceView::resume_needed`]), from local state and the method's
-    /// declaration alone.
+    /// resume confirmed since, with a method that can resume it ([`resume_possible`]):
+    /// [`crate::AllowanceView::resume_needed`], from local state and the method's declaration
+    /// alone.
     pub(crate) async fn resume_needed(&self, view: &crate::AllowanceView) -> Result<bool> {
-        if !lasting_lookups(&self.rail.declaration()) {
+        // No history is read here: a method that declares a complete history surviving a
+        // restore is taken to give one.
+        let declaration = self.rail.declaration();
+        if !resume_possible(&declaration, super::declares_complete_history(&declaration)) {
             return Ok(false);
         }
         if view.role != Some(AllowanceRole::Allower)
@@ -305,8 +329,8 @@ impl Paykit {
         record: &[u8; 32],
     ) -> Result<(AllowanceResume, Option<Prepared>)> {
         for _ in 0..RESUME_READS {
-            let (now, prepared) = Box::pin(self.resume_read(record)).await?;
-            if prepared.as_ref().is_some_and(|prepared| !prepared.settled) {
+            let (now, prepared, settled) = Box::pin(self.resume_read(record)).await?;
+            if !settled {
                 continue;
             }
             return Ok((now, prepared));
@@ -317,14 +341,17 @@ impl Paykit {
         .into())
     }
 
-    /// The resume the Allowance at `record` stands at now, and what a confirmation of it
-    /// keeps. Every read is fresh, so the offer and the confirmation decide alike.
+    /// The resume the Allowance at `record` stands at now, what a confirmation of it keeps,
+    /// and whether the answer was read at one signed head: every answer given after the
+    /// ledger read says whether the Allowance record and the ledger were read at one head,
+    /// one given before it reads one record at most. Every read is fresh, so the offer and
+    /// the confirmation decide alike.
     async fn resume_read(
         &mut self,
         record: &[u8; 32],
-    ) -> Result<(AllowanceResume, Option<Prepared>)> {
+    ) -> Result<(AllowanceResume, Option<Prepared>, bool)> {
         use ResumeUnavailable as Why;
-        let no = |why| Ok((AllowanceResume::NotOffered(why), None));
+        let no = |why| Ok((AllowanceResume::NotOffered(why), None, true));
         // An alarm or a notice stops the app's own reads, so they are named first.
         if self.app.alarm().is_some() {
             return no(Why::RollbackAlarm);
@@ -362,7 +389,12 @@ impl Paykit {
         // Judged on the record and the own identity.json first: after a provider loss the
         // grant of the lost generation may no longer verify at all.
         let view = Box::pin(self.allowance_inner(record)).await?;
-        if view.role != Some(AllowanceRole::Allower) || view.status != AllowanceStatus::Accepted {
+        // An app whose certificate no longer holds the execute scope can't pay under any
+        // Allowance, so a confirmation would change nothing (Paykit spec 3.2).
+        if view.role != Some(AllowanceRole::Allower)
+            || view.status != AllowanceStatus::Accepted
+            || !self.holds("paykit_allowance_execute")
+        {
             return no(Why::Inactive);
         }
         if view.granted_before_loss {
@@ -387,11 +419,19 @@ impl Paykit {
         // With no confirmation held, whether the continuation verifies is what an ordinary
         // read on that same history finds, as a payment would; nothing more is asked of the
         // method. A resume confirmed since the restore is judged on the ledger read below.
+        // Beside a complete history a resume is offered only where the continuation fails
+        // for being behind the ledger, which a confirmation takes on: a history and a ledger
+        // that don't reconcile, or a preparation left unmatched, leave usage unknown after
+        // any confirmation, so none is offered (Paykit spec 8.3, Resuming the same executor).
         let same_executor = match complete {
             Some(complete) if checkpoint.restored && checkpoint.resumed.is_none() => {
-                Box::pin(self.executor_base_on_history(record, complete))
-                    .await?
-                    .is_some()
+                match Box::pin(self.executor_base_on_history(record, complete)).await? {
+                    super::restore::HistoryBase::Verified => true,
+                    super::restore::HistoryBase::Behind => false,
+                    super::restore::HistoryBase::NotEstablished => {
+                        return no(Why::UsageNotEstablished)
+                    }
+                }
             }
             _ => false,
         };
@@ -400,7 +440,7 @@ impl Paykit {
         {
             return no(Why::NotHeld);
         }
-        if !lasting_lookups(&self.rail.declaration()) {
+        if !resume_possible(&self.rail.declaration(), has_complete) {
             return no(Why::NoLastingLookups);
         }
         let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
@@ -464,6 +504,9 @@ impl Paykit {
         };
         let settled =
             self.app.received_order(record_head, ledger_head) == Some(std::cmp::Ordering::Equal);
+        // From here every answer, a refusal as much as an offer, carries whether both reads
+        // were at one head, so a write landing between them is read again.
+        let no = |why| Ok((AllowanceResume::NotOffered(why), None, settled));
         // Service time is the highest the app has verified, so taken now it is at least the
         // time of the last read's verified answer: the active window, the periods and the
         // rolling usage are judged at it, and nothing is awaited between them and the commit
@@ -493,9 +536,12 @@ impl Paykit {
         // fails only where the ledger moved more than one own write past it, which the read
         // can't check step by step (`restored_behind`).
         let continues = !restored_behind(true, &current, &accepted.application, own);
-        if confirmed_since && !needs_resume_confirmation(&checkpoint, has_complete, continues) {
-            return no(Why::NotHeld);
-        }
+        // The ledger shown is judged before anything is answered from it: the rollback alarm
+        // above, then whether it is accepted as built on the version kept, here. Only then
+        // does a resume confirmed since the restore that still continues answer `NotHeld`,
+        // so an unauthorized write or one failing the successor checks answers
+        // `LedgerNotAccepted` after a confirmation too (Paykit spec 8.3, Last ledger version;
+        // Building on a version accepts it).
         let ledger = if current.revision == accepted.application.revision {
             accepted.ledger.clone()
         } else {
@@ -529,8 +575,23 @@ impl Paykit {
             }
             next
         };
+        if confirmed_since && !needs_resume_confirmation(&checkpoint, has_complete, continues) {
+            return no(Why::NotHeld);
+        }
+        // A ledger write this installation prepared before the backup, neither matched to the
+        // ledger shown nor refused, leaves usage unknown after any confirmation: no resume is
+        // offered, with or without a complete history (Paykit spec 8.3, Resuming the same
+        // executor). The check reads only local state.
+        let Some(applied) =
+            Box::pin(self.prepared_ledger(record, &accepted, &current, &exact_grant)).await?
+        else {
+            return no(Why::UsageNotEstablished);
+        };
         // What the confirmation keeps, checked as every later read checks it.
         let mut kept_checkpoint = checkpoint.clone();
+        // Resuming the same executor no longer applies once a confirmation is kept: every
+        // read decides on the confirmation from then on.
+        kept_checkpoint.same_executor = false;
         if current.revision != opening.ledger.revision {
             kept_checkpoint.later = Some(kept);
         }
@@ -588,17 +649,24 @@ impl Paykit {
             AllowanceResume::Offered(Box::new(offer)),
             Some(Prepared {
                 checkpoint: kept_checkpoint,
-                settled,
+                applied: applied.suffixes,
             }),
+            settled,
         ))
     }
 }
 
-/// Whether a method that declares `declaration` gives lasting own lookups: without them
-/// nothing would pay after a confirmation, as for an executor never restored, so no resume
-/// is offered (Paykit spec 8.3, Own lookups outside a restore).
-fn lasting_lookups(declaration: &crate::rail::RailDeclaration) -> bool {
-    declaration.history && declaration.history_retention_ms.is_none()
+/// Whether a method that declares `declaration` can resume an Allowance after a restore: it
+/// gives lasting own lookups, or the wallet supplies a complete history (`complete`), from
+/// which the restore read pays whatever the lookups' retention. Without either nothing would
+/// pay after a confirmation, as for an executor never restored, so no resume is offered and
+/// none is shown as needed (Paykit spec 8.3, Own lookups outside a restore; Resuming the same
+/// executor). The one answer the resume read, which passes the history it read, and
+/// [`Paykit::resume_needed`] and the Allowance view, which pass what the method declares
+/// ([`super::declares_complete_history`]), take.
+fn resume_possible(declaration: &crate::rail::RailDeclaration, complete: bool) -> bool {
+    let lasting_lookups = declaration.history && declaration.history_retention_ms.is_none();
+    lasting_lookups || complete
 }
 
 #[cfg(feature = "test-support")]
