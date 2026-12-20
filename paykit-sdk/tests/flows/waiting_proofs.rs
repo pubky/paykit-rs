@@ -4860,8 +4860,9 @@ async fn test_waiting_proofs_credit_elsewhere_leaves_a_pending_pick_until_its_ba
 #[tokio::test]
 async fn test_waiting_proofs_unanswered_proof_hides_no_statement_of_another() {
     // Alice's proof, carol's copy and dave's copy are of one settlement, on three
-    // endpoints. The method states carol paid, and can't say now of alice. Dave's proof is
-    // paid by another all the same, and a pick of it is refused: the proof the method can't
+    // endpoints. The method states carol paid, and can't say now of alice, whose proof is
+    // the earliest. A pick of dave's proof is refused and keeps nothing, and his proof is
+    // paid by another: the proof the method can't
     // answer for says nothing either way, and the others are still asked (Paykit spec 8.4,
     // "Who paid"). With carol's statement gone too, dave's proof waits on the method.
     let w = World::new();
@@ -4881,8 +4882,25 @@ async fn test_waiting_proofs_unanswered_proof_hides_no_statement_of_another() {
     copy_on_endpoint(&w, &shop, attempt, &w.carol, "btc-onchain").await;
     copy_on_endpoint(&w, &shop, attempt, &dave, "btc-lightning-bolt11").await;
     shop.receive(None).await.unwrap();
+    let before = shop.waiting_proofs().await.unwrap();
+    let dave_proof = before
+        .iter()
+        .find(|p| p.endpoint == endpoint("btc-lightning-bolt11"))
+        .map(|p| (p.record, p.sender, p.msg_id.clone()))
+        .unwrap();
     w.rail.set_paid_by_unanswered(w.alice_id(), true);
     w.rail.state_payer(&attempt, w.carol_id());
+    // The pick is asked first, before any listing could learn the statement: alice's proof,
+    // the earliest, goes unanswered, and carol's, a later one, states another sender.
+    let (record, sender, msg_id) = dave_proof;
+    let picked = shop
+        .pick_payer(&record, &sender, &msg_id, UserConfirmed::new())
+        .await;
+    assert!(
+        matches!(&picked, Err(e) if e.refusal() == Some(&Refusal::Rejected)),
+        "{picked:?}"
+    );
+    assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
     let waiting = shop.waiting_proofs().await.unwrap();
     let daves = waiting
         .iter()
@@ -4890,18 +4908,6 @@ async fn test_waiting_proofs_unanswered_proof_hides_no_statement_of_another() {
         .unwrap()
         .clone();
     assert_eq!(daves.wait, ProofWait::PaidByOther, "{waiting:?}");
-    let picked = shop
-        .pick_payer(
-            &daves.record,
-            &daves.sender,
-            &daves.msg_id,
-            UserConfirmed::new(),
-        )
-        .await;
-    assert!(
-        matches!(&picked, Err(e) if e.refusal() == Some(&Refusal::Rejected)),
-        "{picked:?}"
-    );
     w.rail.forget_payer(&attempt);
     let waiting = shop.waiting_proofs().await.unwrap();
     let daves = waiting
