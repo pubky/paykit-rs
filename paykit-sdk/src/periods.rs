@@ -1717,6 +1717,7 @@ impl Paykit {
             allowance_expires_at_ms: None,
             carrier: None,
             carrier_record: None,
+            read_limits: None,
             attempt_proof: None,
             failed_by_method: false,
             ask_method: false,

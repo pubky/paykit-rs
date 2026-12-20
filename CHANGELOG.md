@@ -73,6 +73,27 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - In the bindings, a late answer of the host's `pay` kept for an attempt no
   longer answers for that attempt once it is handed off again: the new call's
   own answer comes back or is kept in its place (Paykit spec 7.2).
+- A public payment keeps the time limits of every record of its payee app read again
+  after it was planned that still offers the same payload, one past its deadline by then
+  included: the soonest `expires_at` and the earliest `updated_at`. Only the record a
+  read uses for the app binds, and only under a certificate that may speak for the
+  payee, the checks of a record used but its time, and whose endpoints fit the read's
+  bound; a record the read refuses or doesn't use binds nothing, and nor does a pass of
+  the read that its last identity check discards. That check is made again after the
+  pass's write, and a pass found invalid then, or ended by an error, gives back the
+  limits it bound. Every pass keeps the records seen it judged, whatever ends it. A
+  user's confirmation of the payee's unconfirmed `identity.json` stands only for the
+  version it was given for: a staged attempt meeting another version the Dispatch hasn't
+  confirmed stays pending, and nothing read under that version binds it. Once the attempt is journaled they are
+  written in the commit that keeps the records seen; before that, they are carried in
+  memory into its first journal write. Every check, from the one before any read to the last one before the payment
+  method's call, judges them beside the planned record's own limits, so the payment is
+  never made past a deadline a verified record set, whatever a later record or
+  `record_max_age` says. A record only the service's time shows expired stays refused
+  with `destination` when the payee's `identity.json` or the record read again then
+  can't be confirmed. A
+  `no_destination` refusal names every other payee app the call could not read, as the
+  planning read's does (Paykit spec 4, 7.2).
 
 - A payment checks its request's payment deadline, by device clock and the
   highest verified service time, right before every handoff, a repeat

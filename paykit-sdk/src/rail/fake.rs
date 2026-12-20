@@ -69,6 +69,7 @@ struct Inner {
     payments: BTreeMap<AttemptId, Paid>,
     history_payer: Option<[u8; 32]>,
     complete_beside_retention: bool,
+    running_handoffs: Vec<AttemptId>,
     held_history_outcomes: BTreeMap<AttemptId, RailOutcome>,
     held_lookup_outcomes: BTreeMap<AttemptId, RailOutcome>,
     handoff_answers: BTreeMap<AttemptId, RailOutcome>,
@@ -181,6 +182,16 @@ impl FakeRail {
     /// The test wallet routes all of that payer's manual and automatic handoffs here.
     pub fn set_history_payer(&self, payer: [u8; 32]) {
         self.lock().history_payer = Some(payer);
+    }
+
+    /// Report the handoff of `key` as still being made by a running call, or no longer
+    /// ([`Rail::handoff_running`]).
+    pub fn set_handoff_running(&self, key: &AttemptId, running: bool) {
+        let mut inner = self.lock();
+        inner.running_handoffs.retain(|k| k != key);
+        if running {
+            inner.running_handoffs.push(*key);
+        }
     }
 
     /// Supply the payer's complete history ([`Rail::allowance_history`]) even while the
@@ -787,6 +798,10 @@ impl Rail for FakeRail {
         };
         drop(inner);
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn handoff_running(&self, idempotency_key: AttemptId) -> bool {
+        self.lock().running_handoffs.contains(&idempotency_key)
     }
 
     fn handoff_answer(&self, idempotency_key: AttemptId, maker: [u8; 16]) -> Option<RailOutcome> {

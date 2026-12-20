@@ -51,7 +51,7 @@ pub(crate) async fn held_json(app: &Paykit, key: &str) -> Value {
 }
 
 /// Put `value` at `key` of Paykit's state, as a store that holds it would serve it.
-async fn put(app: &mut Paykit, key: &str, value: &Value) {
+pub(crate) async fn put(app: &mut Paykit, key: &str, value: &Value) {
     app.app_mut()
         .protocol_commit(
             "paykit",

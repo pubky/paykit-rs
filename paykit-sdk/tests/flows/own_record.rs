@@ -1353,6 +1353,10 @@ impl paykit_sdk::Rail for ShiftingRail {
         self.fake.handoff_answer(idempotency_key, maker)
     }
 
+    fn handoff_running(&self, idempotency_key: paykit_lib::AttemptId) -> bool {
+        self.fake.handoff_running(idempotency_key)
+    }
+
     fn verify(
         &self,
         check: paykit_sdk::rail::ProofCheck,

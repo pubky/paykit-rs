@@ -161,6 +161,8 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     let bound = limit * STALE_AFTER;
     tokio::time::sleep(bound - limit - std::time::Duration::from_millis(1)).await;
     assert!(rail.flights().in_flight(&id.to_text()));
+    // The SDK asks no history while the call runs: the bindings say so themselves.
+    assert!(rail.handoff_running(id));
     assert!(matches!(
         within(rail.payment(id)).await,
         Err(paykit_sdk::rail::RailError::Unavailable(_))
@@ -173,6 +175,7 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     // the host is asked, and this one doesn't answer within the lookup's own limit.
     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     assert!(!rail.flights().in_flight(&id.to_text()));
+    assert!(!rail.handoff_running(id));
     assert!(matches!(
         within(rail.payment(id)).await,
         Err(RailError::Unavailable(_))

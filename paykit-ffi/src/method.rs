@@ -545,6 +545,14 @@ impl Rail for HostRail {
         self.flights.own_late(&attempt, &maker)?.into_rail().ok()
     }
 
+    /// The host's `pay` for this attempt still running is the handoff being made: its history
+    /// isn't asked meanwhile, and the SDK reads that as no word of the history, never as an
+    /// empty one (Paykit spec 7.2). A host can't say this: only the bindings' own record of the
+    /// calls in flight does.
+    fn handoff_running(&self, id: AttemptId) -> bool {
+        self.flights.in_flight(&id.to_text())
+    }
+
     fn allowance_history(
         &self,
         payer: [u8; 32],
