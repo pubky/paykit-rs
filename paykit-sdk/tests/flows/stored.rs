@@ -1321,10 +1321,12 @@ async fn test_stored_refused_unrequested_proof_credited_later() {
         matches!(outcome, paykit_sdk::PayOutcome::Paid { .. }),
         "{outcome:?}"
     );
-    // The proof's step is refused, and the app's first write of it.
+    // The writes that would open the proof's record are refused twice: the proof is kept,
+    // and opens its record once a write goes through.
     refuse_writes(&w.bob, 2);
     shop.receive(None).await.unwrap();
     assert!(shop.payee_activity().await.unwrap().is_empty());
+    shop.receive(None).await.unwrap();
     shop.receive(None).await.unwrap();
     let sales = shop.payee_activity().await.unwrap();
     assert_eq!(sales.len(), 1);
@@ -3026,7 +3028,7 @@ async fn test_stored_proof_from_another_identity_never_written_into_a_settlement
         .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
         .await;
     let proof = |from: &pubky_dispatch_client::testing::TestSigner| {
-        let body = paykit_lib::bodies::PaymentProof {
+        let paid = paykit_lib::bodies::PaymentProof {
             attempt_id: paykit_lib::AttemptId::generate().unwrap(),
             billing_period: None,
             payment_endpoint_identifier: crate::common::endpoint("btc-lightning-bolt12"),
@@ -3040,9 +3042,12 @@ async fn test_stored_proof_from_another_identity_never_written_into_a_settlement
                 .as_object()
                 .cloned()
                 .unwrap(),
+        };
+        // The method confirms alice's payment; carol's proof claims one it doesn't.
+        if from.identity().public() == w.alice_id() {
+            w.confirm_proof(&paid);
         }
-        .to_body(0)
-        .unwrap();
+        let body = paid.to_body(0).unwrap();
         w.inject(
             from,
             "wallet",

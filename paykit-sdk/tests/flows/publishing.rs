@@ -3793,7 +3793,7 @@ fn proof_naming(
     version: Option<paykit_sdk::ListVersion>,
     tx: &str,
 ) -> String {
-    let body = paykit_lib::bodies::PaymentProof {
+    let paid = paykit_lib::bodies::PaymentProof {
         attempt_id: paykit_lib::AttemptId::generate().unwrap(),
         billing_period: None,
         payment_endpoint_identifier: crate::common::endpoint("btc-lightning-bolt12"),
@@ -3807,9 +3807,9 @@ fn proof_naming(
             .as_object()
             .cloned()
             .unwrap(),
-    }
-    .to_body(0)
-    .unwrap();
+    };
+    w.confirm_proof(&paid);
+    let body = paid.to_body(0).unwrap();
     w.inject(
         &w.alice,
         "wallet",

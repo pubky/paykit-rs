@@ -786,6 +786,7 @@ fn test_resume_unavailable_maps_each_sdk_reason_to_its_own() {
         (Sdk::LedgerNotAccepted, Ffi::LedgerNotAccepted),
         (Sdk::HistoryUnreadable, Ffi::HistoryUnreadable),
         (Sdk::NoLastingLookups, Ffi::NoLastingLookups),
+        (Sdk::UsageNotEstablished, Ffi::UsageNotEstablished),
     ] {
         assert_eq!(Ffi::from(sdk), ffi);
     }

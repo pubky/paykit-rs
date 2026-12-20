@@ -171,8 +171,9 @@ pub struct AllowanceView {
     /// (Paykit spec 8.3, Resuming on confirmation): always where the restored state holds an
     /// earlier confirmation, and otherwise until a read verifies Resuming the same executor,
     /// with the wallet's complete history and the ledger's continuation. False for a payment
-    /// method without lasting history, which pays nothing automatically and for which no
-    /// resume is offered ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
+    /// method with neither lasting history nor a complete history that survives a restore,
+    /// which pays nothing automatically and for which no resume is offered
+    /// ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
     /// state and the method's declaration alone, so the host can show the step from the
     /// list; [`Paykit::allowance_resume`] says whether a resume is offered and shows its
     /// figures, and where Resuming the same executor holds it answers `NotHeld` and this
@@ -989,6 +990,20 @@ pub(crate) fn holds_pending_answer(
     Ok(cx.record_at(&key)?.is_some_and(|held| {
         replies::original_for(&held, &target, &key, &cx.identity(), reply).is_some()
     }))
+}
+
+impl Paykit {
+    /// [`holds_pending_answer`] outside a receive step, on this app's copy of the record.
+    pub(crate) async fn holds_pending_answer_now(&self, reply: &StoredMessage) -> Result<bool> {
+        let Some(id) = named_allowance(reply.body()) else {
+            return Err(PaykitError::corrupt());
+        };
+        let target = allowance_record_target(Collection::AllowanceProposals, &reply.sender(), id);
+        let key = self.app.record_key(&target)?;
+        Ok(self.app.shared_record(&key).await?.is_some_and(|held| {
+            replies::original_for(&held, &target, &key, &self.identity(), reply).is_some()
+        }))
+    }
 }
 
 /// The receive step can retire a reply before normal placement. A payer proposal
@@ -2737,10 +2752,11 @@ impl Paykit {
         for message in queue {
             batch = batch.queue(message);
         }
-        if let Some(stored) = held {
-            batch = crate::stored::holding(batch, stored);
-        }
-        match Box::pin(self.submit(batch)).await {
+        let submitted = match held {
+            Some(stored) => Box::pin(self.submit_holding(batch, stored)).await,
+            None => Box::pin(self.submit(batch)).await,
+        };
+        match submitted {
             Ok(_) => Ok(()),
             Err(error) if kept_as_written(&error, held.is_some()) => Ok(()),
             Err(error) => {

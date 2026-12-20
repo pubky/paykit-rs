@@ -105,6 +105,7 @@ mod stored;
 #[cfg(test)]
 mod testkit;
 mod timer;
+mod waiting;
 
 pub use activity::Role;
 pub use allowances::{AllowanceRole, AllowanceStatus, AllowanceView, SentAllowance};
@@ -159,6 +160,7 @@ pub use requests::{
 };
 pub use resend::{ResendSelection, RESEND_COOLDOWN_MS};
 pub use timer::Timer;
+pub use waiting::{ProofWait, WaitingProof};
 
 #[cfg(doctest)]
 #[doc = include_str!("../../docs/paykit-host-guide.md")]

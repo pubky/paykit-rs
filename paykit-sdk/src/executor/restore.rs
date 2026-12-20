@@ -402,6 +402,22 @@ fn confirmed_compaction_matches(unaccounted: &[u128], confirmed: Option<(u64, u1
     u64::try_from(unaccounted.len()).ok() == Some(count) && total == Some(spent)
 }
 
+/// What a read on the wallet's complete history establishes for a restored executor that
+/// holds no confirmation ([`Paykit::executor_base_on_history`]), named so a resume offer
+/// decides on the reason and never on a missing base alone.
+pub(super) enum HistoryBase {
+    /// The ledger's continuation verifies and usage is known: Resuming the same executor
+    /// holds, and no confirmation is needed.
+    Verified,
+    /// The ledger moved past the version the backup kept in a way the read can't follow
+    /// step by step ([`restored_behind`]): its user's confirmation takes it on.
+    Behind,
+    /// Usage can't be established: the history and the ledger don't reconcile, a preparation
+    /// is left unmatched, or a read can't be answered now. A confirmation would leave usage
+    /// unknown.
+    NotEstablished,
+}
+
 /// `read` with a restored executor's refusal for being behind its own ledger read as no base.
 fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<ReconciledLedger>> {
     match read {
@@ -702,22 +718,39 @@ impl Paykit {
         Box::pin(self.executor_ledger(record, source_kind, history, None)).await
     }
 
-    /// [`Self::executor_base`] for a full read on the wallet's complete history the caller
-    /// already read, `complete`: the read asks the method for nothing more, so one history
-    /// read decides (Paykit spec 8.3, Resuming the same executor).
+    /// What a full read on the wallet's complete history the caller already read,
+    /// `complete`, establishes for a restored executor that holds no confirmation: the read
+    /// asks the method for nothing more, so one history read decides (Paykit spec 8.3,
+    /// Resuming the same executor).
     pub(super) async fn executor_base_on_history(
         &mut self,
         record: &[u8; 32],
         complete: Vec<crate::rail::AllowanceHandoff>,
-    ) -> Result<Option<ReconciledLedger>> {
+    ) -> Result<HistoryBase> {
         let local = key::executor_checkpoint(record);
         let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
-            return Ok(None);
+            return Ok(HistoryBase::NotEstablished);
         };
-        not_resumed_as_none(
+        let read =
             Box::pin(self.executor_ledger(record, LedgerRead::Inventory, history, Some(complete)))
-                .await,
-        )
+                .await;
+        match read {
+            Ok(Some(_)) => Ok(HistoryBase::Verified),
+            Ok(None) => Ok(HistoryBase::NotEstablished),
+            // For a restored copy that holds no confirmation, read with a complete history,
+            // this refusal comes only from the ledger having moved past the version kept
+            // ([`restored_behind`]): the other refusals of this kind need a confirmation held
+            // or no complete history.
+            Err(error)
+                if error.refusal()
+                    == Some(&crate::Refusal::HeldForUser(
+                        crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                    )) =>
+            {
+                Ok(HistoryBase::Behind)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The executor's verified base for the Allowance at `record`, or none. An executor
@@ -1828,6 +1861,16 @@ impl Paykit {
                 // ([`confirmed_compaction_matches`]; Paykit spec 8.3, Resuming on
                 // confirmation; Paykit wire 5.5).
                 let confirmed_totals = this_allowance && resume.is_some_and(|(count, _)| count > 0);
+                // A transfer is never less than the amount requested, in its asset (Paykit
+                // wire 5.5): a rounded transfer below it binds nothing.
+                if confirmed_totals
+                    && signed_amount.is_some_and(|signed| {
+                        signed.asset != handoff.amount.asset
+                            || handoff.amount.value.scaled() < signed.value.scaled()
+                    })
+                {
+                    return Ok(None);
+                }
                 if signed_amount != Some(&handoff.amount) && !confirmed_totals {
                     let Some(obligation) = obligation.filter(|_| !this_allowance) else {
                         return Ok(None);
@@ -1855,8 +1898,13 @@ impl Paykit {
                     // The opening after the accepted ledger excludes lawful compaction
                     // before that checkpoint. A direct reservation successor only
                     // compacts existing final entries by the ordinary ledger rule.
+                    // The claim is read for the evidence it brings. One of an obligation a
+                    // confirmation counted spent that can't be reached is no read: the check
+                    // below runs on the evidence already held, and the confirmed totals answer
+                    // for the payment (Paykit spec 8.3, Resuming on confirmation).
                     if !reads.contains_key(&obligation) {
-                        let _ = self.app.read_claim(&obligation).await?;
+                        let counted = counted_obligations.contains(&obligation);
+                        let _ = claim_read_counted(&mut self.app, &obligation, counted).await?;
                     }
                     if self.app.shared_evidence().await?.ops.iter().any(|op| {
                         accepted.application.opening_after(

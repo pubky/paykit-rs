@@ -62,6 +62,9 @@ pub enum ResumeUnavailable {
     /// The payment method keeps no lasting history, so the Allowance can't pay
     /// automatically with it, restored or not: the user pays by hand.
     NoLastingLookups,
+    /// The Allowance's usage can't be established now, so a confirmation would leave it
+    /// unknown: try again later, pay by hand, or end the Allowance and authorize a new one.
+    UsageNotEstablished,
     /// A reason this version of the bindings doesn't know.
     Other,
 }
@@ -80,6 +83,7 @@ impl From<paykit_sdk::ResumeUnavailable> for ResumeUnavailable {
             R::LedgerNotAccepted => Self::LedgerNotAccepted,
             R::HistoryUnreadable => Self::HistoryUnreadable,
             R::NoLastingLookups => Self::NoLastingLookups,
+            R::UsageNotEstablished => Self::UsageNotEstablished,
             _ => Self::Other,
         }
     }

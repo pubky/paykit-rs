@@ -589,6 +589,26 @@ impl Paykit {
         Ok(self.read_activity(&request, held.as_ref()))
     }
 
+    /// Whether `bound`, the payee record at `target`, holds a verified credit: a receipt that
+    /// binds to its proof and, for a request or a Billing Period, to the signed request of
+    /// the request record it belongs to (Paykit spec 6, "Verified receipts"). The one test
+    /// of a credit every judgement of a settlement makes.
+    ///
+    /// # Errors
+    ///
+    /// A store failure reading the request record.
+    pub(crate) async fn verified_credit(
+        &self,
+        target: &ActivityTarget,
+        bound: &ActivityRecord,
+    ) -> Result<crate::receipts::ReceiptBinding> {
+        if bound.receipt.is_none() {
+            return Ok(crate::receipts::ReceiptBinding::Invalid);
+        }
+        let parent = self.payee_request_record(target, bound).await?;
+        Ok(crate::receipts::receipt_binding(bound, parent.as_ref()))
+    }
+
     /// The refusal of a credit whose period record's request record, held, doesn't open or
     /// bind (Paykit wire 5.3): a wait while its value is sealed under a scope key the app
     /// doesn't hold yet ([`crate::hold::awaits_key`]), a hold on that record while it doesn't

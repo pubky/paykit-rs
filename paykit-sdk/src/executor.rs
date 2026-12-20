@@ -63,11 +63,16 @@ struct Accounting {
 /// one that doesn't survive a restore, gives none without being asked
 /// ([`Rail::allowance_history`]).
 async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<AllowanceHandoff>>> {
-    let declaration = rail.declaration();
-    if !declaration.history || !declaration.history_survives_restore {
+    if !declares_complete_history(&rail.declaration()) {
         return Some(None);
     }
     rail.allowance_history(payer).await.ok()
+}
+
+/// Whether a method that declares `declaration` gives the payer's complete history across a
+/// restore ([`wallet_history`]): it keeps a history, and that history survives the restore.
+fn declares_complete_history(declaration: &crate::rail::RailDeclaration) -> bool {
+    declaration.history && declaration.history_survives_restore
 }
 
 /// A lookup's answer for one attempt, as a resume keeps it: the method's error for a lookup
