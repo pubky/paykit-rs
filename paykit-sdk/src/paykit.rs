@@ -826,6 +826,12 @@ pub struct Paykit {
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
+    /// Whether this handle's last receive read the feed and stopped early: what waits on a
+    /// read of the lists waits for the next receive ([`Paykit::read_lists_if_behind`]).
+    pub(crate) read_stopped: bool,
+    /// The method's answers about the waiting proofs, kept while a receive is under way
+    /// ([`crate::waiting::MethodAnswers`]).
+    pub(crate) method_answers: crate::waiting::AnswersCell,
     /// Whether the read of the lists in progress already left a raise unwritten: one read
     /// counts one try, however many raises it leaves unwritten ([`crate::floor::RaiseRetry`]).
     pub(crate) raise_tried_in_read: bool,
@@ -918,6 +924,8 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             lists_read_this_pass: false,
+            read_stopped: false,
+            method_answers: crate::waiting::AnswersCell::default(),
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
             raise_tried_at: std::sync::Mutex::new(None),
@@ -1543,6 +1551,11 @@ impl Paykit {
 
     async fn receive_inner(&mut self, wait: Option<u32>) -> Result<ReceiveSummary> {
         self.lists_read_this_pass = false;
+        self.read_stopped = false;
+        // The method is asked once per proof in this receive, by every pass and judgement in
+        // it. Its answers are forgotten when the receive ends, by the guard, even one dropped
+        // midway.
+        let _answers = self.begin_method_answers();
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         on_heap(|| self.after_read(read)).await
     }
@@ -1621,6 +1634,9 @@ impl Paykit {
         let keys_held_before = self.holds_scope_keys();
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
+        // The read imports the records other own apps wrote, and sends again the batches the
+        // client keeps: a credit may have changed (Paykit spec 8.4).
+        self.standing_changed();
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
         if received
@@ -1760,6 +1776,7 @@ impl Paykit {
         let duties = Box::pin(self.app.unacknowledged_events()).await?;
         let account_gone =
             account_gone(&report.events) || (report.stopped && account_gone(&duties));
+        self.read_stopped = report.stopped;
         // The duty events about stored entries and divergent records are taken before
         // anything returns, so that once the host acknowledges what this report showed none
         // is lost: only the SDK's own marks and notes are kept here, and nothing is written at
@@ -1905,26 +1922,40 @@ impl Paykit {
         // only this side of the read can make (`marks::LostOwed`).
         on_heap(|| self.settle_lost_owed()).await?;
         on_heap(|| self.forget_blocked_pairs()).await?;
-        let mut resend_refused = None;
-        let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
+        // The markers of batches the client no longer keeps go (`stored.rs`): a proof whose
+        // opening batch the read dropped is then judged again below, as any.
+        on_heap(|| self.sweep_batch_markers()).await?;
         // A higher floor or a divergence the reads showed is kept (`crate::floor`). The
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
         on_heap(|| self.keep_held_floor()).await?;
         // A loss followed in this read is told as at a load (`crate::loss`).
         on_heap(|| self.tell_identity_notices()).await?;
-        if !on_heap(|| self.payer_waits(keys)).await? {
+        let payer_waits = on_heap(|| self.payer_waits(keys)).await?;
+        if !payer_waits {
             on_heap(|| self.sweep_floor()).await?;
         }
         // The replies and period details kept for requests whose record wasn't held yet,
         // unless the payer's side waits (`Paykit::payer_waits`), as above; each record they
-        // go into that is absent while its side isn't listed waits on its own. The messages
-        // kept over divergent records whose user has confirmed them, a list to its held list,
-        // are placed next (`divergent.rs`).
-        if !on_heap(|| self.payer_waits(keys)).await? {
+        // go into that is absent while its side isn't listed waits on its own. The proofs
+        // of payments without a request that may open their records open first. The
+        // messages kept over divergent records whose user has confirmed them, a list to its
+        // held list, are placed next (`divergent.rs`).
+        if !payer_waits {
             on_heap(|| self.place_kept_replies()).await?;
             on_heap(|| self.place_divergent_writes()).await?;
         }
+        // Only then a pool of kept replies over its bounds comes back within them, so no
+        // reply that goes into its record in this receive is dropped for them; the picks
+        // and pick notices of the proofs it or the read's admission dropped end, which the
+        // pass above made only if it ran; and what was dropped is asked for in this receive
+        // (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid").
+        let trimmed = on_heap(|| self.keep_replies_in_bounds()).await?;
+        if trimmed || payer_waits {
+            on_heap(|| self.end_stale_picks()).await?;
+        }
+        let mut resend_refused = None;
+        let marked = on_heap(|| self.ask_on_marks(&mut resend_refused)).await?;
         // Lists held over a `payment_lists` record that didn't read, once it reads.
         on_heap(|| self.place_held_lists()).await?;
         // The counterparties' Allowance ends kept as stops go into their records, with their
@@ -1936,9 +1967,6 @@ impl Paykit {
         on_heap(|| self.confirm_consents_again()).await?;
         on_heap(|| self.sweep_consents()).await?;
         on_heap(|| self.sweep_notice_targets()).await?;
-        // The markers of batches of kept messages' writes the client no longer keeps
-        // (`stored.rs`).
-        on_heap(|| self.sweep_held_writes()).await?;
         let applied = report
             .events
             .iter()

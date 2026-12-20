@@ -90,6 +90,7 @@ struct Inner {
     /// Reads of the complete history still answered before every later one fails.
     history_reads_left: Option<u64>,
     unavailable_lookups: Vec<AttemptId>,
+    unanswered_payers: Vec<[u8; 32]>,
     refused_lookups: Vec<AttemptId>,
     makers: Vec<(AttemptId, [u8; 16])>,
     lookups: Vec<AttemptId>,
@@ -104,6 +105,13 @@ struct Inner {
     proof_checks: Vec<ProofCheck>,
     transfer_amount: Option<Option<PaymentAmount>>,
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
+    stated_payers: BTreeMap<AttemptId, [u8; 32]>,
+    stated_once: BTreeMap<AttemptId, [u8; 32]>,
+    /// By attempt: the payer stated from the answer numbered here on.
+    stated_from: BTreeMap<AttemptId, ([u8; 32], usize)>,
+    /// By attempt: how many times who paid was asked.
+    paid_by_asked: BTreeMap<AttemptId, usize>,
+    states_no_payer: bool,
     /// Run when the next history lookup is made, before it answers.
     during_next_lookup: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -131,6 +139,52 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl FakeRail {
+    /// State that `payer` paid the payment of `key` ([`Rail::paid_by`]), which the rail
+    /// answers only once its declaration says it states who paid.
+    pub fn state_payer(&self, key: &AttemptId, payer: [u8; 32]) {
+        self.lock().stated_payers.insert(*key, payer);
+    }
+
+    /// State that `payer` paid the payment of `key` for one answer naming `payer` only, then
+    /// state as if never told ([`FakeRail::state_payer`]).
+    pub fn state_payer_once(&self, key: &AttemptId, payer: [u8; 32]) {
+        self.lock().stated_once.insert(*key, payer);
+    }
+
+    /// State that `payer` paid the payment of `key` ([`FakeRail::state_payer`]) from the
+    /// `answer`th time who paid is asked on ([`FakeRail::paid_by_asked`]), counted from 1.
+    pub fn state_payer_from(&self, key: &AttemptId, payer: [u8; 32], answer: usize) {
+        self.lock().stated_from.insert(*key, (payer, answer));
+    }
+
+    /// How many times who paid the payment of `key` was asked ([`Rail::paid_by`]).
+    pub fn paid_by_asked(&self, key: &AttemptId) -> usize {
+        self.lock().paid_by_asked.get(key).copied().unwrap_or(0)
+    }
+
+    /// Stop stating who paid the payment of `key` ([`FakeRail::state_payer`]): it is
+    /// answered as if never told.
+    pub fn forget_payer(&self, key: &AttemptId) {
+        self.lock().stated_payers.remove(key);
+    }
+
+    /// Make every question of whether `sender` paid ([`Rail::paid_by`]) fail as the method
+    /// unavailable now, until `unanswered` is false again.
+    pub fn set_paid_by_unanswered(&self, sender: [u8; 32], unanswered: bool) {
+        let mut inner = self.lock();
+        inner.unanswered_payers.retain(|s| *s != sender);
+        if unanswered {
+            inner.unanswered_payers.push(sender);
+        }
+    }
+
+    /// Whether the rail states no sender as who paid, for a payment no
+    /// [`FakeRail::state_payer`] names. By default it states the sender of any proof of a
+    /// payment it confirms.
+    pub fn state_no_payer(&self, none: bool) {
+        self.lock().states_no_payer = none;
+    }
+
     /// A rail where every payment succeeds unless told otherwise.
     pub fn new() -> Self {
         Self {
@@ -480,6 +534,31 @@ impl FakeRail {
         self.lock().next_proof = Some(proof);
     }
 
+    /// Show a payment made outside this rail as one the method confirms: of `amount` to
+    /// `endpoint_id`, under `key`, with `proof`, as a payer's proof without a request states
+    /// it (Paykit spec 8.4, "Opened once verified").
+    pub fn confirm_payment(
+        &self,
+        key: &AttemptId,
+        endpoint_id: &PaymentEndpointIdentifier,
+        amount: PaymentAmount,
+        proof: Map<String, Value>,
+    ) {
+        let paid_at = self.now();
+        let paid = RailPaid::new(proof);
+        self.lock().payments.insert(
+            *key,
+            Paid {
+                endpoint: endpoint_id.as_str().to_owned(),
+                amount,
+                outcome: RailOutcome::Paid(match paid_at {
+                    Some(ms) => paid.with_paid_at_ms(ms),
+                    None => paid,
+                }),
+            },
+        );
+    }
+
     /// Finish a payment left in flight: paid or failed.
     pub fn settle(&self, key: &AttemptId, paid: bool) {
         let now = self.now();
@@ -637,6 +716,7 @@ impl Rail for FakeRail {
             .with_idempotent(inner.idempotent)
             .with_history(true)
             .with_history_survives_restore(true)
+            .with_states_payer(true)
     }
 
     fn transfer(
@@ -899,6 +979,46 @@ impl Rail for FakeRail {
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
         fake_settlement_id(proof)
+    }
+
+    fn paid_by(
+        &self,
+        check: ProofCheck,
+        sender: [u8; 32],
+    ) -> BoxFuture<'_, Result<bool, RailError>> {
+        // A payment with no stated payer was made by whoever sends its proof, unless the
+        // rail was told it states no one ([`FakeRail::state_no_payer`]).
+        let mut inner = self.lock();
+        if inner.unanswered_payers.contains(&sender) {
+            drop(inner);
+            return Box::pin(async {
+                Err(RailError::Unavailable(
+                    "the method can't say now who paid".into(),
+                ))
+            });
+        }
+        let asked = inner.paid_by_asked.entry(check.attempt_id).or_insert(0);
+        *asked += 1;
+        let asked = *asked;
+        if let Some((payer, from)) = inner.stated_from.get(&check.attempt_id).copied() {
+            if asked >= from {
+                inner.stated_from.remove(&check.attempt_id);
+                inner.stated_payers.insert(check.attempt_id, payer);
+            }
+        }
+        let stated = if let Some(once) = inner.stated_once.get(&check.attempt_id).copied() {
+            if once == sender {
+                inner.stated_once.remove(&check.attempt_id);
+            }
+            once == sender
+        } else {
+            match inner.stated_payers.get(&check.attempt_id) {
+                Some(payer) => *payer == sender,
+                None => !inner.states_no_payer,
+            }
+        };
+        drop(inner);
+        Box::pin(async move { Ok(stated) })
     }
 }
 
