@@ -7370,10 +7370,11 @@ async fn test_blocked_return_kept_floor_write_refused_later_leaves_requests_auto
 
 #[tokio::test]
 async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settled() {
-    // Paykit wire 5.6, Rewriting the floor: the wallet's unblock goes unanswered, so the
-    // client keeps its raise, built before a later request opened. The request is held from
-    // automatic payment while the raise is kept, and once the raise applies it is marked for
-    // payment by hand: the raise must not answer its check.
+    // Paykit wire 5.6, Rewriting the floor and Raising: the wallet's unblock goes unanswered,
+    // so the client keeps its raise, built before a later request opened. The request is held
+    // from automatic payment while the raise is kept. Once the raise applies, the ordinary
+    // check against the floor it wrote decides: the request, dated before that floor plus the
+    // tolerance, is marked for payment by hand.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -7402,6 +7403,49 @@ async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settl
     assert!(
         still_kept && held.is_err() && manual_only && w.rail.all_executions().is_empty(),
         "kept {kept:?}, still kept {still_kept}, {held:?}, manual_only {manual_only}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_request_past_a_kept_raise_paid_once_it_applies() {
+    // Paykit wire 5.6, Raising and Rewriting the floor: the wallet's unblock goes unanswered,
+    // so the client keeps its raise. A request signed past the floor that raise writes, plus
+    // the tolerance, opens while it is kept, and is held meanwhile. The raise then applies
+    // without lowering the floor, so the ordinary check decides: the request is paid
+    // automatically.
+    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    unanswer_next(&w);
+    let kept = wallet.unblock(&w.carol_id()).await;
+    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    unanswer_next(&w);
+    let _ = wallet.receive(None).await;
+    let held = wallet
+        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    let floor = shared_floor(&wallet).await;
+    let (manual_only, paid) = automatic_outcome(&mut wallet, &later).await;
+    assert!(
+        held.is_err() && floor.is_some() && !manual_only && paid.is_ok(),
+        "kept {kept:?}, held {held:?}, floor {floor:?}, manual_only {manual_only}, {paid:?}"
     );
 }
 

@@ -2079,8 +2079,12 @@ impl Paykit {
         }
         self.send_outbox().await?;
         // A kept own floor write the outbox's resends ended unapplied leaves its marker; it is
-        // cleared here, as the client no longer keeps the batch ([`Paykit::floor_write_is_kept`]).
-        self.floor_write_is_kept().await?;
+        // cleared here, as the client no longer keeps the batch ([`Paykit::floor_write_is_kept`]),
+        // and the records opened while it was kept learn what became of it here, not only at
+        // the next read ([`Paykit::resolve_floor_waits`]).
+        if !self.floor_write_is_kept().await? {
+            self.resolve_floor_waits().await?;
+        }
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
