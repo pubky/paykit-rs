@@ -21,7 +21,7 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use super::checkpoint::{
     ledger_target, needs_resume_confirmation, ExecutorCheckpoint, ExecutorHistory,
 };
-use super::restore::{restored_behind, LedgerRead};
+use super::restore::restored_behind;
 use super::wallet_history;
 use crate::allowances::allowance_target;
 use crate::state::{key, Tx};
@@ -289,10 +289,13 @@ impl Paykit {
             .local_get::<ExecutorHistory>(&key::executor_checkpoint(&view.record))
             .await?
             .is_some_and(|history| {
-                history
-                    .0
-                    .iter()
-                    .any(|c| needs_resume_confirmation(c, c.same_executor && survives))
+                history.0.iter().any(|c| {
+                    // Locally, a resume confirmed since the restore, or Resuming the same
+                    // executor kept by the read that verified it, still continues.
+                    let continues =
+                        c.same_executor || c.resumed.as_ref().is_some_and(|r| r.current);
+                    needs_resume_confirmation(c, survives, continues)
+                })
             }))
     }
 
@@ -321,7 +324,12 @@ impl Paykit {
         else {
             return no(Why::NoExecutorState);
         };
-        if !history.0.iter().any(|copy| copy.restored) {
+        // A copy never restored needs nothing, whatever the history and the continuation.
+        if history
+            .0
+            .iter()
+            .all(|copy| !needs_resume_confirmation(copy, false, false))
+        {
             return no(Why::NotHeld);
         }
         // Judged on the record and the own identity.json first: after a provider loss the
@@ -340,34 +348,33 @@ impl Paykit {
             return no(Why::NoExecutorState);
         };
         let checkpoint = Box::pin(self.finish_executor_grant(record, source, &opening)).await?;
-        if !checkpoint.restored {
-            return no(Why::NotHeld);
-        }
-        // Confirmed since the last restore: asked again only where the ledger moved more
-        // than one own write past the version kept then, which the read can't check step by
-        // step (`restored_behind`); anything else has nothing to confirm.
-        let again = checkpoint.resumed.as_ref().is_some_and(|r| r.current);
-        // A complete history the wallet supplies but can't read offers none.
+        // Whether a confirmation is needed is `needs_resume_confirmation`'s answer alone, on
+        // one read of the wallet's history: a complete history it supplies but can't read
+        // offers none (Paykit spec 8.3, Resuming on confirmation).
         let complete = match wallet_history(&*self.rail, self.identity()).await {
-            Some(Some(_)) => true,
+            Some(Some(complete)) => Some(complete),
             None => return no(Why::HistoryUnreadable),
-            Some(None) => false,
+            Some(None) => None,
         };
-        if !lasting_lookups(&self.rail.declaration()) {
-            return no(Why::NoLastingLookups);
-        }
-        // With no confirmation held, Resuming the same executor needs none where it holds:
-        // an ordinary read takes the complete history and accepts the continuation from the
-        // checkpoint, or doesn't, and then the offer is made. A restored state that holds a
-        // confirmation is asked again, complete history or not (Paykit spec 8.3, Resuming on
-        // confirmation; `needs_resume_confirmation`).
-        if complete
-            && checkpoint.resumed.is_none()
-            && Box::pin(self.executor_base(record, LedgerRead::Inventory))
-                .await?
-                .is_some()
+        let has_complete = complete.is_some();
+        // With no confirmation held, whether the continuation verifies is what an ordinary
+        // read on that same history finds, as a payment would; nothing more is asked of the
+        // method. A resume confirmed since the restore is judged on the ledger read below.
+        let same_executor = match complete {
+            Some(complete) if checkpoint.restored && checkpoint.resumed.is_none() => {
+                Box::pin(self.executor_base_on_history(record, complete))
+                    .await?
+                    .is_some()
+            }
+            _ => false,
+        };
+        let confirmed_since = checkpoint.resumed.as_ref().is_some_and(|r| r.current);
+        if !confirmed_since && !needs_resume_confirmation(&checkpoint, has_complete, same_executor)
         {
             return no(Why::NotHeld);
+        }
+        if !lasting_lookups(&self.rail.declaration()) {
+            return no(Why::NoLastingLookups);
         }
         let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
             return no(Why::NoExecutorState);
@@ -436,7 +443,11 @@ impl Paykit {
         let own = |op: &pubky_dispatch_core::ops::OpBody| {
             op.app_id == Some(self.app_id()) && op.conditions.contains(&exact_grant)
         };
-        if again && !restored_behind(true, &current, &accepted.application, own) {
+        // Confirmed since the last restore: the continuation from the version kept then
+        // fails only where the ledger moved more than one own write past it, which the read
+        // can't check step by step (`restored_behind`).
+        let continues = !restored_behind(true, &current, &accepted.application, own);
+        if confirmed_since && !needs_resume_confirmation(&checkpoint, has_complete, continues) {
             return no(Why::NotHeld);
         }
         let ledger = if current.revision == accepted.application.revision {

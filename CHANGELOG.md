@@ -44,7 +44,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   that holds a confirmation asks again also where the wallet supplies a
   complete history, and a restore without one is offered a resume wherever
   the history is complete but the ledger's continuation can't be verified.
-  An attempt or obligation a confirmation counted spent is never handed off
+  The offer decides on one read of the wallet's history, and a history that
+  can't be read offers none. `resume_needed` turns true again once a read no
+  longer verifies a restore resumed without a confirmation. An attempt or obligation a confirmation counted spent is never handed off
   automatically again, whatever the payment method declares (Paykit spec
   8.3, Resuming on confirmation; Resuming the same executor; 7.2, What a
   restore loses).
