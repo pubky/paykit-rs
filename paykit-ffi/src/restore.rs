@@ -143,7 +143,7 @@ impl WalletHost {
                     .await?;
                     // Before anything can send them, at a restore in place too, where the
                     // restore holds no message both stores still owe.
-                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
+                    crate::reconcile::withdraw_swap_commits(&mut app, true).await?;
                     app
                 } else {
                     Paykit::restore(

@@ -23,6 +23,7 @@ mod refusal;
 mod self_enroll;
 use crate::fixture_signer as signer;
 mod storage;
+mod swap;
 mod wallet;
 
 type TestResult = Result<(), Box<dyn Error>>;
