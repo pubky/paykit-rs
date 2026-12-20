@@ -1647,8 +1647,8 @@ impl Paykit {
         let target = floor_target(&self.identity());
         let key = self.app.record_key(&target)?;
         let held = self.app.shared_record(&key).await?;
-        // A floor read known settles the waiting checks by their dates; one that needs
-        // rewriting settles them all ([`Paykit::settle_floor_checks`]).
+        // A floor read known settles the waiting checks by their dates, with the write; one
+        // that needs rewriting holds them all, before it ([`Paykit::settle_floor_checks`]).
         let known = matches!(shared, SharedFloor::Known(_));
         let (floor, to) = match (shared, to_ms) {
             (SharedFloor::Rewrite(floor), _) => {
@@ -1695,7 +1695,8 @@ impl Paykit {
             .app
             .record_op(&target, Some(&raised.to_json()?), Vec::new())
             .await?;
-        // The waiting checks against the floor are settled in the same batch
+        // The waiting checks against the floor are settled: under a floor that needs
+        // rewriting, at once, before the write; under a known one, in the same batch
         // ([`Paykit::settle_floor_checks`]).
         let settled = self.settle_floor_checks(known.then_some(to)).await?;
         // A batch the client keeps unanswered is marked (`fb`) until it settles, whichever own
@@ -1988,25 +1989,27 @@ impl Paykit {
         })))
     }
 
-    /// The local writes that settle, in an own write of the floor, the request records a read
-    /// opened that still wait for their check against the floor (`fo/`): each one taken as
-    /// dated before the floor has its note moved to `fh/`, which withholds its automatic
-    /// handoff ([`Paykit::floor_holds_read`]) until the next check marks it `manual_only`
+    /// Settle, for an own write of the floor, the request records a read opened that still
+    /// wait for their check against the floor (`fo/`): each one taken as dated before the
+    /// floor has its note moved to `fh/`, which withholds its automatic handoff
+    /// ([`Paykit::floor_holds_read`]) until the next check marks it `manual_only`
     /// ([`Paykit::sweep_floor`]). Every own floor write builds its batch in
-    /// [`Paykit::floor_batch`], which adds these.
+    /// [`Paykit::floor_batch`], which calls this first.
     ///
     /// When the floor read for the write needs rewriting (`to_ms` `None`), every waiting note
-    /// is taken as dated before it, so no write of this app can turn a check that waits on a
-    /// floor not known into one against the floor it wrote (Paykit wire 5.6, Rewriting the
-    /// floor). When it is known, each note is judged as the check after a read judges it
-    /// ([`floor_note_marks`]), against the higher of the floor held and `to_ms`, the floor
-    /// the write writes, with the raises this app owes: a request dated before it is settled,
-    /// and any other note stays for that check, the one place a note ends with its request
-    /// left payable. A record whose base changed, or that doesn't read, is settled as dated
-    /// before the floor. Nothing waits: the write goes, and a request settled is left for the
-    /// user.
+    /// is taken as dated before it (Paykit wire 5.6, Rewriting the floor), whether or not the
+    /// write then applies, so no write of this app can turn a check that waits on a floor not
+    /// known into one against the floor it wrote. Those moves are committed here, before the
+    /// write is sent, so a backup taken while its answer is lost carries them; the batch
+    /// carries none. When the floor is known, each note is judged as the check after a read
+    /// judges it ([`floor_note_marks`]), against the higher of the floor held and `to_ms`, the
+    /// floor the write writes, with the raises this app owes: the moves of the requests dated
+    /// before it are returned for the batch, which settles them only if it applies, and any
+    /// other note stays for that check, the one place a note ends with its request left
+    /// payable. A record whose base changed, or that doesn't read, is settled as dated before
+    /// the floor. Nothing waits: the write goes, and a request settled is left for the user.
     async fn settle_floor_checks(
-        &self,
+        &mut self,
         to_ms: Option<u64>,
     ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>> {
         let opened = self.local_scan::<bool>(key::FLOOR_OPENED).await?;
@@ -2036,6 +2039,12 @@ impl Paykit {
                 &format!("{}{rest}", key::FLOOR_HELD),
                 &true,
             )?);
+        }
+        if to_ms.is_none() && !writes.is_empty() {
+            self.app
+                .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                .await?;
+            return Ok(Vec::new());
         }
         Ok(writes)
     }
