@@ -247,7 +247,7 @@ impl DivergentMark {
     }
 
     /// The mark's collection; a mark is read only bound, so it names one of Paykit's, never
-    /// `block_floor`, whose divergence is held for good with no mark (`crate::floor`).
+    /// `block_floor`, whose divergence is kept with no mark and rewritten (`crate::floor`).
     fn collection(&self) -> Result<Collection> {
         Collection::from_name(&self.collection)
             .filter(|collection| *collection != Collection::BlockFloor)
@@ -575,8 +575,8 @@ impl Pause {
 
 /// The collections whose records the load's sweep and [`Paykit::divergent_records`] look at:
 /// every collection of Paykit's (`Collection::ALL`), `allowance_ledgers` included (Paykit
-/// spec 6), but `block_floor`, whose divergence is held for good rather than paused for the
-/// user (`crate::floor`, Paykit wire 5.6).
+/// spec 6), but `block_floor`, whose divergence is kept and rewritten rather than paused for
+/// the user (`crate::floor`, Paykit wire 5.6, Rewriting the floor).
 fn divergent_collections() -> impl Iterator<Item = &'static str> {
     Collection::ALL
         .into_iter()
@@ -1343,7 +1343,8 @@ impl Paykit {
     /// Take the view of `held`, keeping the mark it sets, and tell what it allows.
     pub(crate) async fn pause_of(&mut self, held: &SharedRecord) -> Result<Pause> {
         if held.collection == Collection::BlockFloor.name() {
-            // No mark the user could confirm: the floor's divergence is held for good.
+            // No mark the user could confirm: the floor's divergence is kept, and the floor is
+            // rewritten (Paykit wire 5.6, Rewriting the floor).
             self.keep_floor_view(held, false).await?;
             return Ok(Pause::default());
         }

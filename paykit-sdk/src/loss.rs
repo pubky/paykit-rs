@@ -271,6 +271,42 @@ fn window_writes(
     Ok(writes)
 }
 
+/// This app's loss bound (Paykit wire 5.6, Rewriting the floor), the one rule every reader
+/// uses: for an app that has followed a loss (a bound kept in `kept`, or `following`, the
+/// client's view of the loss it follows now), the later of every bound it has: the one kept,
+/// the one the window it keeps gives (`window`), whatever raised that window, and the one
+/// `following` gives ([`LossBoundary::bound_ms`]). `None` at an app that has followed none, as
+/// one added after the loss, whose own window covers what the loss may hide (Paykit spec 7.3).
+/// [`crate::floor::BOUND_UNKNOWN`] while the declaration time of the window kept or the loss
+/// followed isn't known.
+pub(crate) fn loss_bound_of(
+    kept: &crate::floor::FloorKept,
+    window: Option<&LossBoundary>,
+    following: Option<&LossBoundary>,
+) -> Option<u64> {
+    if bound_unknown(window) || bound_unknown(following) {
+        return Some(crate::floor::BOUND_UNKNOWN);
+    }
+    if kept.loss_bound_ms.is_none() && following.is_none() {
+        return None;
+    }
+    kept.loss_bound_ms
+        .max(window.and_then(LossBoundary::bound_ms))
+        .max(following.and_then(LossBoundary::bound_ms))
+}
+
+/// `floor` with its loss bound raised to the one `window` gives, at an app that keeps a bound
+/// (it followed a loss): every write that widens the window it keeps writes this in the same
+/// commit, so the bound kept is never below the window kept (Paykit wire 5.6, Rewriting the
+/// floor). `None` when that changes nothing, or at an app that keeps no bound.
+pub(crate) fn raised_bound(
+    floor: crate::floor::FloorKept,
+    window: &LossBoundary,
+) -> Option<crate::floor::FloorKept> {
+    floor.loss_bound_ms.is_some().then_some(())?;
+    bound_kept(floor, window)
+}
+
 /// What the app keeps of the floor once it follows the loss at `boundary`, the one window it
 /// keeps then, over `floor`, kept before: its loss bound, which never goes down (Paykit wire
 /// 5.6, Rewriting the floor). `None` when that changes nothing.
@@ -611,11 +647,15 @@ impl Paykit {
         }
         let kept = self.local_get::<LossBoundary>(key::LOSS_BOUNDARY).await?;
         let recorded = self.local_get::<u64>(key::LOSS_RECORDED).await?;
-        let writes = writes_over(
-            kept,
-            recorded,
-            LossBoundary::added_after(generation, first_ms),
-        )?;
+        let added = LossBoundary::added_after(generation, first_ms).over(kept.as_ref());
+        let mut writes = writes_over(kept, recorded, added)?;
+        // An app that followed an earlier loss keeps a bound: the wider window raises it in
+        // the same commit ([`raised_bound`]). One that followed none keeps no bound.
+        if !writes.is_empty() {
+            if let Some(after) = raised_bound(self.floor_kept().await?, &added) {
+                writes.push(after.write()?);
+            }
+        }
         self.app
             .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
             .await?;
@@ -923,6 +963,72 @@ mod tests {
             created_at_ms,
             accepted_at,
         )
+    }
+
+    #[test]
+    fn test_loss_bound_of_takes_every_window_kept() {
+        let window = |declared_at_ms, uncertain_until_ms| LossBoundary {
+            generation: 2,
+            declared_at_ms,
+            uncertain_until_ms,
+        };
+        let with_bound = |bound| crate::floor::FloorKept {
+            loss_bound_ms: Some(bound),
+            ..Default::default()
+        };
+        let wide = window(1_000, 10_000_000);
+        let wide_bound = wide.bound_ms().unwrap();
+        // A bound kept below the window kept rises to the window's.
+        assert_eq!(
+            loss_bound_of(&with_bound(5), Some(&wide), None),
+            Some(wide_bound)
+        );
+        // One above it stays.
+        assert_eq!(
+            loss_bound_of(&with_bound(wide_bound + 1), Some(&wide), None),
+            Some(wide_bound + 1)
+        );
+        // The loss followed counts too.
+        assert_eq!(
+            loss_bound_of(&crate::floor::FloorKept::default(), None, Some(&wide)),
+            Some(wide_bound)
+        );
+        // An app that followed no loss keeps none, whatever window it keeps.
+        assert_eq!(
+            loss_bound_of(&crate::floor::FloorKept::default(), Some(&wide), None),
+            None
+        );
+        // An unknown declaration holds.
+        assert_eq!(
+            loss_bound_of(&with_bound(5), Some(&window(0, 10)), None),
+            Some(crate::floor::BOUND_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn test_loss_raised_bound_only_at_an_app_that_keeps_one() {
+        let wide = LossBoundary {
+            generation: 2,
+            declared_at_ms: 1_000,
+            uncertain_until_ms: 10_000_000,
+        };
+        let kept = crate::floor::FloorKept {
+            loss_bound_ms: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            raised_bound(kept, &wide).and_then(|after| after.loss_bound_ms),
+            wide.bound_ms()
+        );
+        assert_eq!(
+            raised_bound(crate::floor::FloorKept::default(), &wide),
+            None
+        );
+        let above = crate::floor::FloorKept {
+            loss_bound_ms: wide.bound_ms(),
+            ..Default::default()
+        };
+        assert_eq!(raised_bound(above, &wide), None);
     }
 
     #[test]

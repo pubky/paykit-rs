@@ -936,6 +936,77 @@ async fn floor_holds_a_new_request(w: &World, app: &mut Paykit, shop: &mut Payki
     assert_eq!(executions(w), before);
 }
 
+/// The loss bound `app` keeps (`fk`), if any.
+async fn bound_kept(app: &Paykit) -> Option<u64> {
+    let bytes = app.app().protocol_get("paykit", b"fk").await.unwrap()?;
+    let kept: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    kept["d"]["loss_bound_ms"].as_u64()
+}
+
+/// Whether the loss bound `app` keeps, if it keeps one, is at least the end of the window it
+/// keeps plus the tolerance (Paykit wire 5.6, Rewriting the floor).
+async fn bound_covers_the_window(app: &Paykit) -> Result<(), String> {
+    let Some(bound) = bound_kept(app).await else {
+        return Ok(());
+    };
+    let window = kept_loss(app).await;
+    let least = window.uncertain_until_ms() + CLOCK_TOLERANCE_MS;
+    if bound < least {
+        return Err(format!("bound {bound} below {least}, window {window:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
+    // Paykit wire 5.6, Rewriting the floor: the loss bound is the later of every end of a
+    // window kept plus the tolerance and the declaration plus the widest window, whatever
+    // raised the window. The wallet followed a first loss and keeps a bound. Restored after
+    // a second loss, on a fresh device or in place over the installation, every window it
+    // keeps then raises the bound with it.
+    let mut failures = Vec::new();
+    for in_place in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        follow_loss(&mut wallet).await;
+        assert!(bound_kept(&wallet).await.is_some());
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        w.clock.advance_ms(10 * 60_000);
+        declare_second_loss(&w);
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(
+                &w.alice,
+                if in_place {
+                    Arc::clone(&storage)
+                } else {
+                    store()
+                },
+            ),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        if let Err(failure) = bound_covers_the_window(&restored).await {
+            failures.push(format!("in place {in_place}, restored: {failure}"));
+        }
+        for step in 0..4 {
+            let _ = restored.receive(None).await;
+            crate::common::finish_listing(&mut restored).await;
+            if let Err(failure) = bound_covers_the_window(&restored).await {
+                failures.push(format!("in place {in_place}, receive {step}: {failure}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 #[tokio::test]
 async fn test_floor_rewrite_in_place_restore_keeps_the_recorded_loss_and_its_window() {
     // Paykit spec 7.3: the recorded loss and the window an app keeps never move earlier,

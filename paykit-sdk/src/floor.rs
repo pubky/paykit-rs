@@ -818,12 +818,12 @@ fn floor_state_of(held: Option<&SharedRecord>, condition: &Condition) -> RaiseId
 
 /// What the app keeps of the floor once the client takes `observation`, a readable write of
 /// the floor record, in the commit that takes it (Paykit wire 5.6, Seen floor and
-/// permanence): the floor seen with its generation, and a divergence it ends. `None` for a
-/// record that isn't this identity's floor, or when nothing kept changes.
+/// permanence): the floor seen with its generation, and a divergence it ends, and whether
+/// that changes what is kept. `None` for a record that isn't this identity's floor.
 pub(crate) fn observe(
     observation: &pubky_dispatch_client::app::RecordObservation<'_>,
     cx: &pubky_dispatch_client::app::ReceiveContext<'_>,
-) -> std::result::Result<Option<FloorKept>, pubky_dispatch_client::app::StoreFailure> {
+) -> std::result::Result<Option<(FloorKept, bool)>, pubky_dispatch_client::app::StoreFailure> {
     let corrupt = || {
         pubky_dispatch_client::app::StoreFailure::of_entry(
             pubky_dispatch_client::error::StoreError::Corrupt,
@@ -860,7 +860,7 @@ pub(crate) fn observe(
     let after = after
         .with(FloorKept::of_view(held, generation))
         .after_view(held);
-    Ok((after != kept).then_some(after))
+    Ok(Some((after, after != kept)))
 }
 
 /// Whether the floor applies to `stored`: a one-time request (module docs).
@@ -968,11 +968,8 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    /// This app's loss bound (Paykit wire 5.6, Rewriting the floor): the higher of the one it
-    /// keeps (`kept`) and the one the loss its client follows now gives, over the window kept
-    /// ([`LossBoundary::bound_ms`]). `None` with neither, as at an app added after the loss,
-    /// whose own window covers what the loss may hide (Paykit spec 7.3). [`BOUND_UNKNOWN`]
-    /// while the declaration time of the loss kept or followed isn't known.
+    /// This app's loss bound (Paykit wire 5.6, Rewriting the floor), from what it keeps and
+    /// the loss its client follows now ([`crate::loss::loss_bound_of`]).
     pub(crate) async fn loss_bound(&self, kept: &FloorKept) -> Result<Option<u64>> {
         if self.app.own_identity().body().recovery_from.is_none() && kept.loss_bound_ms.is_none() {
             return Ok(None);
@@ -983,14 +980,11 @@ impl Paykit {
             .recovery_info()
             .await?
             .map(|info| LossBoundary::of(&info.loss).over(window.as_ref()));
-        if crate::loss::bound_unknown(window.as_ref())
-            || crate::loss::bound_unknown(following.as_ref())
-        {
-            return Ok(Some(BOUND_UNKNOWN));
-        }
-        Ok(kept
-            .loss_bound_ms
-            .max(following.and_then(|loss| loss.bound_ms())))
+        Ok(crate::loss::loss_bound_of(
+            kept,
+            window.as_ref(),
+            following.as_ref(),
+        ))
     }
 
     /// What this app keeps of the floor ([`FloorKept`]).
@@ -1110,6 +1104,8 @@ impl Paykit {
     /// before a backup.
     pub(crate) async fn keep_held_floor(&mut self) -> Result<()> {
         self.keep_added_app_loss().await?;
+        // The continuity copy follows `fk` wherever it is read, held record or none.
+        self.floor_seen_in = self.floor_kept().await?.seen_in;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
         if let Some(held) = self.app.shared_record(&key).await? {
             self.keep_floor_view(&held, false).await?;

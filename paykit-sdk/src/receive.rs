@@ -737,15 +737,13 @@ fn came_back_from_block(
     // The loss bound kept: the loss step writes it in the receive that follows a loss. One
     // whose declaration time isn't known holds (Paykit wire 5.6, Rewriting the floor); with
     // no loss named, no window is kept for one.
-    let window = match lost {
-        Some(_) => state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?,
-        None => None,
+    let window = match (lost, kept.loss_bound_ms) {
+        (None, None) => None,
+        _ => state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?,
     };
-    let bound = if crate::loss::bound_unknown(window.as_ref()) {
-        Some(crate::floor::BOUND_UNKNOWN)
-    } else {
-        kept.loss_bound_ms
-    };
+    // The same rule as every other reader ([`crate::loss::loss_bound_of`]); the step can't
+    // read the client's view of a loss it follows, whose step writes its bound first.
+    let bound = crate::loss::loss_bound_of(&kept, window.as_ref(), None);
     // The record as the service holds it now ([`crate::floor::FloorView`]): the condition
     // the client gives tells an absence since, and the refused lower write read before the
     // step one this write still is.

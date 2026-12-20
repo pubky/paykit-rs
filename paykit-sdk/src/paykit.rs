@@ -1314,6 +1314,8 @@ impl Paykit {
             let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
+            // The continuity copy starts from the `fk` the restore wrote.
+            paykit.floor_seen_in = paykit.floor_kept().await?.seen_in;
             paykit.sync_continuity();
             paykit.bound_restored_cursor_time().await?;
             paykit.stamp_restore_time().await?;
@@ -1930,12 +1932,14 @@ impl Paykit {
         // payer's records opened before this app held the block floor they fall under carry
         // `manual_only` from now on, unless the payer's side waits.
         on_heap(|| self.keep_held_floor()).await?;
-        // A floor that needs rewriting is written again, before the records opened under it
-        // are checked against it (`crate::floor`).
-        on_heap(|| self.rewrite_floor()).await?;
+        // The records opened in this read are checked against the floor as the read left it,
+        // before a rewrite can make it look settled: one opened while the floor needed
+        // rewriting counts as dated before it (Paykit wire 5.6, Rewriting the floor). Then a
+        // floor that needs rewriting is written again (`crate::floor`).
         if !on_heap(|| self.payer_waits(keys)).await? {
             on_heap(|| self.sweep_floor()).await?;
         }
+        on_heap(|| self.rewrite_floor()).await?;
         // The replies and period details kept for requests whose record wasn't held yet,
         // unless the payer's side waits (`Paykit::payer_waits`), as above; each record they
         // go into that is absent while its side isn't listed waits on its own. The messages

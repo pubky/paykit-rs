@@ -2111,7 +2111,17 @@ pub(crate) fn restore_paykit_layer(
             );
         }
     }
-    if let Some(loss) = crate::loss::restored_loss(previous_loss, backup_loss) {
+    let restored_window = crate::loss::restored_loss(previous_loss, backup_loss);
+    // The bound kept is never below the window kept, at an app that keeps one
+    // (`crate::loss::raised_bound`).
+    let floor_kept = match restored_window
+        .as_ref()
+        .and_then(|window| crate::loss::raised_bound(floor_kept, window))
+    {
+        Some(raised) => raised,
+        None => floor_kept,
+    };
+    if let Some(loss) = restored_window {
         // The user's statements are of the backup's loss: none count for a newer one.
         if backup_loss.is_some_and(|backup| backup.generation == loss.generation) {
             writes.extend(statements);
@@ -3062,14 +3072,18 @@ impl Protocol for PaykitProtocol {
         if observation.record.collection == Collection::BlockFloor.name() {
             // What the app has seen of the floor goes with the client's commit that takes
             // it, its generation included (Paykit wire 5.6, Seen floor and permanence).
-            let Some(after) = crate::floor::observe(observation, context)? else {
+            let Some((after, changed)) = crate::floor::observe(observation, context)? else {
                 return Ok(Vec::new());
             };
+            // The continuity copy follows `fk`, changed or not.
             self.update_continuity(|kept| crate::loss::Continuity {
                 floor_seen_in: after.seen_in,
                 floor_verdict: None,
                 ..kept
             });
+            if !changed {
+                return Ok(Vec::new());
+            }
             return Ok(vec![after
                 .write()
                 .map_err(|_| StoreFailure::of_entry(StoreError::Corrupt))?]);
@@ -3130,6 +3144,7 @@ impl Protocol for PaykitProtocol {
                 Collection::PayerActivity | Collection::PayeeActivity => {
                     "Paykit wire 5.3: an activity record that belongs at another key"
                 }
+                Collection::BlockFloor => "Paykit wire 5.6: a block floor at another key",
                 _ => "Paykit wire 5.4: a record that belongs at another key",
             }
             .into())
