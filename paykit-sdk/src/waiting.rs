@@ -813,7 +813,7 @@ impl Paykit {
 
     /// Whether the method states, of a kept proof of `settlement` from another sender than
     /// `sender`, that its sender paid: every kept proof is asked, one kept for a record key
-    /// the app holds included ([`Waiting::held`]), and none past its 30 days. `None` when the
+    /// the app holds included ([`Waiting::held`]), and one past its 30 days. `None` when the
     /// method can't answer now. A statement learnt here ends every pick of another sender
     /// than the one stated, there ([`Paykit::end_overruled_picks`]). Asked by every
     /// judgement ([`Paykit::judge`]), every pick and every credit of a record opened without
