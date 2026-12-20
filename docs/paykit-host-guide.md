@@ -900,7 +900,7 @@ A payment refused with `Refusal::HeldAfterRestore` is for a request the payee ma
 
 ### Resuming an Allowance after a restore
 
-A restored app that executes an Allowance pays nothing automatically under it until it can account for every attempt since the backup. Where the payment method keeps a complete history that survives the restore, that history answers and nothing is asked. Otherwise the user confirms a resume (Paykit spec 8.3, Resuming on confirmation). The Allowance's view shows `resume_needed` from local state, and a payment under it is refused with `HeldForUserReason::AllowanceNotResumedAfterRestore`.
+A restored app that executes an Allowance pays nothing automatically under it until it can account for every attempt since the backup. Where the payment method keeps a complete history that survives the restore, the restored state holds no earlier resume confirmation, and the ledger's continuation since the backup can be verified, that history answers and nothing is asked. Otherwise the user confirms a resume, with a complete history too (Paykit spec 8.3, Resuming on confirmation). The Allowance's view shows `resume_needed` from local state, and a payment under it is refused with `HeldForUserReason::AllowanceNotResumedAfterRestore`.
 
 Call `allowance_resume(record)`. It reads the own `identity.json`, the Allowance record and its ledger afresh, and answers:
 

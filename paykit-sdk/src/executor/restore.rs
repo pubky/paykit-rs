@@ -13,7 +13,7 @@ use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::approval::ApprovedOpening;
-use super::checkpoint::{ledger_target, ExecutorCheckpoint};
+use super::checkpoint::{ledger_target, needs_resume_confirmation, ExecutorCheckpoint};
 use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
 use super::outcomes::PayerHistory;
@@ -61,6 +61,10 @@ pub(super) struct ReconciledLedger {
     /// App ID wrote after it that isn't `done` (Paykit spec 8.3, Resuming on confirmation;
     /// Doubtful obligations).
     pub(super) resume_held: std::collections::HashSet<[u8; 32]>,
+    /// A restored executor that holds no confirmation resumed under Resuming the same
+    /// executor in this read: the wallet's complete history answered and the ledger's
+    /// continuation from its checkpoint verified (Paykit spec 8.3).
+    pub(super) same_executor: bool,
 }
 
 fn compacted_transfer_matches(
@@ -652,8 +656,12 @@ impl Paykit {
         else {
             return Ok(None);
         };
+        // Kept once, so the view can say no resume confirmation is needed.
+        let newly_same_executor = checked.same_executor && !checkpoint.same_executor;
+        checkpoint.same_executor |= checked.same_executor;
         if !checked.applied_proposals.is_empty()
             || history.0.len() > 1
+            || newly_same_executor
             || !checked.dropped.is_empty()
             || (!checked.at_initial_ledger && checkpoint.later.as_ref() != Some(&checked.evidence))
         {
@@ -981,9 +989,17 @@ impl Paykit {
             .collect();
         let resume_spent: std::collections::HashSet<_> =
             spent_for_good.iter().map(|(id, _)| *id).collect();
-        let result = |usage, ledger, grant, compaction, facts, pending_at_method, resume_held| {
+        let result = |usage,
+                      ledger,
+                      grant,
+                      compaction,
+                      facts,
+                      pending_at_method,
+                      resume_held,
+                      same_executor| {
             ReconciledLedger {
                 resume_held,
+                same_executor,
                 signers,
                 facts,
                 pending_at_method,
@@ -1030,6 +1046,7 @@ impl Paykit {
                 Default::default(),
                 Vec::new(),
                 resume_held,
+                false,
             )));
         }
         // The account-wide history when the method gives one; else, for an executor never
@@ -1044,9 +1061,25 @@ impl Paykit {
             .iter()
             .all(|entry| entry.grant.app_id == self.app_id());
         let mut own_lookups = false;
+        let mut same_executor = false;
         let inventory = match wallet_history(&*self.rail, self.identity()).await {
-            Some(Some(inventory)) => Some(inventory),
-            Some(None) if (!checkpoint.restored || resume.is_some()) && own_grants => {
+            // The continuation from the checkpoint is verified above, so the complete history
+            // is all Resuming the same executor needs, unless the restored state holds an
+            // earlier confirmation: then the user is asked again (Paykit spec 8.3, Resuming on
+            // confirmation).
+            Some(Some(_)) if needs_resume_confirmation(checkpoint, true) => {
+                return Err(crate::Refusal::HeldForUser(
+                    crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                )
+                .into())
+            }
+            Some(Some(inventory)) => {
+                same_executor = checkpoint.restored && checkpoint.resumed.is_none();
+                Some(inventory)
+            }
+            // Own lookups only for an executor that needs no resume confirmation without a
+            // complete history: never restored, or confirmed since its last restore.
+            Some(None) if !needs_resume_confirmation(checkpoint, false) && own_grants => {
                 own_lookups = true;
                 let resumed = resume.as_ref().map(|_| &resume_spent);
                 let (inventory, unjournaled) =
@@ -1455,6 +1488,11 @@ impl Paykit {
         else {
             return Ok(None);
         };
+        // Payments of this Allowance the complete history lists that the ledger and every
+        // receipt here leave unaccounted: under a confirmed resume they may be the compacted
+        // payments its totals stand for, and only if they add up to those totals exactly
+        // (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
+        let mut confirmed_compacted: (u64, u128) = (0, 0);
         if !unclassified.is_empty() || !settled_payments.is_empty() {
             let records: Vec<_> = payer_history
                 .activities(self)
@@ -1625,8 +1663,25 @@ impl Paykit {
                         return Err(pubky_dispatch_client::app::AppError::Alarm(alarm).into());
                     }
                 }
+                if resume.is_some_and(|(count, _)| count > 0)
+                    && handoff.amount.asset == proposed.terms.asset
+                {
+                    confirmed_compacted = confirmed_compacted
+                        .0
+                        .checked_add(1)
+                        .zip(
+                            confirmed_compacted
+                                .1
+                                .checked_add(handoff.amount.value.scaled()),
+                        )
+                        .ok_or_else(crate::PaykitError::corrupt)?;
+                    continue;
+                }
                 return Ok(None);
             }
+        }
+        if confirmed_compacted != (0, 0) && Some(confirmed_compacted) != resume {
+            return Ok(None);
         }
         // A later signed claim can confirm a compacted failure even after method
         // history has expired. Its accepted transition already accounts for it once.
@@ -1648,6 +1703,7 @@ impl Paykit {
             writes,
             pending_at_method,
             resume_held,
+            same_executor,
         )))
     }
 }

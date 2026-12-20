@@ -2251,6 +2251,7 @@ pub(crate) fn restore_paykit_layer(
     for (key, mut history) in executor_history {
         for checkpoint in &mut history.0 {
             checkpoint.restored = true;
+            checkpoint.same_executor = false;
             // Every restore asks the user again; what earlier resumes counted spent stays
             // (Paykit spec 8.3, Resuming on confirmation).
             if let Some(resumed) = &mut checkpoint.resumed {
