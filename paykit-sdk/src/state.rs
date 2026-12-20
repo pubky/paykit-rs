@@ -251,6 +251,30 @@ impl Paykit {
         }
     }
 
+    /// [`Paykit::local_get`] for a marker whose damage must hold rather than fail:
+    /// `Some(None)` when a value is held at `key` but doesn't read or bind to it. A store
+    /// failure is still the error.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn local_get_or_damaged<T: Stored>(
+        &self,
+        key: &str,
+    ) -> Result<Option<Option<T>>> {
+        match self
+            .app
+            .protocol_get(crate::protocol::BACKUP_NAME, key.as_bytes())
+            .await?
+        {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(
+                self.binding(|binder| bound(key.as_bytes(), &bytes, binder))
+                    .ok(),
+            )),
+        }
+    }
+
     /// Every value under protocol prefix `prefix`, with the key's rest after the prefix, each
     /// read whole and bound to its own key as [`Paykit::local_get`] reads one.
     pub(crate) async fn local_scan<T: BoundRead>(&self, prefix: &str) -> Result<Vec<(String, T)>> {
@@ -633,6 +657,20 @@ pub(crate) fn cx_get<T: Stored>(
     bound(key.as_bytes(), &bytes, &Binder::for_receive(cx))
         .map(Some)
         .map_err(|_| Fail::corrupt())
+}
+
+/// [`cx_get`] for a marker whose damage must hold rather than fail: `Some(None)` when a
+/// value is held at `key` but doesn't read or bind to it.
+pub(crate) fn cx_get_or_damaged<T: Stored>(
+    cx: &ReceiveContext<'_>,
+    key: &str,
+) -> std::result::Result<Option<Option<T>>, Fail> {
+    let Some(bytes) = cx.local_get(key.as_bytes())? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        bound(key.as_bytes(), &bytes, &Binder::for_receive(cx)).ok(),
+    ))
 }
 
 /// Every value under `prefix`, read through the receive context, with its full key, each
@@ -2498,9 +2536,11 @@ pub(crate) mod key {
         id: &str,
         imported: bool,
     ) -> String {
-        let prefix = if imported { "ir" } else { "ri" };
-        format!("{prefix}/{}/{}/{id}", b64(record), b64(hash))
+        let prefix = if imported { "ir/" } else { RECEIPT_BATCHES };
+        format!("{prefix}{}/{}/{id}", b64(record), b64(hash))
     }
+    /// The prefix of the markers of receipt batches this app sent itself.
+    pub(crate) const RECEIPT_BATCHES: &str = "ri/";
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
     }

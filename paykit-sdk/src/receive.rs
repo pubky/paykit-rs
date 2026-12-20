@@ -3115,6 +3115,8 @@ pub(crate) fn make_room_for_reply(
             return Err(Fail::corrupt());
         };
         let opens_now = opens_record_in_step(cx, &record, &reply)?;
+        let picked = state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(&record))?
+            .is_some_and(|pick| pick.names(reply.sender(), &reply.message().msg_id));
         let answers_held = if crate::allowances::is_allowance_response(reply.body()) {
             Some(
                 kept.pending_source.is_some()
@@ -3131,6 +3133,7 @@ pub(crate) fn make_room_for_reply(
             at: kept.received_at().map_err(|_| Fail::corrupt())?,
             record,
             opens_now,
+            picked,
             answers_held,
         });
     }
@@ -3211,6 +3214,8 @@ pub(crate) struct PoolEntry {
     pub(crate) record: [u8; 32],
     /// Whether it is the proof that opens its record now ([`opens_record_now`]).
     pub(crate) opens_now: bool,
+    /// Whether the user's pick of its record names it: it goes last of its sender's.
+    pub(crate) picked: bool,
     /// For an Allowance answer: whether it answers a proposal this app keeps or holds, so
     /// the earliest such answer of its record counts out of the pool. `None` for any other
     /// reply.
@@ -3240,7 +3245,10 @@ pub(crate) struct PoolDrops {
 /// record now counts no more (Paykit spec 8.4, "Opened once verified"), and nor does the
 /// earliest answer of each Allowance proposal this app keeps or holds. Past a sender's bound
 /// its earliest counted reply goes; past the total, the earliest of the sender holding the
-/// most, a tie going against the lower identity; and as many go as bring the pool within
+/// most, a tie going against the lower identity. A reply the user's pick names goes only
+/// when nothing else of its sender is left to go: a local choice, which asks no method (its
+/// eviction ends the pick, the host told, and the sender is asked to send again). As many go
+/// as bring the pool within
 /// both, so a pool left over them, as by an exemption that ended, comes back within them.
 /// `None` when nothing goes or `arriving` is a first answer outside the pool;
 /// [`Fail::AwaitAdmission`] when the reply that must go can't be told apart now. Admission
@@ -3253,6 +3261,7 @@ pub(crate) fn pool_drops(
     use std::collections::{BTreeMap, BTreeSet};
     // Members: the counted entries, by sender, time and index, then the arriving reply last.
     type Member = ([u8; 32], (u64, FeedPosition), Option<usize>);
+    let picked = |member: &Member| member.2.is_some_and(|index| entries[index].picked);
     let mut members: Vec<Member> = Vec::new();
     let mut groups = BTreeMap::<[u8; 32], Vec<usize>>::new();
     let mut counts = BTreeMap::<[u8; 32], usize>::new();
@@ -3335,6 +3344,17 @@ pub(crate) fn pool_drops(
                     && !(arriving_dropped && *i == arriving_at)
             })
             .collect();
+        // A picked reply goes last of its sender's.
+        let unpicked: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|i| !picked(&members[*i]))
+            .collect();
+        let candidates = if unpicked.is_empty() {
+            candidates
+        } else {
+            unpicked
+        };
         // The reply that must go can't be told apart now: the admission waits, whoever's
         // excess it is (Paykit spec 8.1, "Replies before their record").
         let index = match crate::records::first_received(&candidates, compare) {
@@ -3369,11 +3389,9 @@ pub(crate) fn pool_drops(
 pub(crate) enum OpeningMarker {
     /// The proof's own later write (`hw/`): the kept batch ID.
     HeldWrite(String),
-    /// A receipt's batch naming the proof (`ob/`, [`crate::waiting::OpeningBatch`]).
+    /// A receipt's batch naming the proof (`ob/`, [`crate::waiting::OpeningBatch`]); one
+    /// whose value doesn't read counts as present: an opening may be pending.
     OpeningBatch(String),
-    /// The user's pick of the proof's record (`wp/`, [`crate::waiting::PayerPick`]): it
-    /// counts when it names the proof and the method confirmed the payment when last asked.
-    Picked(String),
 }
 
 /// Whether `reply` is the proof that opens its record now, so is outside the bounds on kept
@@ -3387,14 +3405,12 @@ pub(crate) enum OpeningMarker {
 ///
 /// Which proof can open a record is the judgement of the pass over the waiting proofs
 /// ([`Paykit::open_waiting_proofs`]), which runs after each read, never before it: a proof
-/// it found able to open opened then, so the proofs still kept that will open are the one
-/// whose opening batch the client keeps and the one the user picked while the method
-/// confirms its payment, which the next pass opens under the lists that read leaves. A picked
-/// proof the method doesn't confirm counts like any reply, and so does a later write to a
-/// record already open, which updates it. Neither view asks the method, nor the client about
-/// the batch, so a marker that names one counts as kept.
+/// it found able to open opened then, so the only one still kept that will open is the one
+/// whose opening batch the client keeps. Any other proof counts, a picked one included; a
+/// picked one is the last of its sender's to go ([`pool_drops`]). A later write to a record
+/// already open counts too, as it updates it. Neither view asks the method, nor the client
+/// about the batch, so a marker that names one counts as kept.
 pub(crate) fn opens_record_now<E>(
-    record: &[u8; 32],
     reply: &StoredMessage,
     record_holds: impl FnOnce() -> Result<bool, E>,
     mut marked: impl FnMut(OpeningMarker) -> Result<bool, E>,
@@ -3410,8 +3426,7 @@ pub(crate) fn opens_record_now<E>(
         marked(OpeningMarker::HeldWrite(key::held_write(&sender, msg_id)))?
             || marked(OpeningMarker::OpeningBatch(key::opening_batch(
                 &sender, msg_id,
-            )))?
-            || marked(OpeningMarker::Picked(key::payer_pick(record)))?,
+            )))?,
     )
 }
 
@@ -3422,19 +3437,15 @@ fn opens_record_in_step(
     reply: &StoredMessage,
 ) -> Result<bool, Fail> {
     let holds = holds_activity(cx.record_at(record)?.as_ref());
-    let (sender, msg_id) = (reply.sender(), reply.message().msg_id.clone());
     opens_record_now(
-        record,
         reply,
         || Ok(holds),
         |marker| {
             Ok(match marker {
                 OpeningMarker::HeldWrite(at) => state::cx_get::<[u8; 16]>(cx, &at)?.is_some(),
                 OpeningMarker::OpeningBatch(at) => {
-                    state::cx_get::<crate::waiting::OpeningBatch>(cx, &at)?.is_some()
+                    state::cx_get_or_damaged::<crate::waiting::OpeningBatch>(cx, &at)?.is_some()
                 }
-                OpeningMarker::Picked(at) => state::cx_get::<crate::waiting::PayerPick>(cx, &at)?
-                    .is_some_and(|pick| pick.confirmed && pick.names(sender, &msg_id)),
             })
         },
     )
@@ -5269,7 +5280,6 @@ mod tests {
             sender: [1; 32],
             msg_id: "1-10".into(),
             proof: [9; 32],
-            confirmed: true,
         };
         let (ended, _) = crate::waiting::pick_ended_notice(&[7; 32], &naming, 5);
         assert_eq!(
@@ -5280,7 +5290,6 @@ mod tests {
             sender: [2; 32],
             msg_id: "1-10".into(),
             proof: [9; 32],
-            confirmed: true,
         };
         for pick in [None, Some(&other)] {
             assert_eq!(
@@ -5304,6 +5313,7 @@ mod tests {
             ),
             record: [record; 32],
             opens_now: false,
+            picked: false,
             answers_held: answers.then_some(true),
         }
     }
@@ -5338,6 +5348,41 @@ mod tests {
         // The proof that opens its record now counts no more.
         entries[5].opens_now = true;
         assert!(dropped(&entries).is_empty());
+    }
+
+    #[test]
+    fn test_pool_drops_picked_reply_goes_last_of_its_senders() {
+        // The sender's earliest is picked: her earliest unpicked goes instead.
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        let mut entries: Vec<_> = (1..=n + 1).map(|at| entry(1, at, 9, false)).collect();
+        entries[0].picked = true;
+        assert_eq!(dropped(&entries), vec!["pr/1/2".to_owned()]);
+    }
+
+    #[test]
+    fn test_pool_drops_picked_reply_goes_when_nothing_else_of_its_sender_is_left() {
+        // Over the total, the sender holding the most has only picked replies: her earliest
+        // picked one goes, as nothing else of hers is left to go.
+        let n = MAX_KEPT_REPLIES_PER_SENDER as u64;
+        let mut entries: Vec<_> = (1..=n)
+            .map(|at| {
+                let mut one = entry(2, 100 + at, at as u8, false);
+                one.picked = true;
+                one
+            })
+            .collect();
+        for at in 1..=n {
+            entries.push(entry(1, at, 9, false));
+        }
+        entries.push(entry(3, 1, 9, false));
+        assert_eq!(entries.len(), MAX_KEPT_REPLIES + 1);
+        // Senders 1 and 2 tie at 64; the tie goes against the lower identity, sender 1,
+        // whose replies are unpicked.
+        assert_eq!(dropped(&entries), vec!["pr/1/1".to_owned()]);
+        // With sender 2 the larger, her earliest picked reply goes.
+        entries.retain(|e| e.key != "pr/1/1");
+        entries.push(entry(3, 2, 9, false));
+        assert_eq!(dropped(&entries), vec!["pr/2/101".to_owned()]);
     }
 
     #[test]

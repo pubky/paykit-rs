@@ -100,6 +100,10 @@ struct Inner {
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
     stated_payers: BTreeMap<AttemptId, [u8; 32]>,
     stated_once: BTreeMap<AttemptId, [u8; 32]>,
+    /// By attempt: the payer stated from the answer numbered here on.
+    stated_from: BTreeMap<AttemptId, ([u8; 32], usize)>,
+    /// By attempt: how many times who paid was asked.
+    paid_by_asked: BTreeMap<AttemptId, usize>,
     states_no_payer: bool,
 }
 
@@ -136,6 +140,17 @@ impl FakeRail {
     /// state as if never told ([`FakeRail::state_payer`]).
     pub fn state_payer_once(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_once.insert(*key, payer);
+    }
+
+    /// State that `payer` paid the payment of `key` ([`FakeRail::state_payer`]) from the
+    /// `answer`th time who paid is asked on ([`FakeRail::paid_by_asked`]), counted from 1.
+    pub fn state_payer_from(&self, key: &AttemptId, payer: [u8; 32], answer: usize) {
+        self.lock().stated_from.insert(*key, (payer, answer));
+    }
+
+    /// How many times who paid the payment of `key` was asked ([`Rail::paid_by`]).
+    pub fn paid_by_asked(&self, key: &AttemptId) -> usize {
+        self.lock().paid_by_asked.get(key).copied().unwrap_or(0)
     }
 
     /// Stop stating who paid the payment of `key` ([`FakeRail::state_payer`]): it is
@@ -873,6 +888,15 @@ impl Rail for FakeRail {
         // A payment with no stated payer was made by whoever sends its proof, unless the
         // rail was told it states no one ([`FakeRail::state_no_payer`]).
         let mut inner = self.lock();
+        let asked = inner.paid_by_asked.entry(check.attempt_id).or_insert(0);
+        *asked += 1;
+        let asked = *asked;
+        if let Some((payer, from)) = inner.stated_from.get(&check.attempt_id).copied() {
+            if asked >= from {
+                inner.stated_from.remove(&check.attempt_id);
+                inner.stated_payers.insert(check.attempt_id, payer);
+            }
+        }
         let stated = if let Some(once) = inner.stated_once.get(&check.attempt_id).copied() {
             if once == sender {
                 inner.stated_once.remove(&check.attempt_id);

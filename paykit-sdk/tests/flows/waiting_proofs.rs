@@ -1152,11 +1152,11 @@ async fn waiting_from(shop: &mut Paykit, sender: [u8; 32]) -> usize {
 }
 
 #[tokio::test]
-async fn test_waiting_proofs_picked_proof_outside_the_bounds_before_it_opens() {
+async fn test_waiting_proofs_picked_proof_goes_last_of_its_senders() {
     // The user picks alice's proof; 64 later proofs of hers the method doesn't confirm come
-    // in one receive before the pass that opens the record. The picked proof is the one that
-    // opens the record, so it counts no more in the bounds: it isn't dropped, and the record
-    // opens for her.
+    // in one receive before the pass that opens the record. The picked proof counts in the
+    // bounds, but goes last of hers: her earliest unpicked proof goes instead, counted in her
+    // drop mark, and the record opens for her with the picked one.
     let w = World::new();
     w.rail.state_no_payer(true);
     let mut wallet = w.wallet("wallet").await;
@@ -1170,8 +1170,11 @@ async fn test_waiting_proofs_picked_proof_outside_the_bounds_before_it_opens() {
     assert!(sales.iter().any(|s| s.record == alice.record), "{sales:?}");
     assert_eq!(
         waiting_from(&mut shop, w.alice_id()).await,
-        paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER
+        paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER - 1
     );
+    assert!(crate::common::mark_senders(&shop, "pd/")
+        .await
+        .contains(&w.alice_id()));
 }
 
 #[tokio::test]
@@ -1215,10 +1218,10 @@ async fn test_waiting_proofs_kept_update_of_an_open_record_counts_in_the_bounds(
 async fn test_waiting_proofs_method_stated_proof_opens_at_the_senders_bound() {
     // The method states that alice paid after her proof arrived, then 63 later proofs of
     // hers it doesn't confirm come in one receive: with hers, 64, within her bound, so the
-    // pass after the read opens her record and no drop mark is written. One more of hers
-    // would push out her earliest, as the bounds drop a sender's earliest (Paykit spec 8.1,
-    // "Replies before their record"): only her own replies can, and only a picked proof the
-    // method confirms is outside the bounds before it opens.
+    // pass after the read opens her record and no drop mark is written. Until that pass, her
+    // proof counts in the bounds as any reply: one more of hers, or a full pool in which she
+    // holds the most, would take her earliest unpicked reply, this proof, and ask her to
+    // send again (Paykit spec 8.1, "Replies before their record").
     for later in [paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER - 1] {
         let w = World::new();
         w.rail.state_no_payer(true);
@@ -1253,10 +1256,11 @@ async fn test_waiting_proofs_method_stated_proof_opens_at_the_senders_bound() {
 }
 
 #[tokio::test]
-async fn test_waiting_proofs_pick_the_method_no_longer_confirms_counts_in_the_bounds() {
+async fn test_waiting_proofs_pick_the_method_no_longer_confirms_goes_last_of_its_senders() {
     // The user picks alice, then the method stops confirming her payment: her picked proof
-    // can't open the record, so it counts like any reply. With 64 later proofs of hers, her
-    // earliest, the picked one, goes for the bounds, counted in her drop mark.
+    // can't open the record, and counts in the bounds. With 64 later proofs of hers, one of
+    // hers goes, counted in her drop mark: her earliest unpicked one, never the picked one,
+    // which the bound chooses without asking the method. The pick stays.
     let w = World::new();
     w.rail.state_no_payer(true);
     let mut wallet = w.wallet("wallet").await;
@@ -1273,10 +1277,11 @@ async fn test_waiting_proofs_pick_the_method_no_longer_confirms_counts_in_the_bo
         paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER
     );
     assert!(
-        waiting.iter().all(|p| p.msg_id != alice.msg_id),
+        waiting.iter().any(|p| p.msg_id == alice.msg_id),
         "{waiting:?}"
     );
     assert_eq!(crate::stored::kept(&shop, "pd/").await.len(), 1);
+    assert_eq!(crate::stored::kept(&shop, "wp/").await.len(), 1);
     assert!(shop.payee_activity().await.unwrap().is_empty());
 }
 
@@ -3248,12 +3253,12 @@ async fn test_waiting_proofs_dropped_opening_batch_opens_its_proof_before_the_tr
 }
 
 #[tokio::test]
-async fn test_waiting_proofs_picked_proof_trimmed_while_the_payer_side_waits_ends_its_pick() {
-    // Alice's picked proof is dropped for room once her batch is refused and the method no
-    // longer confirms her payment, in a receive where the shop's renewed certificate leaves
-    // its payer side waiting for its keys, so no pass over the waiting proofs runs after the
-    // read. The pick goes with the proof all the same: none is left for a proof no longer
-    // kept (Paykit spec 8.4, "Who paid").
+async fn test_waiting_proofs_trim_while_the_payer_side_waits_keeps_the_picked_proof() {
+    // Alice's picked proof counts again once her batch is refused and the method no longer
+    // confirms her payment, 65 of hers, in a receive where the shop's renewed certificate
+    // leaves its payer side waiting for its keys, so no pass over the waiting proofs runs
+    // after the read. The trim brings her back to 64 with her earliest unpicked proof: the
+    // picked one and its pick stay (Paykit spec 8.1, "Replies before their record").
     let w = World::new();
     let mut shop = w.shop().await;
     let alice = opening_dropped_beside_64(&w, &mut shop).await;
@@ -3270,7 +3275,13 @@ async fn test_waiting_proofs_picked_proof_trimmed_while_the_payer_side_waits_end
     assert!(crate::common::mark_senders(&shop, "pd/")
         .await
         .contains(&w.alice_id()));
-    assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
+    assert_eq!(crate::stored::kept(&shop, "wp/").await.len(), 1);
+    assert!(shop
+        .waiting_proofs()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.msg_id == alice.msg_id));
     assert!(shop
         .app()
         .shared_record(&alice.record)
@@ -4012,11 +4023,15 @@ async fn test_waiting_proofs_record_opened_elsewhere_ends_the_pick_with_its_noti
     );
 }
 
-#[tokio::test]
-async fn test_waiting_proofs_confirm_reads_the_retained_receipts_once() {
-    // One confirmation of a waiting proof reads the settlement's standing, and with it the
-    // retained receipts, once.
-    let w = World::new();
+/// A shop whose state store counts the reads of the retained receipts, and alice's proof
+/// picked there, the method naming no payer.
+async fn counting_shop_with_alice_picked(
+    w: &World,
+) -> (
+    Paykit,
+    std::sync::Arc<crate::common::FailingRecordReads>,
+    WaitingProofOf,
+) {
     let mut wallet = w.wallet("wallet").await;
     let store = std::sync::Arc::new(crate::common::FailingRecordReads::default());
     let mut shop = w
@@ -4030,34 +4045,360 @@ async fn test_waiting_proofs_confirm_reads_the_retained_receipts_once() {
         )
         .await;
     w.rail.state_no_payer(true);
-    let (_, alice) = picked_alice(&w, &mut wallet, &mut shop).await;
-    let before = store.retained_scans();
-    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
-    assert_eq!(store.retained_scans() - before, 1);
+    let picked = picked_alice(w, &mut wallet, &mut shop).await;
+    (shop, store, picked)
 }
 
 #[tokio::test]
-async fn test_waiting_proofs_unreadable_opening_marker_holds_no_receive() {
-    // A marker of an opening batch whose value no longer reads names no batch: it goes, as
-    // one whose batch the client keeps no more, and the receive goes on.
+async fn test_waiting_proofs_confirm_with_a_conflict_reads_the_retained_receipts_again() {
+    // A confirmation whose write meets a conflict prepares its credit again from nothing:
+    // the retained receipts are read once for each attempt, twice in all.
     let w = World::new();
+    let (mut shop, store, (_, alice)) = counting_shop_with_alice_picked(&w).await;
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Conflict,
+            current: serde_json::Value::Null,
+        });
+    let before = store.retained_scans();
+    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
+    assert_eq!(store.retained_scans() - before, 2);
+}
+
+/// Alice's proof and carol's copy wait for one record, the method naming no payer, and the
+/// user picks carol. Returns the shop, the payment and carol's proof.
+async fn carol_picked_on_one_record(
+    w: &World,
+) -> (Paykit, paykit_lib::AttemptId, paykit_sdk::WaitingProof) {
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
     let mut shop = w.shop().await;
-    let at = format!("ob/{}/m-1", pubky_dispatch_core::enc::b64(&[1; 32]));
+    let attempt = paid(w, &mut wallet, &mut shop).await;
+    copied_by_carol(w, &shop, attempt).await;
+    shop.receive(None).await.unwrap();
+    let carol = shop
+        .waiting_proofs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.sender == w.carol_id())
+        .unwrap();
+    shop.pick_payer(
+        &carol.record,
+        &carol.sender,
+        &carol.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    (shop, attempt, carol)
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_confirm_retry_asks_the_method_again() {
+    // The user picks carol, the method naming no payer. The confirmation's write meets a
+    // conflict, and the method meanwhile states alice paid. The retry prepares from nothing
+    // and asks the method again: carol isn't credited on the answer the method gave before
+    // the conflict (Paykit spec 8.4, "Who paid").
+    let calibration = World::new();
+    let (mut shop, attempt, carol) = carol_picked_on_one_record(&calibration).await;
+    let before = calibration.rail.paid_by_asked(&attempt);
+    assert!(shop.confirm_payment(&carol.record).await.unwrap().is_some());
+    // The asks of one attempt, none after its write.
+    let one_attempt = calibration.rail.paid_by_asked(&attempt) - before;
+    assert!(one_attempt > 0);
+
+    let w = World::new();
+    let (mut shop, attempt, carol) = carol_picked_on_one_record(&w).await;
+    let before = w.rail.paid_by_asked(&attempt);
+    w.rail
+        .state_payer_from(&attempt, w.alice_id(), before + one_attempt + 1);
+    w.bob
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Error {
+            path: "/ops".into(),
+            code: pubky_dispatch_core::http::ErrorCode::Conflict,
+            current: serde_json::Value::Null,
+        });
+    let confirmed = shop.confirm_payment(&carol.record).await;
+    assert!(!matches!(confirmed, Ok(Some(_))), "{confirmed:?}");
+    assert!(w.rail.paid_by_asked(&attempt) > before + one_attempt);
+    assert!(shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .iter()
+        .all(|record| record.payer != w.carol_id()));
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_new_pick_tells_its_own_end_again() {
+    // The user picks carol; the method states alice, and the confirmation ends the pick, the
+    // host told. The host acknowledges the notice. The method stops stating anyone, the user
+    // picks carol again, and the method states alice again: the new pick's end is told too.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let (attempt, _alice, carol) = carol_picked_beside_alice(&w, &mut wallet, &mut shop).await;
+    let ended = |notices: &[paykit_sdk::Notice]| {
+        notices
+            .iter()
+            .filter(|n| {
+                n.kind == NoticeKind::PayerPickEnded
+                    && matches!(n.settlement,
+                        Some(SettlementSubject::PickEnded { record, .. }) if record == carol.record)
+            })
+            .map(|n| n.id.clone())
+            .collect::<Vec<_>>()
+    };
+    w.rail.state_payer(&attempt, w.alice_id());
+    let _ = shop.confirm_payment(&carol.record).await;
+    let first = ended(&shop.notices().await.unwrap());
+    assert_eq!(first.len(), 1);
+    shop.acknowledge_notice(&first[0]).await.unwrap();
+    assert!(ended(&shop.notices().await.unwrap()).is_empty());
+    w.rail.forget_payer(&attempt);
+    shop.pick_payer(
+        &carol.record,
+        &carol.sender,
+        &carol.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    w.rail.state_payer(&attempt, w.alice_id());
+    let _ = shop.confirm_payment(&carol.record).await;
+    assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
+    assert_eq!(ended(&shop.notices().await.unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_expired_proof_ends_no_younger_pick() {
+    // Alice's proof is kept; carol's copy on another endpoint comes days later, and the user
+    // picks carol. Once alice's proof is past its 30 days, the method states alice paid:
+    // her proof is judged no more, so it opens nothing and ends no pick, and a proof past
+    // its 30 days says nothing of who paid (Paykit spec 8.1, 8.4): carol's pick stands, and
+    // the pass opens her record with it.
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    w.clock.advance_ms(20 * 24 * HOUR_MS);
+    copy_on_endpoint(&w, &shop, attempt, &w.carol, "btc-onchain").await;
+    shop.receive(None).await.unwrap();
+    let carol = shop
+        .waiting_proofs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.sender == w.carol_id())
+        .unwrap();
+    shop.pick_payer(
+        &carol.record,
+        &carol.sender,
+        &carol.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    w.clock.advance_ms(11 * 24 * HOUR_MS);
+    w.rail.state_payer(&attempt, w.alice_id());
+    shop.receive(None).await.unwrap();
+    assert!(shop
+        .notices()
+        .await
+        .unwrap()
+        .iter()
+        .all(|n| n.kind != NoticeKind::PayerPickEnded));
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(
+        (sales[0].record, sales[0].payer),
+        (carol.record, w.carol_id())
+    );
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_proof_lost_to_the_full_pool_is_asked_again() {
+    // Alice's proof waits, the method naming no payer, with 63 later replies of hers, 63 of
+    // carol's and one of dave's: the pool is full, and alice holds the most. The method then
+    // states alice paid, and a second reply of dave's arrives: admission makes room before
+    // the pass runs, and alice's earliest, her proof, goes. She is asked to send again (her
+    // drop mark), and nothing is credited (Paykit spec 8.1, "Replies before their record").
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let (dave, _dave_wallet) = Box::pin(crate::allowances::dave_app(
+        &w,
+        "wallet",
+        AppScopes::new().pay().build().unwrap(),
+    ))
+    .await;
+    let mut shop = w.shop().await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let alice = shop.waiting_proofs().await.unwrap()[0].clone();
+    for n in 1..paykit_sdk::MAX_KEPT_REPLIES_PER_SENDER {
+        unconfirmed_proof(&w, &shop, &w.alice, &format!("alice-{n}"));
+        unconfirmed_proof(&w, &shop, &w.carol, &format!("carol-{n}"));
+    }
+    unconfirmed_proof(&w, &shop, &dave, "dave-1");
+    shop.receive(None).await.unwrap();
+    assert_eq!(
+        shop.waiting_proofs().await.unwrap().len(),
+        paykit_sdk::MAX_KEPT_REPLIES
+    );
+    assert!(crate::stored::kept(&shop, "pd/").await.is_empty());
+    w.rail.state_payer(&attempt, w.alice_id());
+    unconfirmed_proof(&w, &shop, &dave, "dave-2");
+    shop.receive(None).await.unwrap();
+    assert!(shop
+        .waiting_proofs()
+        .await
+        .unwrap()
+        .iter()
+        .all(|p| p.msg_id != alice.msg_id));
+    assert_eq!(
+        crate::common::mark_senders(&shop, "pd/").await,
+        vec![w.alice_id()]
+    );
+    assert!(shop.payee_activity().await.unwrap().is_empty());
+}
+
+/// Junk at `at` in `shop`'s local state, where a marker was.
+async fn damage(shop: &mut Paykit, at: &str) {
     shop.app_mut()
         .protocol_commit(
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
-                key: at.clone().into_bytes(),
+                key: at.as_bytes().to_vec(),
                 value: b"not a marker".to_vec(),
             }],
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unreadable_opening_marker_of_no_kept_batch_goes() {
+    // Alice's proof waits, the method naming no payer, and a marker of an opening batch of
+    // hers doesn't read. The client keeps no receipt batch this app recorded for her record,
+    // so the marker names no batch that could still apply: the pick, the receive and the
+    // opening go on, and the marker goes.
+    let w = World::new();
+    w.rail.state_no_payer(true);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    paid(&w, &mut wallet, &mut shop).await;
     shop.receive(None).await.unwrap();
-    assert!(shop
-        .app()
-        .protocol_get("paykit", at.as_bytes())
+    let alice = shop.waiting_proofs().await.unwrap()[0].clone();
+    let at = format!(
+        "ob/{}/{}",
+        pubky_dispatch_core::enc::b64(&alice.sender),
+        alice.msg_id
+    );
+    damage(&mut shop, &at).await;
+    shop.pick_payer(
+        &alice.record,
+        &alice.sender,
+        &alice.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(crate::stored::kept(&shop, "ob/").await.is_empty());
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(sales.iter().any(|s| s.record == alice.record), "{sales:?}");
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_unreadable_opening_marker_of_a_kept_batch_holds() {
+    // The confirmation of alice's picked proof leaves its batch kept, and its marker then
+    // doesn't read. An opening of the settlement may be pending: a pick of carol's proof on
+    // another record is refused for now, and the marker stays. Once the batch applies, the
+    // marker goes and alice is credited.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let mut other = w
+        .join(&w.bob, "other", AppScopes::new().request().build().unwrap())
+        .await;
+    w.rail.state_no_payer(true);
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    copy_on_endpoint(&w, &shop, attempt, &w.carol, "btc-onchain").await;
+    shop.receive(None).await.unwrap();
+    let waiting = shop.waiting_proofs().await.unwrap();
+    let of = |sender: [u8; 32]| waiting.iter().find(|p| p.sender == sender).unwrap().clone();
+    let (alice, carol) = (of(w.alice_id()), of(w.carol_id()));
+    shop.pick_payer(
+        &alice.record,
+        &alice.sender,
+        &alice.msg_id,
+        UserConfirmed::new(),
+    )
+    .await
+    .unwrap();
+    over_quota(&w, 1);
+    assert!(shop.confirm_payment(&alice.record).await.is_err());
+    let markers = crate::stored::kept(&shop, "ob/").await;
+    assert_eq!(markers.len(), 1);
+    let at = String::from_utf8(markers[0].clone()).unwrap();
+    damage(&mut shop, &at).await;
+    let refused = shop
+        .pick_payer(
+            &carol.record,
+            &carol.sender,
+            &carol.msg_id,
+            UserConfirmed::new(),
+        )
         .await
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::NotNow(_))),
+        "{refused:?}"
+    );
+    over_quota(&w, 20);
+    shop.receive(None).await.unwrap();
+    assert_eq!(crate::stored::kept(&shop, "ob/").await.len(), 1);
+    drain_ops_faults(&w, &mut other).await;
+    shop.receive(None).await.unwrap();
+    assert!(crate::stored::kept(&shop, "ob/").await.is_empty());
+    let sales = shop.payee_activity().await.unwrap();
+    assert!(
+        sales
+            .iter()
+            .any(|s| s.payer == w.alice_id() && s.record == alice.record),
+        "{sales:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_confirm_without_a_conflict_reads_the_retained_receipts_once() {
+    // One confirmation of a waiting proof that meets no conflict reads the settlement's
+    // standing, and with it the retained receipts, once.
+    let w = World::new();
+    let (mut shop, store, (_, alice)) = counting_shop_with_alice_picked(&w).await;
+    let before = store.retained_scans();
+    assert!(shop.confirm_payment(&alice.record).await.unwrap().is_some());
+    assert_eq!(store.retained_scans() - before, 1);
 }

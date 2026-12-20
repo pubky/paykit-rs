@@ -1690,7 +1690,8 @@ impl Paykit {
         self.refresh_own()?;
         self.records_known().await?;
         // One read of the settlement's standing and one answer of the method per proof for
-        // the whole call, its retries included: a submitted batch forgets the standing.
+        // each prepared attempt: a submitted batch forgets the standing, and a retry starts
+        // from nothing.
         let _answers = self.begin_call_answers();
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;
@@ -1698,6 +1699,7 @@ impl Paykit {
         // the record absent and opened it: a retry credits that sender alone.
         let mut opened_for: Option<[u8; 32]> = None;
         let msg_id = loop {
+            self.prepare_again();
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {
                 self.verified(
@@ -1784,10 +1786,6 @@ impl Paykit {
                 let Some(kept_key) = &one.kept_key else {
                     return Ok(None);
                 };
-                // The opening is tried now: from here a batch the client keeps holds the
-                // proof outside the bounds by its own marker, and a refused one leaves it
-                // counted like any reply (`crate::receive::opens_record_now`).
-                self.unmark_pick(one).await?;
                 let mut tx = Tx::default();
                 tx.delete(kept_key);
                 self.end_pick(&mut tx, record, &one.stored).await?;

@@ -123,11 +123,6 @@ pub(crate) struct PayerPick {
     /// ([`crate::SettlementSubject::PickEnded`]), wherever it ends.
     #[serde(with = "serde_b64")]
     pub(crate) proof: [u8; 32],
-    /// Whether the method confirmed the payment at the pick, and no pass has tried the opening
-    /// or found the payment unconfirmed since: such a pick's proof is the one the next pass
-    /// opens its record with, outside the bounds on kept replies until then
-    /// ([`crate::receive::opens_record_now`]).
-    pub(crate) confirmed: bool,
 }
 
 impl PayerPick {
@@ -506,17 +501,10 @@ impl Paykit {
         if self.stated_other(one, &all).await? == Some(true) {
             return Err(Refusal::Rejected.into());
         }
-        // Asked now, so the pick's proof is kept out of the bounds only while the method
-        // confirms its payment.
-        let confirmed = match one.check() {
-            Some(check) => matches!(self.confirms(one, check).await, Ok(true)),
-            None => false,
-        };
         let pick = PayerPick {
             sender: one.stored.sender(),
             msg_id: msg_id.to_owned(),
             proof: one.stored.hash(),
-            confirmed,
         };
         // A pick is of the settlement: it replaces a pick on any of its records.
         let mut tx = Tx::default();
@@ -527,6 +515,9 @@ impl Paykit {
             tx.delete(&key::payer_pick(&other.record));
         }
         tx.put(&key::payer_pick(record), &pick)?;
+        // A notice that an earlier pick of this proof ended is about that pick: it goes, so
+        // an end of this one is told again.
+        tx.delete(&pick_ended_notice(record, &pick, 0).0);
         self.local_commit(tx).await?;
         // The pick lets its proof open at the next receive's pass after its read.
         Ok(())
@@ -753,6 +744,14 @@ impl Paykit {
         }
         self.with_answers(|a| a.standing.insert(settlement.to_vec(), standing.clone()));
         Ok(standing)
+    }
+
+    /// Start a credit attempt from nothing: every answer of the method, the standing and the
+    /// retained receipts kept so far go. They belong to one prepared attempt, so a retry of
+    /// a credit after a conflict asks again and never credits on an answer the method has
+    /// since changed (Paykit spec 8.4, "Who paid"). Called where each attempt begins.
+    pub(crate) fn prepare_again(&self) {
+        self.with_answers(|a| *a = MethodAnswers::default());
     }
 
     /// Forget every settlement's standing kept for this receive: a `payee_activity` record,
@@ -1072,12 +1071,14 @@ impl Paykit {
             if decided.contains(&one.settlement) {
                 continue;
             }
+            // A proof past its 30 days is given up, not judged: it neither opens nor ends a
+            // younger proof's pick (Paykit spec 8.1). A kept opening of its settlement holds
+            // the settlement's other proofs as it holds this one.
+            if self.past_its_window(one).await? {
+                continue;
+            }
             match self.judge(one, &all).await? {
                 ProofWait::Opens { .. } => {
-                    // A proof past its 30 days is given up, not opened (Paykit spec 8.1).
-                    if self.past_its_window(one).await? {
-                        continue;
-                    }
                     // Once a record of the settlement may open, no record of it asks for a
                     // pick. A pick the method overrules ended when the judgement learnt it
                     // (`Paykit::end_overruled_picks`).
@@ -1092,15 +1093,8 @@ impl Paykit {
                     // The settlement is decided for this pass only once an opening of it
                     // is placed: one refused, or one that only waits, leaves the next record
                     // of the settlement to be judged.
-                    let placed = self.open_alone(one, kept_key).await?;
-                    if decides_settlement(placed) {
+                    if decides_settlement(self.open_alone(one, kept_key).await?) {
                         decided.insert(one.settlement.clone());
-                    } else {
-                        // Its opening was tried: a batch the client keeps holds the proof
-                        // outside the bounds by its own marker, and a refused one leaves it
-                        // counted like any reply until a pass finds it able to open again
-                        // (`crate::receive::opens_record_now`).
-                        self.unmark_pick(one).await?;
                     }
                 }
                 ProofWait::OpeningPending => {
@@ -1124,9 +1118,6 @@ impl Paykit {
                 // is.
                 ProofWait::NotConfirmed | ProofWait::SenderHeld => {
                     choices.entry(one.record).or_insert(PickChoice::NoneAsked);
-                    // A pick of a proof the method no longer confirms counts in the bounds
-                    // again.
-                    self.unmark_pick(one).await?;
                 }
                 ProofWait::MethodUnavailable => {}
             }
@@ -1362,21 +1353,10 @@ impl Paykit {
         })
     }
 
-    /// Mark the pick of `one`, if it names `one` and is marked confirmed, no longer
-    /// confirmed: its proof counts in the bounds again.
-    pub(crate) async fn unmark_pick(&mut self, one: &Waiting) -> Result<()> {
-        let at = key::payer_pick(&one.record);
-        if let Some(mut pick) = self.local_get::<PayerPick>(&at).await? {
-            if pick.confirmed && pick.names(one.stored.sender(), &one.stored.message().msg_id) {
-                pick.confirmed = false;
-                self.local_put(&at, &pick).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// End `pick`, the pick of who paid for `record`, in `tx`, with the host's notice that it
-    /// ended ([`crate::NoticeKind::PayerPickEnded`]) in the same commit, unless kept already.
+    /// ended ([`crate::NoticeKind::PayerPickEnded`]) in the same commit, unless told already
+    /// for this pick: a new pick of the proof removes the earlier pick's notice
+    /// ([`Paykit::pick_payer`]).
     /// The one way a pick ends other than by its own sender's opening (fulfilled) or the
     /// user's own later pick (Paykit spec 8.4, "Who paid": "a pick of another sender ends,
     /// the user told"): whoever ends it, a stop after the commit leaves both or neither.

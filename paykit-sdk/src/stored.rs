@@ -202,6 +202,16 @@ pub(crate) fn holding(batch: OpBatch, stored: &StoredMessage) -> OpBatch {
 /// What the client reports of the batch it kept of a kept message's later write
 /// ([`Paykit::held_write`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a proof's opening marker (`ob/`) says ([`Paykit::opening_batch_id`]).
+enum OpeningMark {
+    /// No marker, or one that names no batch any more.
+    None,
+    /// The receipt batch it names.
+    Batch([u8; 16]),
+    /// A marker that doesn't read while the client may keep its batch: a hold.
+    Pending,
+}
+
 pub(crate) enum HeldWrite {
     /// No batch of it held: none kept, or one dropped or with no status any more.
     None,
@@ -1468,18 +1478,29 @@ impl Paykit {
     /// A store failure, or a kept batch that doesn't read.
     pub(crate) async fn sweep_batch_markers(&mut self) -> Result<()> {
         let mut markers = self.held_write_markers().await?;
-        // A marker whose value doesn't read or bind to its key names no batch: it goes as one
-        // whose batch the client keeps no more, so a damaged marker never holds the receive.
-        // Local state that fails its check is dropped, never partly applied (Paykit spec 8.1,
-        // Stored entries); the marker only told which batch to wait on, and its proof is
-        // judged again at the next pass.
+        // A marker whose value doesn't read can't name its batch: an opening may be pending,
+        // so it stays while the client may keep a receipt batch it could belong to, and goes
+        // once it keeps none (`Paykit::receipt_batch_may_be_kept`). It never fails the
+        // receive.
         for (marker, opening) in self.opening_batch_markers().await? {
             let batch = match opening {
                 Some(opening) => self
                     .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
                     .await?
                     .map(|batch| batch.id()),
-                None => None,
+                None => {
+                    let proof = match StateKey::parse(marker.as_bytes()) {
+                        Some(StateKey::OpeningBatch { sender, msg_id }) => Some((sender, msg_id)),
+                        _ => None,
+                    };
+                    if self
+                        .receipt_batch_may_be_kept(proof.as_ref().map(|(s, m)| (s, m.as_str())))
+                        .await?
+                    {
+                        continue;
+                    }
+                    None
+                }
             };
             markers.push((marker, batch));
         }
@@ -1545,12 +1566,18 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// A store failure, or a marker or kept batch that doesn't read.
+    /// A store failure, or a later write's marker (`hw/`) or kept batch that doesn't read.
+    /// An opening marker (`ob/`) that doesn't read is a hold, never an error.
     async fn held_write(&mut self, stored: &StoredMessage) -> Result<HeldWrite> {
         let marker = held_write(stored);
         let batch_id = match self.local_get::<[u8; 16]>(&marker).await? {
             Some(id) => Some(id),
-            None => self.opening_batch_id(stored).await?,
+            None => match self.opening_batch_id(stored).await? {
+                OpeningMark::None => None,
+                OpeningMark::Batch(id) => Some(id),
+                // A marker that doesn't read: an opening may be pending.
+                OpeningMark::Pending => return Ok(HeldWrite::Kept),
+            },
         };
         let Some(batch_id) = batch_id else {
             return Ok(HeldWrite::None);
@@ -1628,6 +1655,10 @@ impl Paykit {
                     at: kept.received_at()?,
                     record,
                     opens_now: self.opens_record_now(&record, &reply).await?,
+                    picked: self
+                        .local_get::<crate::waiting::PayerPick>(&key::payer_pick(&record))
+                        .await?
+                        .is_some_and(|pick| pick.names(reply.sender(), &reply.message().msg_id)),
                     answers_held,
                 });
             }
@@ -1711,45 +1742,98 @@ impl Paykit {
             .await?
             .is_some();
         let batch = self
-            .local_get::<crate::waiting::OpeningBatch>(&key::opening_batch(&sender, msg_id))
+            .local_get_or_damaged::<crate::waiting::OpeningBatch>(&key::opening_batch(
+                &sender, msg_id,
+            ))
             .await?
             .is_some();
-        let picked = self
-            .local_get::<crate::waiting::PayerPick>(&key::payer_pick(record))
-            .await?
-            .is_some_and(|pick| pick.confirmed && pick.names(sender, msg_id));
         crate::receive::opens_record_now(
-            record,
             reply,
             || Ok(holds),
             |marker| {
                 Ok(match marker {
                     OpeningMarker::HeldWrite(_) => held,
                     OpeningMarker::OpeningBatch(_) => batch,
-                    OpeningMarker::Picked(_) => picked,
                 })
             },
         )
     }
 
-    /// The ID of the receipt batch that opens a record with `stored`, a proof of a payment
-    /// without a request ([`crate::waiting::OpeningBatch`]): `None` without one, and for a
-    /// marker whose batch ID isn't kept, which then goes, the batch never kept.
-    async fn opening_batch_id(&mut self, stored: &StoredMessage) -> Result<Option<[u8; 16]>> {
-        let at = key::opening_batch(&stored.sender(), &stored.message().msg_id);
-        let Some(opening) = self.local_get::<crate::waiting::OpeningBatch>(&at).await? else {
-            return Ok(None);
+    /// What the marker of a receipt batch that opens a record with `stored`, a proof of a
+    /// payment without a request, says ([`crate::waiting::OpeningBatch`]). A marker whose
+    /// receipt marker is gone names no batch any more, and goes. A marker that doesn't read
+    /// means an opening of the settlement may be pending: it holds while the client keeps
+    /// a receipt batch it could belong to ([`Paykit::receipt_batch_may_be_kept`]), and goes
+    /// once it keeps none.
+    async fn opening_batch_id(&mut self, stored: &StoredMessage) -> Result<OpeningMark> {
+        let (sender, msg_id) = (stored.sender(), stored.message().msg_id.clone());
+        let at = key::opening_batch(&sender, &msg_id);
+        let opening = match self
+            .local_get_or_damaged::<crate::waiting::OpeningBatch>(&at)
+            .await?
+        {
+            None => return Ok(OpeningMark::None),
+            Some(Some(opening)) => opening,
+            Some(None) => {
+                if self
+                    .receipt_batch_may_be_kept(Some((&sender, &msg_id)))
+                    .await?
+                {
+                    return Ok(OpeningMark::Pending);
+                }
+                self.local_delete(&at).await?;
+                return Ok(OpeningMark::None);
+            }
         };
         match self
             .local_get::<crate::receipt_delivery::ReceiptBatch>(&opening.at)
             .await?
         {
-            Some(batch) => Ok(Some(batch.id())),
+            Some(batch) => Ok(OpeningMark::Batch(batch.id())),
             None => {
                 self.local_delete(&at).await?;
-                Ok(None)
+                Ok(OpeningMark::None)
             }
         }
+    }
+
+    /// Whether the client may still keep the receipt batch an opening marker of a proof,
+    /// `(sender, msg_id)`, names, when the marker doesn't read and so can't name it: whether
+    /// it keeps any receipt batch this app recorded for the proof's record, the record read
+    /// from the proof's kept copy, or any at all when no kept copy names it (or the marker's
+    /// key names no proof). The client answers for one batch ID at a time and lists none, so
+    /// the batch IDs this app recorded itself are the narrowest set to ask about.
+    pub(crate) async fn receipt_batch_may_be_kept(
+        &self,
+        proof: Option<(&[u8; 32], &str)>,
+    ) -> Result<bool> {
+        let mut record = None;
+        if let Some((sender, msg_id)) = proof {
+            record = self
+                .local_scan_readable::<crate::records::KeptMessage>(&key::kept_replies_of(sender))
+                .await?
+                .into_iter()
+                .find_map(|(rest, _)| {
+                    let (record, id) = rest.split_once('/')?;
+                    (id == msg_id).then(|| record.to_owned())
+                });
+        }
+        let prefix = match record {
+            Some(record) => format!("{}{record}/", key::RECEIPT_BATCHES),
+            None => key::RECEIPT_BATCHES.to_owned(),
+        };
+        for (_, batch) in self
+            .local_scan_readable::<crate::receipt_delivery::ReceiptBatch>(&prefix)
+            .await?
+        {
+            if matches!(
+                self.app.kept_batch(batch.id()).await?,
+                Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a kept message's give-up may go ahead, by the batch the client kept of its
