@@ -1104,12 +1104,14 @@ impl Paykit {
     /// before a backup.
     pub(crate) async fn keep_held_floor(&mut self) -> Result<()> {
         self.keep_added_app_loss().await?;
-        // The continuity copy follows `fk` wherever it is read, held record or none.
-        self.floor_seen_in = self.floor_kept().await?.seen_in;
         let key = self.app.record_key(&floor_target(&self.identity()))?;
         if let Some(held) = self.app.shared_record(&key).await? {
             self.keep_floor_view(&held, false).await?;
         } else {
+            // The continuity copy follows `fk` with no record held too, as `keep_floor_view`
+            // keeps it with one.
+            let kept = self.floor_kept().await?;
+            self.floor_seen_in = kept.seen_in;
             self.floor_lower_refused_at = None;
             let lost = self.app.own_identity().body().recovery_from;
             self.floor_rewrite_due = lost.is_some();
@@ -1121,7 +1123,6 @@ impl Paykit {
                 // floor seen live with no provider loss to explain it: the rollback alarm
                 // (Paykit wire 5.6, Seen floor and permanence, an authorized reader). The
                 // alarm then holds what it holds; this keep goes on.
-                let kept = self.floor_kept().await?;
                 self.floor_rewrite_due |=
                     kept.divergent_at.is_some() || kept.loss_bound_ms.is_some();
                 if kept.absence_unlawful(lost) {
