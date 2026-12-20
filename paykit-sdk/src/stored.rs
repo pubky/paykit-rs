@@ -1655,10 +1655,6 @@ impl Paykit {
                     at: kept.received_at()?,
                     record,
                     opens_now: self.opens_record_now(&record, &reply).await?,
-                    picked: self
-                        .local_get::<crate::waiting::PayerPick>(&key::payer_pick(&record))
-                        .await?
-                        .is_some_and(|pick| pick.names(reply.sender(), &reply.message().msg_id)),
                     answers_held,
                 });
             }

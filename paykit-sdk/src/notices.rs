@@ -304,6 +304,12 @@ pub enum SettlementSubject {
 }
 
 impl SettlementSubject {
+    /// The start of the path of every [`SettlementSubject::PickEnded`] of `record`, whichever
+    /// proof it names.
+    pub(crate) fn pick_ended_prefix(record: &[u8; 32]) -> String {
+        format!("picked/{}/", b64(record))
+    }
+
     pub(crate) fn path(self) -> String {
         match self {
             Self::Bucket(number) => format!("bucket/{number}"),
@@ -329,7 +335,7 @@ impl SettlementSubject {
                 format!("elsewhere/{}/{}", b64(&record), b64(&proof))
             }
             Self::PickEnded { record, proof } => {
-                format!("picked/{}/{}", b64(&record), b64(&proof))
+                format!("{}{}", Self::pick_ended_prefix(&record), b64(&proof))
             }
             Self::PickNeeded { record } => format!("pick/{}", b64(&record)),
         }

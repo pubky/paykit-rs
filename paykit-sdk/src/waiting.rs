@@ -233,6 +233,16 @@ pub(crate) fn pick_ended_notice(
     )
 }
 
+/// The prefix of every notice that a pick of `record` ended
+/// ([`crate::SettlementSubject::PickEnded`], [`pick_ended_notice`]), whichever proof it named.
+fn pick_ended_prefix(record: &[u8; 32]) -> String {
+    format!(
+        "{}{}",
+        key::SETTLEMENT_NOTICES,
+        crate::SettlementSubject::pick_ended_prefix(record)
+    )
+}
+
 /// Whether an opening's outcome decides its settlement for the pass that sent it: only one
 /// placed ([`crate::stored::Placed::Done`]). One refused, or one that only waits without
 /// sending anything, leaves the settlement's next record to be judged in the same pass.
@@ -515,9 +525,15 @@ impl Paykit {
             tx.delete(&key::payer_pick(&other.record));
         }
         tx.put(&key::payer_pick(record), &pick)?;
-        // A notice that an earlier pick of this proof ended is about that pick: it goes, so
-        // an end of this one is told again.
-        tx.delete(&pick_ended_notice(record, &pick, 0).0);
+        // A notice that an earlier pick of this record ended is about that pick, whichever
+        // proof it named: it goes, so an end of this one is told again.
+        let ended = pick_ended_prefix(record);
+        for (rest, _) in self
+            .local_scan::<crate::notices::KeptNotice>(&ended)
+            .await?
+        {
+            tx.delete(&format!("{ended}{rest}"));
+        }
         self.local_commit(tx).await?;
         // The pick lets its proof open at the next receive's pass after its read.
         Ok(())
@@ -816,11 +832,9 @@ impl Paykit {
             .iter()
             .filter(|o| o.settlement == settlement && o.stored.sender() != *sender)
         {
-            // A proof past its 30 days opens nothing any more, so says nothing of who paid;
-            // none here has a kept batch, which the callers judged first.
-            if self.past_its_window(other).await? {
-                continue;
-            }
+            // A proof past its 30 days opens nothing any more, but what the method states of
+            // its payment is still heard: age decides whether a proof can open, never whether
+            // the method's statement of who paid is heard (Paykit spec 8.1, 8.4).
             let Some(check) = other.check() else {
                 continue;
             };
@@ -1055,6 +1069,13 @@ impl Paykit {
     /// takes the later proofs kept for it in the same pass, and before the pool of kept
     /// replies is brought back within its bounds. A stored entry's proof is opened by its own
     /// placement (`stored.rs`), through [`Paykit::may_open`].
+    ///
+    /// A proof's age decides whether it can open; it never decides whether the method's
+    /// statement about the payment is heard. A proof past its 30 days is still judged, so
+    /// what the method states of its payment ends any pick of another sender, and every
+    /// other judgement, pick and credit of the settlement hears it through
+    /// [`Paykit::method_states_other`]; it is never opened or credited itself (Paykit spec
+    /// 8.1, 8.4).
     pub(crate) async fn open_waiting_proofs(&mut self) -> Result<()> {
         let waiting = self.waiting().await?;
         // A proof isn't judged on a copy of the lists behind them: one read comes first.
@@ -1071,14 +1092,14 @@ impl Paykit {
             if decided.contains(&one.settlement) {
                 continue;
             }
-            // A proof past its 30 days is given up, not judged: it neither opens nor ends a
-            // younger proof's pick (Paykit spec 8.1). A kept opening of its settlement holds
-            // the settlement's other proofs as it holds this one.
-            if self.past_its_window(one).await? {
-                continue;
-            }
             match self.judge(one, &all).await? {
                 ProofWait::Opens { .. } => {
+                    // A proof past its 30 days is given up, not opened (Paykit spec 8.1). Its
+                    // judgement still heard what the method states of the payment, which
+                    // ended any pick of another sender there.
+                    if self.past_its_window(one).await? {
+                        continue;
+                    }
                     // Once a record of the settlement may open, no record of it asks for a
                     // pick. A pick the method overrules ended when the judgement learnt it
                     // (`Paykit::end_overruled_picks`).
