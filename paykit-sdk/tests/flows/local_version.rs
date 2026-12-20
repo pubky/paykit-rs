@@ -1,21 +1,25 @@
 //! Paykit's local state of another version (`state::LOCAL_VERSION` in the SDK): a store or a
-//! backup holding state an earlier build wrote is refused at every way in, at a load, an
-//! attach, a restore into an empty store and a restore in place, before anything is read or
-//! written, and a store of this version passes all four.
+//! backup holding state an earlier build wrote is refused at every way in. A load or an
+//! attach refuses it before Paykit reads or writes any of its own state; the client's load
+//! may have settled its own saved record edits by then, in its own state. A restore, into an
+//! empty store or in place, refuses it before anything at all is written. A store of this
+//! version passes all four.
 //!
 //! The earlier build's state is this build's state with its version rewritten: the refusal
 //! is by the version alone, whatever the record.
 
 use std::sync::Arc;
 
-use paykit_sdk::{Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail};
-use pubky_dispatch_client::app::{App, AppError, LocalWrite, PROTOCOL_PREFIX};
+use paykit_lib::PaymentEndpointPayload;
+use paykit_sdk::{AppScopes, Paykit, PaykitBackup, PaykitConfig, PaykitError, Rail};
+use pubky_dispatch_client::app::{App, AppConfig, AppError, LocalWrite, PROTOCOL_PREFIX};
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{client_namespace, KeyValue, StateStore, WriteBatch};
+use pubky_dispatch_client::testing::Fault;
 use serde_json::Value;
 
-use crate::common::{draft, request_from, store, World};
+use crate::common::{draft, endpoint, request_from, store, World};
 use crate::restore::{layer_of, with_layer};
 
 /// The version this build writes, and the one the earlier release candidate wrote.
@@ -27,6 +31,39 @@ fn snapshot(store: &Arc<dyn StateStore>, app_id: [u8; 16]) -> Vec<KeyValue> {
     store
         .scan(&client_namespace(&app_id), b"", None, u32::MAX)
         .unwrap()
+}
+
+/// The keys of Paykit's own state in the app's namespace (`p/<name>/` of the client's
+/// `STATE.md`).
+fn paykit_prefix() -> Vec<u8> {
+    [PROTOCOL_PREFIX, b"paykit/"].concat()
+}
+
+/// The keys whose pairs differ between `before` and `after`.
+fn changed_keys(before: &[KeyValue], after: &[KeyValue]) -> Vec<Vec<u8>> {
+    after
+        .iter()
+        .filter(|pair| !before.contains(pair))
+        .chain(before.iter().filter(|pair| !after.contains(pair)))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Nothing of Paykit's own state differs between `before` and `after`. The client's own
+/// state may: a load settles its saved record edits before Paykit is asked anything, in its
+/// own state, which a refused store no longer serves.
+fn assert_paykit_unchanged(before: &[KeyValue], after: &[KeyValue]) {
+    let prefix = paykit_prefix();
+    assert!(
+        before.iter().any(|(key, _)| key.starts_with(&prefix)),
+        "the store holds Paykit's state"
+    );
+    let paykit: Vec<String> = changed_keys(before, after)
+        .iter()
+        .filter(|key| key.starts_with(&prefix))
+        .map(|key| String::from_utf8_lossy(key).into_owned())
+        .collect();
+    assert!(paykit.is_empty(), "Paykit's state written: {paykit:?}");
 }
 
 /// `value` with its version rewritten to `to`, if it is a record of this build's version.
@@ -157,7 +194,7 @@ fn refused_for_version(result: &paykit_sdk::Result<Paykit>) -> bool {
 }
 
 #[tokio::test]
-async fn test_local_version_load_refuses_an_earlier_store_writing_nothing() {
+async fn test_local_version_load_refuses_an_earlier_store_writing_none_of_paykits() {
     let w = World::new();
     let storage = store();
     let (_, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
@@ -165,11 +202,11 @@ async fn test_local_version_load_refuses_an_earlier_store_writing_nothing() {
     let before = snapshot(&storage, app_id);
     let loaded = load(&w, Arc::clone(&storage), app_id).await;
     assert!(is_corrupt(&loaded), "{:?}", loaded.err());
-    assert_eq!(snapshot(&storage, app_id), before);
+    assert_paykit_unchanged(&before, &snapshot(&storage, app_id));
 }
 
 #[tokio::test]
-async fn test_local_version_load_refuses_a_later_store_writing_nothing() {
+async fn test_local_version_load_refuses_a_later_store_writing_none_of_paykits() {
     let w = World::new();
     let storage = store();
     let (_, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
@@ -177,7 +214,7 @@ async fn test_local_version_load_refuses_a_later_store_writing_nothing() {
     let before = snapshot(&storage, app_id);
     let loaded = load(&w, Arc::clone(&storage), app_id).await;
     assert!(is_corrupt(&loaded), "{:?}", loaded.err());
-    assert_eq!(snapshot(&storage, app_id), before);
+    assert_paykit_unchanged(&before, &snapshot(&storage, app_id));
 }
 
 /// A store whose load reads none of its values before acting: no shared floor record (a
@@ -206,11 +243,11 @@ async fn test_local_version_load_refuses_an_earlier_store_without_a_floor_or_lis
     let before = snapshot(&storage, app_id);
     let loaded = load(&w, Arc::clone(&storage), app_id).await;
     assert!(is_corrupt(&loaded), "{:?}", loaded.err());
-    assert_eq!(snapshot(&storage, app_id), before);
+    assert_paykit_unchanged(&before, &snapshot(&storage, app_id));
 }
 
 #[tokio::test]
-async fn test_local_version_attach_refuses_an_earlier_store_writing_nothing() {
+async fn test_local_version_attach_refuses_an_earlier_store_writing_none_of_paykits() {
     let w = World::new();
     let storage = store();
     let (_, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
@@ -218,7 +255,7 @@ async fn test_local_version_attach_refuses_an_earlier_store_writing_nothing() {
     let before = snapshot(&storage, app_id);
     let attached = attach(&w, Arc::clone(&storage), app_id).await;
     assert!(is_corrupt(&attached), "{:?}", attached.err());
-    assert_eq!(snapshot(&storage, app_id), before);
+    assert_paykit_unchanged(&before, &snapshot(&storage, app_id));
 }
 
 #[tokio::test]
@@ -274,4 +311,62 @@ async fn test_local_version_current_store_loads_attaches_and_restores() {
     assert!(fresh.is_ok(), "{:?}", fresh.err());
     let in_place = restore(&w, Arc::clone(&storage), &backup).await;
     assert!(in_place.is_ok(), "{:?}", in_place.err());
+}
+
+/// A store holding an endpoint offer saved unsigned, as an offer made while the service time
+/// couldn't be read leaves it: the client's load settles such saved edits in its own state
+/// before Paykit is asked anything. A store of another version is refused all the same, and
+/// nothing of Paykit's own state is written; only the client's own keys differ.
+#[tokio::test]
+async fn test_local_version_load_refuses_an_earlier_store_with_a_saved_offer_writing_none_of_paykits(
+) {
+    let w = World::new();
+    let storage = store();
+    let config = PaykitConfig::default().with_app(AppConfig {
+        publishes_record: true,
+        ..AppConfig::default()
+    });
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            AppScopes::new().request().build().unwrap(),
+            config.clone(),
+            Arc::clone(&storage),
+        )
+        .await;
+    w.clock.advance_ms(11 * 60 * 1000);
+    w.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    assert!(shop
+        .set_public_endpoint(
+            endpoint("btc-lightning-bolt12"),
+            PaymentEndpointPayload::new("lno1tips").unwrap(),
+        )
+        .await
+        .is_err());
+    assert!(
+        shop.app_mut()
+            .protocol_record("paykit")
+            .await
+            .unwrap()
+            .pending
+    );
+    let app_id = shop.app_id();
+    drop(shop);
+    assert!(rewrite_store(&storage, app_id, EARLIER) > 0);
+    let before = snapshot(&storage, app_id);
+    let loaded = Paykit::load(
+        w.env(&w.bob, Arc::clone(&storage)),
+        config,
+        app_id,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await;
+    assert!(is_corrupt(&loaded), "{:?}", loaded.err());
+    let after = snapshot(&storage, app_id);
+    assert_paykit_unchanged(&before, &after);
 }

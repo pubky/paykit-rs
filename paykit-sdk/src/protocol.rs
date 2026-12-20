@@ -688,7 +688,8 @@ pub(crate) fn restore_paykit_layer(
     restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
     // State an earlier build wrote is refused before any of it is read: the installation's
-    // a restore in place keeps, first, then the backup's (`state::LOCAL_VERSION`).
+    // a restore in place keeps, here, first, then the backup's, as soon as its layer is
+    // decoded below (`state::LOCAL_VERSION`). The restore writes only once this returns.
     let installed = restoring
         .previous_local_scan(b"")
         .map_err(|_| "the installation's Paykit state cannot be read")?;
@@ -698,15 +699,6 @@ pub(crate) fn restore_paykit_layer(
             .map(|(key, value)| (key.as_slice(), value.as_slice())),
     ) {
         return Err(OTHER_VERSION_INSTALLED.into());
-    }
-    if let Some(state) = layer.and_then(|layer| decode_local_state(&layer.data)) {
-        if state::other_version_held(
-            state
-                .iter()
-                .map(|(key, value)| (key.as_slice(), value.as_slice())),
-        ) {
-            return Err(OTHER_VERSION_BACKUP.into());
-        }
     }
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
@@ -825,6 +817,13 @@ pub(crate) fn restore_paykit_layer(
     };
     let state = decode_local_state(&layer.data)
         .ok_or_else(|| String::from("Paykit's layer doesn't read as local state"))?;
+    if state::other_version_held(
+        state
+            .iter()
+            .map(|(key, value)| (key.as_slice(), value.as_slice())),
+    ) {
+        return Err(OTHER_VERSION_BACKUP.into());
+    }
     let keys: std::collections::BTreeSet<_> = state.iter().map(|(key, _)| key).collect();
     if keys.len() != state.len() {
         return Err("Paykit's local state in the backup repeats a key".into());

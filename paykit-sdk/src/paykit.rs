@@ -1125,9 +1125,11 @@ impl Paykit {
     /// The client's errors; [`crate::PaykitError::Lib`] `Validation` for an
     /// `orphan_after_s` below the rail's floor ([`orphan_floor_s`]). A corrupt store
     /// (`StoreError::Corrupt`) for a store holding Paykit state of another version, such
-    /// as one an earlier development build or release candidate wrote, refused before
-    /// anything is written: no earlier format is read, so the app starts from an empty
-    /// store, or from a backup this version made.
+    /// as one an earlier development build or release candidate wrote: refused before
+    /// Paykit reads or writes any of its own state, and with nothing sent. The client's
+    /// load runs first and may have settled its own saved record edits in its own state by
+    /// then. No earlier format is read: discard the store and start from an empty one, or
+    /// restore a backup this version made.
     pub async fn load(
         env: AppEnv,
         config: PaykitConfig,
@@ -1190,7 +1192,9 @@ impl Paykit {
     /// has different extension kinds, has no rail, already has an owner, or the app is in
     /// reconciliation or has an unfinished restore. As with [`Paykit::load`], returns an
     /// error for an invalid orphan window, a store holding Paykit state of another version
-    /// (before the protocol is bound or anything is written) or a store failure.
+    /// (a corrupt store, before the protocol is bound and before Paykit reads or writes any
+    /// of its own state; the host's `App::load` may have settled the client's own saved
+    /// record edits) or a store failure.
     pub async fn attach(
         app: App,
         config: PaykitConfig,
@@ -1295,7 +1299,8 @@ impl Paykit {
     /// the way to recover; Paykit state of another version, such as an earlier development
     /// build or release candidate wrote, in the backup (restore from a backup this version
     /// made, or start from an empty store) or, for a restore in place, in the installation
-    /// (restore into an empty store); a store failure.
+    /// (restore into an empty store), refused before anything at all is written; a store
+    /// failure.
     pub async fn restore(
         env: AppEnv,
         config: PaykitConfig,

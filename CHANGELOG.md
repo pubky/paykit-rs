@@ -9,11 +9,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - Paykit's local state is at schema version 4. A store or backup holding
   Paykit state of another version, such as one the earlier release candidate
-  wrote, is refused at every way in before anything is read or written:
-  `Paykit::load` and `Paykit::attach` answer a corrupt store
-  (`StoreError::Corrupt`), and `Paykit::restore`, into an empty store or in
-  place, answers `AppError::InvalidData`. Start from an empty store, or
-  restore a backup this version made.
+  wrote, is refused at every way in. `Paykit::load` and `Paykit::attach`
+  answer a corrupt store (`StoreError::Corrupt`) before Paykit reads or writes
+  any of its own state, and with nothing sent; the Dispatch client's load may
+  have settled its own saved record edits by then. `Paykit::restore`, into an
+  empty store or in place, answers `AppError::InvalidData` before anything is
+  written. Discard the store and start from an empty one, or restore a backup
+  this version made.
 - Wallet bindings: `NativeWallet::allowance_resume` and
   `NativeWallet::confirm_allowance_resume` expose the Allowance resume after
   a restore, with the records `AllowanceResumeOffer`, the opaque
