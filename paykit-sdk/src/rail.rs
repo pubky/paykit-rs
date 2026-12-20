@@ -433,6 +433,19 @@ impl std::fmt::Debug for ProofCheck {
     }
 }
 
+/// What a payment method says of the settlement a proof names ([`Rail::settlement_answer`],
+/// Paykit wire 1.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SettlementAnswer {
+    /// The settlement ID the method defines for the proof.
+    Named(Vec<u8>),
+    /// The proof names no settlement: a payment without a request isn't credited by it.
+    NoSettlement,
+    /// The method can't say now: the proof is asked about again later.
+    NotNow,
+}
+
 /// A payment method, as Paykit uses it. Object-safe; the SDK holds an `Arc<dyn Rail>`.
 ///
 /// Implementations live with the wallet: Paykit never interprets payloads or proofs.
@@ -709,6 +722,25 @@ pub trait Rail: Send + Sync {
         endpoint_id: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>>;
+
+    /// [`Rail::settlement_id`], telling "this proof names no settlement" apart from "the
+    /// method can't say now", as when its own source can't be reached or it fails on this
+    /// proof (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A proof the method
+    /// can't say about now isn't dropped: a proof of a payment without a request is kept as a
+    /// reply before its record, under no record yet, and asked about again after each later
+    /// receive, and a requested proof is credited by nothing
+    /// until the method answers. The default answers by [`Rail::settlement_id`], which can't
+    /// say "not now".
+    fn settlement_answer(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> SettlementAnswer {
+        match self.settlement_id(endpoint_id, proof) {
+            Some(id) => SettlementAnswer::Named(id),
+            None => SettlementAnswer::NoSettlement,
+        }
+    }
 
     /// Whether the method states, for the payment `check` names, which it confirms, that
     /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,

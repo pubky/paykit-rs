@@ -107,6 +107,12 @@ struct Inner {
     next_transfer_amounts: VecDeque<Option<PaymentAmount>>,
     stated_payers: BTreeMap<AttemptId, [u8; 32]>,
     stated_once: BTreeMap<AttemptId, [u8; 32]>,
+    settlement_not_now: bool,
+    /// The endpoints on which the rail can't say now which settlement a proof names.
+    not_now_on: Vec<String>,
+    settlement_lookups: usize,
+    failing_lookup: Option<usize>,
+    verify_paused: bool,
     /// By attempt: the payer stated from the answer numbered here on.
     stated_from: BTreeMap<AttemptId, ([u8; 32], usize)>,
     /// By attempt: how many times who paid was asked.
@@ -149,6 +155,54 @@ impl FakeRail {
     /// state as if never told ([`FakeRail::state_payer`]).
     pub fn state_payer_once(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_once.insert(*key, payer);
+    }
+
+    /// Whether the rail can't say now which settlement any proof names
+    /// ([`Rail::settlement_answer`]), as a method whose source can't be reached.
+    pub fn settlement_not_now(&self, not_now: bool) {
+        self.lock().settlement_not_now = not_now;
+    }
+
+    /// Whether the rail can't say now which settlement a proof on the endpoint `on` names
+    /// ([`Rail::settlement_answer`]), whatever the other endpoints answer.
+    pub fn settlement_not_now_on(&self, on: &str, not_now: bool) {
+        let mut inner = self.lock();
+        inner.not_now_on.retain(|held| held != on);
+        if not_now {
+            inner.not_now_on.push(on.to_owned());
+        }
+    }
+
+    /// Fail, once, the settlement lookup `after` lookups from now, as a method whose source
+    /// can't be reached that moment ([`Rail::settlement_answer`]; [`Rail::settlement_id`]
+    /// reads it as the bindings do, as no settlement named).
+    pub fn fail_settlement_lookup(&self, after: usize) {
+        let mut inner = self.lock();
+        inner.failing_lookup = Some(inner.settlement_lookups.saturating_add(after));
+    }
+
+    /// Whether a check of a proof ([`Rail::verify`]) stays unanswered, as a method that
+    /// takes its time: the caller's future stays pending until this is set back.
+    pub fn pause_verify(&self, paused: bool) {
+        self.lock().verify_paused = paused;
+    }
+
+    /// How many times the settlement of a proof was asked of the rail so far.
+    pub fn settlement_lookups(&self) -> usize {
+        self.lock().settlement_lookups
+    }
+
+    /// Count a settlement lookup of a proof on `on`; whether it fails
+    /// ([`FakeRail::fail_settlement_lookup`], [`FakeRail::settlement_not_now_on`]).
+    fn lookup_fails(&self, on: &PaymentEndpointIdentifier) -> bool {
+        let mut inner = self.lock();
+        let at = inner.settlement_lookups;
+        inner.settlement_lookups = at.saturating_add(1);
+        if inner.failing_lookup == Some(at) {
+            inner.failing_lookup = None;
+            return true;
+        }
+        inner.settlement_not_now || inner.not_now_on.iter().any(|held| held == on.as_str())
     }
 
     /// State that `payer` paid the payment of `key` ([`FakeRail::state_payer`]) from the
@@ -970,15 +1024,44 @@ impl Rail for FakeRail {
                 .then(|| paid_at_ms.unwrap_or(0))
         });
         drop(inner);
-        Box::pin(async move { Ok(answer) })
+        Box::pin(async move {
+            std::future::poll_fn(|cx| {
+                if self.lock().verify_paused {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            Ok(answer)
+        })
     }
 
     fn settlement_id(
         &self,
-        _: &PaymentEndpointIdentifier,
+        on: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
+        // As the bindings read a method's failure: no settlement named.
+        if self.lookup_fails(on) {
+            return None;
+        }
         fake_settlement_id(proof)
+    }
+
+    fn settlement_answer(
+        &self,
+        on: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> crate::rail::SettlementAnswer {
+        if self.lookup_fails(on) {
+            return crate::rail::SettlementAnswer::NotNow;
+        }
+        match fake_settlement_id(proof) {
+            Some(id) => crate::rail::SettlementAnswer::Named(id),
+            None => crate::rail::SettlementAnswer::NoSettlement,
+        }
     }
 
     fn paid_by(

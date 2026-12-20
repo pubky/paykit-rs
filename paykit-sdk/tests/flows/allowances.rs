@@ -3319,7 +3319,10 @@ fn missed_and_listing_fails(w: &World, wallet: &Paykit) {
 /// Fail Paykit's own listing at the end of the next receive of `party`'s app after a
 /// `missed` item: the client lists up to its page budget before Paykit takes over.
 /// A listing that fails inside the client's read fails the read.
-fn fail_paykit_listing(party: &pubky_dispatch_client::testing::TestSigner, collections: usize) {
+pub(super) fn fail_paykit_listing(
+    party: &pubky_dispatch_client::testing::TestSigner,
+    collections: usize,
+) {
     // A longer native listing already holds Paykit through this read. A fault then
     // would interrupt the next native read instead of Paykit's subsequent listing.
     if collections <= pubky_dispatch_client::app::LISTING_PAGES_PER_READ as usize {

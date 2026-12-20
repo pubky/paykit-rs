@@ -2562,6 +2562,69 @@ fn keep_installation_stops(
     Ok(())
 }
 
+/// The payment method's answers about the settlements proofs name, in one receive step:
+/// each proof is asked about once, and every later question about it in the step gets that
+/// answer (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5). A protocol without a
+/// rail names no settlement for any proof.
+struct StepSettlements<'a> {
+    rail: Option<&'a dyn Rail>,
+    answers: std::cell::RefCell<Vec<StepAnswer>>,
+}
+
+/// One answer of [`StepSettlements`]: the Payment Endpoint Identifier and `proof` object
+/// asked about, and the answer given.
+type StepAnswer = (
+    paykit_lib::PaymentEndpointIdentifier,
+    Map<String, Value>,
+    crate::rail::SettlementAnswer,
+);
+
+impl<'a> StepSettlements<'a> {
+    fn new(rail: Option<&'a dyn Rail>) -> Self {
+        Self {
+            rail,
+            answers: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The method's answer for `proof` on `endpoint`, asked once in the step.
+    fn answer(
+        &self,
+        endpoint: &paykit_lib::PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> crate::rail::SettlementAnswer {
+        let Some(rail) = self.rail else {
+            return crate::rail::SettlementAnswer::NoSettlement;
+        };
+        if let Some((.., known)) = self
+            .answers
+            .borrow()
+            .iter()
+            .find(|(e, p, _)| e == endpoint && p == proof)
+        {
+            return known.clone();
+        }
+        let answer = rail.settlement_answer(endpoint, proof);
+        self.answers
+            .borrow_mut()
+            .push((endpoint.clone(), proof.clone(), answer.clone()));
+        answer
+    }
+
+    /// The settlement the step's answer names for `proof` on `endpoint`: `None` for a proof
+    /// that names none and for one the method can't say about now.
+    fn named(
+        &self,
+        endpoint: &paykit_lib::PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        match self.answer(endpoint, proof) {
+            crate::rail::SettlementAnswer::Named(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 impl Protocol for PaykitProtocol {
     fn name(&self) -> String {
         BACKUP_NAME.to_owned()
@@ -2891,12 +2954,19 @@ impl Protocol for PaykitProtocol {
                     return crate::extensions::extension_effect(cx, message);
                 }
                 let stored = stored_copy(message).map_err(Fail::Drop)?;
+                // One answer of the method per proof in this step: a second question about
+                // the same proof gets the first answer, so a lookup that fails after one
+                // that named its settlement never reads as "names none" (Paykit wire 1.5).
+                let answers = StepSettlements::new(self.rail.as_deref());
                 receive::effect(
                     cx,
                     &stored,
                     message.position(),
                     self.continuity(),
-                    &|endpoint, proof| self.settlement_id(endpoint, proof),
+                    &|endpoint, proof| answers.named(endpoint, proof),
+                    &|endpoint, proof| {
+                        answers.answer(endpoint, proof) == crate::rail::SettlementAnswer::NotNow
+                    },
                 )
                 .map(|()| Outcome::Apply(Effect::default()))
             });

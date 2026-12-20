@@ -1310,9 +1310,18 @@ impl Paykit {
             not_before,
             request_created_at_ms,
         ) = payment;
-        let settlement_id = self
-            .rail
-            .settlement_id(&proof.payment_endpoint_identifier, &proof.proof);
+        // A method that can't say now which settlement the proof names hasn't named none:
+        // nothing is credited by the proof until it answers, and the user isn't asked to
+        // credit it by hand meanwhile (Paykit wire 1.5).
+        let settlement_id = match self.settlement_answer_of(
+            proof_stored,
+            &proof.payment_endpoint_identifier,
+            &proof.proof,
+        ) {
+            crate::rail::SettlementAnswer::Named(id) => Some(id),
+            crate::rail::SettlementAnswer::NotNow => return Ok(None),
+            _ => None,
+        };
         // The settlement this proof names is credited to another occurrence: the record keeps
         // the proof without a receipt, and the user is told, once per record and proof
         // (Paykit spec 8.1 step 4). Before the method's check, this tells only where the
@@ -1788,7 +1797,8 @@ impl Paykit {
                 };
                 let mut tx = Tx::default();
                 tx.delete(kept_key);
-                self.end_pick(&mut tx, record, &one.stored).await?;
+                self.end_pick(&mut tx, record, &one.stored, &one.settlement)
+                    .await?;
                 batch = batch.locals(tx.into_writes());
                 let held = crate::stored::held_write(&one.stored);
                 match &delivery_marker {
