@@ -83,6 +83,40 @@ nonce[24] || secretbox_ciphertext_and_tag
 Paykit posts that body through Pubky's HTTP relay inbox implementation using
 the claim-specific channel identifier.
 
+## Dispatch approvals over a 2,048-byte inbox
+
+For a Dispatch approval (Dispatch wire 3.10), sign and encrypt the whole
+approval as above. Send bodies up to and including 2,048 bytes in one
+message. For larger encrypted bodies, use these steps. All integers are
+unsigned and big-endian. Other companion claims are unchanged.
+
+1. Let `size` be the encrypted body's byte length, at most 1,048,576
+   (the auth inbox reader's limit). Let `digest` be its 32-byte BLAKE3 hash.
+   Cut the bytes into `count = ceil(size / 2048)` consecutive pieces. Only
+   the last may be shorter. Each piece is the whole HTTP request body.
+2. Post piece `i`, numbered from zero, on its own channel at the same relay.
+   The channel ID is
+   `base64url_no_pad(BLAKE3(UTF8("pubky-dispatch.v1.approval.part|") || decoded_auth_secret || digest || i[2]))`.
+3. After every piece succeeds, post the index on the original companion
+   channel. Encrypt `UTF8("PKA1") || size[4] || count[2] || digest` with the
+   same secretbox format and a fresh nonce. These 42 plaintext bytes are
+   shorter than any signed claim. Only grant access after this post succeeds.
+
+The client decrypts the companion message. For an index, require the exact
+length and tag, `2048 < size <= 1048576`, and the count implied by the size.
+Fetch the pieces in parallel with bounded concurrency and one overall
+deadline. Require each expected length, concatenate in order, check the
+digest and decrypt the original body. Never treat a piece or index as a
+claim. Verify the original signature and approval under Dispatch wire 3.10
+before accepting it.
+
+Reads leave all messages on the relay. Retry missing pieces against the
+same index while available. A restart can reread them from the saved request.
+Never request another grant to retrieve pieces. Missing, expired or mixed
+pieces cannot complete enrollment. Only after durable acceptance, acknowledge
+the pieces first and the original channel last. Retrying acknowledgment is
+safe when some or all of the messages have already gone.
+
 ## Approval Ordering And Errors
 
 The SDK performs these steps in order:
