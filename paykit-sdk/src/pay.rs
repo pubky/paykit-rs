@@ -8317,7 +8317,7 @@ impl Paykit {
     /// `RailFailed` entry's write is judged again at the writer ([`Paykit::write_outcome`]).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let verdict = self
-            .verdict(
+            .verdict_once(
                 entry.attempt()?,
                 self.app_id(),
                 &entry.obligation,
@@ -8351,13 +8351,16 @@ impl Paykit {
         &self,
         attempt_id: AttemptId,
         maker: [u8; 16],
+        once: bool,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
         let history = if reads_history(own.as_ref(), self.rail.declaration().history) {
-            // This app's attempt asked about once already in this resume, by any step or by
-            // the Allowance ledger's own lookups, takes that answer, a failed lookup's error
-            // included, and isn't asked again (Paykit spec 7.2).
-            let cached = if maker == self.app_id() {
+            // The follow-up of this app's attempt asks the history at most once per resume:
+            // asked already in this resume, by a step of the follow-up or by the Allowance
+            // ledger's own lookups, it takes that answer, a failed lookup's error included,
+            // and is asked again at the next resume (`once`; Paykit spec 7.2).
+            let once = once && maker == self.app_id();
+            let cached = if once {
                 self.resume_lookups.get(&attempt_id)
             } else {
                 None
@@ -8366,7 +8369,7 @@ impl Paykit {
                 Some(read) => read,
                 None => {
                     let read = self.rail.payment_by(attempt_id, maker).await;
-                    if maker == self.app_id() {
+                    if once {
                         self.resume_lookups.note(attempt_id, read.clone());
                     }
                     read
@@ -8402,7 +8405,36 @@ impl Paykit {
         restored: bool,
         journaled_at_ms: Option<u64>,
     ) -> Result<Verdict> {
-        let answer = self.method_answer(attempt_id, maker).await;
+        let answer = self.method_answer(attempt_id, maker, false).await;
+        let own = maker == self.app_id();
+        self.verdict_on(
+            attempt_id,
+            answer,
+            own.then_some(obligation),
+            restored,
+            journaled_at_ms,
+        )
+        .await
+    }
+
+    /// [`Paykit::verdict`] for a step of the follow-up of this app's own attempt in a resume
+    /// (its journal step, its own step and the recheck): the history is asked at most once per
+    /// attempt per resume, and an answer already got in the resume, a failed lookup's
+    /// included, is taken as it is (Paykit spec 7.2). The checks that decide a write, before a
+    /// `failed` over `unknown` and before a new payment, read the history afresh.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::verdict`].
+    async fn verdict_once(
+        &mut self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+        obligation: &[u8; 32],
+        restored: bool,
+        journaled_at_ms: Option<u64>,
+    ) -> Result<Verdict> {
+        let answer = self.method_answer(attempt_id, maker, true).await;
         let own = maker == self.app_id();
         self.verdict_on(
             attempt_id,
@@ -8433,7 +8465,7 @@ impl Paykit {
             .as_ref()
             .is_some_and(JournalEntry::restored_for_history);
         let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
-        let answer = match self.method_answer(attempt_id, self.app_id()).await {
+        let answer = match self.method_answer(attempt_id, self.app_id(), true).await {
             Ok(answer) => answer,
             Err(error) => return Ok(Err(error)),
         };
@@ -8791,7 +8823,7 @@ impl Paykit {
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
             let verdict = match self
-                .verdict(
+                .verdict_once(
                     attempt_id,
                     self.app_id(),
                     &entry.obligation,
@@ -8855,7 +8887,7 @@ impl Paykit {
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
         let verdict = self
-            .verdict(
+            .verdict_once(
                 attempt_id,
                 self.app_id(),
                 &entry.obligation,

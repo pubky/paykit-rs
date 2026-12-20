@@ -2268,8 +2268,9 @@ async fn test_resume_paid_found_over_unknown_with_refused_write_is_unwritten() {
 /// A lookup of the method's history that fails is no answer: the method's own `Failed` never
 /// stands in for a history that couldn't be read, so a payment the history shows made or
 /// running, or that can't be read at all, is never written `failed` (Paykit spec 7.1, No new
-/// attempt once paid; 7.2). `history` is what the history shows, `failing` how many lookups
-/// fail first.
+/// attempt once paid; 7.2). A lookup that fails is tried again at the next resume, never
+/// twice in one (Paykit spec 7.2). `history` is what the history shows, `failing` how many
+/// lookups fail first.
 async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2299,6 +2300,17 @@ async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
         "{outcomes:?}"
     );
     let obligation = wallet.payments().await.unwrap()[0].obligation;
+    if failing > 0 {
+        let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+        assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+        let outcomes = wallet.resume_payments().await.unwrap();
+        assert!(
+            !outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+            "{outcomes:?}"
+        );
+    }
     let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
     let expected = if history == Some(true) {
         pubky_dispatch_core::claims::Outcome::Done
