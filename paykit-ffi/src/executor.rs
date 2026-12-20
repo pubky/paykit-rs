@@ -41,7 +41,10 @@ pub struct AllowanceResumeOffer {
 /// the Allowance and authorize a new one, and pay by hand meanwhile.
 #[derive(Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum ResumeUnavailable {
-    /// Nothing waits for the user's confirmation.
+    /// No resume waits for the user's confirmation. This rules out only the resume
+    /// prompt: the Allowance's own hold after a restore may still stand, so read the
+    /// Allowance again and, where `confirmation_needed` is set, ask the user and call
+    /// `confirm_allowance_executor` with the current hold.
     NotHeld,
     /// This app holds no verified executor state for the Allowance.
     NoExecutorState,
