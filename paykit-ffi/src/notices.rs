@@ -48,6 +48,16 @@ pub enum WalletNoticeKind {
     /// proof is valid: the wallet may know the settlement is credited elsewhere before its
     /// payment method checks this proof. Raised once per record and proof.
     SettlementCreditedElsewhere,
+    /// A payment without a request waits for the user to pick who paid it: the payment
+    /// method confirms it but doesn't state who paid (Paykit spec 8.4, "Who paid").
+    /// `NoticeSubject::PickNeeded` names the record; `waiting_proofs` lists its proofs and
+    /// `pick_payer` takes the user's pick. Raised once per record.
+    PayerToPick,
+    /// The user's pick of who paid a payment without a request ended: the payment method
+    /// states that another kept proof's sender paid, or a record of the same payment, under
+    /// any endpoint, opened for another sender (Paykit spec 8.4, "Who paid"). `NoticeSubject::PickEnded` names the record and the
+    /// picked proof.
+    PayerPickEnded,
     /// A bounded recovery family discarded a window before a request covering it was delivered.
     DroppedMessagesLost,
     /// A block floor raise the wallet owes, or the floor's rewrite, isn't written yet: until it
@@ -115,6 +125,8 @@ impl From<paykit_sdk::NoticeKind> for WalletNoticeKind {
             K::SettlementMarksChanged => Self::SettlementMarksChanged,
             K::SettlementCreditedTwice => Self::SettlementCreditedTwice,
             K::SettlementCreditedElsewhere => Self::SettlementCreditedElsewhere,
+            K::PayerToPick => Self::PayerToPick,
+            K::PayerPickEnded => Self::PayerPickEnded,
             K::DroppedMessagesLost => Self::DroppedMessagesLost,
             K::FloorRaiseWaiting => Self::FloorRaiseWaiting,
             K::PublicEndpointChangeNotPublished => Self::PublicEndpointChangeNotPublished,
@@ -171,6 +183,19 @@ pub enum NoticeSubject {
         /// The signed payment proof's hash.
         proof: Vec<u8>,
     },
+    /// A payment that waits for the user's pick of who paid
+    /// (`WalletNoticeKind::PayerToPick`).
+    PickNeeded {
+        /// The payee activity record the picked proof opens.
+        record: Vec<u8>,
+    },
+    /// A pick of who paid that ended (`WalletNoticeKind::PayerPickEnded`).
+    PickEnded {
+        /// The payee activity record the picked proof would have opened.
+        record: Vec<u8>,
+        /// The picked payment proof's hash.
+        proof: Vec<u8>,
+    },
     /// A native case that this binding does not recognize.
     Other,
 }
@@ -203,6 +228,13 @@ impl From<paykit_sdk::SettlementSubject> for NoticeSubject {
                 proof: proof.into(),
             },
             S::CreditedElsewhere { record, proof } => Self::CreditedElsewhere {
+                record: record.into(),
+                proof: proof.into(),
+            },
+            S::PickNeeded { record } => Self::PickNeeded {
+                record: record.into(),
+            },
+            S::PickEnded { record, proof } => Self::PickEnded {
                 record: record.into(),
                 proof: proof.into(),
             },

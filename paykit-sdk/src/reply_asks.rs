@@ -281,6 +281,33 @@ pub(crate) fn retire_in_receive(
     Ok(())
 }
 
+/// [`retire_in_receive`] outside a receive step, for drops the app makes after a read: the
+/// writes that retire each window, `None` when the windows wouldn't fit, and the drop waits
+/// as an admission would.
+pub(crate) fn retire_outside_receive(
+    asks: Vec<(String, ReplyAsks)>,
+    notices: Vec<(String, KeptNotice)>,
+    retired: &[([u8; 32], u64, u64)],
+    raised_ms: u64,
+) -> crate::error::Result<Option<Vec<LocalWrite>>> {
+    let full = |prefix: &str, rest: String| format!("{prefix}{rest}");
+    match retired_writes(
+        asks.into_iter()
+            .map(|(rest, ask)| (full(key::REPLY_ASKS, rest), ask))
+            .collect(),
+        notices
+            .into_iter()
+            .map(|(rest, notice)| (full(key::NOTICES, rest), notice))
+            .collect(),
+        retired,
+        raised_ms,
+    ) {
+        Ok(writes) => Ok(Some(writes)),
+        Err(crate::receive::Fail::AwaitAdmission) => Ok(None),
+        Err(_) => Err(crate::error::PaykitError::corrupt()),
+    }
+}
+
 /// Plan all losses of this input before staging any of their writes. A stop can
 /// displace more than one sender when previously protected entries become countable.
 fn retired_writes(

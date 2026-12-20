@@ -1199,13 +1199,10 @@ impl Paykit {
         }
         // The client names the batch it keeps of this write at the proposal's marker
         // (`crate::stored::holding`), so its give-up waits on it.
-        let batch = crate::stored::holding(
-            OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
-                .entry(put)
-                .locals(effects.into_writes()),
-            message,
-        );
-        Ok(Some(submitted(self.submit(batch).await)?))
+        let batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME)
+            .entry(put)
+            .locals(effects.into_writes());
+        Ok(Some(submitted(self.submit_holding(batch, message).await)?))
     }
 
     /// A received withdrawal closes only the pending write to which it applies.

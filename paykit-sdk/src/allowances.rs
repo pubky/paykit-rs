@@ -976,6 +976,20 @@ pub(crate) fn holds_pending_answer(
     }))
 }
 
+impl Paykit {
+    /// [`holds_pending_answer`] outside a receive step, on this app's copy of the record.
+    pub(crate) async fn holds_pending_answer_now(&self, reply: &StoredMessage) -> Result<bool> {
+        let Some(id) = named_allowance(reply.body()) else {
+            return Err(PaykitError::corrupt());
+        };
+        let target = allowance_record_target(Collection::AllowanceProposals, &reply.sender(), id);
+        let key = self.app.record_key(&target)?;
+        Ok(self.app.shared_record(&key).await?.is_some_and(|held| {
+            replies::original_for(&held, &target, &key, &self.identity(), reply).is_some()
+        }))
+    }
+}
+
 /// The receive step can retire a reply before normal placement. A payer proposal
 /// from an earlier generation may still need a host notice once the SDK checks
 /// the signed loss boundary. Retaining Q here grants no right to change a record.
@@ -2722,10 +2736,11 @@ impl Paykit {
         for message in queue {
             batch = batch.queue(message);
         }
-        if let Some(stored) = held {
-            batch = crate::stored::holding(batch, stored);
-        }
-        match Box::pin(self.submit(batch)).await {
+        let submitted = match held {
+            Some(stored) => Box::pin(self.submit_holding(batch, stored)).await,
+            None => Box::pin(self.submit(batch)).await,
+        };
+        match submitted {
             Ok(_) => Ok(()),
             Err(error) if kept_as_written(&error, held.is_some()) => Ok(()),
             Err(error) => {

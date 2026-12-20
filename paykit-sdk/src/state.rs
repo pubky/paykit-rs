@@ -91,6 +91,7 @@
 //! | `ud/<sender>` | a mark of a sender's entries dropped unverified, as `pd/` holds (`marks.rs`) | |
 //! | `kw/<sender>` | a mark of a sender's entries the client dropped while they waited for a scope key, as `pd/` holds, with the data epochs they waited for; it asks only while the app holds every key of those epochs (`marks.rs`) | |
 //! | `pr/<sender>/<record key>/<msg_id>` | a payer's reply, or a payee's period details, for a request the app holds no record of yet, or whose record it holds but can't open, read or bind, kept until it does, placed only once the record names its sender, a proof of a payment without a request for the payee's record of its settlement that the app holds but can't read, placed once it reads naming its sender and removed if it names another, or a receipt for a payer record the app holds but can't read and that isn't paused as divergent, kept until it reads, and moved to `dw/` if it reads paused (`receive.rs`), or a counterparty's Allowance answer the receive step took, which it never writes into the record's response itself: a rejection placed after the read, or kept before the app holds its Allowance record, or waiting over a record seen divergent for the user's confirmation; an acceptance kept unplaced if it would fill the record's empty `response` (Paykit spec 8.3.1; `allowances.rs`); each with the feed `seq` its entry was read at, which orders it (`records::KeptOrder`) | |
+//! | `wp/<record key>` | the user's pick of who paid a payment without a request whose record isn't open yet: the sender and the `msg_id` of its kept proof (`waiting.rs`, Paykit spec 8.4, "Who paid"); deleted with the write that opens the record, or when the payment method states that another sender paid; never restored, so a restored app asks its user again | |
 //! | `dt/<event ID>` | a duty event the SDK has taken (`stored.rs`), until it is acknowledged; never restored: a restore's events are taken again, which changes nothing, since a dropped entry's time is already in its sender's mark | |
 //! | `dv/<record key>` | the pause mark of a record the app has seen divergent: paused until the user confirms, or the write the user confirmed over, with the write a credit's refusal showed it at and the write a credit's confirmation was given over, which is always the write that showing names, at or before the plain confirmation: any other stored state reads as a corrupt store (`divergent.rs`); a restore installs it paused, neither shown nor confirmed for a credit | |
 //! | `dw/<record key>/<role>/<sender>/<msg_id>` | a received message, by its sender and `msg_id`, whose write over a divergent record waits for the user's confirmation, or for the messages kept over the record before it, to write into its record later, in the order its inbox accepted them (by acceptance time, then the feed `seq` its entry was read at, as the kept replies are, never by `msg_id`), a receipt over a payer record that doesn't read included, written once the record also reads, and one kept in `pr/` whose record read paused; never one from anyone but the counterparty of a record that reads; given up at its 30 days, also one that no longer points to its record (`divergent.rs`) | |
@@ -251,6 +252,30 @@ impl Paykit {
         }
     }
 
+    /// [`Paykit::local_get`] for a marker whose damage must hold rather than fail:
+    /// `Some(None)` when a value is held at `key` but doesn't read or bind to it. A store
+    /// failure is still the error.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn local_get_or_damaged<T: Stored>(
+        &self,
+        key: &str,
+    ) -> Result<Option<Option<T>>> {
+        match self
+            .app
+            .protocol_get(crate::protocol::BACKUP_NAME, key.as_bytes())
+            .await?
+        {
+            None => Ok(None),
+            Some(bytes) => Ok(Some(
+                self.binding(|binder| bound(key.as_bytes(), &bytes, binder))
+                    .ok(),
+            )),
+        }
+    }
+
     /// Every value under protocol prefix `prefix`, with the key's rest after the prefix, each
     /// read whole and bound to its own key as [`Paykit::local_get`] reads one.
     pub(crate) async fn local_scan<T: BoundRead>(&self, prefix: &str) -> Result<Vec<(String, T)>> {
@@ -270,7 +295,7 @@ impl Paykit {
 
     /// Every marker of a batch the client keeps of a kept message's later write
     /// ([`key::held_write`]), by its key, with the batch ID it names, `None` for one that
-    /// doesn't read as one (`stored.rs`, [`Paykit::sweep_held_writes`]).
+    /// doesn't read as one (`stored.rs`, [`Paykit::sweep_batch_markers`]).
     ///
     /// # Errors
     ///
@@ -287,6 +312,34 @@ impl Paykit {
                 Some((key, <[u8; 16]>::try_from(value.as_slice()).ok()))
             })
             .collect())
+    }
+
+    /// Every marker of a receipt batch that opens a record with a proof
+    /// ([`key::opening_batch`]), by its key, with the marker, `None` for one that doesn't read
+    /// or bind to its key (`stored.rs`, [`Paykit::sweep_batch_markers`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(crate) async fn opening_batch_markers(
+        &self,
+    ) -> Result<Vec<(String, Option<crate::waiting::OpeningBatch>)>> {
+        let held = self
+            .app
+            .protocol_scan(
+                crate::protocol::BACKUP_NAME,
+                key::OPENING_BATCHES.as_bytes(),
+            )
+            .await?;
+        self.binding(|binder| {
+            Ok(held
+                .iter()
+                .filter_map(|(key, value)| {
+                    let at = String::from_utf8(key.clone()).ok()?;
+                    Some((at, bound(key, value, binder).ok()))
+                })
+                .collect())
+        })
     }
 
     /// [`Paykit::local_scan`], leaving out a value that doesn't read or bind to its key: for
@@ -607,6 +660,20 @@ pub(crate) fn cx_get<T: Stored>(
         .map_err(|_| Fail::corrupt())
 }
 
+/// [`cx_get`] for a marker whose damage must hold rather than fail: `Some(None)` when a
+/// value is held at `key` but doesn't read or bind to it.
+pub(crate) fn cx_get_or_damaged<T: Stored>(
+    cx: &ReceiveContext<'_>,
+    key: &str,
+) -> std::result::Result<Option<Option<T>>, Fail> {
+    let Some(bytes) = cx.local_get(key.as_bytes())? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        bound(key.as_bytes(), &bytes, &Binder::for_receive(cx)).ok(),
+    ))
+}
+
 /// Every value under `prefix`, read through the receive context, with its full key, each
 /// bound to its own key as [`cx_get`] binds one.
 pub(crate) fn cx_scan<T: BoundRead>(
@@ -888,6 +955,28 @@ impl Stored for crate::extensions::ExtensionMessage {
             {
                 Ok(())
             }
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for crate::waiting::PayerPick {}
+
+impl Stored for crate::waiting::PayerPick {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::PayerPick(_) => Ok(()),
+            _ => corrupt(),
+        }
+    }
+}
+
+impl sealed::Sealed for crate::waiting::OpeningBatch {}
+
+impl Stored for crate::waiting::OpeningBatch {
+    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
+        match family {
+            StateKey::OpeningBatch { .. } => Ok(()),
             _ => corrupt(),
         }
     }
@@ -2449,9 +2538,11 @@ pub(crate) mod key {
         id: &str,
         imported: bool,
     ) -> String {
-        let prefix = if imported { "ir" } else { "ri" };
-        format!("{prefix}/{}/{}/{id}", b64(record), b64(hash))
+        let prefix = if imported { "ir/" } else { RECEIPT_BATCHES };
+        format!("{prefix}{}/{}/{id}", b64(record), b64(hash))
     }
+    /// The prefix of the markers of receipt batches this app sent itself.
+    pub(crate) const RECEIPT_BATCHES: &str = "ri/";
     pub(crate) fn retained_receipt(hash: &[u8; 32]) -> String {
         format!("{RETAINED_RECEIPTS}{}", b64(hash))
     }
@@ -3038,6 +3129,18 @@ pub(crate) mod key {
         format!("{OWN_BLOCKS}{}", b64(pubky))
     }
 
+    pub(crate) const OPENING_BATCHES: &str = "ob/";
+    /// The receipt batch the client keeps that opens a record with `sender`'s proof
+    /// `msg_id` ([`crate::waiting::OpeningBatch`]).
+    pub(crate) fn opening_batch(sender: &[u8; 32], msg_id: &str) -> String {
+        format!("{OPENING_BATCHES}{}/{msg_id}", b64(sender))
+    }
+
+    pub(crate) const PAYER_PICKS: &str = "wp/";
+    pub(crate) fn payer_pick(record: &[u8; 32]) -> String {
+        format!("{PAYER_PICKS}{}", b64(record))
+    }
+
     /// The earliest cancellation under this signing certificate for the payer's request record (Paykit spec 8.1, Messages that cross).
     pub(crate) fn kept_cancellation(
         record_key: &[u8; 32],
@@ -3271,6 +3374,13 @@ pub(crate) enum StateKey {
     Denied,
     /// `bk/<pubky>`: this app's block or unblock of `pubky` kept unanswered.
     OwnBlock([u8; 32]),
+    /// `wp/<record key>`: the user's pick of who paid a payment without a request.
+    PayerPick([u8; 32]),
+    /// `ob/<sender>/<msg_id>`: the receipt batch that opens a record with that proof.
+    OpeningBatch {
+        sender: [u8; 32],
+        msg_id: String,
+    },
     /// `dt/<event ID>`: a duty event taken.
     Taken(String),
     /// `pd/<sender>`: the mark of a sender's replies dropped for the bounds.
@@ -3609,6 +3719,14 @@ impl StateKey {
                         }
                     }
                     "bk" => Self::OwnBlock(b64_32(rest)?),
+                    "wp" => Self::PayerPick(b64_32(rest)?),
+                    "ob" => {
+                        let (sender, id) = rest.split_once('/')?;
+                        Self::OpeningBatch {
+                            sender: b64_32(sender)?,
+                            msg_id: msg_id(id)?,
+                        }
+                    }
                     "hc" | "hb" => {
                         let (record, epoch) = rest.split_once('/')?;
                         let (record, epoch) = (b64_32(record)?, b64_16(epoch)?);
@@ -4842,6 +4960,14 @@ mod tests {
             (key::FLAGGED_BEHIND.into(), StateKey::FlaggedBehind),
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
+            (key::payer_pick(&pubky), StateKey::PayerPick(pubky)),
+            (
+                key::opening_batch(&pubky, id),
+                StateKey::OpeningBatch {
+                    sender: pubky,
+                    msg_id: id.into(),
+                },
+            ),
             (
                 format!("{}{}-7", key::TAKEN, "05".repeat(16)),
                 StateKey::Taken(format!("{}-7", "05".repeat(16))),
