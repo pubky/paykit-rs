@@ -3220,7 +3220,7 @@ impl Protocol for PaykitProtocol {
             );
         }
         // Nothing seen of the record yet, as at its first read: nothing to go back on.
-        self.regression(collection, seen?, value, base.held, base.expected_version)
+        self.regression_on(collection, seen?, value, base.held, base.expected_version)
     }
 }
 
@@ -3269,9 +3269,27 @@ impl PaykitProtocol {
         Ok(mark)
     }
 
+    /// [`PaykitProtocol::regression_on`] for a write built on no version kept.
+    #[cfg(test)]
+    fn regression(
+        &self,
+        collection: &str,
+        seen: &[u8],
+        value: Option<&[u8]>,
+        built_on: bool,
+    ) -> Option<String> {
+        self.regression_on(
+            collection,
+            seen,
+            value,
+            built_on,
+            pubky_dispatch_core::ops::RecordVersion::NONE,
+        )
+    }
+
     /// [`Protocol::record_regression`]'s rules; `built_on` when the write builds on the
     /// version this app holds, `expected` the version it builds on.
-    fn regression(
+    fn regression_on(
         &self,
         collection: &str,
         seen: &[u8],
@@ -3536,13 +3554,7 @@ mod tests {
             None
         );
         assert_eq!(
-            p.regression(
-                Collection::PayerActivity.name(),
-                b"{}",
-                Some(b"{}"),
-                false,
-                pubky_dispatch_core::ops::RecordVersion::NONE
-            ),
+            p.regression(Collection::PayerActivity.name(), b"{}", Some(b"{}"), false),
             None
         );
     }
