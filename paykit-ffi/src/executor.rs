@@ -224,10 +224,17 @@ impl NativeWallet {
             Box::pin(async move {
                 Ok(
                     match app.confirm_allowance_resume(&token.0, consent).await? {
+                        paykit_sdk::ResumeOutcome::Resumed => ResumeOutcome::Resumed,
                         paykit_sdk::ResumeOutcome::Changed(now) => {
                             ResumeOutcome::Changed { now: now.into() }
                         }
-                        _ => ResumeOutcome::Resumed,
+                        // An outcome these bindings don't know is never reported as a
+                        // resume: the host reads what stands now and asks again.
+                        _ => ResumeOutcome::Changed {
+                            now: AllowanceResume::NotOffered {
+                                reason: ResumeUnavailable::Other,
+                            },
+                        },
                     },
                 )
             })
