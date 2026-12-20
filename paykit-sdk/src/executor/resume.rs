@@ -1,8 +1,10 @@
 //! Resuming an Allowance after a restore on its user's confirmation (Paykit spec 8.3,
 //! Resuming on confirmation).
 //!
-//! A restored executor whose wallet supplies no complete payment history pays nothing
-//! automatically under the Allowance until its user confirms the usage the ledger shows.
+//! A restored executor pays nothing automatically under the Allowance until its user confirms
+//! the usage the ledger shows, unless it holds no earlier confirmation and Resuming the same
+//! executor holds: the wallet's complete history and the ledger's verified continuation
+//! (`needs_resume_confirmation`).
 //! [`Paykit::allowance_resume`] reads what would be confirmed, or why nothing is offered;
 //! [`Paykit::confirm_allowance_resume`] reads everything again and takes the confirmation only
 //! if nothing it binds changed. Ending the Allowance and authorizing a new one stays possible
@@ -16,8 +18,10 @@ use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::ops::Condition;
 use pubky_dispatch_core::shared::ApplicationRef;
 
-use super::checkpoint::{ledger_target, ExecutorCheckpoint, ExecutorHistory};
-use super::restore::restored_behind;
+use super::checkpoint::{
+    ledger_target, needs_resume_confirmation, ExecutorCheckpoint, ExecutorHistory,
+};
+use super::restore::{restored_behind, LedgerRead};
 use super::wallet_history;
 use crate::allowances::allowance_target;
 use crate::state::{key, Tx};
@@ -81,7 +85,9 @@ pub struct AllowanceResumeToken {
 pub enum ResumeUnavailable {
     /// Nothing to confirm: the executor's state for the Allowance wasn't restored, the user
     /// confirmed a resume since its last restore and the ledger hasn't moved more than one
-    /// write past the version kept then, or the wallet's complete history answers for it.
+    /// write past the version kept then, or, with no confirmation held, the wallet's
+    /// complete history and the ledger's verified continuation resume it (Paykit spec 8.3,
+    /// Resuming the same executor).
     #[error("Paykit spec 8.3: no resume to confirm for this Allowance")]
     NotHeld,
     /// This app holds no executor state for the Allowance, or can't verify the grant and
@@ -274,6 +280,9 @@ impl Paykit {
         {
             return Ok(false);
         }
+        // Resuming the same executor, kept by the read that verified it, holds only while
+        // the method's history survives a restore (`wallet_history`).
+        let survives = self.rail.declaration().history_survives_restore;
         Ok(self
             .local_get::<ExecutorHistory>(&key::executor_checkpoint(&view.record))
             .await?
@@ -281,7 +290,7 @@ impl Paykit {
                 history
                     .0
                     .iter()
-                    .any(|c| c.restored && c.resumed.as_ref().is_none_or(|r| !r.current))
+                    .any(|c| needs_resume_confirmation(c, c.same_executor && survives))
             }))
     }
 
@@ -336,15 +345,27 @@ impl Paykit {
         // than one own write past the version kept then, which the read can't check step by
         // step (`restored_behind`); anything else has nothing to confirm.
         let again = checkpoint.resumed.as_ref().is_some_and(|r| r.current);
-        // Offered only where the wallet supplies no complete history: one it supplies but
-        // can't read offers none, and one it reads answers without a confirmation.
-        match wallet_history(&*self.rail, self.identity()).await {
-            Some(Some(_)) => return no(Why::NotHeld),
+        // A complete history the wallet supplies but can't read offers none.
+        let complete = match wallet_history(&*self.rail, self.identity()).await {
+            Some(Some(_)) => true,
             None => return no(Why::HistoryUnreadable),
-            Some(None) => {}
-        }
+            Some(None) => false,
+        };
         if !lasting_lookups(&self.rail.declaration()) {
             return no(Why::NoLastingLookups);
+        }
+        // With no confirmation held, Resuming the same executor needs none where it holds:
+        // an ordinary read takes the complete history and accepts the continuation from the
+        // checkpoint, or doesn't, and then the offer is made. A restored state that holds a
+        // confirmation is asked again, complete history or not (Paykit spec 8.3, Resuming on
+        // confirmation; `needs_resume_confirmation`).
+        if complete
+            && checkpoint.resumed.is_none()
+            && Box::pin(self.executor_base(record, LedgerRead::Inventory))
+                .await?
+                .is_some()
+        {
+            return no(Why::NotHeld);
         }
         let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
             return no(Why::NoExecutorState);

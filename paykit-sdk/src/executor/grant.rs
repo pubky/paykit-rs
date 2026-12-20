@@ -412,6 +412,7 @@ impl Paykit {
             later: None,
             signers: Default::default(),
             resumed: None,
+            same_executor: false,
             grant: GrantEvidence::AwaitingProof {
                 value_hash: hash(&value),
             },
