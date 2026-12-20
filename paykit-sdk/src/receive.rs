@@ -4167,7 +4167,8 @@ impl Paykit {
                     };
                     // The receive's one answer for the proof: one the method can't name now
                     // names no record. One still kept with no record yet isn't asked again:
-                    // the opening pass above asked about it and filed it if it could.
+                    // the receive's first scan of the waiting proofs asked about it and filed
+                    // it if it could (`Paykit::waiting`).
                     let target = if no_record_yet(&record) {
                         None
                     } else {

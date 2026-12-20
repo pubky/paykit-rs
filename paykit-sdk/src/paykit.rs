@@ -1586,7 +1586,7 @@ impl Paykit {
         // The method is asked once per proof in this receive, by every pass and judgement in
         // it. Its answers are forgotten when the receive ends, by the guard, even one dropped
         // midway.
-        let _answers = self.begin_method_answers();
+        let _answers = self.begin_method_answers(true);
         let read = on_heap(|| self.read_before_effects(wait)).await?;
         on_heap(|| self.after_read(read)).await
     }
