@@ -42,9 +42,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   can't be read offers none. `resume_needed` turns true again once a read no
   longer verifies a restore resumed without a confirmation. Counting an
   attempt spent at a confirmation affects usage only: its claim and payer
-  record are still read, a `done` claim or dated proof is copied into the
-  ledger, and a payment seen made is kept as seen; an unreachable claim of it
-  holds nothing. The resume read raises the rollback alarm the payment read
+  record are still read, a `done` claim (verified, or signed without its
+  opening at hand) or dated proof is copied into the ledger, and a payment
+  seen made is kept as seen; an unreachable claim of it holds nothing, also
+  when the ledger's latest change is its outcome. The resume read raises the rollback alarm the payment read
   raises for a ledger the service lost or one built before the kept version,
   and reads again when a write lands between its two reads, refusing with
   `Refusal::NotNow` if writes keep landing. Another installation's later

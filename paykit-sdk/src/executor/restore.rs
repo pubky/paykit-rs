@@ -125,6 +125,16 @@ fn classify_claim(
     })
 }
 
+/// What the read keeps of what an unverified claim shows for an attempt a confirmed resume
+/// counted spent. It counts spent whatever the claim shows, so only a signed `done` adds
+/// anything: it is checked evidence whether or not its opening is at hand, and it stays the
+/// payment seen made and the outcome to copy into the ledger. A `done` only the read shows,
+/// or a claim that is gone, adds nothing to what was counted (Paykit spec 7.1, No new
+/// attempt once paid; 8.3, Resuming on confirmation).
+fn counted_shown(shown: super::ClaimShows) -> Option<super::ClaimShows> {
+    (shown == super::ClaimShows::SignedDone).then_some(shown)
+}
+
 /// Each attempt the ledger lists, an entry or a compacted failure, with its obligation.
 pub(super) fn ledger_attempts(ledger: &Ledger) -> Vec<(paykit_lib::AttemptId, [u8; 32])> {
     ledger
@@ -1030,7 +1040,13 @@ impl Paykit {
                         reads.insert(entry.obligation, Some(claim));
                     }
                     Some(LedgerChange::Outcome(entry)) => {
-                        let claim = self.app.read_claim(&entry.obligation).await?;
+                        // An unreachable claim of an attempt a confirmation counted spent
+                        // reads as no read, as everywhere else in this read: the copy below
+                        // then answers for the outcome (Paykit spec 8.3, Resuming on
+                        // confirmation).
+                        let counted = counted_obligations.contains(&entry.obligation);
+                        let claim =
+                            claim_read_counted(&mut self.app, &entry.obligation, counted).await?;
                         let joined = if let Some(claim) = &claim {
                             self.app.shared_evidence().await?.ops.iter().any(|op| {
                                 current
@@ -1431,9 +1447,13 @@ impl Paykit {
                         continue;
                     }
                     // Counted spent whatever else the claim shows, or whether it can be read:
-                    // only a verified claim adds anything, the outcome to copy (Paykit spec
-                    // 8.3, Resuming on confirmation).
-                    ClaimClass::Shown(_) if resume_spent.contains(&entry.attempt_id) => continue,
+                    // only a verified claim or a signed `done` adds anything ([`counted_shown`]).
+                    ClaimClass::Shown(shown) if resume_spent.contains(&entry.attempt_id) => {
+                        if let Some(kept) = counted_shown(shown) {
+                            unverified.insert(entry.attempt_id, kept);
+                        }
+                        continue;
+                    }
                     ClaimClass::Shown(shown) => shown,
                 };
                 let Some(read) = read else {
@@ -1505,9 +1525,13 @@ impl Paykit {
                     ClaimClass::Verified(claim) => {
                         claims.insert(entry.attempt_id, claim);
                     }
-                    // Counted spent whatever else the claim shows (Paykit spec 8.3, Resuming on
-                    // confirmation).
-                    ClaimClass::Shown(_) if resume_spent.contains(&entry.attempt_id) => {}
+                    // Counted spent whatever else the claim shows; a signed `done` is still
+                    // kept ([`counted_shown`]).
+                    ClaimClass::Shown(shown) if resume_spent.contains(&entry.attempt_id) => {
+                        if let Some(kept) = counted_shown(shown) {
+                            unverified.insert(entry.attempt_id, kept);
+                        }
+                    }
                     // An uncertain view, or one that still lists the attempt without its
                     // bound opening, doesn't establish that the claim is gone: it is kept as
                     // shown, so the count doesn't take the claim as gone (Paykit spec 8.3).
@@ -1924,6 +1948,44 @@ mod tests {
     use super::*;
     use crate::state::named_deadline;
     use paykit_lib::allowances::EntryOutcome;
+
+    #[test]
+    fn test_counted_shown_keeps_only_a_signed_done() {
+        // A signed `done` held without its opening, of an attempt a confirmation counted
+        // spent, stays the payment seen made and an outcome the ledger takes; nothing else
+        // the claim shows adds to the count (Paykit spec 7.1; 8.3, Resuming on confirmation).
+        use super::super::{attempt_verdict, ClaimShows, MethodShows, Seen};
+        let kept = counted_shown(ClaimShows::SignedDone);
+        assert_eq!(kept, Some(ClaimShows::SignedDone));
+        assert_eq!(
+            inventory_sighting(false, None, kept, false),
+            Some(crate::journal::PaidSource::SignedDone)
+        );
+        let verdict = attempt_verdict(Seen {
+            claim: kept.unwrap_or(ClaimShows::Gone),
+            dated_proof: false,
+            undated_proof: false,
+            sighted: true,
+            method: MethodShows::Nothing,
+        });
+        assert_eq!(verdict.writes.claim, Some(ClaimState::Done));
+        for shown in [ClaimShows::ShownDone, ClaimShows::Gone] {
+            assert_eq!(counted_shown(shown), None, "{shown:?}");
+        }
+        // Counted spent alone, with nothing kept, writes no outcome.
+        let alone = attempt_verdict(Seen {
+            claim: ClaimShows::Gone,
+            dated_proof: false,
+            undated_proof: false,
+            sighted: true,
+            method: MethodShows::Nothing,
+        });
+        assert!(alone.counts.paid);
+        assert_eq!(
+            alone.writes,
+            paykit_lib::allowances::AttemptEvidence::default()
+        );
+    }
 
     #[test]
     fn test_ledger_behind_kept_names_each_rollback() {
