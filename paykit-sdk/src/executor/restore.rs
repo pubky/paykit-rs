@@ -1350,6 +1350,12 @@ impl Paykit {
             .collect();
         let mut corroborated = Vec::new();
         for (id, obligation) in ledger_attempts(&ledger) {
+            // An attempt a confirmed resume counted spent for good keeps no sighting: it
+            // spends whatever a proof shows, so its claim is never read for a deadline
+            // (Paykit spec 8.3, Resuming on confirmation).
+            if resume_spent.contains(&id) {
+                continue;
+            }
             let Some(shown) = inventory_sighting(
                 facts.get(&id).is_some_and(|fact| fact.paid),
                 claims.get(&id).map(|claim| claim.state),

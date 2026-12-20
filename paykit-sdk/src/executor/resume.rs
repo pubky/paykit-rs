@@ -353,6 +353,8 @@ impl Paykit {
         if fresh.revision != accepted.grant.revision {
             return no(Why::GrantChanged);
         }
+        #[cfg(feature = "test-support")]
+        pause_point(ResumeReadPause::AfterRecord).await;
         let mut grant_entry = entry.grant.sig.to_vec();
         grant_entry.extend(entry.built_on.generation.to_be_bytes());
         grant_entry.extend(entry.built_on.version.to_be_bytes());
@@ -363,15 +365,6 @@ impl Paykit {
             return no(Why::NoExecutorState);
         };
         let terms = proposed.terms.clone();
-        let at = self
-            .service_time()
-            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
-                "Paykit spec 8.3: the resume's figures",
-            )))?;
-        // Active as every automatic payment judges it, at the offer and at the confirmation.
-        if super::spend::outside_window(&terms, at).is_some() {
-            return no(Why::Inactive);
-        }
         let exact_grant = Condition::RecordCurrent {
             key: *record,
             revision: accepted.grant.revision,
@@ -450,6 +443,27 @@ impl Paykit {
             return no(Why::LedgerNotAccepted);
         };
         resumed.uncovered = super::checkpoint::ConfirmedTotals::new(count, spent);
+        // The record is read again after the ledger, as the last read: an end or any other
+        // write of it that lands while the ledger is read refuses (Paykit spec 8.3, Resuming
+        // on confirmation: "if either write changed ... it refuses").
+        #[cfg(feature = "test-support")]
+        pause_point(ResumeReadPause::BeforeLastRead).await;
+        let (last, _) = Box::pin(self.current_executor_record(&allow)).await?;
+        if last.revision != accepted.grant.revision {
+            return no(Why::GrantChanged);
+        }
+        // Service time is taken after the last read, so the active window, the periods and
+        // the rolling usage are judged at the moment the confirmation commits: nothing is
+        // awaited between them and the commit but the commit.
+        let at = self
+            .service_time()
+            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
+                "Paykit spec 8.3: the resume's figures",
+            )))?;
+        // Active as every automatic payment judges it, at the offer and at the confirmation.
+        if super::spend::outside_window(&terms, at).is_some() {
+            return no(Why::Inactive);
+        }
         if kept_checkpoint
             .accepted(&self.app, record, &opening)
             .is_none_or(|kept| kept.application.revision != current.revision)
@@ -487,5 +501,50 @@ impl Paykit {
                 checkpoint: kept_checkpoint,
             }),
         ))
+    }
+}
+
+#[cfg(feature = "test-support")]
+tokio::task_local! {
+    static PAUSE_IN_RESUME_READ: (ResumeReadPause, std::sync::Arc<std::sync::atomic::AtomicU8>);
+}
+
+/// A point inside the resume's reads where a test can land a write.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeReadPause {
+    /// After the Allowance record is read, before the ledger is read.
+    AfterRecord,
+    /// After the ledger and the local receipts are read, before the record is read again.
+    BeforeLastRead,
+}
+
+/// Run `run` with the first resume read in it paused at `at`: `step` goes from 0 to 1 when
+/// the pause is reached, and the read goes on once the test sets it to 2.
+#[cfg(feature = "test-support")]
+pub async fn with_pause_in_resume_read<F: std::future::Future>(
+    at: ResumeReadPause,
+    step: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    run: F,
+) -> F::Output {
+    PAUSE_IN_RESUME_READ.scope((at, step), run).await
+}
+
+/// Wait at `here` while a test holds the read there ([`with_pause_in_resume_read`]).
+#[cfg(feature = "test-support")]
+async fn pause_point(here: ResumeReadPause) {
+    use std::sync::atomic::Ordering;
+    let Ok((at, step)) = PAUSE_IN_RESUME_READ.try_with(|(at, step)| (*at, step.clone())) else {
+        return;
+    };
+    if at != here
+        || step
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return;
+    }
+    while step.load(Ordering::SeqCst) != 2 {
+        tokio::task::yield_now().await;
     }
 }

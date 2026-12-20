@@ -8,6 +8,8 @@ mod grant;
 mod ledger;
 #[cfg(feature = "test-support")]
 pub use ledger::with_early_ledger_compaction;
+#[cfg(feature = "test-support")]
+pub use resume::{with_pause_in_resume_read, ResumeReadPause};
 mod outcomes;
 mod preparation;
 pub(crate) use evidence::OwnWrite;

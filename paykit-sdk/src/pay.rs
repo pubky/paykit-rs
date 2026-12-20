@@ -6090,19 +6090,9 @@ impl Paykit {
     ) -> Result<std::result::Result<(), Refusal>> {
         if refresh || !self.own_identity_fresh() {
             // A Homeserver that can't be read now confirms nothing (`Unavailable`), and the
-            // confirmation held still counts if it is fresh once the read is over. An error
-            // is more: a copy that doesn't verify, a store that fails, or an alarm, such as
-            // the own identity.json equivocating (Dispatch wire 3.3), and it stops the payment.
-            let refreshed = self.app.refresh_identity().await;
-            // The refresh can take a renewal into the own record.
-            self.note_own_record_write(&refreshed);
-            // A wallet-wide stop is returned as it is ([`unless_stop`]); any other failure
-            // refuses this payment.
-            if let Err(error) = refreshed {
-                let why =
-                    format!("Paykit spec 4: the own identity.json can't be read again: {error}");
-                unless_stop(error)?;
-                return Ok(Err(Refusal::IdentityUnavailable(why)));
+            // confirmation held still counts if it is fresh once the read is over.
+            if let Err(refusal) = Box::pin(self.read_own_identity()).await? {
+                return Ok(Err(refusal));
             }
         }
         // Freshness is judged on the clock after the read, never on a time read before it: a
@@ -6122,13 +6112,26 @@ impl Paykit {
     pub(crate) async fn own_identity_read_now(
         &mut self,
     ) -> Result<std::result::Result<(), Refusal>> {
-        let refreshed = self.app.refresh_identity().await;
-        self.note_own_record_write(&refreshed);
-        match refreshed {
-            Ok(read) if read.confirmed_at().is_some() && self.own_identity_fresh() => Ok(Ok(())),
+        match Box::pin(self.read_own_identity()).await? {
+            Err(refusal) => Ok(Err(refusal)),
+            Ok(true) if self.own_identity_fresh() => Ok(Ok(())),
             Ok(_) => Ok(Err(Refusal::IdentityUnavailable(
                 "Paykit spec 8.3: the own identity.json can't be confirmed afresh now".into(),
             ))),
+        }
+    }
+
+    /// The own `identity.json` read again once: whether this read confirmed the copy held.
+    /// `Missing`, `Older` and `Unavailable` confirm nothing. An error is more: a copy that
+    /// doesn't verify, a store that fails, or an alarm, such as the own identity.json
+    /// equivocating (Dispatch wire 3.3); a wallet-wide stop is returned as it is
+    /// ([`unless_stop`]), and any other failure refuses (Paykit spec 4).
+    async fn read_own_identity(&mut self) -> Result<std::result::Result<bool, Refusal>> {
+        let refreshed = self.app.refresh_identity().await;
+        // The refresh can take a renewal into the own record.
+        self.note_own_record_write(&refreshed);
+        match refreshed {
+            Ok(read) => Ok(Ok(read.confirmed_at().is_some())),
             Err(error) => {
                 let why =
                     format!("Paykit spec 4: the own identity.json can't be read again: {error}");
