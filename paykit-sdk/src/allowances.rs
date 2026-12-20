@@ -169,9 +169,13 @@ pub struct AllowanceView {
     /// Whether this app executes the Allowance and was restored without a resume confirmed
     /// since: unless the wallet's complete payment history answers for it, nothing is paid
     /// automatically under it until the user confirms a resume (Paykit spec 8.3, Resuming
-    /// on confirmation). Read from local state alone, so the host can show the step from the
-    /// list; [`Paykit::allowance_resume`] says whether a resume is offered and shows its
-    /// figures. A payment refused with
+    /// on confirmation). False for a payment method without lasting history, which pays
+    /// nothing automatically and for which no resume is offered
+    /// ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local state and the
+    /// method's declaration alone, so the host can show the step from the list;
+    /// [`Paykit::allowance_resume`] says whether a resume is offered and shows its figures.
+    /// Where it answers `NotHeld` although this is true, a complete history answers and the
+    /// step isn't shown. A payment refused with
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] leads there too, also
     /// where this is false: after a resume, another installation of the App ID can move the
     /// ledger past the version it kept.

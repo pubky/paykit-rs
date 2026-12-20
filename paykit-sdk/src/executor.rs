@@ -9,7 +9,7 @@ mod ledger;
 #[cfg(feature = "test-support")]
 pub use ledger::with_early_ledger_compaction;
 #[cfg(feature = "test-support")]
-pub use resume::{with_pause_in_resume_read, ResumeReadPause};
+pub use resume::with_pause_before_last_resume_read;
 mod outcomes;
 mod preparation;
 pub(crate) use evidence::OwnWrite;

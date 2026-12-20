@@ -1031,6 +1031,12 @@ async fn other_installation_pending_stays_held(paying: OtherPays, lookup_failed:
     let held = Box::pin(pay_other(&mut restored, paying, &request, &period, &key)).await;
     assert!(held.outcome.is_err(), "{paying:?}: {held:?}");
     assert_eq!(world.rail.all_executions(), before, "{paying:?}");
+    // The resume is offered again on the ledger the other installation wrote, its attempt
+    // counted spent in the figures.
+    assert!(matches!(
+        Box::pin(restored.allowance_resume(&key)).await.unwrap(),
+        AllowanceResume::Offered(_)
+    ));
     // A further confirmation of the usage the ledger now shows releases nothing of it.
     if let AllowanceResume::Offered(again) =
         Box::pin(restored.allowance_resume(&key)).await.unwrap()
@@ -1275,6 +1281,11 @@ async fn test_allowance_resume_not_offered_for_a_method_without_lasting_lookups(
         let backup = Box::pin(payer.backup()).await.unwrap();
         drop(payer);
         let mut restored = Box::pin(restored_from(&world, &backup)).await;
+        // The view names a resume needed only where one can be offered.
+        assert_eq!(
+            restored.allowance(&key).await.unwrap().resume_needed,
+            lasting
+        );
         if !lasting {
             assert_eq!(
                 not_offered(&mut restored, &key).await,
@@ -1528,18 +1539,16 @@ async fn test_allowance_resume_reads_a_later_compaction_through_its_receipt() {
     .await;
 }
 
-/// Confirm `offer` on `restored` with its read held at `at` while `land` runs; returns the
-/// outcome.
+/// Confirm `offer` on `restored` with its read held before its last network step, the
+/// ledger read, while `land` runs; returns the outcome.
 async fn confirm_with_a_write_during_the_read<L: std::future::Future<Output = ()>>(
     restored: &mut Paykit,
     offer: &paykit_sdk::AllowanceResumeOffer,
-    at: paykit_sdk::ResumeReadPause,
     land: impl FnOnce() -> L,
 ) -> paykit_sdk::Result<ResumeOutcome> {
     use std::sync::atomic::{AtomicU8, Ordering};
     let step = std::sync::Arc::new(AtomicU8::new(0));
-    let confirm = paykit_sdk::with_pause_in_resume_read(
-        at,
+    let confirm = paykit_sdk::with_pause_before_last_resume_read(
         step.clone(),
         Box::pin(restored.confirm_allowance_resume(offer, UserConfirmed::new())),
     );
@@ -1557,37 +1566,32 @@ async fn confirm_with_a_write_during_the_read<L: std::future::Future<Output = ()
 #[tokio::test]
 async fn test_allowance_resume_refuses_an_end_that_lands_while_it_reads() {
     // Another own app ends the Allowance after the confirmation read the record and before
-    // it read the ledger: the record is read again last, so the end refuses it (Paykit spec
-    // 8.3, Resuming on confirmation: "if either write changed ... it refuses").
+    // its last read, the ledger: the two reads aren't at one signed head, so the end refuses
+    // it (Paykit spec 8.3, Resuming on confirmation: "if either write changed ... it
+    // refuses").
     let (_world, mut payer, _shop, mut restored, key) =
         Box::pin(restored_with_offer(Some("7"))).await;
     let offer = offered(&mut restored, &key).await;
-    let outcome = confirm_with_a_write_during_the_read(
-        &mut restored,
-        &offer,
-        paykit_sdk::ResumeReadPause::AfterRecord,
-        || async {
-            Box::pin(payer.end_allowance(&key)).await.unwrap();
-        },
-    )
+    let outcome = confirm_with_a_write_during_the_read(&mut restored, &offer, || async {
+        Box::pin(payer.end_allowance(&key)).await.unwrap();
+    })
     .await;
     assert!(
-        matches!(
-            outcome,
-            Ok(ResumeOutcome::Changed(AllowanceResume::NotOffered(_)))
-        ),
+        matches!(outcome, Ok(ResumeOutcome::Changed(_))),
         "{outcome:?}"
     );
+    // The next read sees the end as a write of the record by another app.
     assert_eq!(
         not_offered(&mut restored, &key).await,
-        ResumeUnavailable::Inactive
+        ResumeUnavailable::GrantChanged
     );
 }
 
 #[tokio::test]
 async fn test_allowance_resume_refuses_terms_that_expire_while_it_reads() {
-    // `expires_at` passes while the confirmation reads: service time is taken after its
-    // last read, so the window is judged at the commit and the confirmation is refused
+    // `expires_at` passes while the confirmation reads: service time is taken after the
+    // verified answer of its last read, so the window is judged there and the confirmation
+    // is refused
     // (Paykit spec 8.3, Resuming on confirmation: "only while the Allowance is active").
     let world_now = World::new().clock.now_ms();
     let ends = world_now + 2 * 3_600_000;
@@ -1603,12 +1607,9 @@ async fn test_allowance_resume_refuses_terms_that_expire_while_it_reads() {
     world.rail.set_history_payer(world.bob_id());
     let mut restored = Box::pin(restored_from(&world, &backup)).await;
     let offer = offered(&mut restored, &key).await;
-    let outcome = confirm_with_a_write_during_the_read(
-        &mut restored,
-        &offer,
-        paykit_sdk::ResumeReadPause::BeforeLastRead,
-        || async { world.clock.set_ms(ends + 1) },
-    )
+    let outcome = confirm_with_a_write_during_the_read(&mut restored, &offer, || async {
+        world.clock.set_ms(ends + 1)
+    })
     .await;
     assert_eq!(
         outcome.unwrap(),
@@ -1731,4 +1732,61 @@ async fn test_allowance_resume_confirmed_compaction_then_a_complete_history_rest
         );
     }))
     .await;
+}
+
+#[tokio::test]
+async fn test_allowance_resume_refuses_a_ledger_write_that_lands_while_it_reads() {
+    // Another installation of the App ID writes the ledger after the confirmation read the
+    // record and before its last read: the write is read, so the figures changed, and the
+    // confirmation is refused with what stands now (Paykit spec 8.3, Resuming on
+    // confirmation: "if either write changed ... it refuses").
+    let (world, mut payer, mut shop, mut restored, key) =
+        Box::pin(restored_with_offer(Some("7"))).await;
+    let offer = offered(&mut restored, &key).await;
+    let outcome = confirm_with_a_write_during_the_read(&mut restored, &offer, || async {
+        world.clock.advance_ms(60_001);
+        world.rail.set_history_payer(payer.identity());
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "2")).await;
+        world.rail.set_history_payer(shop.identity());
+    })
+    .await;
+    assert!(
+        matches!(outcome, Ok(ResumeOutcome::Changed(_))),
+        "{outcome:?}"
+    );
+    assert!(restored.allowance(&key).await.unwrap().resume_needed);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_expiry_just_after_the_confirmation_pays_nothing() {
+    // The confirmation is a local commit bound to the service time of its last read; an
+    // expiry that passes just after it is refused at the payment, which carries its own
+    // conditions: nothing executes, and no resume is offered (Paykit spec 8.3, Resuming on
+    // confirmation; Ends reach the executor).
+    let world_now = World::new().clock.now_ms();
+    let ends = world_now + 2 * 3_600_000;
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(
+        store(),
+        terms_with(serde_json::json!({
+            "expires_at": paykit_lib::allowances::TermsTime::new(ends).as_str()
+        })),
+    ))
+    .await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_history_payer(world.bob_id());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    world.clock.set_ms(ends + 1);
+    Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
+    assert_eq!(
+        not_offered(&mut restored, &key).await,
+        ResumeUnavailable::Inactive
+    );
 }

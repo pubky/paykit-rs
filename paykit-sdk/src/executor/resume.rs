@@ -179,6 +179,9 @@ pub enum ResumeOutcome {
 /// What a confirmation keeps, read with the offer.
 struct Prepared {
     checkpoint: ExecutorCheckpoint,
+    /// Whether the record and the ledger were read at one signed head, nothing written
+    /// between them: only then does the confirmation commit.
+    settled: bool,
 }
 
 impl Paykit {
@@ -201,10 +204,16 @@ impl Paykit {
     /// Take the user's confirmation of `offer` (Paykit spec 8.3, Resuming on confirmation):
     /// every condition is checked again on fresh reads of the own `identity.json`, the
     /// Allowance record and its ledger, and the confirmation is taken only while everything
-    /// `offer` shows and binds is the same: its figures, for the same periods, included. Then this app keeps that ledger write as its kept
-    /// version and counts every attempt it lists that isn't `done`, and every `totals.failed`
-    /// item, spent for good; their obligations are never paid automatically again. It
-    /// writes no ledger and settles no attempt.
+    /// `offer` shows and binds is the same: its figures, for the same periods, included. Then
+    /// this app keeps that ledger write as its kept version and counts every attempt it lists
+    /// that isn't `done`, and every `totals.failed` item, spent for good; their obligations
+    /// are never paid automatically again. It writes no ledger and settles no attempt.
+    ///
+    /// The confirmation is a local commit bound to the grant entry, the ledger version and
+    /// the service time of its last read, the ledger read at the same signed head as the
+    /// Allowance record. A change landing after that read, such as an end, a ledger write by
+    /// another installation or an expiry, is refused at the payment, which carries its own
+    /// conditions.
     ///
     /// Where [`AllowanceResumeOffer::confirms_allowance`] is set, the same confirmation then
     /// lifts the Allowance's hold after the restore, as
@@ -231,7 +240,9 @@ impl Paykit {
         };
         // The user confirmed the figures shown, for their periods: any difference, the
         // figures included, refuses it with what stands now.
-        if **shown != *offer {
+        // Something written between the two reads, an end or a ledger write included,
+        // refuses it too: the user is asked again on reads made at one head.
+        if **shown != *offer || !prepared.settled {
             return Ok(ResumeOutcome::Changed(now));
         }
         let mut tx = Tx::default();
@@ -250,9 +261,13 @@ impl Paykit {
     }
 
     /// Whether this app executes the Allowance `view` shows and was restored without a
-    /// resume confirmed since ([`crate::AllowanceView::resume_needed`]), from local state
-    /// alone.
+    /// resume confirmed since, with a method that gives lasting own lookups
+    /// ([`crate::AllowanceView::resume_needed`]), from local state and the method's
+    /// declaration alone.
     pub(crate) async fn resume_needed(&self, view: &crate::AllowanceView) -> Result<bool> {
+        if !lasting_lookups(&self.rail.declaration()) {
+            return Ok(false);
+        }
         if view.role != Some(AllowanceRole::Allower)
             || view.status != AllowanceStatus::Accepted
             || view.executor_app_id != Some(self.app_id())
@@ -328,10 +343,7 @@ impl Paykit {
             None => return no(Why::HistoryUnreadable),
             Some(None) => {}
         }
-        // Without lasting own lookups nothing would pay after a confirmation, as for an
-        // executor never restored (Paykit spec 8.3, Own lookups outside a restore).
-        let declaration = self.rail.declaration();
-        if !declaration.history || declaration.history_retention_ms.is_some() {
+        if !lasting_lookups(&self.rail.declaration()) {
             return no(Why::NoLastingLookups);
         }
         let Some(accepted) = checkpoint.accepted(&self.app, record, &opening) else {
@@ -344,7 +356,10 @@ impl Paykit {
         }
         let id = AllowanceId::parse(&checkpoint.allowance_id)?;
         let allow = allowance_target(&checkpoint.counterparty, &id);
-        let (fresh, _) = Box::pin(self.current_executor_record(&allow)).await?;
+        // Two reads, each dated by the signed head it was verified at: the Allowance record,
+        // then the ledger as the last network step. Equal heads mean nothing was written
+        // between them, so both answers hold at the last read.
+        let (fresh, _, record_head) = Box::pin(self.current_executor_record_at(&allow)).await?;
         // The record write the backup kept, whose last grant entry the ledger is bound to:
         // any later write of the record, a grant, a handoff or an end, changes that.
         let Some(entry) = accepted.record.grants.last() else {
@@ -353,18 +368,43 @@ impl Paykit {
         if fresh.revision != accepted.grant.revision {
             return no(Why::GrantChanged);
         }
-        #[cfg(feature = "test-support")]
-        pause_point(ResumeReadPause::AfterRecord).await;
         let mut grant_entry = entry.grant.sig.to_vec();
         grant_entry.extend(entry.built_on.generation.to_be_bytes());
         grant_entry.extend(entry.built_on.version.to_be_bytes());
         let led = ledger_target(&checkpoint.counterparty, &id);
         let ledger_key = self.app.record_key(&led)?;
-        let (current, kept) = Box::pin(self.current_executor_record(&led)).await?;
+        // The local compaction receipts, gathered before the last read: nothing but the
+        // commit is awaited after its answer.
+        let receipts: Vec<_> = self
+            .local_scan::<super::compaction::LedgerCompaction>(&key::ledger_compactions(
+                &ledger_key,
+            ))
+            .await?
+            .into_iter()
+            .map(|(_, row)| (row, super::evidence::Purpose::Established))
+            .collect();
+        #[cfg(feature = "test-support")]
+        pause_point().await;
+        let (current, kept, ledger_head) = Box::pin(self.current_executor_record_at(&led)).await?;
+        let settled =
+            self.app.received_order(record_head, ledger_head) == Some(std::cmp::Ordering::Equal);
+        // Service time is the highest the app has verified, so taken now it is at least the
+        // time of the last read's verified answer: the active window, the periods and the
+        // rolling usage are judged at it, and nothing is awaited between them and the commit
+        // but the commit.
+        let at = self
+            .service_time()
+            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
+                "Paykit spec 8.3: the resume's figures",
+            )))?;
         let Body::AllowanceProposal(proposed) = accepted.record.proposal.body() else {
             return no(Why::NoExecutorState);
         };
         let terms = proposed.terms.clone();
+        // Active as every automatic payment judges it, at the offer and at the confirmation.
+        if super::spend::outside_window(&terms, at).is_some() {
+            return no(Why::Inactive);
+        }
         let exact_grant = Condition::RecordCurrent {
             key: *record,
             revision: accepted.grant.revision,
@@ -423,14 +463,6 @@ impl Paykit {
         // The compacted totals no receipt held here accounts for, such as a compaction the
         // installation the backup came from wrote after it: the confirmed totals stand for
         // them (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
-        let receipts: Vec<_> = self
-            .local_scan::<super::compaction::LedgerCompaction>(&key::ledger_compactions(
-                &ledger_key,
-            ))
-            .await?
-            .into_iter()
-            .map(|(_, row)| (row, super::evidence::Purpose::Established))
-            .collect();
         let read = super::compaction::CompactionRead {
             target: &led,
             key: ledger_key,
@@ -443,27 +475,6 @@ impl Paykit {
             return no(Why::LedgerNotAccepted);
         };
         resumed.uncovered = super::checkpoint::ConfirmedTotals::new(count, spent);
-        // The record is read again after the ledger, as the last read: an end or any other
-        // write of it that lands while the ledger is read refuses (Paykit spec 8.3, Resuming
-        // on confirmation: "if either write changed ... it refuses").
-        #[cfg(feature = "test-support")]
-        pause_point(ResumeReadPause::BeforeLastRead).await;
-        let (last, _) = Box::pin(self.current_executor_record(&allow)).await?;
-        if last.revision != accepted.grant.revision {
-            return no(Why::GrantChanged);
-        }
-        // Service time is taken after the last read, so the active window, the periods and
-        // the rolling usage are judged at the moment the confirmation commits: nothing is
-        // awaited between them and the commit but the commit.
-        let at = self
-            .service_time()
-            .ok_or(Refusal::NotNow(crate::NotNowReason::NoServiceTime(
-                "Paykit spec 8.3: the resume's figures",
-            )))?;
-        // Active as every automatic payment judges it, at the offer and at the confirmation.
-        if super::spend::outside_window(&terms, at).is_some() {
-            return no(Why::Inactive);
-        }
         if kept_checkpoint
             .accepted(&self.app, record, &opening)
             .is_none_or(|kept| kept.application.revision != current.revision)
@@ -499,48 +510,45 @@ impl Paykit {
             AllowanceResume::Offered(Box::new(offer)),
             Some(Prepared {
                 checkpoint: kept_checkpoint,
+                settled,
             }),
         ))
     }
 }
 
+/// Whether a method that declares `declaration` gives lasting own lookups: without them
+/// nothing would pay after a confirmation, as for an executor never restored, so no resume
+/// is offered (Paykit spec 8.3, Own lookups outside a restore).
+fn lasting_lookups(declaration: &crate::rail::RailDeclaration) -> bool {
+    declaration.history && declaration.history_retention_ms.is_none()
+}
+
 #[cfg(feature = "test-support")]
 tokio::task_local! {
-    static PAUSE_IN_RESUME_READ: (ResumeReadPause, std::sync::Arc<std::sync::atomic::AtomicU8>);
+    static PAUSE_BEFORE_LAST_RESUME_READ: std::sync::Arc<std::sync::atomic::AtomicU8>;
 }
 
-/// A point inside the resume's reads where a test can land a write.
+/// Run `run` with the first resume read in it paused after the Allowance record is read and
+/// before the ledger is read, its last network step: `step` goes from 0 to 1 when the pause
+/// is reached, and the read goes on once the test sets it to 2.
 #[cfg(feature = "test-support")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResumeReadPause {
-    /// After the Allowance record is read, before the ledger is read.
-    AfterRecord,
-    /// After the ledger and the local receipts are read, before the record is read again.
-    BeforeLastRead,
-}
-
-/// Run `run` with the first resume read in it paused at `at`: `step` goes from 0 to 1 when
-/// the pause is reached, and the read goes on once the test sets it to 2.
-#[cfg(feature = "test-support")]
-pub async fn with_pause_in_resume_read<F: std::future::Future>(
-    at: ResumeReadPause,
+pub async fn with_pause_before_last_resume_read<F: std::future::Future>(
     step: std::sync::Arc<std::sync::atomic::AtomicU8>,
     run: F,
 ) -> F::Output {
-    PAUSE_IN_RESUME_READ.scope((at, step), run).await
+    PAUSE_BEFORE_LAST_RESUME_READ.scope(step, run).await
 }
 
-/// Wait at `here` while a test holds the read there ([`with_pause_in_resume_read`]).
+/// Wait here while a test holds the read ([`with_pause_before_last_resume_read`]).
 #[cfg(feature = "test-support")]
-async fn pause_point(here: ResumeReadPause) {
+async fn pause_point() {
     use std::sync::atomic::Ordering;
-    let Ok((at, step)) = PAUSE_IN_RESUME_READ.try_with(|(at, step)| (*at, step.clone())) else {
+    let Ok(step) = PAUSE_BEFORE_LAST_RESUME_READ.try_with(std::sync::Arc::clone) else {
         return;
     };
-    if at != here
-        || step
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
+    if step
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
     {
         return;
     }
