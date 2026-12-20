@@ -139,6 +139,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   can't vouch for it after a restore, only its history's own `Failed` does.
   That doubt is kept beside the attempt, journaled or not, and an idempotent
   method is never asked to repeat a payment under it (Paykit spec 7.2, 7.3).
+- In the bindings, a late `Failed` of the host's `pay` kept for an attempt no
+  longer answers for that attempt once its wallet hands it off again: the new
+  call's own answer comes back or is kept in its place. A kept late `Paid`
+  answers that handoff instead, with no second `pay`, and stays kept until the
+  journal records it (Paykit spec 7.1, 7.2).
 - A public payment keeps the time limits of every record of its payee app read again
   after it was planned that still offers the same payload, one past its deadline by then
   included: the soonest `expires_at` and the earliest `updated_at`. Only the record a
