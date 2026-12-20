@@ -2559,6 +2559,72 @@ async fn test_acceptance_of_a_pending_payment_retried_at_resume() {
     assert_eq!(w.rail.all_executions().len(), 1);
 }
 
+/// The method's own `Pending` beside a history lookup that was asked and failed is no answer:
+/// the acceptance owed isn't released on it, and goes once the lookup answers (Paykit spec
+/// 7.2 step 2).
+#[tokio::test]
+async fn test_acceptance_of_a_pending_payment_held_while_its_lookup_fails() {
+    let w = World::new();
+    let (store, app_id, request) = with_a_request(&w).await;
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    w.rail.next(Behaviour::Hang);
+    let attempt_id = paid_while_acceptances_fail(&store, &mut wallet, &request).await;
+    assert_eq!(queued_acceptances(&store, &wallet).await, 0);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    w.rail.set_lookup_unavailable(&attempt_id, true);
+    let _ = wallet.resume_payments().await;
+    assert_eq!(queued_acceptances(&store, &wallet).await, 0);
+    w.rail.set_lookup_unavailable(&attempt_id, false);
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(queued_acceptances(&store, &wallet).await, 1);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
+/// While the handoff's own call still runs, its history isn't asked: beside the method's own
+/// `Pending` the payment is running, so the acceptance owed goes, as for a history showing it
+/// running (Paykit spec 7.2 step 2).
+#[tokio::test]
+async fn test_acceptance_of_a_pending_payment_sent_while_its_call_runs() {
+    let w = World::new();
+    let (store, app_id, request) = with_a_request(&w).await;
+    let mut wallet = w
+        .load_on_clock(
+            &w.alice,
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            app_id,
+            Arc::clone(&w.clock),
+        )
+        .await;
+    w.rail.next(Behaviour::Hang);
+    let attempt_id = paid_while_acceptances_fail(&store, &mut wallet, &request).await;
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    w.rail.set_handoff_running(&attempt_id, true);
+    w.rail.set_lookup_unavailable(&attempt_id, true);
+    // Every lookup of the history, counted apart from the reads of the method's own answer.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fn count(rail: Arc<paykit_sdk::rail::FakeRail>, asked: Arc<std::sync::atomic::AtomicUsize>) {
+        let again = Arc::clone(&rail);
+        rail.during_next_lookup(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count(again, asked);
+        });
+    }
+    count(Arc::clone(&w.rail), Arc::clone(&asked));
+    wallet.resume_payments().await.unwrap();
+    assert_eq!(queued_acceptances(&store, &wallet).await, 1);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(w.rail.all_executions().len(), 1);
+}
+
 #[tokio::test]
 async fn test_acceptance_owed_sent_when_another_app_resolves_the_payment_done() {
     let w = World::new();

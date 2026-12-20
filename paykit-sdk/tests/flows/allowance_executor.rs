@@ -81,9 +81,24 @@ async fn first_grant_as(
     terms: AllowanceTerms,
     scopes: paykit_sdk::RequestedScopes,
 ) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+    Box::pin(first_grant_configured(
+        store,
+        terms,
+        scopes,
+        paykit_sdk::PaykitConfig::default(),
+    ))
+    .await
+}
+
+/// The first grant, the payer's wallet joined with `scopes` and `config`.
+async fn first_grant_configured(
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    terms: AllowanceTerms,
+    scopes: paykit_sdk::RequestedScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
     let world = World::new();
-    let mut payer =
-        Box::pin(world.join_with(&world.alice, "wallet", scopes, Default::default(), store)).await;
+    let mut payer = Box::pin(world.join_with(&world.alice, "wallet", scopes, config, store)).await;
     let mut shop = Box::pin(world.join(
         &world.bob,
         "shop",
@@ -1029,6 +1044,123 @@ async fn test_allowance_own_lookups_keep_a_pending_failure_counted() {
 }
 
 #[tokio::test]
+async fn test_allowance_own_lookups_keep_a_payment_shown_running_counted_once_unlisted() {
+    use paykit_sdk::Resolution;
+
+    // The user confirms a failure while the executor's own method shows the payment running;
+    // the method's history then no longer lists it. Its silence is no word over the payment
+    // it showed running, which may have moved the money: the attempt stays counted, as every
+    // reader of the method's answer judges it (Paykit spec 7.2, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger.entries[0].obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    world.rail.forget_history(&attempt_id);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_an_attempt_stops_its_repeat() {
+    const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+
+    // The payer's complete history lists an open Allowance payment running; the method's own
+    // answer is then lost and its lookup's history window passes with no record left, while
+    // its idempotency key is still kept. The history once listed the attempt, so it is never
+    // handed to the method again (Paykit spec 7.2, No second execution; 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        crate::common::store(),
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default().with_orphan_after_s(10 * DAY_MS / 1000),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    world.rail.keep_complete_history_beside_retention();
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_idempotent(true)
+        .with_idempotency_retention_ms(10 * DAY_MS),
+    );
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    world.rail.forget_handoff_answer(&attempt_id);
+    world.rail.forget_history(&attempt_id);
+    world.clock.advance_ms(RETENTION_MS);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [paykit_sdk::PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(world.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_keeps_nothing_for_an_entry_on_another_claim() {
+    // The complete history lists an Allowance payment whose attempt ID the journal holds on
+    // another claim: that listing is no word of the entry's handoff, and nothing is kept
+    // beside it (Paykit spec 7.2).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(hand_payment(&world, &mut payer, &mut shop, "2")).await;
+    let other = payer.payments().await.unwrap()[0].attempt_id;
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "3",
+    ))
+    .await;
+    // The hand payment's entry, carrying the Allowance payment's attempt ID, at that
+    // attempt's key: an entry of that attempt on another claim.
+    let mut entry =
+        crate::local_state::held_json(&payer, &crate::local_state::journal(&other)).await;
+    entry["d"]["attempt_id"] = serde_json::Value::String(attempt.to_text());
+    crate::local_state::put(&mut payer, &crate::local_state::journal(&attempt), &entry).await;
+    let _ = Box::pin(payer.reconcile_allowance(&key)).await;
+    let facts = crate::local_state::held(&payer, &format!("jf/{}", attempt.to_text())).await;
+    assert!(
+        !facts.is_some_and(|facts| {
+            serde_json::from_slice::<serde_json::Value>(&facts).unwrap()["d"]["history_listed"]
+                == serde_json::Value::Bool(true)
+        }),
+        "the listing was kept for an entry on another claim"
+    );
+}
+
+#[tokio::test]
 async fn test_allowance_own_lookups_count_a_failure_the_method_reports_paid() {
     use paykit_sdk::Resolution;
 
@@ -1156,6 +1288,62 @@ async fn test_allowance_own_lookup_that_fails_holds() {
         .await
         .unwrap()
         .is_some());
+}
+
+#[tokio::test]
+async fn test_allowance_own_pending_beside_a_failing_lookup_holds() {
+    use paykit_sdk::rail::Behaviour;
+
+    // The method's own `Pending` beside an own lookup that was asked and failed is no answer:
+    // usage is unknown and nothing pays automatically until the lookup answers (Paykit spec
+    // 8.3, No answer). Only a lookup not asked while the handoff's own call runs stands
+    // beside the own `Pending`.
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Hang);
+    let pending = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Pending { attempt_id, .. } = pending else {
+        panic!("{pending:?}");
+    };
+    world
+        .rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    world.rail.set_lookup_unavailable(&attempt_id, true);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let before = world.rail.all_executions();
+    assert!(Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(world.rail.all_executions(), before);
+    // While the handoff's call runs, the own `Pending` stands and the payment stays counted.
+    world.rail.set_lookup_unavailable(&attempt_id, false);
+    world.rail.set_handoff_running(&attempt_id, true);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "5");
 }
 
 #[tokio::test]
@@ -3954,6 +4142,153 @@ async fn test_allowance_executor_inventory_sighting_while_open_refuses_once_the_
     assert!(crate::paid_after_failure::holds(&payer, &record).await);
 }
 
+#[tokio::test]
+async fn test_allowance_ledger_lookup_after_the_check_before_a_failure_is_asked_afresh() {
+    use paykit_sdk::Rail as _;
+    use pubky_dispatch_client::testing::Fault;
+
+    // A journaled failure whose write was refused, its attempt `unknown` on the claim, and
+    // the ledger written since by another installation, so the failure's write reads the
+    // ledger again through the executor's own lookups. The check before the `failed` asks
+    // the history, which shows nothing; the payment then shows made before the ledger's own
+    // lookups ask. They ask afresh, not taking the check's answer, so they see the payment
+    // made: no `failed` lands on the claim or in the ledger, and the payment stays made once
+    // reloaded without the history (Paykit spec 7.2, "Failed means definitively not paid";
+    // 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("7", world.clock.now_ms())
+            .with_proposal_expires_at_ms(world.clock.now_ms() + 10 * 24 * HOUR_MS),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let attempt = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap()
+        .attempt_id();
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    // Past the attempt's orphan window, another own app marks it `unknown` (Dispatch wire
+    // 6.8); this app's entry stays open.
+    world.clock.advance_ms(3 * 24 * HOUR_MS);
+    let mut phone = world.wallet("phone").await;
+    Box::pin(phone.receive(None)).await.unwrap();
+    Box::pin(phone.resolve_attempt(
+        &obligation,
+        attempt,
+        paykit_sdk::Resolution::Unknown,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    // The method's own `Failed`, and its history silent: the failure is journaled, and its
+    // batch is refused.
+    world
+        .rail
+        .keep_handoff_answer(&attempt, paykit_sdk::rail::RailOutcome::Failed);
+    world.rail.forget_history(&attempt);
+    world.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    let _ = Box::pin(payer.resume_payments()).await;
+    // Another installation, a restored copy with the complete history, writes the ledger.
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(payer.identity());
+    world.rail.remember_history(&attempt);
+    let mut other = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    Box::pin(other.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    let hold = other.allowance(&key).await.unwrap().hold;
+    Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+        .await
+        .unwrap();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(other.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(other.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(pending, paykit_sdk::PayOutcome::Pending { .. }),
+        "{pending:?}"
+    );
+    world.rail.set_history_payer(shop.identity());
+    world.rail.forget_history(&attempt);
+    // At the retry the first lookup, the check before the `failed`, shows nothing; from the
+    // second on, the payment shows made.
+    let rail = std::sync::Arc::clone(&world.rail);
+    world.rail.during_next_lookup(move || {
+        let again = std::sync::Arc::clone(&rail);
+        rail.during_next_lookup(move || {
+            again.remember_history(&attempt);
+            again.settle(&attempt, true);
+        });
+    });
+    let _ = Box::pin(payer.resume_payments()).await;
+    let claim = payer
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .and_then(|read| read.view.attempt(&attempt.to_bytes()).map(|a| a.outcome));
+    assert_ne!(
+        claim,
+        Some(pubky_dispatch_core::claims::Outcome::Failed),
+        "the claim took the failure"
+    );
+    let (ledger, _) = only_ledger(&payer).await;
+    assert!(
+        !ledger
+            .entries
+            .iter()
+            .any(|entry| entry.attempt_id == attempt && entry.outcome == Some(EntryOutcome::Failed)),
+        "{ledger:?}"
+    );
+    let paid = |views: Vec<paykit_sdk::PaymentView>| {
+        views
+            .into_iter()
+            .find(|view| view.attempt_id == attempt)
+            .is_some_and(|view| view.paid_by_method)
+    };
+    assert!(paid(payer.payments().await.unwrap()));
+    // Reloaded without the history, the payment stays made.
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_declaration(
+        world
+            .rail
+            .declaration()
+            .with_history_survives_restore(false),
+    );
+    let restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    assert!(paid(restored.payments().await.unwrap()));
+}
+
 /// A store that can drop the evidence kept of one claim, as an installation restored from
 /// a backup taken before the claim's `done` holds it.
 #[derive(Default)]
@@ -5476,6 +5811,9 @@ async fn repeat_after(change: AllowanceChange) {
     else {
         panic!("the Allowance payment was not pending")
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     match change {
         AllowanceChange::Conflict => {
             let held = payer.app().shared_record(&key).await.unwrap().unwrap();
@@ -5636,6 +5974,9 @@ async fn test_started_allowance_payment_requires_both_confirmations_after_an_inb
     else {
         panic!("the Allowance payment was not pending");
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     let now = world.clock.now_ms();
     world.alice.dispatch().push_missed(1, now - 1_000, now);
     Box::pin(crate::common::finish_listing(&mut payer)).await;
@@ -7315,6 +7656,9 @@ async fn test_executor_started_payment_repeats_after_a_conflict_across_a_change(
     else {
         panic!("the Allowance payment was not pending")
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     let held = payer.app().shared_record(&key).await.unwrap().unwrap();
     let record = paykit_lib::records::AllowanceRecord::read(
         held.content.value().unwrap(),
@@ -8387,6 +8731,18 @@ impl paykit_sdk::Rail for OtherAmountRail {
         Result<Option<paykit_sdk::rail::RailOutcome>, paykit_sdk::rail::RailError>,
     > {
         self.fake.payment_by(idempotency_key, maker)
+    }
+
+    fn handoff_answer(
+        &self,
+        idempotency_key: paykit_lib::AttemptId,
+        maker: [u8; 16],
+    ) -> Option<paykit_sdk::rail::RailOutcome> {
+        self.fake.handoff_answer(idempotency_key, maker)
+    }
+
+    fn handoff_running(&self, idempotency_key: paykit_lib::AttemptId) -> bool {
+        self.fake.handoff_running(idempotency_key)
     }
 
     fn allowance_history(

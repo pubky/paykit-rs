@@ -134,12 +134,41 @@ impl Flights {
             .is_some_and(|running| Instant::now() < running.stale_at)
     }
 
+    /// Set whether this attempt's running `pay` still counts as in flight, so a test decides
+    /// which side of the in-flight window a lookup falls on instead of the wall clock.
+    #[cfg(test)]
+    pub(crate) fn set_in_flight(&self, attempt: &str, in_flight: bool) {
+        if let Some(running) = self.state().running.get_mut(attempt) {
+            running.stale_at = if in_flight {
+                Instant::now() + Duration::from_secs(600)
+            } else {
+                Instant::now()
+            };
+        }
+    }
+
     /// The outcome a late `pay` answered for this attempt, kept until it is recorded.
+    #[cfg(test)]
     pub(crate) fn late(&self, attempt: &str) -> Option<MethodOutcome> {
         self.state()
             .late
             .get(attempt)
             .map(|(_, outcome)| outcome.clone())
+    }
+
+    /// The outcome a late `pay` of `app` answered for this attempt, while no `pay` of it runs:
+    /// the method's own answer to that handoff, read under one lock.
+    pub(crate) fn own_late(&self, attempt: &str, app: &AppId) -> Option<MethodOutcome> {
+        let state = self.state();
+        let running = state
+            .running
+            .get(attempt)
+            .is_some_and(|running| Instant::now() < running.stale_at);
+        if running {
+            return None;
+        }
+        let (owner, outcome) = state.late.get(attempt)?;
+        (owner.as_ref() == Some(app)).then(|| outcome.clone())
     }
 
     /// The attempts of `app` whose late outcome is kept.
@@ -236,5 +265,37 @@ impl Drop for Answering {
             .remove(&self.attempt)
             .and_then(|running| running.app);
         self.flights.wake(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_flights_own_late_only_for_its_app_and_while_no_pay_runs() {
+        let flights = Flights::default();
+        let (mine, other) = ([1; 16], [2; 16]);
+        flights
+            .state()
+            .late
+            .insert("a".into(), (Some(mine), MethodOutcome::Failed));
+        assert!(matches!(
+            flights.own_late("a", &mine),
+            Some(MethodOutcome::Failed)
+        ));
+        assert!(flights.own_late("a", &other).is_none());
+        assert!(flights.own_late("b", &mine).is_none());
+        // The same attempt's `pay` runs again: its earlier answer is not the method's answer
+        // to this handoff.
+        flights.state().running.insert(
+            "a".into(),
+            Running {
+                app: Some(mine),
+                stale_at: Instant::now() + Duration::from_secs(60),
+                waiting: None,
+            },
+        );
+        assert!(flights.own_late("a", &mine).is_none());
     }
 }
