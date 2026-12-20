@@ -56,7 +56,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   (`ResumeUnavailable::UsageNotEstablished`): a complete history that doesn't
   reconcile with the ledger, or a ledger write prepared before the backup that
   is neither matched nor refused; a matched one is resolved in the
-  confirmation's own commit. A restored copy merged beside a confirmed one
+  confirmation's own commit. Beside a complete history, the checkpoint a
+  confirmation would keep is read on that history before the offer and the
+  confirmation, so none is offered where it can't be reconciled. A claim read
+  tolerates an unreachable service only for the attempts a confirmation
+  counted, never for a later attempt of the same obligation. `resume_needed`
+  follows the wallet's last answer on its complete history in the session,
+  and turns true again when a confirmed resume falls behind the ledger. A
+  restored copy merged beside a confirmed one
   passes every rule from one ledger version to the next but the step-by-step
   continuation. Another installation's later
   attempt stays reserved under a complete history too, and a rounded

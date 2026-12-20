@@ -797,6 +797,10 @@ pub struct Paykit {
     /// the end of the feed (`Paykit::read_to_feed_end`). A join or a restore through Paykit
     /// owes none.
     pub(crate) own_record_read_owed: bool,
+    /// Whether the wallet's last answer for the payer's complete history gave one, held in
+    /// memory only: `None` until the method is asked in this session. The view, which never
+    /// asks the method, takes it over the declaration (`Paykit::resume_needed`).
+    pub(crate) complete_history_answer: Option<bool>,
     /// Set by `Paykit::read_before_record_edit` just before each of its receives and taken at
     /// the start of that receive's read (`Paykit::read_before_effects`), so it marks only the
     /// edit's own reads, however they end.
@@ -916,6 +920,7 @@ impl Paykit {
             first_read_done: false,
             first_read_summary: None,
             own_record_read_owed: false,
+            complete_history_answer: None,
             read_for_record_edit: false,
             kept_reads_for_record_edit_only: false,
             own_record_unknown: false,

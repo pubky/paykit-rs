@@ -2199,6 +2199,39 @@ async fn test_allowance_resume_needed_again_once_the_continuation_no_longer_veri
 }
 
 #[tokio::test]
+async fn test_allowance_resume_needed_again_once_a_confirmed_resume_falls_behind() {
+    // A resume is confirmed; the other installation then moves the ledger more than one write
+    // past it. The read refuses for being behind, so the confirmation no longer continues:
+    // both views name a resume needed again, and a new one is offered (Paykit spec 8.3,
+    // Resuming on confirmation).
+    let (world, mut payer, mut shop, mut restored, key) =
+        Box::pin(restored_with_offer(Some("7"))).await;
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    assert!(!shown_resume_needed(&mut restored, &key).await);
+    world.rail.set_history_payer(payer.identity());
+    for amount in ["2", "3"] {
+        world.clock.advance_ms(60_001);
+        Box::pin(assert_pays_under(
+            &world, &mut shop, &mut payer, &key, amount,
+        ))
+        .await;
+    }
+    world.rail.set_history_payer(shop.identity());
+    assert_held_for_resume(&mut restored, &key).await;
+    assert!(shown_resume_needed(&mut restored, &key).await);
+    assert_eq!(
+        offered(&mut restored, &key).await.usage.lifetime().as_str(),
+        "12"
+    );
+}
+
+#[tokio::test]
 async fn test_allowance_resume_needed_ends_with_a_verifying_payment_read() {
     // A restore with a complete history and nothing to confirm: before any read the view
     // names a resume needed, read from local state; the first payment's read verifies
@@ -2586,14 +2619,23 @@ async fn test_allowance_resume_after_confirmation_refuses_a_ledger_write_not_acc
     assert_eq!(world.rail.all_executions().len(), 1);
 }
 
-#[tokio::test]
-async fn test_allowance_resume_offered_with_a_complete_history_beside_time_limited_lookups() {
-    // A method whose lookups last only a day, beside a wallet that supplies a complete
-    // history surviving the restore: the restore read counts from that history, so a resume
-    // is shown as needed and offered where the ledger moved past the backup, and usage is
-    // known after the confirmation (Paykit spec 8.3, Resuming on confirmation; Resuming the
-    // same executor).
+/// A wallet restored from a backup at 7 after the ledger moved to 12, whose method keeps
+/// lookups for a day and whose history survives the restore; `complete`: the wallet also
+/// supplies the payer's complete history.
+async fn restored_beside_time_limited_lookups(complete: bool) -> (World, Paykit, Paykit, [u8; 32]) {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    for amount in ["2", "3"] {
+        world.clock.advance_ms(60_001);
+        Box::pin(assert_pays_under(
+            &world, &mut shop, &mut payer, &key, amount,
+        ))
+        .await;
+    }
+    drop(payer);
+    // The restored wallet's method: lookups kept a day, a history that survives a restore.
     const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
     world.rail.set_declaration(
         paykit_sdk::RailDeclaration::new(
@@ -2606,22 +2648,41 @@ async fn test_allowance_resume_offered_with_a_complete_history_beside_time_limit
         .with_idempotent(true)
         .with_idempotency_retention_ms(10 * DAY_MS),
     );
-    world.rail.keep_complete_history_beside_retention();
-    world.rail.set_history_payer(payer.identity());
-    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
-    let backup = Box::pin(payer.backup()).await.unwrap();
-    for amount in ["2", "3"] {
-        world.clock.advance_ms(60_001);
-        Box::pin(assert_pays_under(
-            &world, &mut shop, &mut payer, &key, amount,
-        ))
-        .await;
+    if complete {
+        world.rail.keep_complete_history_beside_retention();
     }
-    drop(payer);
-    let mut restored = Box::pin(restored_from(&world, &backup)).await;
-    assert!(restored.allowance(&key).await.unwrap().resume_needed);
+    let restored = Box::pin(restored_from(&world, &backup)).await;
+    (world, shop, restored, key)
+}
+
+/// Whether both views of the Allowance at `key` name a resume needed, and they agree.
+async fn shown_resume_needed(app: &mut Paykit, key: &[u8; 32]) -> bool {
+    let one = app.allowance(key).await.unwrap().resume_needed;
+    let listed = app
+        .allowances()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|view| view.record == *key)
+        .unwrap()
+        .resume_needed;
+    assert_eq!(one, listed);
+    one
+}
+
+#[tokio::test]
+async fn test_allowance_resume_offered_with_a_complete_history_beside_time_limited_lookups() {
+    // A method whose lookups last only a day, beside a wallet that supplies a complete
+    // history surviving the restore: the restore read counts from that history, so a resume
+    // is shown as needed and offered where the ledger moved past the backup, and usage is
+    // known after the confirmation (Paykit spec 8.3, Resuming on confirmation; Resuming the
+    // same executor).
+    let (_world, _shop, mut restored, key) =
+        Box::pin(restored_beside_time_limited_lookups(true)).await;
+    assert!(shown_resume_needed(&mut restored, &key).await);
     let offer = offered(&mut restored, &key).await;
     assert_eq!(offer.usage.lifetime().as_str(), "12");
+    assert!(shown_resume_needed(&mut restored, &key).await);
     assert_eq!(
         Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
             .await
@@ -2634,6 +2695,22 @@ async fn test_allowance_resume_offered_with_a_complete_history_beside_time_limit
         not_offered(&mut restored, &key).await,
         ResumeUnavailable::NotHeld
     );
+    assert!(!shown_resume_needed(&mut restored, &key).await);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_not_shown_needed_once_the_wallet_gives_no_complete_history() {
+    // The same day-long lookups and a history declared to survive a restore, but the wallet
+    // supplies no complete history: nothing could pay after a confirmation, so none is
+    // offered, and once the wallet has answered, neither view names a resume needed
+    // (Paykit spec 8.3, Own lookups outside a restore; Resuming the same executor).
+    let (_world, _shop, mut restored, key) =
+        Box::pin(restored_beside_time_limited_lookups(false)).await;
+    assert_eq!(
+        not_offered(&mut restored, &key).await,
+        ResumeUnavailable::NoLastingLookups
+    );
+    assert!(!shown_resume_needed(&mut restored, &key).await);
 }
 
 #[tokio::test]
@@ -2660,6 +2737,40 @@ async fn test_allowance_resume_not_offered_beside_a_complete_history_that_does_n
         ResumeUnavailable::UsageNotEstablished
     );
     assert_eq!(world.rail.all_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_not_offered_behind_a_complete_history_that_does_not_reconcile() {
+    // The ledger moved past the backup, and the complete history also lists a pending
+    // transfer of this Allowance's asset that the ledger doesn't account for. The checkpoint
+    // a confirmation would keep can't be reconciled with that history, so the confirmation
+    // would leave usage unknown: none is offered, whether the backup's installation or
+    // another restored one moved the ledger (Paykit spec 8.3, Resuming on confirmation).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    for amount in ["1", "2"] {
+        world.clock.advance_ms(60_001);
+        Box::pin(assert_pays_under(
+            &world, &mut shop, &mut payer, &key, amount,
+        ))
+        .await;
+    }
+    drop(payer);
+    world.rail.report_history_funding(
+        &paykit_lib::AttemptId::from_bytes([9; 16]),
+        paykit_lib::PaymentAmount {
+            asset: terms().asset,
+            value: paykit_lib::Decimal::new("1").unwrap(),
+        },
+    );
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    assert_eq!(
+        not_offered(&mut restored, &key).await,
+        ResumeUnavailable::UsageNotEstablished
+    );
+    assert_eq!(world.rail.all_executions().len(), 3);
 }
 
 #[tokio::test]
@@ -2765,6 +2876,71 @@ async fn test_allowance_resume_reads_a_counted_compacted_payment_while_its_claim
                 });
         }
         assert_eq!(lifetime(&mut second, &key).await, usage);
+        assert_eq!(lifetime(&mut second, &key).await, usage);
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowance_resume_needs_the_claim_of_an_uncounted_compacted_retry() {
+    // An attempt one confirmation counted spent fails at the installation that opened it,
+    // which retries the same request: the retry pays and is compacted into the paid totals.
+    // A later restore of the confirmed backup confirms again; with the request's claim
+    // unreachable, the retry isn't counted, so its claim must be read and the read can't
+    // give usage (Paykit spec 8.3, Resuming on confirmation).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+        let (open, request) = Box::pin(paid_and_open(&world, &mut payer, &mut shop, &key)).await;
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        world.rail.set_history_payer(shop.identity());
+        let mut first = Box::pin(restored_from(&world, &backup)).await;
+        let offer = offered(&mut first, &key).await;
+        Box::pin(first.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap();
+        let obligation = obligation_of(&first, &open).await;
+        let confirmed = Box::pin(first.backup()).await.unwrap();
+        drop(first);
+        // The opening installation's attempt fails; it retries the request, which pays, and
+        // its next payments compact the retry.
+        world.rail.settle(&open, false);
+        world.rail.set_history_payer(payer.identity());
+        Box::pin(payer.resume_payments()).await.unwrap();
+        world.clock.advance_ms(60_001);
+        Box::pin(payer.pay_under_allowance(&request, &key))
+            .await
+            .outcome
+            .unwrap();
+        for amount in ["1", "2"] {
+            world.clock.advance_ms(60_001);
+            Box::pin(assert_pays_under(
+                &world, &mut shop, &mut payer, &key, amount,
+            ))
+            .await;
+        }
+        let (ledger, _) = super::only_ledger(&payer).await;
+        assert!(
+            ledger.entries.iter().all(|e| e.obligation != obligation),
+            "{ledger:?}"
+        );
+        drop(payer);
+        let mut second = Box::pin(restored_from(&world, &confirmed)).await;
+        let offer = offered(&mut second, &key).await;
+        Box::pin(second.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap();
+        let usage = lifetime(&mut second, &key).await;
+        for _ in 0..3 {
+            world
+                .alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: format!("/claims/{}", pubky_dispatch_core::enc::b64(&obligation)),
+                    after: 0,
+                });
+        }
+        let read = Box::pin(second.reconcile_allowance(&key)).await;
+        assert!(read.is_err(), "{read:?}");
         assert_eq!(lifetime(&mut second, &key).await, usage);
     }))
     .await;

@@ -361,7 +361,7 @@ impl Paykit {
         current: &AppliedRecord,
         ledger: &Ledger,
         grant: &Condition,
-        counted: &HashSet<[u8; 32]>,
+        counted: &HashSet<paykit_lib::AttemptId>,
         history: &mut PayerHistory,
     ) -> Result<bool> {
         let before = &accepted.ledger;
@@ -372,12 +372,13 @@ impl Paykit {
             return Ok(false);
         };
         let mut second = HashMap::new();
-        // An unreachable claim of an obligation a confirmed resume counted spent is read as
-        // none (`counted`, [`super::restore::claim_read_counted`]): only a dated proof then
-        // explains the copy, and without one it doesn't verify.
+        // An unreachable claim of an attempt a confirmed resume counted spent is read as none
+        // (`counted`, [`super::restore::claim_read_counted`]): only a dated proof then explains
+        // the copy, and without one it doesn't verify. Each attempt reads for itself, so an
+        // uncounted attempt of the same obligation needs a read that reaches the claim.
         for (attempt, _) in &copied {
-            let counted = counted.contains(&attempt.obligation);
-            if let Some(read) =
+            let counted = counted.contains(&attempt.id);
+            if let Some(Some(read)) =
                 super::restore::claim_read_counted(&mut self.app, &attempt.obligation, counted)
                     .await?
             {
