@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::conversion::{PricedPayment, RateSource};
-use crate::destination::Carrier;
+use crate::destination::{Carrier, ReadLimits};
 use crate::error::{PaykitError, Result};
 use crate::records::KeptMessage;
 use crate::requests::RequestRef;
@@ -422,6 +422,11 @@ pub(crate) struct JournalEntry {
     pub(crate) carrier: Option<KeptMessage>,
     /// The signed app record carrying a public endpoint, for the same check.
     pub(crate) carrier_record: Option<SignedDoc>,
+    /// For `carrier_record`, the limits of its app's records read again since, judged with
+    /// its own at every later check (Paykit spec 4, 7.2). None while no record read again
+    /// brought a deadline sooner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) read_limits: Option<ReadLimits>,
     /// The payment method reported the handoff failed, and `failed` was written on it: the
     /// method's history is asked again within its retention, and a payment that completed
     /// after all is reported with its proof (Paykit spec 7.2, "What a payment method
@@ -1388,7 +1393,8 @@ impl JournalEntry {
     /// - an acceptance is kept with its plaintext, which reads, and only when owed;
     /// - the method's proof is kept from `RailPaid` on, and before any payment time or
     ///   proof message; a `Finished` entry marked failed by the method holds no proof;
-    /// - at most one carrier, which reads; the attempt's proof, when kept, reads;
+    /// - at most one carrier, which reads, and read limits only beside a record, never
+    ///   looser than its own; the attempt's proof, when kept, reads;
     /// - an entry that ended its wait before the handoff no longer waits, stands at
     ///   `RailFailed`, `Finished` or `Abandoned`, and holds no proof, no failure by the
     ///   method, no question to the method and no released acceptance;
@@ -1492,9 +1498,18 @@ impl JournalEntry {
         }
         match (&self.carrier, &self.carrier_record) {
             (Some(_), Some(_)) => return bad(),
+            (Some(_), None) if self.read_limits.is_some() => return bad(),
             (Some(kept), None) => kept.check_shape()?,
             (None, Some(signed)) => {
-                AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                let record =
+                    AppRecord::verify(signed, &self.payee).map_err(|_| PaykitError::corrupt())?;
+                // Read limits only ever bring the kept record's own sooner (Paykit spec 4).
+                if self
+                    .read_limits
+                    .is_some_and(|limits| !limits.within(&record))
+                {
+                    return bad();
+                }
             }
             (None, None) => return bad(),
         }
@@ -1888,6 +1903,7 @@ pub(crate) mod tests {
             allowance_expires_at_ms: None,
             carrier: None,
             carrier_record: None,
+            read_limits: None,
             attempt_proof: None,
             failed_by_method: false,
             ask_method: false,
