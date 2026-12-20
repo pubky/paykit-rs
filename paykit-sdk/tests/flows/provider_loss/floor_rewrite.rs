@@ -943,12 +943,16 @@ async fn bound_kept(app: &Paykit) -> Option<u64> {
     kept["d"]["loss_bound_ms"].as_u64()
 }
 
-/// Whether the loss bound `app` keeps, if it keeps one, is at least the end of the window it
-/// keeps plus the tolerance (Paykit wire 5.6, Rewriting the floor).
-async fn bound_covers_the_window(app: &Paykit) -> Result<(), String> {
+/// Whether `app` keeps a loss bound, at least `first`, the bound it kept before, and at
+/// least the end of the window it keeps plus the tolerance (Paykit wire 5.6, Rewriting the
+/// floor).
+async fn bound_covers_the_window(app: &Paykit, first: u64) -> Result<(), String> {
     let Some(bound) = bound_kept(app).await else {
-        return Ok(());
+        return Err(format!("no bound kept, {first} kept before"));
     };
+    if bound < first {
+        return Err(format!("bound {bound} below the {first} kept before"));
+    }
     let window = kept_loss(app).await;
     let least = window.uncertain_until_ms() + CLOCK_TOLERANCE_MS;
     if bound < least {
@@ -973,7 +977,7 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
         w.clock.advance_ms(60_000);
         declare_loss(&w);
         follow_loss(&mut wallet).await;
-        assert!(bound_kept(&wallet).await.is_some());
+        let first = bound_kept(&wallet).await.expect("the first loss's bound");
         let mut backup = wallet.backup().await.unwrap();
         w.clock.advance_ms(10 * 60_000);
         declare_second_loss(&w);
@@ -998,7 +1002,7 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
         ))
         .await
         .unwrap();
-        if let Err(failure) = bound_covers_the_window(&restored).await {
+        if let Err(failure) = bound_covers_the_window(&restored, first).await {
             failures.push(format!(
                 "in place {in_place}, moved {moved}, restored: {failure}"
             ));
@@ -1006,7 +1010,7 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
         for step in 0..4 {
             let _ = restored.receive(None).await;
             crate::common::finish_listing(&mut restored).await;
-            if let Err(failure) = bound_covers_the_window(&restored).await {
+            if let Err(failure) = bound_covers_the_window(&restored, first).await {
                 failures.push(format!(
                     "in place {in_place}, moved {moved}, receive {step}: {failure}"
                 ));
