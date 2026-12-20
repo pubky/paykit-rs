@@ -1956,8 +1956,8 @@ impl Paykit {
         // The records opened in this read are checked against the floor as the read left it:
         // one opened while the floor needed rewriting counts as dated before it (Paykit wire
         // 5.6, Rewriting the floor). Then a floor that needs rewriting is written again; that
-        // write, as every own write of the floor, settles the records still waiting for their
-        // check as dated before it (`crate::floor`).
+        // write, as every own write over a floor that needs rewriting, settles the records
+        // still waiting for their check as dated before it (`crate::floor`).
         if !on_heap(|| self.payer_waits(keys)).await? {
             on_heap(|| self.sweep_floor()).await?;
         }

@@ -7451,6 +7451,83 @@ async fn test_blocked_return_rewrite_kept_unanswered_leaves_the_rest_of_the_rece
 }
 
 #[tokio::test]
+async fn test_blocked_return_check_waits_for_a_raise_kept_later_in_the_same_receive() {
+    // Paykit wire 5.6, Raising and Rewriting the floor: a receive opens a one-time request,
+    // and later in that receive the wallet, holding a request kept for later, reads the
+    // lists again before placing it. That read shows an unblock a contacts app made, and the wallet's raise for
+    // it goes unanswered, so the client keeps it. The new request, signed past the floor that
+    // raise writes plus the tolerance, has its check against the floor wait for that raise:
+    // its note stays and it isn't marked.
+    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut laptop = w
+        .join_with(
+            &w.alice,
+            "laptop",
+            AppScopes::new().manage_contacts().build().unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    // A floor is written first, so the floor the wallet holds is known.
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    wallet.unblock(&w.carol_id()).await.unwrap();
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    // A request whose record write is refused is kept for later.
+    let parked = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    crate::common::refuse_writes(&w.alice, 2);
+    let _ = wallet.receive(None).await;
+    let parked_before = wallet.app_mut().parked_entries().await.unwrap().len();
+    w.clock.advance_ms(MINUTE_MS);
+    laptop.receive(None).await.unwrap();
+    laptop.unblock(&w.carol_id()).await.unwrap();
+    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+    let later = request_from(&mut shop, w.alice_id(), draft("2", w.clock.now_ms())).await;
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: "/ops".into(),
+            after: 1,
+        });
+    let received = wallet.receive(None).await;
+    let kept = wallet
+        .app()
+        .protocol_get("paykit", b"fb")
+        .await
+        .unwrap()
+        .is_some();
+    let notes = wallet
+        .app()
+        .protocol_scan("paykit", b"fo/")
+        .await
+        .unwrap()
+        .len();
+    let later_view = wallet.request(&later).await;
+    let parked_view = wallet.request(&parked).await.map(|view| view.status);
+    assert!(
+        parked_before == 1
+            && kept
+            && notes == 1
+            && later_view.as_ref().is_ok_and(|view| !view.manual_only),
+        "parked before {parked_before}, {received:?}, kept {kept}, notes {notes}, \
+         {later_view:?}, parked {parked_view:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settled() {
     // Paykit wire 5.6, Rewriting the floor and Raising: the wallet's unblock goes unanswered,
     // so the client keeps its raise, built before a later request opened. Nothing is paid
@@ -8067,17 +8144,19 @@ async fn test_blocked_return_rewrite_meeting_conflicts_tells_the_host() {
 }
 
 #[tokio::test]
-async fn test_blocked_return_own_raise_settles_a_waiting_floor_check_as_held() {
-    // Paykit wire 5.6, Rewriting the floor: a one-time request signed ahead of the clock is
-    // opened without `manual_only`, and its check against the floor still waits, as it does
-    // while the floor isn't known or its mark met `409 conflict` (the note is put back here).
-    // The wallet then raises the floor for an unrelated unblock, its own or one a contacts
-    // app with no `paykit_pay` made, which the wallet's read of the lists takes. Its own write of the floor never turns that check
-    // into one against the floor it wrote: the request is taken as dated before it, marked
-    // for payment by hand, and never paid automatically.
+async fn test_blocked_return_own_raise_settles_a_waiting_floor_check_by_its_date() {
+    // Paykit wire 5.6, Raising and Rewriting the floor: two one-time requests are opened
+    // without `manual_only`, one signed before the floor the next raise writes plus the
+    // tolerance and one past it, and their checks against the floor still wait, as one does
+    // whose mark met `409 conflict` (the notes are put back here). The wallet then raises the
+    // floor, which it reads known, for an unrelated unblock: its own; one a contacts app with
+    // no `paykit_pay` made, which the wallet's read of the lists takes; or that one again,
+    // its first raise refused and retried with its first cutoff. Its write settles each check
+    // by the date the check after a read uses: the earlier request is marked for payment by
+    // hand and never paid automatically, and the later one is paid automatically.
     let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
     let mut failures = Vec::new();
-    for own_unblock in [true, false] {
+    for unblock in ["own", "observed", "observed, retried"] {
         let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
             pubky_dispatch_client::testing::START_MS,
         ));
@@ -8098,46 +8177,123 @@ async fn test_blocked_return_own_raise_settles_a_waiting_floor_check_as_held() {
             )
             .await;
         let mut shop = w.shop().await;
-        request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+        let before = request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
         wallet.app_mut().deny(&w.carol_id()).await.unwrap();
         wallet.receive(None).await.unwrap();
         shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
-        let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let past = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
         wallet.receive(None).await.unwrap();
-        assert!(!request_view(&wallet, &later).await.manual_only);
-        crate::common::put_floor_note(&mut wallet, "fo/", &later).await;
-        if own_unblock {
-            wallet.unblock(&w.carol_id()).await.unwrap();
-        } else {
-            laptop.receive(None).await.unwrap();
-            laptop.unblock(&w.carol_id()).await.unwrap();
+        let opened_manual = request_view(&wallet, &before).await.manual_only
+            || request_view(&wallet, &past).await.manual_only;
+        match unblock {
+            "own" => {
+                for request in [&before, &past] {
+                    crate::common::put_floor_note(&mut wallet, "fo/", request).await;
+                }
+                wallet.unblock(&w.carol_id()).await.unwrap();
+            }
+            _ => {
+                laptop.receive(None).await.unwrap();
+                laptop.unblock(&w.carol_id()).await.unwrap();
+                if unblock == "observed, retried" {
+                    crate::common::refuse_writes(&w.alice, 1);
+                    let _ = wallet.receive(None).await;
+                }
+                for request in [&before, &past] {
+                    crate::common::put_floor_note(&mut wallet, "fo/", request).await;
+                }
+            }
         }
         wallet.receive(None).await.unwrap();
         let floor = shared_floor(&wallet).await;
-        let manual_only = request_view(&wallet, &later).await.manual_only;
-        let before = w.rail.all_executions().values().sum::<u64>();
-        let paid = wallet
-            .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
-            .await
-            .outcome;
-        let executed = w.rail.all_executions().values().sum::<u64>() - before;
-        if !manual_only || executed != 0 {
+        let (before_manual, before_paid) = automatic_outcome(&mut wallet, &before).await;
+        let (past_manual, past_paid) = automatic_outcome(&mut wallet, &past).await;
+        let before_calls = rail_calls(&w, &before_paid);
+        let past_calls = rail_calls(&w, &past_paid);
+        if opened_manual
+            || floor.is_none()
+            || !before_manual
+            || before_calls != 0
+            || past_manual
+            || past_calls == 0
+        {
             failures.push(format!(
-                "own unblock {own_unblock}: floor {floor:?}, manual_only {manual_only}, \
-                 {executed} executions, {paid:?}"
+                "{unblock}: opened manual_only {opened_manual}, floor {floor:?}, before \
+                 manual_only {before_manual} {before_paid:?} calls {before_calls}, past \
+                 manual_only {past_manual} {past_paid:?} calls {past_calls}"
             ));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+#[tokio::test]
+async fn test_blocked_return_own_write_over_a_floor_needing_rewriting_settles_every_waiting_check()
+{
+    // Paykit wire 5.6, Rewriting the floor: two one-time requests are opened without
+    // `manual_only`, one signed before the floor the next write writes plus the tolerance and
+    // one past it, and their checks against the floor still wait. The floor record then
+    // doesn't read, so the floor needs rewriting, and an unblock goes with the rewrite. That
+    // write never turns a check that waits on a floor not known into one against the floor it
+    // wrote: both requests are taken as dated before it, marked for payment by hand, and
+    // never paid automatically.
+    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
+    let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
+        pubky_dispatch_client::testing::START_MS,
+    ));
+    let w = World::on_clocks(
+        Arc::new(pubky_dispatch_client::clock::TestClock::new(
+            pubky_dispatch_client::testing::START_MS,
+        )),
+        Arc::clone(&shop_clock),
+    );
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    let before = request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+    let past = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    for request in [&before, &past] {
+        crate::common::put_floor_note(&mut wallet, "fo/", request).await;
+    }
+    wallet
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    let unblocked = wallet.unblock(&w.carol_id()).await;
+    let settled = wallet
+        .app()
+        .protocol_scan("paykit", b"fh/")
+        .await
+        .unwrap()
+        .len();
+    wallet.receive(None).await.unwrap();
+    let floor = shared_floor(&wallet).await;
+    let (before_manual, before_paid) = automatic_outcome(&mut wallet, &before).await;
+    let (past_manual, past_paid) = automatic_outcome(&mut wallet, &past).await;
+    let executed = w.rail.all_executions().values().sum::<u64>();
+    assert!(
+        unblocked.is_ok()
+            && settled == 2
+            && floor.is_some()
+            && before_manual
+            && past_manual
+            && executed == 0,
+        "{unblocked:?}, settled {settled}, floor {floor:?}, before manual_only {before_manual} \
+         {before_paid:?}, past manual_only {past_manual} {past_paid:?}, {executed} executions"
+    );
+}
+
 /// A wallet that can block and a contacts app with no `paykit_pay`, carol denied, and a
-/// one-time request from bob signed `4T` ahead of the wallet's clock, opened without
-/// `manual_only`, whose check against the floor still waits (`fo/`).
+/// one-time request from bob signed at the wallet's time, before the floor the next raise
+/// writes plus the tolerance, opened without `manual_only`, whose check against the floor
+/// still waits (`fo/`).
 async fn wallet_with_a_waiting_floor_check(
     storage: Arc<dyn StateStore>,
 ) -> (World, Paykit, Paykit, Paykit, paykit_sdk::RequestRef) {
-    let tolerance = pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
     let shop_clock = Arc::new(pubky_dispatch_client::clock::TestClock::new(
         pubky_dispatch_client::testing::START_MS,
     ));
@@ -8161,7 +8317,7 @@ async fn wallet_with_a_waiting_floor_check(
     request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
     wallet.app_mut().deny(&w.carol_id()).await.unwrap();
     wallet.receive(None).await.unwrap();
-    shop_clock.set_ms(w.clock.now_ms() + 4 * tolerance);
+    shop_clock.set_ms(w.clock.now_ms());
     let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     assert!(!request_view(&wallet, &later).await.manual_only);
