@@ -4,7 +4,7 @@
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::{occurrence_tag, settlement_bucket, settlement_tag};
 use paykit_lib::records::{
-    CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SettlementBucket,
+    CreditDecision, CurrentBucket, OccurrenceKind, RecordBinding, SeenMarks, SettlementBucket,
 };
 use pubky_dispatch_client::app::{
     AppError, KeptReason, OpBatch, RecordRead, RecordTarget, SharedRecord,
@@ -63,6 +63,56 @@ pub(crate) fn readable(record: &SharedRecord) -> bool {
 }
 
 impl Paykit {
+    /// The marks of bucket `number` this app has seen, with those of its copy of the bucket's
+    /// current write (Paykit wire 5.7, Reading): what it knows without reading the Dispatch.
+    async fn known_marks(&self, number: u16, key: &[u8; 32]) -> Result<SeenMarks> {
+        let mut seen = self.seen_settlement_marks(number, key).await?;
+        if let Some(record) = self
+            .app
+            .shared_record(key)
+            .await?
+            .filter(|record| record.policy == Collection::Settlements.fixed_policy())
+        {
+            if let Some(bucket) = record.content.value().and_then(|json| {
+                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), key)
+                    .ok()
+            }) {
+                seen.add(&bucket)?;
+            }
+        }
+        Ok(seen)
+    }
+
+    /// The mark of settlement `id`, when it is credited already as this app's copy of its
+    /// bucket and the marks it has seen show (Paykit wire 5.7): store reads only, no Dispatch
+    /// read. A credit made since and not seen yet is refused by the credit's own read of the
+    /// bucket.
+    pub(crate) async fn known_settlement_mark(
+        &self,
+        id: &[u8],
+    ) -> Result<Option<paykit_lib::records::SettlementMark>> {
+        let tag = settlement_tag(self.app.naming_key(), id);
+        let number = settlement_bucket(&tag);
+        let key = self
+            .app
+            .record_key(&crate::settlement_marks::target(number))?;
+        let seen = self.known_marks(number, &key).await?;
+        Ok(
+            match SettlementBucket::decide_credit(
+                &tag,
+                OccurrenceKind::PaymentWithoutRequest,
+                [0; paykit_lib::derive::OCCURRENCE_TAG_LEN],
+                &self.identity(),
+                self.app.naming_key(),
+                CurrentBucket::Unopened,
+                &seen,
+            )? {
+                CreditDecision::Marked(mark) => Some(mark),
+                _ => None,
+            },
+        )
+    }
+
     pub(crate) async fn settlement_credit(
         &mut self,
         id: &[u8],
@@ -75,20 +125,7 @@ impl Paykit {
         let number = settlement_bucket(&tag);
         let target = crate::settlement_marks::target(number);
         let key = self.app.record_key(&target)?;
-        let mut seen = self.seen_settlement_marks(number, &key).await?;
-        if let Some(record) = self
-            .app
-            .shared_record(&key)
-            .await?
-            .filter(|record| record.policy == Collection::Settlements.fixed_policy())
-        {
-            if let Some(bucket) = record.content.value().and_then(|json| {
-                SettlementBucket::bind(json, number, &self.identity(), self.app.naming_key(), &key)
-                    .ok()
-            }) {
-                seen.add(&bucket)?;
-            }
-        }
+        let seen = self.known_marks(number, &key).await?;
 
         let read = self.read_settlement_bucket(number, &target, &key).await?;
         let version = match &read {
@@ -194,7 +231,7 @@ impl Paykit {
         batch: OpBatch,
         write: SettlementWrite,
         unmarked_confirmed: bool,
-        delivery_marker: Option<&str>,
+        kept_at: Option<&str>,
     ) -> Result<Submitted> {
         let receipt_only =
             |batch: OpBatch| write.conditions.iter().copied().fold(batch, OpBatch::when);
@@ -257,7 +294,9 @@ impl Paykit {
             self.raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
                 .await?;
             if unmarked_confirmed {
-                self.retire_refused_receipt_batch(delivery_marker).await?;
+                // The refused batch's ID goes from where it was kept, so the receipt-only
+                // batch can keep its own there.
+                self.retire_refused_receipt_batch(kept_at).await?;
                 return Ok(self.submit(receipt_only(batch)).await?);
             }
             return Err(Refusal::SettlementBucketFull {
@@ -268,7 +307,9 @@ impl Paykit {
         Err(error.into())
     }
 
-    /// A definite refusal releases the original batch's marker before a fresh decision.
+    /// A definite refusal releases the original batch's marker before a fresh decision: a
+    /// receipt's delivery marker, or the later-write marker of the proof a stored receipt's
+    /// batch opens its record with. Both hold the batch ID first.
     /// An interrupted call can still have applied and retains its exact ID.
     pub(crate) async fn retire_refused_receipt_batch(
         &mut self,
@@ -276,14 +317,20 @@ impl Paykit {
     ) -> Result<()> {
         use pubky_dispatch_client::app::{KeptBatchDrop, KeptBatchStatus};
         let Some(key) = marker else { return Ok(()) };
-        let Some(state) = self
-            .local_get::<crate::receipt_delivery::ReceiptBatch>(key)
-            .await?
-        else {
+        let id = match crate::state::StateKey::parse(key.as_bytes()) {
+            Some(crate::state::StateKey::HeldWrite { .. }) => {
+                self.local_get::<[u8; 16]>(key).await?
+            }
+            _ => self
+                .local_get::<crate::receipt_delivery::ReceiptBatch>(key)
+                .await?
+                .map(|state| state.id()),
+        };
+        let Some(id) = id else {
             return Ok(());
         };
         if matches!(
-            self.app.kept_batch(state.id()).await?,
+            self.app.kept_batch(id).await?,
             Some(KeptBatchStatus::Dropped {
                 reason: KeptBatchDrop::Unsent | KeptBatchDrop::Refused { .. },
                 ..

@@ -1302,6 +1302,7 @@ fn refusal_waits(refusal: &Refusal) -> bool {
         | Refusal::ScopeMissing(_)
         | Refusal::Label(_)
         | Refusal::Rejected
+        | Refusal::OpenedForOther { .. }
         | Refusal::HeldAfterRestore { .. }
         | Refusal::Cancelled
         | Refusal::AllowanceEnded

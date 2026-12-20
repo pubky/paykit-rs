@@ -7,6 +7,14 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- A proof of a payment without a request opens its payee record only once
+  the payment method confirms the payment and who paid is settled (Paykit
+  spec 8.4). Until then it is kept and listed by `waiting_proofs`, and
+  given up after 30 days. When the method doesn't state who paid, the user
+  picks with `pick_payer`, prompted by the new `PayerToPick` notice;
+  `PayerPickEnded` tells of a pick the method overrules. New: `ProofWait`,
+  `WaitingProof`, `HeldForUserReason::PayerToPick`, `Rail::paid_by` and
+  `RailDeclaration::states_payer`.
 - A payer app records at most 128 requests not yet accepted from one sender,
   and 512 from all senders together, in 30 days (Paykit spec 8.1, "Requests
   not yet accepted"). A request past either count is not recorded, and the

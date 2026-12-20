@@ -621,9 +621,17 @@ pub struct FailingRecordReads {
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
+    /// How many scans of the retained receipts (`rc/`) were made.
+    retained_scans: std::sync::atomic::AtomicUsize,
 }
 
 impl FailingRecordReads {
+    /// How many scans of the retained receipts (`rc/`) were made so far.
+    pub fn retained_scans(&self) -> usize {
+        self.retained_scans
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn limit_next_record(&self, key: &[u8; 32]) {
         *self.limited_key.lock().unwrap() =
             Some(format!("rec/{}", pubky_dispatch_core::enc::b64(key)));
@@ -757,6 +765,10 @@ impl StateStore for FailingRecordReads {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        if prefix.ends_with(b"/rc/") {
+            self.retained_scans
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if prefix.starts_with(b"rec/") && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
@@ -1118,6 +1130,17 @@ impl World {
             .send_plaintext(signer.identity().public(), &cert, &plaintext, targets)
             .unwrap();
         message.msg_id
+    }
+
+    /// Show the payment `proof` states as one the fake rail confirms, as a payment made
+    /// outside it (Paykit spec 8.4, "Opened once verified").
+    pub fn confirm_proof(&self, proof: &paykit_lib::bodies::PaymentProof) {
+        self.rail.confirm_payment(
+            &proof.attempt_id,
+            &proof.payment_endpoint_identifier,
+            proof.amount.clone().unwrap(),
+            proof.proof.clone(),
+        );
     }
 
     /// A message of `kind` with `body` and `refs`, signed by `signer`'s app `app` for `to`,
@@ -1678,6 +1701,8 @@ pub struct FailNextKeep {
     inner: pubky_dispatch_client::store::MemoryStore,
     before: std::sync::atomic::AtomicBool,
     after: std::sync::atomic::AtomicBool,
+    unread: std::sync::atomic::AtomicBool,
+    read: std::sync::atomic::AtomicBool,
 }
 
 impl pubky_dispatch_client::store::StateStore for FailNextKeep {
@@ -1686,6 +1711,7 @@ impl pubky_dispatch_client::store::StateStore for FailNextKeep {
         ns: &str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, pubky_dispatch_client::error::StoreError> {
+        self.fail_pending_read(key)?;
         self.inner.get(ns, key)
     }
 
@@ -1697,6 +1723,7 @@ impl pubky_dispatch_client::store::StateStore for FailNextKeep {
         limit: u32,
     ) -> Result<Vec<pubky_dispatch_client::store::KeyValue>, pubky_dispatch_client::error::StoreError>
     {
+        self.fail_pending_read(prefix)?;
         self.inner.scan(ns, prefix, after, limit)
     }
 
@@ -1740,6 +1767,20 @@ impl FailNextKeep {
     pub fn lose_keep_answer(&self) {
         self.after.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    /// With the lost answer, fail the client's next read of a kept batch (`opq/`) after it,
+    /// once: the client can't tell whether its batch is kept.
+    pub fn fail_next_pending_read(&self) {
+        self.unread.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn fail_pending_read(
+        &self,
+        key: &[u8],
+    ) -> Result<(), pubky_dispatch_client::error::StoreError> {
+        if key.starts_with(b"opq/") && self.read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        Ok(())
+    }
     fn commit_with(
         &self,
         batch: pubky_dispatch_client::store::WriteBatch,
@@ -1762,6 +1803,9 @@ impl FailNextKeep {
         }
         let outcome = apply(batch)?;
         if keeps && self.after.swap(false, Ordering::SeqCst) {
+            if self.unread.swap(false, Ordering::SeqCst) {
+                self.read.store(true, Ordering::SeqCst);
+            }
             return Err(pubky_dispatch_client::error::StoreError::Unknown);
         }
         Ok(outcome)

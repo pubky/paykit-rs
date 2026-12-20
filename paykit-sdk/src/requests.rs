@@ -44,10 +44,7 @@ use crate::pay::{BlockedPayment, WriteStamp};
 use crate::paykit::Paykit;
 use crate::periods::PeriodView;
 use crate::rail::ProofCheck;
-use crate::receipts::{
-    displayed_receipt, receipt_binding, received_receipt, ReceiptBinding, ReceiptDetails,
-    ReceivedReceipt,
-};
+use crate::receipts::{displayed_receipt, received_receipt, ReceiptDetails, ReceivedReceipt};
 use crate::receive::KEPT_MESSAGE_MS;
 use crate::records::{compare_received, conflict, first_received, KeptMessage, ReceivedAt};
 use crate::settlements::{SettlementCredit, SettlementWrite};
@@ -65,6 +62,9 @@ struct VerifiedCredit {
     parent: Option<ActivityTarget>,
     conditions: Vec<Condition>,
     settlement: Option<SettlementWrite>,
+    /// The kept proof of a payment without a request whose record this credit opens, at
+    /// version 0 (Paykit spec 8.4, "Opened once verified").
+    opening: Option<crate::waiting::Waiting>,
 }
 
 /// A request, by its payee and its request hash (Paykit wire 1.5).
@@ -1020,6 +1020,9 @@ impl Paykit {
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
+        // One read of the settlement's standing and one answer of the method per proof for
+        // the whole call.
+        let _answers = self.begin_call_answers();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.verify_payment_inner(record)).await
     }
@@ -1029,10 +1032,20 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
+        // A record not open yet opens with its earliest waiting proof that may open it,
+        // the proof alone, before the check (Paykit spec 8.4, "Opened once verified").
+        if self.credit_input(record).await?.is_none()
+            && !on_heap(|| self.open_waiting_at(record)).await?
+        {
+            return Ok(None);
+        }
         // The check goes on the heap, as `receive`'s steps do: it nests deep.
-        Ok(on_heap(|| self.verified(record, false, false))
-            .await?
-            .map(|credit| credit.paid_at))
+        let mut opened_for = None;
+        Ok(
+            on_heap(|| self.verified(record, false, false, &mut opened_for))
+                .await?
+                .map(|credit| credit.paid_at),
+        )
     }
 
     /// Credit uses the accepted service write for both the proof and its request.
@@ -1060,13 +1073,54 @@ impl Paykit {
         record: &[u8; 32],
         maybe_credited_confirmed: bool,
         unmarked_credit_confirmed: bool,
+        opened_for: &mut Option<[u8; 32]>,
     ) -> Result<Option<Box<VerifiedCredit>>> {
         if self.payee_deletion_held(record).await? {
             return Err(Refusal::CreditHistoryLost.into());
         }
         let mut conditions = vec![self.app.record_condition(record).await?];
-        let held = self.credit_input(record).await?.ok_or(Refusal::NotFound)?;
-        let (target, bound) = self.bound_payee_record(&held)?;
+        // A record not open yet is opened by this credit, at version 0, from its earliest
+        // waiting proof that may open it, the receipt and the mark in the same batch (Paykit
+        // spec 8.4, "Opened once verified" and "Who paid"; Paykit spec 6, First creation).
+        let (target, bound, opening) = match self.credit_input(record).await? {
+            Some(held) => {
+                let (target, bound) = self.bound_payee_record(&held)?;
+                // A record this confirmation found absent and opened for one sender, now
+                // naming another, opened by another own app: it is shown, and nothing more
+                // is done with it, no check of the method and no credit (Paykit spec 8.4,
+                // "Who paid").
+                if opened_for.is_some_and(|payer| payer != bound.counterparty) {
+                    return Err(Refusal::OpenedForOther {
+                        payer: bound.counterparty,
+                    }
+                    .into());
+                }
+                (target, bound, None)
+            }
+            None => {
+                let one = match on_heap(|| self.opening_for(record)).await? {
+                    Ok(one) if one.kept_key.is_some() => one,
+                    Ok(_) => return Ok(None),
+                    Err(crate::waiting::ProofWait::PayerToPick { .. }) => {
+                        return Err(
+                            Refusal::HeldForUser(crate::HeldForUserReason::PayerToPick).into()
+                        )
+                    }
+                    Err(_) => return Ok(None),
+                };
+                // The first selection stands for the whole confirmation: a retry after a
+                // conflict that would select another sender credits no one, never switching
+                // who this call credits; the next call judges anew (Paykit spec 8.4, "Who
+                // paid").
+                if opened_for.is_some_and(|payer| payer != one.stored.sender()) {
+                    return Ok(None);
+                }
+                *opened_for = Some(one.stored.sender());
+                let mut bound = activity::empty(ActivitySide::Payee, one.stored.sender());
+                activity::place(&mut bound, Role::Proof, one.stored.clone());
+                (one.target.clone(), bound, Some(one))
+            }
+        };
         let parent = self.payee_period_parent(&target, &bound);
         if let Some(parent) = &parent {
             let key = self.activity_key(parent)?;
@@ -1269,11 +1323,22 @@ impl Paykit {
         };
         let mut other_uncertain = false;
         if bound.receipt.is_none() {
+            // Who the settlement is credited to, the one answer of it, for the retained
+            // receipts of other occurrences beside this one's own.
+            // The retained receipts are read once, for the standing and for this occurrence's
+            // own.
+            let index = self.retained_index().await?;
+            let standing = match settlement_id.as_deref() {
+                Some(settlement) => self.standing_with(settlement, &index).await?,
+                None => crate::waiting::Standing::default(),
+            };
             match on_heap(|| {
                 self.retained_credit(
                     record,
                     bound.receipt.as_ref().map(|r| r.hash()),
-                    settlement_id.as_deref(),
+                    &index,
+                    &standing,
+                    crate::waiting::says_nothing,
                 )
             })
             .await?
@@ -1286,8 +1351,33 @@ impl Paykit {
                 }
                 RetainedCredit::None => {}
             }
+            // A payment without a request asks who may be credited for its settlement now, as
+            // every judgement and pick does: while the method states another kept proof's
+            // sender paid, the credit of a record open for this one waits for the user
+            // (Paykit spec 8.4, "Who paid"). A request's credit never asks: its proof is
+            // credited to the request on the method's confirmation alone.
+            let unrequested = matches!(
+                bound.binding(),
+                Ok(paykit_lib::records::RecordBinding::Unrequested)
+            );
+            let stated_other = match settlement_id.as_deref() {
+                Some(settlement) if unrequested => {
+                    let all = self.waiting().await?;
+                    self.method_states_other(settlement, &bound.counterparty, &all)
+                        .await?
+                        != Some(false)
+                }
+                _ => false,
+            };
             if let Some(settlement) = settlement_id.as_ref() {
-                match on_heap(|| self.other_credit(record, &bound.counterparty, settlement)).await?
+                let other = OtherAsked {
+                    unrequested,
+                    stated_other,
+                };
+                match on_heap(|| {
+                    self.other_credit(record, &bound.counterparty, settlement, &standing, other)
+                })
+                .await?
                 {
                     OtherCredit::Credited => {
                         self.raise_settlement_notice(credited_elsewhere, bound.counterparty)
@@ -1384,6 +1474,7 @@ impl Paykit {
                                     record,
                                     maybe_credited_confirmed,
                                     unmarked_credit_confirmed,
+                                    opened_for,
                                 )
                             })
                             .await;
@@ -1419,6 +1510,14 @@ impl Paykit {
             }
             decision
         };
+        // A credit that opens its record checks the proof's 30 days again on the service time
+        // the bucket's read verified: a proof whose window ended meanwhile opens nothing
+        // (Paykit spec 8.1, "Kept batch").
+        if let Some(one) = &opening {
+            if self.past_its_window(one).await? {
+                return Ok(None);
+            }
+        }
         Ok(Some(Box::new(VerifiedCredit {
             paid_at,
             target,
@@ -1426,78 +1525,69 @@ impl Paykit {
             parent,
             conditions,
             settlement,
+            opening,
         })))
     }
 
     /// Whether another `payee_activity` record than `record` credits `settlement` from
-    /// any payer: its signed proof and receipt belong to the same occurrence (Paykit spec
-    /// 6 and 8.1 step 4). When the app cannot open a held value or its copy may lack
-    /// records, it cannot tell whether another occurrence was credited. A record under a
-    /// policy that isn't Paykit's is ignored.
+    /// any payer, held live or by a retained receipt: the settlement's one answer of who it
+    /// is credited to ([`Paykit::settlement_standing`], Paykit spec 6 and 8.1 step 4), by its
+    /// one predicate ([`crate::waiting::Verdict`]). When the app cannot open a held value or
+    /// its copy may lack records, it cannot tell whether another occurrence was credited. A
+    /// record of the settlement open for another sender, not credited, or the method stating
+    /// another kept proof's sender paid, leaves the credit of a payment without a request to
+    /// the user, shown both senders (Paykit spec 8.4, "Who paid": an app that can read both
+    /// "shows its user both senders, and which one is credited, before the user credits
+    /// either"); a request's credit is not held by either (8.4: a request's proof is
+    /// "credited to that request on the method's confirmation alone"). A record holding a different write at its held
+    /// version refuses the credit, unless its key fixes it to another payer or settlement.
     async fn other_credit(
         &self,
         record: &[u8; 32],
         payer: &[u8; 32],
         settlement: &[u8],
+        standing: &crate::waiting::Standing,
+        asked: OtherAsked,
     ) -> Result<OtherCredit> {
+        let verdict = standing.verdict(record, payer);
+        if verdict.credited_elsewhere {
+            return Ok(OtherCredit::Credited);
+        }
+        for key in &verdict.disputed {
+            // A failure to read it is the call's error, never "no other credit".
+            let other = match self.app.shared_record(key).await? {
+                Some(held) if held.content.value().is_some() => {
+                    match self.bound_payee_record(&held) {
+                        Ok(bound) => Some(bound),
+                        Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => None,
+                        Err(error) => return Err(error),
+                    }
+                }
+                _ => None,
+            };
+            if let Some((target, other)) = &other {
+                if self
+                    .disputed_credit_unrelated(target, other, payer, settlement)
+                    .await?
+                {
+                    continue;
+                }
+            }
+            return Err(crate::records::activity_base_refusal());
+        }
         // Both callers list the records first ([`Paykit::records_known`]), which refuses
         // while the copy may lack records; held here all the same, a copy that may lack
         // records can't tell.
-        let mut cant_tell = self.side_unlisted(crate::hold::RecordSide::Payee).await?;
-        for held in self
-            .app
-            .records_of(Collection::PayeeActivity.name())
-            .await?
-        {
-            // A record under a policy Paykit doesn't use is ignored, as every reader ignores
-            // it (Paykit spec 6, Paykit wire 5.1): it holds no credit of Paykit's.
-            if held.key == *record
-                || Collection::PayeeActivity
-                    .policy_label(&held.policy)
-                    .is_none()
-            {
-                continue;
-            }
-            // A value of a Paykit policy that doesn't read or bind can't be told; a failure
-            // to read it is the call's error, never "no other credit".
-            let other = match held.content {
-                RecordContent::Deleted if !held.different_write_at_held_version => continue,
-                RecordContent::Value(_) => match self.bound_payee_record(&held) {
-                    Ok(bound) => Some(bound),
-                    Err(PaykitError::Refused(Refusal::NotFound) | PaykitError::Lib(_)) => None,
-                    Err(error) => return Err(error),
-                },
-                _ => None,
-            };
-            if held.different_write_at_held_version {
-                if let Some((target, other)) = &other {
-                    if self
-                        .disputed_credit_unrelated(target, other, payer, settlement)
-                        .await?
-                    {
-                        continue;
-                    }
-                }
-                return Err(crate::records::activity_base_refusal());
-            }
-            let Some((target, other)) = other else {
-                cant_tell = true;
-                continue;
-            };
-            if self.credits_settlement(&other, settlement) {
-                let parent = self.payee_request_record(&target, &other).await?;
-                match receipt_binding(&other, parent.as_ref()) {
-                    ReceiptBinding::Verified => return Ok(OtherCredit::Credited),
-                    ReceiptBinding::MissingRequest => cant_tell = true,
-                    ReceiptBinding::Invalid => {}
-                }
-            }
-        }
-        Ok(if cant_tell {
-            OtherCredit::CantTell
-        } else {
-            OtherCredit::None
-        })
+        Ok(
+            if asked.leaves_to_user(
+                self.side_unlisted(crate::hold::RecordSide::Payee).await?,
+                &verdict,
+            ) {
+                OtherCredit::CantTell
+            } else {
+                OtherCredit::None
+            },
+        )
     }
 
     /// Exclude a disputed activity only from evidence fixed by its key. The signed
@@ -1599,15 +1689,24 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
+        // One read of the settlement's standing and one answer of the method per proof for
+        // each prepared attempt: a submitted batch forgets the standing, and a retry starts
+        // from nothing.
+        let _answers = self.begin_call_answers();
         let confirmed = details.maybe_credited_confirmed.is_some();
         let mut tries = 0;
+        // The sender whose proof this confirmation opens the record for, once a pass found
+        // the record absent and opened it: a retry credits that sender alone.
+        let mut opened_for: Option<[u8; 32]> = None;
         let msg_id = loop {
+            self.prepare_again();
             // A failed conditional write can reveal a deletion or a changed proof.
             let Some(credit) = on_heap(|| {
                 self.verified(
                     record,
                     confirmed,
                     details.unmarked_credit_confirmed.is_some(),
+                    &mut opened_for,
                 )
             })
             .await?
@@ -1620,6 +1719,7 @@ impl Paykit {
                 parent,
                 conditions,
                 settlement,
+                opening,
                 ..
             } = *credit;
             let bound = &activity;
@@ -1672,6 +1772,42 @@ impl Paykit {
             let mut batch = OpBatch::for_protocol(crate::protocol::BACKUP_NAME).entry(entry);
             let delivery_marker = (!details.store_only)
                 .then(|| key::receipt_batch(record, &signed.plaintext().hash(), &msg_id, false));
+            // The write that opens the record takes its kept proof, and ends the record's
+            // pick, with it (Paykit spec 8.4). Which proof a kept batch of it opens the record
+            // with is marked exactly, for the bounds, the give-up and the other proofs of the
+            // record: the batch's own ID at the proof's later-write marker when it delivers
+            // nothing, otherwise a marker naming where its ID is kept, written before the batch
+            // and removed by it.
+            let mut opening_marker = None;
+            // Where the client keeps this batch's ID: the receipt's delivery marker, or the
+            // opening proof's later-write marker when the receipt is only stored.
+            let mut kept_at = delivery_marker.clone();
+            if let Some(one) = &opening {
+                let Some(kept_key) = &one.kept_key else {
+                    return Ok(None);
+                };
+                let mut tx = Tx::default();
+                tx.delete(kept_key);
+                self.end_pick(&mut tx, record, &one.stored).await?;
+                batch = batch.locals(tx.into_writes());
+                let held = crate::stored::held_write(&one.stored);
+                match &delivery_marker {
+                    None => {
+                        batch = crate::stored::holding(batch, &one.stored);
+                        kept_at = Some(held);
+                    }
+                    Some(marker) => {
+                        let at =
+                            key::opening_batch(&one.stored.sender(), &one.stored.message().msg_id);
+                        self.local_put(&at, &crate::waiting::OpeningBatch { at: marker.clone() })
+                            .await?;
+                        batch = batch.local(pubky_dispatch_client::app::LocalWrite::Delete {
+                            key: at.clone().into_bytes(),
+                        });
+                        opening_marker = Some(at);
+                    }
+                }
+            }
             if let Some(marker) = &delivery_marker {
                 batch = batch.keep_id_at(marker.as_bytes().to_vec()).local(
                     pubky_dispatch_client::app::LocalWrite::Delete {
@@ -1687,20 +1823,45 @@ impl Paykit {
                             batch,
                             write,
                             details.unmarked_credit_confirmed.is_some(),
-                            delivery_marker.as_deref(),
+                            kept_at.as_deref(),
                         )
                     })
                     .await
                 }
                 None => self.submit(batch).await.map_err(PaykitError::from),
             };
-            if let (Err(error), Some(marker)) = (&submitted, &delivery_marker) {
-                if let Some(batch) = error.kept_batch() {
+            if let Err(error) = &submitted {
+                match (error.kept_batch(), &delivery_marker) {
                     // Preserve the original submission's ID even if saving its evidence fails.
-                    let _ =
-                        on_heap(|| self.remember_receipt_application(&target, marker, batch)).await;
-                } else {
-                    self.retire_refused_receipt_batch(Some(marker)).await?;
+                    (Some(batch), Some(marker)) => {
+                        let _ =
+                            on_heap(|| self.remember_receipt_application(&target, marker, batch))
+                                .await;
+                    }
+                    // Kept: its ID stays where the client saved it, with the batch.
+                    (Some(_), None) => {}
+                    // Not kept: the ID goes from where it was saved, the receipt's delivery
+                    // marker or, for a receipt only stored, the opening proof's later-write
+                    // marker, which would otherwise keep that proof outside the bounds on
+                    // kept replies (`Paykit::submit_holding`, the same rule).
+                    (None, _) => {
+                        self.retire_refused_receipt_batch(kept_at.as_deref())
+                            .await?
+                    }
+                }
+            }
+            if let (Err(_), Some(marker)) = (&submitted, &delivery_marker) {
+                // The opening marker goes only once the batch is known not kept: its ID gone
+                // with a definite refusal. An error that leaves the outcome uncertain keeps
+                // the batch, and the marker with it (`ob/`).
+                if let Some(at) = &opening_marker {
+                    if self
+                        .local_get::<crate::receipt_delivery::ReceiptBatch>(marker)
+                        .await?
+                        .is_none()
+                    {
+                        self.local_delete(at).await?;
+                    }
                 }
             }
             match submitted {
@@ -3046,6 +3207,32 @@ enum Answer {
     Cancel,
 }
 
+/// What a credit of a record asks of who else may stand for its settlement, beside the
+/// standing ([`Paykit::other_credit`]).
+#[derive(Clone, Copy)]
+struct OtherAsked {
+    /// The record is of a payment without a request: who paid is judged for it (Paykit spec
+    /// 8.4, "Who paid"). A request's credit isn't held by a record a proof without a request
+    /// opened for another sender.
+    unrequested: bool,
+    /// The method states, or can't say now whether, another kept proof's sender paid
+    /// ([`Paykit::method_states_other`]).
+    stated_other: bool,
+}
+
+impl OtherAsked {
+    /// Whether a credit waits for the user, shown both senders, on `verdict`: with the
+    /// copy's record side not fully listed (`side_unlisted`), another record whose credit
+    /// can't be told, or, for a payment without a request, a record of the settlement open
+    /// for another sender or the method stating another kept proof's sender paid (Paykit
+    /// spec 8.4, "Who paid"). A request's credit is held by neither of the last two.
+    fn leaves_to_user(self, side_unlisted: bool, verdict: &crate::waiting::Verdict) -> bool {
+        side_unlisted
+            || verdict.uncertain
+            || (self.unrequested && (verdict.open_for_other_sender || self.stated_other))
+    }
+}
+
 /// What the payee's other records say of a settlement ([`Paykit::other_credit`]).
 enum OtherCredit {
     /// No other record credits it.
@@ -3188,6 +3375,43 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_requests_other_sender_holds_only_an_unrequested_credit() {
+        // A record of the settlement open for another sender, or the method stating another
+        // kept proof's sender paid, leaves a payment without a request to the user; a
+        // request's credit stands on the method's confirmation alone (Paykit spec 8.4, "Who
+        // paid"). A copy not fully listed, or a record whose credit can't be told, holds
+        // either.
+        let open = crate::waiting::Verdict {
+            open_for_other_sender: true,
+            ..Default::default()
+        };
+        let clear = crate::waiting::Verdict::default();
+        let requested = OtherAsked {
+            unrequested: false,
+            stated_other: true,
+        };
+        let unrequested = OtherAsked {
+            unrequested: true,
+            stated_other: false,
+        };
+        assert!(!requested.leaves_to_user(false, &open));
+        assert!(!requested.leaves_to_user(false, &clear));
+        assert!(unrequested.leaves_to_user(false, &open));
+        assert!(!unrequested.leaves_to_user(false, &clear));
+        assert!(OtherAsked {
+            stated_other: true,
+            ..unrequested
+        }
+        .leaves_to_user(false, &clear));
+        let uncertain = crate::waiting::Verdict {
+            uncertain: true,
+            ..Default::default()
+        };
+        assert!(requested.leaves_to_user(false, &uncertain));
+        assert!(requested.leaves_to_user(true, &clear));
+    }
 
     /// Bob's payee request record of his request to alice, and a payee period record of it,
     /// as another own app wrote them: the period record holds no request.

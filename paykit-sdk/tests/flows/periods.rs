@@ -5938,3 +5938,100 @@ async fn recurring_receipt_evidence_arrives() {
     );
     assert_eq!(payer_after.receipt.as_ref().unwrap().msg_id, id);
 }
+
+#[tokio::test]
+async fn test_periods_period_with_a_refused_request_leaves_another_settlement_judged() {
+    // Alice's January is paid and receipted. Another app of bob's then writes the request
+    // record as a value the shop's copy refuses. A proof of a payment without a request, of
+    // another settlement, then comes: the period record is of another settlement, so its
+    // credit is never checked for this one, and the proof is judged as any (Paykit spec 6,
+    // "Verified receipts"; 8.4, "Opened once verified").
+    let w = World::new();
+    let mut shop = w.shop().await;
+    let mut seller_wallet = w
+        .join(
+            &w.bob,
+            "seller-wallet",
+            AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    let mut wallet = w.wallet("wallet").await;
+    let (request, _) = subscribed(&w, &mut shop, &mut wallet).await;
+    let body = period_proof(&w, shop.app_id(), january()).await;
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.payment_proof",
+        vec![request.request_hash],
+        body,
+    );
+    shop.receive(None).await.unwrap();
+    let period = shop.payee_activity().await.unwrap()[0].periods[0].record;
+    assert!(shop.confirm_payment(&period).await.unwrap().is_some());
+
+    seller_wallet.receive(None).await.unwrap();
+    let collection = Collection::PayeeActivity;
+    let target = RecordTarget::new(
+        DispatchCollection::new(collection.name(), collection.policy(None)),
+        &natural_key::request_record(&request.payee, &request.request_hash),
+    );
+    let held = seller_wallet
+        .app_mut()
+        .read_record(&target)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(held.content.value().unwrap()).unwrap();
+    value["v"] = json!(99);
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let op = seller_wallet
+        .app_mut()
+        .record_op(&target, Some(&bytes), Vec::new())
+        .await
+        .unwrap();
+    seller_wallet
+        .app_mut()
+        .submit_batch(OpBatch::for_protocol("paykit").entry(op))
+        .await
+        .unwrap();
+    shop.receive(None).await.unwrap();
+    assert!(shop.confirm_payment(&period).await.is_err());
+
+    let proof = PaymentProof {
+        attempt_id: AttemptId::generate().unwrap(),
+        billing_period: None,
+        payment_endpoint_identifier: endpoint("btc-lightning-bolt11"),
+        payment_app_id: shop.app_id(),
+        list_version: None,
+        amount: Some(btc("0.5")),
+        allowance_id: None,
+        label: None,
+        payment_reference: None,
+        proof: json!({ "rail": "fake", "tx": "another-settlement" })
+            .as_object()
+            .cloned()
+            .unwrap(),
+    };
+    w.confirm_proof(&proof);
+    w.inject(
+        &w.alice,
+        "wallet",
+        &w.bob,
+        &[shop.app_id()],
+        "paykit.payment_proof",
+        Vec::new(),
+        proof.to_body(0).unwrap(),
+    );
+    shop.receive(None).await.unwrap();
+    let waiting = shop.waiting_proofs().await.unwrap();
+    let opened = shop
+        .payee_activity()
+        .await
+        .unwrap()
+        .into_iter()
+        .any(|sale| sale.request_hash.is_none() && sale.payer == w.alice_id());
+    assert!(opened || waiting.len() == 1, "{waiting:?}");
+}
