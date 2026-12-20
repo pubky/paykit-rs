@@ -58,11 +58,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   gains `handoff_answer`, default `None`, which returns the method's own answer
   to the handoff, asked before any lookup of its history; the bindings return
   the late answer of the host's `pay` kept for this wallet, which still
-  finishes the attempt after a restore in the same process.
+  finishes the attempt after a restore in the same process. It also gains
+  `handoff_running`, default `false`: while the handoff's own call still runs,
+  the SDK doesn't ask the method's history, and beside the method's own
+  `Pending` the payment reads running; the bindings report the host's `pay`
+  calls in flight.
 - Every lookup of a handoff's outcome follows one rule: the method's history is
   read wherever the method declares one, unless its own answer is `Paid`, and
   the stronger answer stands, `Paid` over `Pending` over `Failed` over none. A
-  history that can't be read is no answer: the payment stays open. Every reader
+  history that was asked and couldn't answer is no answer, whatever the own
+  answer: the payment stays open. Every reader
   of the answer (the resume, the offline and reduced-scope steps, the recheck,
   the reconcile, the check before a new payment and a `failed` over `unknown`)
   then judges it by one rule: only authoritative evidence lets `failed` go,
