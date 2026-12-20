@@ -3885,14 +3885,8 @@ impl Paykit {
             return Ok(false);
         };
         for attempt in named.attempt_ids()? {
-            let seen = self
-                .attempt_facts(&attempt)
-                .await?
-                .and_then(|facts| facts.paid_seen)
-                .filter(|seen| seen.source.is_strong());
-            if seen.is_none_or(|seen| &seen.obligation != obligation) {
-                return Err(PaykitError::corrupt());
-            }
+            let facts = self.attempt_facts(&attempt).await?;
+            state::ObligationPaidSeen::named_sighting(obligation, facts.as_ref())?;
         }
         Ok(true)
     }
