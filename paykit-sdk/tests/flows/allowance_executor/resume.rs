@@ -2116,3 +2116,87 @@ async fn test_allowance_resume_counted_attempt_is_never_repeated_after_the_metho
     assert_eq!(world.rail.pay_calls(&open), calls);
     assert_eq!(world.rail.executions(&open), executions);
 }
+
+#[tokio::test]
+async fn test_allowance_resume_decides_on_one_history_read() {
+    // Resuming the same executor holds for this restore: the wallet's complete history and
+    // the continuation verify. The method becomes unreachable after one read: the offer
+    // decides on the one read it made, so nothing is offered; a read that fails at once
+    // offers nothing either (Paykit spec 8.3, Resuming on confirmation: "a complete history
+    // the wallet supplies but can't read offers no confirmation").
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "3")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    world.rail.fail_history_after(1);
+    assert_eq!(
+        not_offered(&mut restored, &key).await,
+        ResumeUnavailable::NotHeld
+    );
+    assert_eq!(
+        not_offered(&mut restored, &key).await,
+        ResumeUnavailable::HistoryUnreadable
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_resume_needed_again_once_the_continuation_no_longer_verifies() {
+    // A restore with a complete history resumes under Resuming the same executor, and the
+    // view names no resume needed. The other installation then moves the ledger more than one
+    // write past what this one can follow: the read no longer verifies, so the view names a
+    // resume needed again, and the confirmation resumes it (Paykit spec 8.3, Resuming the
+    // same executor; Resuming on confirmation).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    assert_eq!(lifetime(&mut restored, &key).await, "7");
+    assert!(!restored.allowance(&key).await.unwrap().resume_needed);
+    for amount in ["2", "3"] {
+        world.clock.advance_ms(60_001);
+        Box::pin(assert_pays_under(
+            &world, &mut shop, &mut payer, &key, amount,
+        ))
+        .await;
+    }
+    assert_held_for_resume(&mut restored, &key).await;
+    assert!(restored.allowance(&key).await.unwrap().resume_needed);
+    let offer = offered(&mut restored, &key).await;
+    assert_eq!(offer.usage.lifetime().as_str(), "12");
+    assert_eq!(
+        Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+            .await
+            .unwrap(),
+        ResumeOutcome::Resumed
+    );
+    assert!(!restored.allowance(&key).await.unwrap().resume_needed);
+}
+
+#[tokio::test]
+async fn test_allowance_resume_needed_ends_with_a_verifying_payment_read() {
+    // A restore with a complete history and nothing to confirm: before any read the view
+    // names a resume needed, read from local state; the first payment's read verifies
+    // Resuming the same executor, and the view no longer names one (Paykit spec 8.3,
+    // Resuming the same executor).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    let mut restored = Box::pin(restore_funded_wallet(&world, store(), &backup)).await;
+    assert!(restored.allowance(&key).await.unwrap().resume_needed);
+    Box::pin(finish_restored_reconciliation(&mut restored)).await;
+    world.clock.advance_ms(360_001);
+    Box::pin(assert_pays_under(
+        &world,
+        &mut shop,
+        &mut restored,
+        &key,
+        "2",
+    ))
+    .await;
+    assert!(!restored.allowance(&key).await.unwrap().resume_needed);
+}

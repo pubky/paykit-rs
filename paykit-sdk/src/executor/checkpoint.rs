@@ -38,30 +38,35 @@ pub(crate) struct ExecutorCheckpoint {
     /// Resumed since the last restore under Resuming the same executor: a read took the
     /// wallet's complete history and verified the ledger's continuation from this checkpoint,
     /// with no confirmation held (Paykit spec 8.3). Read only to say whether a resume
-    /// confirmation is needed ([`crate::AllowanceView::resume_needed`]); every restore clears
-    /// it, and absent means not.
+    /// confirmation is needed ([`crate::AllowanceView::resume_needed`]). It holds only while
+    /// a read still verifies that: every restore clears it, and so does a read that no longer
+    /// establishes the ledger, in its own commit. Absent means not.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) same_executor: bool,
 }
 
 /// Whether a restored executor needs its user's resume confirmation before it pays
 /// automatically again, whatever else it needs (Paykit spec 8.3, Resuming on confirmation):
-/// never for one not restored, or confirmed since its last restore; always for one whose
-/// restored state holds an earlier confirmation, complete history or not, which keeps what
-/// that confirmation counted spent; and for one that holds none, unless Resuming the same
-/// executor holds (`same_executor`: the wallet's complete history and the ledger's verified
-/// continuation). A restore that isn't clean also needs the Allowance's own confirmation in
-/// every case (Ends reach the executor), which the consent list holds apart from this.
+/// never for one not restored; for one confirmed since its last restore, only once the
+/// ledger's continuation from the version it kept no longer verifies (`continues`); always
+/// for one whose restored state holds an earlier confirmation, complete history or not,
+/// which keeps what that confirmation counted spent; and for one that holds none, unless
+/// Resuming the same executor holds: the wallet's complete history (`complete`) and the
+/// ledger's verified continuation from its checkpoint. A restore that isn't clean also needs
+/// the Allowance's own confirmation in every case (Ends reach the executor), which the
+/// consent list holds apart from this.
 pub(crate) fn needs_resume_confirmation(
     checkpoint: &ExecutorCheckpoint,
-    same_executor: bool,
+    complete: bool,
+    continues: bool,
 ) -> bool {
     if !checkpoint.restored {
         return false;
     }
     match &checkpoint.resumed {
-        Some(resumed) => !resumed.current,
-        None => !same_executor,
+        Some(resumed) if resumed.current => !continues,
+        Some(_) => true,
+        None => !(complete && continues),
     }
 }
 

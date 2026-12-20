@@ -315,6 +315,21 @@ fn unverified_claim(
     }
 }
 
+/// Whether the payments of an Allowance that a complete history lists and that no ledger
+/// entry or compaction receipt here accounts for, by their scaled amounts, are the compacted
+/// payments a confirmed resume's totals stand for (`confirmed`: the count and the scaled
+/// amount): only if they add up to those totals exactly, in number and in amount (Paykit spec
+/// 8.3, Resuming on confirmation; Paykit wire 5.5). An overflow matches nothing.
+fn confirmed_compaction_matches(unaccounted: &[u128], confirmed: Option<(u64, u128)>) -> bool {
+    let Some((count, spent)) = confirmed else {
+        return false;
+    };
+    let total = unaccounted
+        .iter()
+        .try_fold(0u128, |total, amount| total.checked_add(*amount));
+    u64::try_from(unaccounted.len()).ok() == Some(count) && total == Some(spent)
+}
+
 /// `read` with a restored executor's refusal for being behind its own ledger read as no base.
 fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<ReconciledLedger>> {
     match read {
@@ -612,7 +627,25 @@ impl Paykit {
         let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
             return Ok(None);
         };
-        Box::pin(self.executor_ledger(record, source_kind, history)).await
+        Box::pin(self.executor_ledger(record, source_kind, history, None)).await
+    }
+
+    /// [`Self::executor_base`] for a full read on the wallet's complete history the caller
+    /// already read, `complete`: the read asks the method for nothing more, so one history
+    /// read decides (Paykit spec 8.3, Resuming the same executor).
+    pub(super) async fn executor_base_on_history(
+        &mut self,
+        record: &[u8; 32],
+        complete: Vec<crate::rail::AllowanceHandoff>,
+    ) -> Result<Option<ReconciledLedger>> {
+        let local = key::executor_checkpoint(record);
+        let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
+            return Ok(None);
+        };
+        not_resumed_as_none(
+            Box::pin(self.executor_ledger(record, LedgerRead::Inventory, history, Some(complete)))
+                .await,
+        )
     }
 
     /// The executor's verified base for the Allowance at `record`, or none. An executor
@@ -634,7 +667,9 @@ impl Paykit {
         source_kind: LedgerRead,
         history: ExecutorHistory,
     ) -> Result<Option<ReconciledLedger>> {
-        not_resumed_as_none(Box::pin(self.executor_ledger(record, source_kind, history)).await)
+        not_resumed_as_none(
+            Box::pin(self.executor_ledger(record, source_kind, history, None)).await,
+        )
     }
 
     async fn executor_ledger(
@@ -642,6 +677,7 @@ impl Paykit {
         record: &[u8; 32],
         source_kind: LedgerRead,
         history: ExecutorHistory,
+        complete: Option<Vec<crate::rail::AllowanceHandoff>>,
     ) -> Result<Option<ReconciledLedger>> {
         let Some(opening) = Box::pin(self.approved_opening(record)).await? else {
             return Ok(None);
@@ -650,10 +686,44 @@ impl Paykit {
             return Ok(None);
         };
         let mut checkpoint = Box::pin(self.finish_executor_grant(record, source, &opening)).await?;
-        let Some(checked) =
-            Box::pin(self.restore_executor_ledger(record, &checkpoint, &opening, source_kind))
-                .await?
-        else {
+        let read = Box::pin(self.restore_executor_ledger(
+            record,
+            &checkpoint,
+            &opening,
+            source_kind,
+            complete,
+        ))
+        .await;
+        let held_back = match &read {
+            Ok(None) => true,
+            Err(error) => {
+                error.refusal()
+                    == Some(&crate::Refusal::HeldForUser(
+                        crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                    ))
+            }
+            Ok(Some(_)) => false,
+        };
+        // Resuming the same executor, once kept, holds only while a read still verifies it:
+        // one that doesn't, such as after another installation moved the ledger past what
+        // this one can follow, ends it in its own commit, so the view names a resume needed
+        // again (Paykit spec 8.3). A kept flag is only ever on a single copy: every restore
+        // clears it.
+        if held_back {
+            if let [kept] = history.0.as_slice() {
+                if kept.same_executor {
+                    let mut cleared = kept.clone();
+                    cleared.same_executor = false;
+                    let mut tx = crate::state::Tx::default();
+                    tx.put(
+                        &key::executor_checkpoint(record),
+                        &ExecutorHistory(vec![cleared]),
+                    )?;
+                    self.local_commit(tx).await?;
+                }
+            }
+        }
+        let Some(checked) = read? else {
             return Ok(None);
         };
         // Kept once, so the view can say no resume confirmation is needed.
@@ -709,6 +779,7 @@ impl Paykit {
         checkpoint: &ExecutorCheckpoint,
         approval: &ApprovedOpening,
         source: LedgerRead,
+        complete: Option<Vec<crate::rail::AllowanceHandoff>>,
     ) -> Result<Option<ReconciledLedger>> {
         let mut payer_history = PayerHistory::default();
         let Some(accepted) = checkpoint.accepted(&self.app, permanent_key, approval) else {
@@ -1062,12 +1133,18 @@ impl Paykit {
             .all(|entry| entry.grant.app_id == self.app_id());
         let mut own_lookups = false;
         let mut same_executor = false;
-        let inventory = match wallet_history(&*self.rail, self.identity()).await {
+        // A complete history the caller already read is the one this read takes: the method
+        // is asked once (Paykit spec 8.3, Resuming the same executor).
+        let history_read = match complete {
+            Some(complete) => Some(Some(complete)),
+            None => wallet_history(&*self.rail, self.identity()).await,
+        };
+        let inventory = match history_read {
             // The continuation from the checkpoint is verified above, so the complete history
             // is all Resuming the same executor needs, unless the restored state holds an
             // earlier confirmation: then the user is asked again (Paykit spec 8.3, Resuming on
             // confirmation).
-            Some(Some(_)) if needs_resume_confirmation(checkpoint, true) => {
+            Some(Some(_)) if needs_resume_confirmation(checkpoint, true, true) => {
                 return Err(crate::Refusal::HeldForUser(
                     crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
                 )
@@ -1079,7 +1156,7 @@ impl Paykit {
             }
             // Own lookups only for an executor that needs no resume confirmation without a
             // complete history: never restored, or confirmed since its last restore.
-            Some(None) if !needs_resume_confirmation(checkpoint, false) && own_grants => {
+            Some(None) if !needs_resume_confirmation(checkpoint, false, true) && own_grants => {
                 own_lookups = true;
                 let resumed = resume.as_ref().map(|_| &resume_spent);
                 let (inventory, unjournaled) =
@@ -1492,7 +1569,7 @@ impl Paykit {
         // receipt here leave unaccounted: under a confirmed resume they may be the compacted
         // payments its totals stand for, and only if they add up to those totals exactly
         // (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
-        let mut confirmed_compacted: (u64, u128) = (0, 0);
+        let mut confirmed_compacted: Vec<u128> = Vec::new();
         if !unclassified.is_empty() || !settled_payments.is_empty() {
             let records: Vec<_> = payer_history
                 .activities(self)
@@ -1666,21 +1743,15 @@ impl Paykit {
                 if resume.is_some_and(|(count, _)| count > 0)
                     && handoff.amount.asset == proposed.terms.asset
                 {
-                    confirmed_compacted = confirmed_compacted
-                        .0
-                        .checked_add(1)
-                        .zip(
-                            confirmed_compacted
-                                .1
-                                .checked_add(handoff.amount.value.scaled()),
-                        )
-                        .ok_or_else(crate::PaykitError::corrupt)?;
+                    confirmed_compacted.push(handoff.amount.value.scaled());
                     continue;
                 }
                 return Ok(None);
             }
         }
-        if confirmed_compacted != (0, 0) && Some(confirmed_compacted) != resume {
+        if !confirmed_compacted.is_empty()
+            && !confirmed_compaction_matches(&confirmed_compacted, resume)
+        {
             return Ok(None);
         }
         // A later signed claim can confirm a compacted failure even after method
@@ -1743,6 +1814,22 @@ mod tests {
     use super::*;
     use crate::state::named_deadline;
     use paykit_lib::allowances::EntryOutcome;
+
+    #[test]
+    fn test_confirmed_compaction_matches_only_the_exact_totals() {
+        // The history's unaccounted payments stand for the confirmed compacted totals only
+        // when they add up to them in number and amount (Paykit spec 8.3, Resuming on
+        // confirmation; Paykit wire 5.5).
+        assert!(confirmed_compaction_matches(&[1, 2, 3], Some((3, 6))));
+        // A payment more or less, or another amount, refuses.
+        assert!(!confirmed_compaction_matches(&[1, 2, 3, 4], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[1, 2], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[1, 2, 4], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[3, 3], Some((3, 6))));
+        // No confirmed totals, or a sum that overflows, matches nothing.
+        assert!(!confirmed_compaction_matches(&[1], None));
+        assert!(!confirmed_compaction_matches(&[u128::MAX, 1], Some((2, 0))));
+    }
 
     #[test]
     fn test_inventory_sighting_takes_the_settled_evidence_before_the_history() {
