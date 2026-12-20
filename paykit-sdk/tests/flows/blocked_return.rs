@@ -8391,10 +8391,10 @@ async fn test_blocked_return_restore_after_a_lost_rewrite_answer_keeps_the_waiti
     // any floor the wallet will write is opened without `manual_only`, and its check against
     // the floor still waits. The floor record then doesn't read, so the floor needs rewriting,
     // and an unblock goes with the rewrite. The service applies it but its answer is lost, and
-    // a backup is taken before any check. Opened while the floor needed rewriting was still
-    // waiting, the request is held whether or not that write applies: a clean restore, on a
-    // fresh device or in place, never pays it automatically, and it is marked for payment by
-    // hand on its shared record.
+    // the write stays kept, and a backup is taken before any check. Opened while the floor
+    // needed rewriting was still waiting, the request is held whether or not that write
+    // applies: no pay call is made at any point, a clean restore, on a fresh device or in
+    // place, only waits on it, and it is marked for payment by hand on its shared record.
     let mut failures = Vec::new();
     for in_place in [false, true] {
         let storage = store();
@@ -8427,6 +8427,17 @@ async fn test_blocked_return_restore_after_a_lost_rewrite_answer_keeps_the_waiti
                 path: "/ops".into(),
             });
         let unblocked = wallet.unblock(&w.carol_id()).await;
+        let lost = unblocked
+            .as_ref()
+            .err()
+            .and_then(paykit_sdk::PaykitError::kept_batch);
+        let kept = match lost {
+            Some(batch) => matches!(
+                wallet.app().kept_batch(batch).await.unwrap(),
+                Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. })
+            ),
+            None => false,
+        };
         let held_before = wallet
             .app()
             .protocol_scan("paykit", b"fh/")
@@ -8465,11 +8476,12 @@ async fn test_blocked_return_restore_after_a_lost_rewrite_answer_keeps_the_waiti
             .outcome;
         restored.receive(None).await.unwrap();
         let marked = shared_manual_only(&restored, &later).await;
-        let executed = w.rail.all_executions().values().sum::<u64>();
-        if held_before != 1 || floor.is_none() || executed != 0 || !marked {
+        let pay_calls = w.rail.all_pay_calls().len();
+        let waits = matches!(paid, Ok(paykit_sdk::PayOutcome::Pending { .. }));
+        if !kept || held_before != 1 || floor.is_none() || pay_calls != 0 || !waits || !marked {
             failures.push(format!(
-                "in place {in_place}: {unblocked:?}, held before the write {held_before}, \
-                 floor {floor:?}, {executed} executions, marked {marked}, {paid:?}"
+                "in place {in_place}: kept {kept} {unblocked:?}, held before the write \
+                 {held_before}, floor {floor:?}, {pay_calls} pay calls, {paid:?}, marked {marked}"
             ));
         }
     }
@@ -8540,17 +8552,22 @@ async fn test_blocked_return_restore_keeps_a_settled_floor_check() {
             .len();
         crate::common::finish_listing(&mut restored).await;
         restored.receive(None).await.unwrap();
+        Box::pin(restored.reconcile()).await.unwrap();
+        Box::pin(restored.end_reconcile(pubky_dispatch_client::app::UserConfirmed::new()))
+            .await
+            .unwrap();
         let paid = restored
             .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
             .await
             .outcome;
         restored.receive(None).await.unwrap();
         let marked = shared_manual_only(&restored, &later).await;
-        let executed = w.rail.all_executions().values().sum::<u64>();
-        if kept != 1 || executed != 0 || !marked {
+        let pay_calls = w.rail.all_pay_calls().len();
+        let waits = matches!(paid, Ok(paykit_sdk::PayOutcome::Pending { .. }));
+        if kept != 1 || pay_calls != 0 || !waits || !marked {
             failures.push(format!(
-                "in place {in_place}: kept {kept}, {executed} executions, marked {marked}, \
-                 {paid:?}"
+                "in place {in_place}: kept {kept}, {pay_calls} pay calls, {paid:?}, \
+                 marked {marked}"
             ));
         }
     }
