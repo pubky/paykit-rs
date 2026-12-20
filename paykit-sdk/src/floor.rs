@@ -1647,8 +1647,8 @@ impl Paykit {
         let target = floor_target(&self.identity());
         let key = self.app.record_key(&target)?;
         let held = self.app.shared_record(&key).await?;
-        // A floor read known settles the waiting checks by their dates; one that needs
-        // rewriting settles them all ([`Paykit::settle_floor_checks`]).
+        // A floor read known settles the waiting checks by their dates, with the write; one
+        // that needs rewriting holds them all, before it ([`Paykit::settle_floor_checks`]).
         let known = matches!(shared, SharedFloor::Known(_));
         let (floor, to) = match (shared, to_ms) {
             (SharedFloor::Rewrite(floor), _) => {
@@ -1695,7 +1695,8 @@ impl Paykit {
             .app
             .record_op(&target, Some(&raised.to_json()?), Vec::new())
             .await?;
-        // The waiting checks against the floor are settled in the same batch
+        // The waiting checks against the floor are settled: under a floor that needs
+        // rewriting, at once, before the write; under a known one, in the same batch
         // ([`Paykit::settle_floor_checks`]).
         let settled = self.settle_floor_checks(known.then_some(to)).await?;
         // A batch the client keeps unanswered is marked (`fb`) until it settles, whichever own
@@ -1892,11 +1893,18 @@ impl Paykit {
     /// on the version before it fails (Paykit spec 8.3, Manual only). Each record checked
     /// drops its note, but one whose write meets a conflict, kept for the next receive. A
     /// record an own write of the floor settled as dated before it (`fh/`,
-    /// [`Paykit::settle_floor_checks`]) is marked whatever the floor reads now. While an own
-    /// write of the floor is kept, nothing is checked, whichever step calls this: the notes
-    /// wait until the client no longer keeps it ([`Paykit::floor_write_is_kept`]).
+    /// [`Paykit::settle_floor_checks`]) is marked whatever the floor reads now. A note goes
+    /// only once its check is made, or once its record is known not to exist
+    /// ([`FloorNoteRecord`]): one whose record doesn't read yet waits. While an own write of
+    /// the floor is kept, nothing is checked, whichever step calls this: the notes wait until
+    /// the client no longer keeps it ([`Paykit::floor_write_is_kept`]). The check is the
+    /// payer's step: an app without `paykit_pay` writes no payer record, and its notes wait
+    /// for the scope.
     pub(crate) async fn sweep_floor(&mut self) -> Result<()> {
         self.require_first_read()?;
+        if !self.holds("paykit_pay") {
+            return Ok(());
+        }
         // While an own write of the floor is kept, the check waits, whichever step reaches it:
         // that write may still change the floor the records are checked against, and its
         // batch settles only the notes waiting when it was built (Paykit wire 5.6, Rewriting
@@ -1934,15 +1942,17 @@ impl Paykit {
             let note = format!("{prefix}{rest}");
             let record_key = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                 .map_err(|_| crate::error::PaykitError::corrupt())?;
-            // A record whose base changed is held for the user (`crate::divergent`); its note
-            // waits.
-            let Some(record) = self.floor_note_record(&record_key).await? else {
-                continue;
+            let mut record = match self.floor_note_record(&record_key).await? {
+                FloorNoteRecord::Held(record) => *record,
+                // Known not to exist: no check is left to make.
+                FloorNoteRecord::Gone => {
+                    self.local_delete(&note).await?;
+                    continue;
+                }
+                // Its check isn't made yet: the note waits.
+                FloorNoteRecord::BaseChanged | FloorNoteRecord::NotReadable => continue,
             };
-            let marks = record.as_ref().and_then(|record| {
-                floor_note_marks(record, floor, owed, prefix == key::FLOOR_HELD)
-            });
-            if let (Some(mut record), Some(hash)) = (record, marks) {
+            if let Some(hash) = floor_note_marks(&record, floor, owed, prefix == key::FLOOR_HELD) {
                 let target = crate::activity::ActivityTarget::payer(natural_key::request_record(
                     &record.counterparty,
                     &hash,
@@ -1964,18 +1974,14 @@ impl Paykit {
     }
 
     /// The payer's request record a note of the check against the floor names, at
-    /// `record_key`, bound, or `None` within when it doesn't read. `None` when its base
-    /// changed: it is held for the user (`crate::divergent`), and its note waits.
-    async fn floor_note_record(
-        &self,
-        record_key: &[u8; 32],
-    ) -> Result<Option<Option<paykit_lib::records::ActivityRecord>>> {
+    /// `record_key` ([`FloorNoteRecord`]).
+    async fn floor_note_record(&self, record_key: &[u8; 32]) -> Result<FloorNoteRecord> {
         let held = self.app.shared_record(record_key).await?;
         if crate::records::activity_base_changed(held.as_ref()) {
-            return Ok(None);
+            return Ok(FloorNoteRecord::BaseChanged);
         }
         let own = self.identity();
-        Ok(Some(held.as_ref().and_then(|held| {
+        let bound = held.as_ref().and_then(|held| {
             crate::records::bind_activity(
                 held.content.value()?,
                 &own,
@@ -1985,28 +1991,44 @@ impl Paykit {
                 |t| self.app.record_key(t).ok(),
                 &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
             )
-        })))
+        });
+        if let Some(record) = bound {
+            return Ok(FloorNoteRecord::Held(Box::new(record)));
+        }
+        // Absent or deleted is known only once the payer's side is listed: a copy that may
+        // lack records (a restore's listing not finished, a `missed` item, a certificate not
+        // listed under) doesn't show a record gone.
+        let gone = !crate::receive::holds_activity(held.as_ref())
+            && !self.side_unlisted(RecordSide::Payer).await?
+            && !self.app.listing_owed().await?;
+        Ok(if gone {
+            FloorNoteRecord::Gone
+        } else {
+            FloorNoteRecord::NotReadable
+        })
     }
 
-    /// The local writes that settle, in an own write of the floor, the request records a read
-    /// opened that still wait for their check against the floor (`fo/`): each one taken as
-    /// dated before the floor has its note moved to `fh/`, which withholds its automatic
-    /// handoff ([`Paykit::floor_holds_read`]) until the next check marks it `manual_only`
+    /// Settle, for an own write of the floor, the request records a read opened that still
+    /// wait for their check against the floor (`fo/`): each one taken as dated before the
+    /// floor has its note moved to `fh/`, which withholds its automatic handoff
+    /// ([`Paykit::floor_holds_read`]) until the next check marks it `manual_only`
     /// ([`Paykit::sweep_floor`]). Every own floor write builds its batch in
-    /// [`Paykit::floor_batch`], which adds these.
+    /// [`Paykit::floor_batch`], which calls this first.
     ///
     /// When the floor read for the write needs rewriting (`to_ms` `None`), every waiting note
-    /// is taken as dated before it, so no write of this app can turn a check that waits on a
-    /// floor not known into one against the floor it wrote (Paykit wire 5.6, Rewriting the
-    /// floor). When it is known, each note is judged as the check after a read judges it
-    /// ([`floor_note_marks`]), against the higher of the floor held and `to_ms`, the floor
-    /// the write writes, with the raises this app owes: a request dated before it is settled,
-    /// and any other note stays for that check, the one place a note ends with its request
-    /// left payable. A record whose base changed, or that doesn't read, is settled as dated
-    /// before the floor. Nothing waits: the write goes, and a request settled is left for the
-    /// user.
+    /// is taken as dated before it (Paykit wire 5.6, Rewriting the floor), whether or not the
+    /// write then applies, so no write of this app can turn a check that waits on a floor not
+    /// known into one against the floor it wrote. Those moves are committed here, before the
+    /// write is sent, so a backup taken while its answer is lost carries them; the batch
+    /// carries none. When the floor is known, each note is judged as the check after a read
+    /// judges it ([`floor_note_marks`]), against the higher of the floor held and `to_ms`, the
+    /// floor the write writes, with the raises this app owes: the moves of the requests dated
+    /// before it are returned for the batch, which settles them only if it applies, and any
+    /// other note stays for that check, the one place a note ends with its request left
+    /// payable. A record whose base changed, or that doesn't read, is settled as dated before
+    /// the floor. Nothing waits: the write goes, and a request settled is left for the user.
     async fn settle_floor_checks(
-        &self,
+        &mut self,
         to_ms: Option<u64>,
     ) -> Result<Vec<pubky_dispatch_client::app::LocalWrite>> {
         let opened = self.local_scan::<bool>(key::FLOOR_OPENED).await?;
@@ -2021,7 +2043,7 @@ impl Paykit {
                     .map_err(|_| crate::error::PaykitError::corrupt())?;
                 let left = matches!(
                     self.floor_note_record(&record_key).await?,
-                    Some(Some(record))
+                    FloorNoteRecord::Held(record)
                         if floor_note_marks(&record, Some(SharedFloor::Known(Some(to_ms))), owed, false)
                             .is_none()
                 );
@@ -2037,8 +2059,30 @@ impl Paykit {
                 &true,
             )?);
         }
+        if to_ms.is_none() && !writes.is_empty() {
+            self.app
+                .protocol_commit(crate::protocol::BACKUP_NAME, &writes)
+                .await?;
+            return Ok(Vec::new());
+        }
         Ok(writes)
     }
+}
+
+/// What a note of the check against the floor finds at its record
+/// ([`Paykit::floor_note_record`]). The note stands for a check not made yet: it goes once the
+/// check is made on a record held, or once the record is known not to exist, and waits
+/// otherwise (Paykit wire 5.6, Rewriting the floor).
+enum FloorNoteRecord {
+    /// The payer's request record, bound.
+    Held(Box<paykit_lib::records::ActivityRecord>),
+    /// Its base changed: it is held for the user (`crate::divergent`).
+    BaseChanged,
+    /// It doesn't read now: absent while the payer's side may lack records, a value that
+    /// waits for its scope key, or one that doesn't read or bind.
+    NotReadable,
+    /// Absent or deleted, with the payer's side listed.
+    Gone,
 }
 
 /// The hash of the one-time request in `record` that the check against the floor marks
