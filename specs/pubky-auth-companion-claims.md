@@ -13,7 +13,7 @@ or relay delivery.
 
 ## Inputs
 
-`approve_auth_with_companion_claim` accepts:
+The generic helper `approve_auth_with_companion_claim` accepts:
 
 - a sign-in-grant or signup-grant `pubkyauth://` URL
 - the exact expected Pubky capability text
@@ -39,6 +39,10 @@ client ID must match the stable app-owned client ID of the session bootstrap.
 The URL must also contain one valid 32-byte base64url-no-pad `secret` and one
 absolute HTTP(S) `relay` URL. Duplicate, missing, empty, or mismatched values
 are invalid.
+
+Dispatch enrollment uses the separate signer flow below. The generic
+helper's unsigned payload, capability selection and signup steps do not
+apply to it.
 
 ## Request-Bound Signature
 
@@ -85,41 +89,85 @@ the claim-specific channel identifier.
 
 ## Dispatch approvals over a 2,048-byte inbox
 
-For a Dispatch approval (Dispatch wire 3.10), sign and encrypt the whole
-approval as above. Send bodies up to and including 2,048 bytes in one
-message. For larger encrypted bodies, use these steps. All integers are
-unsigned and big-endian. Other companion claims are unchanged.
+Use this transport only for a shared-secret `signin_grant` with one
+`secret`, one `relay` and the exact pair
+`x-pubky-dispatch-claim=pubky-dispatch.v1.approval`. Require an absolute
+HTTP(S) inbox URL ending in `/inbox` or `/inbox/` that stores messages on
+POST, retains them across GETs and supports DELETE and acknowledgment
+status. Reject synchronous `/link` endpoints before delivery.
 
-1. Let `size` be the encrypted body's byte length, at most 1,048,576
-   (the auth inbox reader's limit). Let `digest` be its 32-byte BLAKE3 hash.
-   Cut the bytes into `count = ceil(size / 2048)` consecutive pieces. Only
-   the last may be shorter. Each piece is the whole HTTP request body.
-2. Post piece `i`, numbered from zero, on its own channel at the same relay.
-   The channel ID is
+The signer must already have a Homeserver account. It checks the signed
+app request against the sign-in (Dispatch wire 3.9). It delivers
+`identity.json` to the Dispatch and publishes it on the Homeserver before
+releasing the approval. Encrypt the exact signed `ApprovedRequest::claim`
+bytes once as above (Dispatch wire 3.10). Never append another signature.
+
+### Sending
+
+Send an encrypted body of at most 2,048 bytes on the original companion
+channel in one message. For a larger body, use the following format. All
+integers are unsigned and big-endian.
+
+1. Let `size` be the encrypted body's byte length and `digest` its 32-byte
+   BLAKE3 hash. Cut it into `count = ceil(size / 2048)` consecutive pieces.
+   Only the last may be shorter. Each piece is the whole HTTP request body.
+2. Post piece `i`, numbered from zero, to the same relay on channel
    `base64url_no_pad(BLAKE3(UTF8("pubky-dispatch.v1.approval.part|") || decoded_auth_secret || digest || i[2]))`.
 3. After every piece succeeds, post the index on the original companion
-   channel. Encrypt `UTF8("PKA1") || size[4] || count[2] || digest` with the
-   same secretbox format and a fresh nonce. These 42 plaintext bytes are
-   shorter than any signed claim. Only grant access after this post succeeds.
+   channel. Encrypt its 42 bytes with the same secretbox format and a fresh
+   nonce. The plaintext contains `UTF8("PKA1")` at offsets `0..4`, `size`
+   at `4..8`, `count` at `8..10` and `digest` at `10..42` (ends exclusive).
 
-The client decrypts the companion message. For an index, require the exact
-length and tag, `2048 < size <= 1048576`, and the count implied by the size.
-Fetch the pieces in parallel with bounded concurrency and one overall
-deadline. Require each expected length, concatenate in order, check the
-digest and decrypt the original body. Never treat a piece or index as a
-claim. Verify the original signature and approval under Dispatch wire 3.10
-before accepting it.
+Before posting, check the configured inbox capacity for the whole delivery,
+including the grant. A single message needs two slots. A split body needs
+`count + 2` for pieces, index and grant. The default of 100 outstanding
+messages per client network fits at most 98 pieces (200,704 bytes).
+The format limit of 1,048,576 bytes needs 514 slots. Exceeding the format
+limit is an invalid claim. Insufficient capacity is a delivery error.
+Other senders can share the quota. A successful size check reserves no room.
 
-Reads leave all messages on the relay. Retry missing pieces against the
-same index while available. A restart can reread them from the saved request.
-Never request another grant to retrieve pieces. Missing, expired or mixed
-pieces cannot complete enrollment. Only after durable acceptance, acknowledge
-the pieces first and the original channel last. Retrying acknowledgment is
-safe when some or all of the messages have already gone.
+Save the encrypted body with the pending request before posting. On retry
+of the same signed approval, repost all pieces from those exact bytes,
+including the original nonce, to refresh the same channels. A different
+approval requires fresh encryption. Bound the attempt from the first POST
+through the grant by the relay retention time, including suspension. Check
+again before granting. If delivery failed or the window elapsed, stop and
+repeat delivery before attempting a grant.
+
+Only after successful companion delivery, grant exactly
+`ApprovedRequest::caps` in request order, excluding declined paths. Record
+the attempt durably before sending. If the outcome is uncertain, check the
+requesting app and never retry the grant automatically.
+
+### Reading and acknowledgment
+
+Limit the original channel response to 2,048 bytes while reading. Decrypt
+it once. A signed claim is at least 64 bytes. For shorter plaintext require
+the exact index length, `PKA1` prefix, `2048 < size <= 1048576` and the count
+implied by the size. Fetch pieces with bounded concurrency under one
+deadline. Enforce each piece's expected length while streaming, including
+the shorter last piece. Stop remaining reads on validation failure.
+Concatenate in order, check the digest and decrypt the body as a signed
+claim. Never interpret the result as another index.
+
+Save the request before sign-in and the authenticated session or grant
+credential, including its issuer, as soon as received. While messages
+remain, a restart can reread the companion from the saved request. This
+cannot recover a grant already consumed by the sign-in listener. If that
+grant was lost before saving a usable credential or session, leave
+enrollment incomplete and explicitly reconnect with a new request. Never
+request another grant to retrieve pieces.
+
+A GET timeout (HTTP 408) leaves the read pending. Missing, expired or mixed
+pieces cannot complete enrollment. Verify the signature with the authenticated
+issuer and check the original request and approval under Dispatch wire 3.10.
+Only after durable acceptance, acknowledge the pieces first and the original
+channel last. DELETE returning 404 counts as already gone. Retry a failed
+acknowledgment separately, without undoing acceptance or repeating installation.
 
 ## Approval Ordering And Errors
 
-The SDK performs these steps in order:
+For the generic helper, the SDK performs these steps in order:
 
 1. Validate the claim identifiers, auth URL, claim type, capability, secret,
    and relay.
@@ -150,10 +198,10 @@ Callers receive distinct invalid-auth-URL, invalid-claim, encryption,
 relay-delivery, and grant-authorization errors. Platform adapters may also
 report an invalid local identity key before entering the protocol operation.
 
-Auth URLs, decoded secrets, local Pubky secret keys, signed claims, and
-plaintext payloads are sensitive and must not appear in normal logs or error
-messages. Network deadlines remain the caller's Pubky client configuration
-responsibility.
+For both flows, auth URLs, decoded secrets, local Pubky secret keys, signed
+claims, plaintext payloads, derived channel IDs and full relay channel URLs
+are sensitive and must stay out of logs and error messages. Configure
+network deadlines on the Pubky client within the delivery window.
 
 ## Bitkit Watch-Only Account Example
 
