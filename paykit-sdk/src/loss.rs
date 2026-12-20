@@ -459,11 +459,6 @@ pub(crate) struct Continuity {
     /// generation, a lower floor is no regression to name (Paykit wire 5.6, Seen floor and
     /// permanence).
     pub(crate) floor_seen_in: Option<u64>,
-    /// The highest floor seen, as the app last kept its view of the floor
-    /// (`FloorKept::seen_ms`), `None` where it can't tell: the mark of the floor's own record,
-    /// which tells the regression check of that record from one of another record of the
-    /// collection (Paykit wire 5.6, Seen floor and permanence).
-    pub(crate) floor_seen_ms: Option<u64>,
     /// The outcome of the newest regression check of the floor's own record the client asked
     /// for in this read ([`FloorVerdict`]): set by that check, inside the client's read, so a
     /// step later in the same read knows what the client has just judged. Each read starts

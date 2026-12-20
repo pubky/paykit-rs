@@ -7255,10 +7255,11 @@ async fn request_view(app: &Paykit, request: &paykit_sdk::RequestRef) -> paykit_
 
 #[tokio::test]
 async fn test_blocked_return_lower_write_then_another_key_leaves_a_request_automatic() {
-    // Paykit wire 5.6, Seen floor and permanence: with no loss, a lower floor the wallet
-    // refuses is ignored. A write to another record of the floor's collection read after it
-    // in the same receive changes nothing of that: a request dated after the higher floor
-    // plus the tolerance, read last, is never marked for payment by hand.
+    // Paykit spec 6, Paykit wire 5.6: the floor's collection has one record, and a floor
+    // written at any other key is refused by its binding. With no loss, a lower floor the
+    // wallet refuses is ignored, and a higher floor at another key read after it in the same
+    // receive changes nothing of that: a request dated after the floor plus the tolerance,
+    // read last, is never marked for payment by hand.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -7275,11 +7276,14 @@ async fn test_blocked_return_lower_write_then_another_key_leaves_a_request_autom
         .put_record(&floor_record(&w), &put(high), Vec::new())
         .await
         .unwrap();
-    phone
-        .app_mut()
-        .put_record(&other_floor_key_record(), &put(5), Vec::new())
-        .await
-        .unwrap();
+    crate::common::inject_raw_value(
+        &w.alice,
+        "phone",
+        &mut phone,
+        &other_floor_key_record(),
+        &put(high),
+    )
+    .await;
     wallet.receive(None).await.unwrap();
     w.clock.advance_ms(
         high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
@@ -7289,14 +7293,64 @@ async fn test_blocked_return_lower_write_then_another_key_leaves_a_request_autom
         .put_record(&floor_record(&w), &put(1), Vec::new())
         .await
         .unwrap();
-    phone
-        .app_mut()
-        .put_record(&other_floor_key_record(), &put(9), Vec::new())
-        .await
-        .unwrap();
+    crate::common::inject_raw_value(
+        &w.alice,
+        "phone",
+        &mut phone,
+        &other_floor_key_record(),
+        &put(high + 1),
+    )
+    .await;
     let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     wallet.receive(None).await.unwrap();
     assert!(!request_view(&wallet, &later).await.manual_only);
+    // The other key's floor is no record of the identity's floor.
+    let other = wallet.app().record_key(&other_floor_key_record()).unwrap();
+    let held = wallet.app().shared_record(&other).await.unwrap();
+    assert!(
+        held.as_ref().is_none_or(|record| record.flagged),
+        "{held:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_second_lower_write_holds_a_request() {
+    // Paykit wire 5.6, Seen floor and permanence: a lower floor refused, then another lower
+    // floor written over it, both read in the receive that reads a request: the check of
+    // the second can't be matched to the write the wallet then holds as flagged, so it
+    // counts as a write that needs rewriting, and the request is paid only by hand. Stricter
+    // than the rule, which ignores both: the client's check is given no version of the
+    // write it judges.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let high = w.clock.now_ms() + 10 * MINUTE_MS;
+    let mut phone = payer_app(&w, "phone").await;
+    let put = |floor: u64| {
+        paykit_lib::records::BlockFloorRecord::new(floor)
+            .to_json()
+            .unwrap()
+    };
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), &put(high), Vec::new())
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(
+        high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
+    );
+    for floor in [1, 2] {
+        phone
+            .app_mut()
+            .put_record(&floor_record(&w), &put(floor), Vec::new())
+            .await
+            .unwrap();
+    }
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert!(request_view(&wallet, &later).await.manual_only);
 }
 
 #[tokio::test]
@@ -7350,8 +7404,9 @@ async fn test_blocked_return_malformed_write_after_a_lower_one_holds_a_request()
 #[tokio::test]
 async fn test_blocked_return_rewrite_meeting_conflicts_tells_the_host() {
     // Paykit wire 5.6, Rewriting the floor and Raising: a rewrite that meets `409 conflict`
-    // and still needs writing after it, with no batch kept, is a try: the host is told the floor waits, and the
-    // retry wait counts from it; the notice goes once the rewrite is written.
+    // after its retry, with no batch kept, and still needs writing after it tells the host
+    // the floor waits. A conflict neither starts nor ends a wait: two in a row start none,
+    // and the rewrite goes at the next receive; the notice goes once it is written.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut phone = payer_app(&w, "phone").await;
@@ -7360,18 +7415,103 @@ async fn test_blocked_return_rewrite_meeting_conflicts_tells_the_host() {
         .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
         .await
         .unwrap();
-    w.alice
-        .dispatch()
-        .fail_next(pubky_dispatch_client::testing::Fault::Error {
-            path: "/ops".into(),
-            code: pubky_dispatch_core::http::ErrorCode::Conflict,
-            current: serde_json::Value::Null,
-        });
-    let _ = wallet.receive(None).await;
-    assert_eq!(raise_waiting_notices(&wallet).await, 1);
-    assert!(raise_retry(&wallet).await.is_some());
-    w.clock.advance_ms(MINUTE_MS + 1_000);
+    for _ in 0..2 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+        let _ = wallet.receive(None).await;
+        assert_eq!(raise_waiting_notices(&wallet).await, 1);
+        assert_eq!(raise_retry(&wallet).await, None);
+    }
     wallet.receive(None).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert_eq!(raise_waiting_notices(&wallet).await, 0);
+}
+
+/// A write of the floor by `phone` built on the write it holds, whose value doesn't open:
+/// sealed under a key no app holds.
+async fn floor_write_that_does_not_open(w: &World, phone: &mut Paykit, floor: u64) {
+    let target = floor_record(w);
+    let value = paykit_lib::records::BlockFloorRecord::new(floor)
+        .to_json()
+        .unwrap();
+    let (_, kind) = phone
+        .app_mut()
+        .record_op(&target, Some(&value), Vec::new())
+        .await
+        .unwrap();
+    let pubky_dispatch_core::ops::OpKind::RecordPut(mut put) = kind else {
+        panic!("a record write");
+    };
+    put.value_sealed = pubky_dispatch_core::sealed::SealedValue::seal(
+        &[3; 32],
+        &w.alice_id(),
+        phone.app().data_epoch(),
+        &target.collection.policy.read_scope,
+        &put.key,
+        &value,
+    )
+    .unwrap();
+    w.alice
+        .dispatch()
+        .app_op(
+            &w.alice.identity().app_keys("phone"),
+            pubky_dispatch_core::ops::OpKind::RecordPut(put),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_blocked_return_floor_that_does_not_open_after_a_lower_one_holds_a_request() {
+    // Paykit wire 5.6, Rewriting the floor: a lower floor refused is ignored, but a write
+    // over it whose value doesn't open, read in the same receive, needs rewriting, so a
+    // request read after both counts as dated before the floor and is paid only by hand.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    let high = w.clock.now_ms() + 10 * MINUTE_MS;
+    let mut phone = payer_app(&w, "phone").await;
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(
+        high - w.clock.now_ms() + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS + 1_000,
+    );
+    phone
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    floor_write_that_does_not_open(&w, &mut phone, high + MINUTE_MS).await;
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    assert!(request_view(&wallet, &later).await.manual_only);
+    let paid = wallet
+        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        !matches!(paid, Ok(paykit_sdk::PayOutcome::Paid { .. })),
+        "{paid:?}"
+    );
 }

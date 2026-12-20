@@ -911,6 +911,12 @@ pub(crate) fn value_target(
                 activity::family(collection),
             )
         }
+        // One record per identity: a floor at any other key is refused (Paykit spec 6,
+        // Paykit wire 5.6).
+        Collection::BlockFloor => {
+            paykit_lib::records::BlockFloorRecord::read(value).ok()?;
+            return Some(Ok(crate::floor::floor_target(own)));
+        }
         _ => return None,
     };
     Some(natural.map(|natural| RecordTarget::new(collection, &natural)))

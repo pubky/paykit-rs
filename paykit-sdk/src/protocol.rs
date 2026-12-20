@@ -3067,7 +3067,6 @@ impl Protocol for PaykitProtocol {
             };
             self.update_continuity(|kept| crate::loss::Continuity {
                 floor_seen_in: after.seen_in,
-                floor_seen_ms: after.seen_ms,
                 floor_verdict: None,
                 ..kept
             });
@@ -3160,7 +3159,21 @@ impl Protocol for PaykitProtocol {
             (Collection::PaymentLists, Some(v)) => {
                 PaymentListRecord::read(v, &own.identity).is_ok()
             }
-            (Collection::BlockFloor, Some(v)) => BlockFloorRecord::read(v).is_ok(),
+            (Collection::BlockFloor, Some(v)) => {
+                // The mark of the floor is the highest floor seen: a lower write the client
+                // takes, as after a provider loss, leaves it, so what the client replaces is
+                // never lost (Paykit wire 5.6, Seen floor and permanence).
+                let Ok(later) = BlockFloorRecord::read(v) else {
+                    return seen.map(<[u8]>::to_vec);
+                };
+                let higher_seen = seen
+                    .and_then(|seen| BlockFloorRecord::read(seen).ok())
+                    .is_some_and(|held| held.floor_ms > later.floor_ms);
+                if higher_seen {
+                    return seen.map(<[u8]>::to_vec);
+                }
+                true
+            }
             (Collection::Allowances, Some(v)) => AllowanceRecord::read(v, &own.identity).is_ok(),
             _ => false,
         };
@@ -3336,29 +3349,23 @@ impl PaykitProtocol {
             }
             Collection::BlockFloor => {
                 let held = BlockFloorRecord::read(seen).ok()?;
-                // Every outcome of a check of the floor's own record is kept for the steps
-                // after it in this read, each refusal included, with the write it judged
-                // (`Continuity::floor_verdict`). The check is given no key: the floor's own
-                // record is the one whose mark is the floor the app keeps as seen, or any
-                // while the app can't tell it, so a write to another record of the collection
-                // leaves the verdict as it was. A step matches the verdict to the write it
-                // reads; one it can't match counts as a write that needs rewriting, which
-                // holds a request rather than letting one through.
+                // Every outcome of a check of the floor is kept for the steps after it in this
+                // read, each refusal included, with the write it judged as the check can name
+                // it (`Continuity::floor_verdict`). The collection has one record: a write at
+                // any other key is refused by its binding before it comes here
+                // (`qualify_record_mark`). A step matches the verdict to the write it reads;
+                // one it can't match counts as a write that needs rewriting, which holds a
+                // request rather than letting one through.
                 let continuity = self.continuity();
-                let own_record = continuity
-                    .floor_seen_ms
-                    .is_none_or(|seen_ms| seen_ms == held.floor_ms);
                 let judged = |refused_lower: bool| {
-                    if own_record {
-                        self.update_continuity(|kept| crate::loss::Continuity {
-                            floor_verdict: Some(crate::loss::FloorVerdict {
-                                over: held.floor_ms,
-                                built_on: expected,
-                                refused_lower,
-                            }),
-                            ..kept
-                        });
-                    }
+                    self.update_continuity(|kept| crate::loss::Continuity {
+                        floor_verdict: Some(crate::loss::FloorVerdict {
+                            over: held.floor_ms,
+                            built_on: expected,
+                            refused_lower,
+                        }),
+                        ..kept
+                    });
                 };
                 let Ok(later) = BlockFloorRecord::read(value) else {
                     judged(false);
@@ -3724,6 +3731,29 @@ mod receive_tests {
         let p = PaykitProtocol::new();
         p.set_own(own.id(), own.cert.clone());
         p
+    }
+
+    #[test]
+    fn test_protocol_floor_mark_keeps_the_highest_floor_seen() {
+        // Paykit wire 5.6, Seen floor and permanence: the mark of the floor only rises.
+        let payer = Party::new("alice", "wallet", &["paykit_pay"]);
+        let p = protocol_of(&payer);
+        let floor = |ms: u64| BlockFloorRecord::new(ms).to_json().unwrap();
+        let name = Collection::BlockFloor.name();
+        assert_eq!(
+            p.record_seen(name, Some(&floor(20)), Some(&floor(10))),
+            Some(floor(20))
+        );
+        assert_eq!(
+            p.record_seen(name, Some(&floor(10)), Some(&floor(20))),
+            Some(floor(20))
+        );
+        assert_eq!(p.record_seen(name, None, Some(&floor(10))), Some(floor(10)));
+        // A value that doesn't read leaves the mark.
+        assert_eq!(
+            p.record_seen(name, Some(&floor(20)), Some(b"{}")),
+            Some(floor(20))
+        );
     }
 
     #[test]

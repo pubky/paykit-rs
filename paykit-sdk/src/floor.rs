@@ -502,6 +502,32 @@ impl FloorKept {
         }
     }
 
+    /// The floor seen alone in `held`, a write the client held as seen: its floor when it
+    /// reads, with the generation of a write a proof or a verified stub dates.
+    pub(crate) fn seen_of(held: &SharedRecord) -> FloorKept {
+        let seen_ms = held
+            .content
+            .value()
+            .and_then(|value| BlockFloorRecord::read(value).ok())
+            .map(|record| record.floor_ms);
+        FloorKept {
+            seen_ms,
+            seen_in: seen_ms.and(held.authenticated.then_some(held.version.generation)),
+            ..FloorKept::default()
+        }
+    }
+
+    /// The floor seen alone in `mark`, the client's seen mark of the floor record, which
+    /// carries no generation ([`crate::PaykitProtocol`]'s `record_seen`).
+    pub(crate) fn of_mark(mark: Option<&[u8]>) -> FloorKept {
+        FloorKept {
+            seen_ms: mark
+                .and_then(|mark| BlockFloorRecord::read(mark).ok())
+                .map(|record| record.floor_ms),
+            ..FloorKept::default()
+        }
+    }
+
     /// The divergence alone, as the client's event reports it, over `held`, the write the app
     /// holds then.
     pub(crate) fn divergent(held: Option<&SharedRecord>) -> FloorKept {
@@ -818,7 +844,20 @@ pub(crate) fn observe(
     // The generation of a write a proof or a verified stub dates; the service's word
     // alone dates none ([`Paykit::keep_floor_view`]).
     let generation = held.authenticated.then_some(held.version.generation);
-    let after = kept
+    // The write the client held before this one, an unauthenticated upload it never told
+    // included, and the client's seen mark, which only rises: whatever value the client
+    // replaces is kept in the same commit (Paykit wire 5.6, Seen floor and permanence).
+    let mark =
+        cx.record_seen(&held.key)
+            .map_err(|error| match crate::receive::Fail::from(error) {
+                crate::receive::Fail::Store(failure) => failure,
+                _ => corrupt(),
+            })?;
+    let mut after = kept.with(FloorKept::of_mark(mark.as_deref()));
+    if let Some(previous) = observation.previous {
+        after = after.with(FloorKept::seen_of(previous));
+    }
+    let after = after
         .with(FloorKept::of_view(held, generation))
         .after_view(held);
     Ok((after != kept).then_some(after))
@@ -985,7 +1024,12 @@ impl Paykit {
             answered_now.then(|| self.app.service_cursor().generation)
         };
         let kept = self.floor_kept().await?;
+        // The client's seen mark of the floor only rises, in the client's own commit, so a
+        // floor it took without telling Paykit, as from a recovery upload, is kept from it
+        // whenever a keep runs ([`crate::PaykitProtocol`]'s `record_seen`).
+        let mark = self.app.record_seen(&held.key).await?;
         let mut after = kept
+            .with(FloorKept::of_mark(mark.as_deref()))
             .with(FloorKept::of_view(held, generation))
             .after_view(held);
         // A divergent view is the write the client's pending reports of the record are of:
@@ -1001,7 +1045,6 @@ impl Paykit {
             self.keep_floor(&after).await?;
         }
         self.floor_seen_in = after.seen_in;
-        self.floor_seen_ms = after.seen_ms;
         // For the receive step, which can't read the client's refused writes.
         self.floor_lower_refused_at = if held.flagged {
             self.floor_refused_lower(&held.key).await?
@@ -1095,7 +1138,6 @@ impl Paykit {
         if let Some(event) = self.pending_floor_report(&key).await? {
             self.keep_floor_divergent(&event).await?;
         }
-        self.floor_keep_owed = false;
         Ok(())
     }
 
@@ -1718,15 +1760,17 @@ impl Paykit {
         };
         match written {
             Ok(()) => {}
-            // A rewrite left unwritten, by a floor that doesn't read or by `409 conflict`
-            // after its retry with no batch kept, is a try: the host is told the floor waits
-            // while it still needs rewriting, and the wait counts from it (Paykit wire 5.6,
-            // Rewriting the floor and Raising). The conflict refreshed the floor this app
-            // holds, so the settling below drops the notice when another app's write has
-            // already rewritten it.
+            // A rewrite left owed, by a floor that doesn't read or by `409 conflict` after
+            // its retry with no batch kept, is told to the host as waiting while it still
+            // needs rewriting. Only one left unwritten counts a try: a `409 conflict` neither
+            // starts nor ends a wait (Paykit wire 5.6, Raising). The conflict refreshed the
+            // floor this app holds, so the settling below drops the notice when another app's
+            // write has already rewritten it.
             Err(error) if is_raise_left_owed(&error) => {
                 self.raise_unwritten = true;
-                self.note_raise_unwritten().await?;
+                if is_raise_unwritten(&error) {
+                    self.note_raise_unwritten().await?;
+                }
             }
             // A batch the client keeps is retried by the client: nothing waits on a try.
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {}

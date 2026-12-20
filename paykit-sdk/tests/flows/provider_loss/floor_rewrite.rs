@@ -1967,3 +1967,160 @@ async fn test_floor_rewrite_floor_from_an_upload_kept_when_its_keep_failed() {
     assert!(lower);
     assert_eq!(after, Some(high));
 }
+
+#[tokio::test]
+async fn test_floor_rewrite_upload_then_lower_write_in_one_receive_keeps_the_upload() {
+    // Paykit wire 5.6, Seen floor and permanence: an app added after the loss lists the
+    // wallet's recovery upload of the floor, which nothing authenticates, and, in the same
+    // receive, reads a lower floor another app wrote over it since. The lower write is taken
+    // after the loss, but the floor seen stays the upload's, and the floor needs rewriting.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    wallet
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let mut writer = joined_after_loss(&w, &next, "writer").await;
+    follow_loss(&mut wallet).await;
+    for _ in 0..2 {
+        writer.receive(None).await.unwrap();
+    }
+    assert_eq!(shared_floor(&writer).await, Some(high));
+    let reads = Arc::new(crate::common::ReadHook::new(Arc::clone(&w.router)));
+    let target = floor_record(&w);
+    let (wrote, written) = std::sync::mpsc::channel();
+    // Right after the reader's listing of the floor's collection, before it reads the feed.
+    let listing = format!(
+        "records?collection={}",
+        pubky_dispatch_core::enc::b64(&writer.app().collection_id("paykit.block_floor"))
+    );
+    reads.after_read(&listing, move || {
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let lower = writer
+                        .app_mut()
+                        .put_record(
+                            &target,
+                            &paykit_lib::records::BlockFloorRecord::new(high - 60_000)
+                                .to_json()
+                                .unwrap(),
+                            Vec::new(),
+                        )
+                        .await
+                        .is_ok();
+                    assert!(wrote.send(lower).is_ok());
+                })
+        })
+        .join()
+        .unwrap();
+    });
+    let request = w.approve(
+        &w.alice,
+        "reader",
+        &paykit_sdk::AppScopes::new().pay().build().unwrap(),
+    );
+    next.deliver_identity(&w.homeserver.identity_doc(&w.alice_id()).unwrap())
+        .unwrap();
+    let mut env = w.env(&w.alice, store());
+    env.transport = Arc::clone(&reads) as Arc<dyn pubky_dispatch_client::transport::Transport>;
+    let mut reader = Box::pin(Paykit::join(
+        env,
+        PaykitConfig::default(),
+        request,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    ))
+    .await
+    .unwrap();
+    let _ = reader.receive(None).await;
+    assert!(reads.fired());
+    assert!(written.try_recv().unwrap());
+
+    for _ in 0..2 {
+        let _ = reader.receive(None).await;
+    }
+    assert_eq!(floor_seen_kept(&reader).await, Some(high));
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_upload_read_by_an_unblock_kept_when_its_keep_failed() {
+    // Paykit wire 5.6, Seen floor and permanence: an app added after the loss, holding no
+    // floor yet, reads the wallet's recovery upload of the floor in an unblock's fresh read,
+    // and its keep of that floor fails. A lower floor another app writes before its next
+    // receive never replaces the floor seen.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let high = w.clock.now_ms() + 2 * 3_600_000;
+    wallet
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    w.clock.advance_ms(60_000);
+    let next = declare_loss(&w);
+    let faulty = Arc::new(pubky_dispatch_client::store::FaultStore::new(
+        store(),
+        pubky_dispatch_client::store::Fault::None,
+    ));
+    let mut reader = joined_after_loss_as(
+        &w,
+        &next,
+        "reader",
+        Arc::clone(&faulty) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        paykit_sdk::AppScopes::new()
+            .pay()
+            .manage_contacts()
+            .build()
+            .unwrap(),
+    )
+    .await;
+    let mut writer = joined_after_loss(&w, &next, "writer").await;
+    let shop_id = w.bob_id();
+    reader.block(&shop_id).await.unwrap();
+    reader.receive(None).await.unwrap();
+    assert_eq!(shared_floor(&reader).await, None);
+    follow_loss(&mut wallet).await;
+    faulty.refuse_puts_as_too_large(Some(b"p/paykit/fk"));
+    let _ = reader.unblock(&shop_id).await;
+    faulty.refuse_puts_as_too_large(None);
+    assert_eq!(shared_floor(&reader).await, Some(high));
+    assert_eq!(floor_seen_kept(&reader).await, None);
+    writer.receive(None).await.unwrap();
+    writer
+        .app_mut()
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(high - 60_000)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let _ = reader.receive(None).await;
+    }
+    assert_eq!(floor_seen_kept(&reader).await, Some(high));
+}
