@@ -1898,12 +1898,13 @@ impl Paykit {
                     // The opening after the accepted ledger excludes lawful compaction
                     // before that checkpoint. A direct reservation successor only
                     // compacts existing final entries by the ordinary ledger rule.
-                    // The claim is read for the evidence it brings. One of an obligation a
+                    // The claim is read for the evidence it brings. That of an attempt a
                     // confirmation counted spent that can't be reached is no read: the check
                     // below runs on the evidence already held, and the confirmed totals answer
-                    // for the payment (Paykit spec 8.3, Resuming on confirmation).
+                    // for the payment. A later attempt of the same obligation isn't counted, so
+                    // its claim must be read (Paykit spec 8.3, Resuming on confirmation).
                     if !reads.contains_key(&obligation) {
-                        let counted = counted_obligations.contains(&obligation);
+                        let counted = resume_spent.contains(&handoff.attempt_id);
                         let _ = claim_read_counted(&mut self.app, &obligation, counted).await?;
                     }
                     if self.app.shared_evidence().await?.ops.iter().any(|op| {
