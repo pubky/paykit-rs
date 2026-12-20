@@ -3238,13 +3238,14 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "swap-protocol"
 version = "0.1.0"
-source = "git+https://github.com/coreyphillips/pubky-swap?rev=1d39304ca5bce18e130082e40dd5c28bf11db314#1d39304ca5bce18e130082e40dd5c28bf11db314"
+source = "git+https://github.com/coreyphillips/pubky-swap?rev=2d3581d28a00c4f42abbeefc8dbeae1b99d435a1#2d3581d28a00c4f42abbeefc8dbeae1b99d435a1"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
