@@ -2268,8 +2268,9 @@ async fn test_resume_paid_found_over_unknown_with_refused_write_is_unwritten() {
 /// A lookup of the method's history that fails is no answer: the method's own `Failed` never
 /// stands in for a history that couldn't be read, so a payment the history shows made or
 /// running, or that can't be read at all, is never written `failed` (Paykit spec 7.1, No new
-/// attempt once paid; 7.2). `history` is what the history shows, `failing` how many lookups
-/// fail first.
+/// attempt once paid; 7.2). A lookup that fails is tried again at the next resume, never
+/// twice in one (Paykit spec 7.2). `history` is what the history shows, `failing` how many
+/// lookups fail first.
 async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;
@@ -2299,6 +2300,17 @@ async fn own_failed_with_failing_lookups(history: Option<bool>, failing: u64) {
         "{outcomes:?}"
     );
     let obligation = wallet.payments().await.unwrap()[0].obligation;
+    if failing > 0 {
+        let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+        assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+        let outcomes = wallet.resume_payments().await.unwrap();
+        assert!(
+            !outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+            "{outcomes:?}"
+        );
+    }
     let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
     let expected = if history == Some(true) {
         pubky_dispatch_core::claims::Outcome::Done
@@ -5062,6 +5074,65 @@ async fn own_and_history_pending(w: &World, wallet: &mut Paykit) -> AttemptId {
         "{outcomes:?}"
     );
     attempt_id
+}
+
+/// The method's own `Pending` beside its history's `Failed`: the own answer stands, and the
+/// attempt stays open. A restart then loses the own answer and the history's retention ends
+/// with no record left, while the idempotency key is still kept: the history once listed the
+/// attempt, so it is resolved from that record and never handed to the method again,
+/// idempotent or not (Paykit spec 7.2, No second execution).
+#[tokio::test]
+async fn test_resume_own_pending_over_history_failed_then_lost_makes_no_repeat() {
+    const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+    let w = World::new();
+    w.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_idempotent(true)
+        .with_idempotency_retention_ms(10 * DAY_MS),
+    );
+    let mut wallet = w
+        .wallet_with(
+            "wallet",
+            store(),
+            PaykitConfig::default().with_orphan_after_s(10 * DAY_MS / 1000),
+        )
+        .await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    w.rail.settle(&attempt_id, false);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Pending { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    w.rail.forget_handoff_answer(&attempt_id);
+    w.rail.forget_history(&attempt_id);
+    w.clock.advance_ms(RETENTION_MS);
+    let outcomes = wallet.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(w.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
 /// The method's own `Pending` and its history's `Pending`, then a restart loses the own

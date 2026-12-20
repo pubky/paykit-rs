@@ -668,6 +668,13 @@ pub(crate) struct AttemptFacts {
     /// only its maker's history answers for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) running_seen: Option<RunningSeen>,
+    /// The method's history itself listed this app's attempt (failed, running or made),
+    /// whichever answer stood: the attempt is resolved from that record and never handed off
+    /// again, idempotent method or not, even once the history no longer lists it and the
+    /// method's own answer is lost (Paykit spec 7.2, No second execution). Read only before a
+    /// repeat, which only an entry makes, so it goes with the entry. Never cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) history_listed: bool,
 }
 
 /// The doubt a running payment left ([`AttemptFacts::running_seen`]), with the claim it is on.
@@ -742,6 +749,7 @@ impl AttemptFacts {
             }
             && (!self.ledger_dropped || next.ledger_dropped)
             && (self.running_seen.is_none() || next.running_seen == self.running_seen)
+            && (!self.history_listed || next.history_listed)
     }
 
     /// The facts both copies of one attempt hold, for an in-place restore: the proof and its
@@ -789,6 +797,7 @@ impl AttemptFacts {
             paid_seen,
             ledger_dropped: self.ledger_dropped || other.ledger_dropped,
             running_seen,
+            history_listed: self.history_listed || other.history_listed,
         })
     }
 
@@ -2755,6 +2764,25 @@ pub(crate) mod tests {
         };
         assert!(!seen.grows_to(&elsewhere));
         seen.check().unwrap();
+    }
+
+    /// That the history listed the attempt ([`AttemptFacts::history_listed`]) only grows, and
+    /// an in-place restore keeps it where either copy holds it; it is no reason to keep the
+    /// facts without their entry.
+    #[test]
+    fn test_journal_facts_history_listed_never_cleared() {
+        let attempt = paykit_lib::AttemptId::from_bytes([7; 16]);
+        let none = AttemptFacts::of(&attempt);
+        let listed = AttemptFacts {
+            history_listed: true,
+            ..AttemptFacts::of(&attempt)
+        };
+        assert!(none.grows_to(&listed));
+        assert!(!listed.grows_to(&none));
+        assert!(listed.clone().merged(none.clone()).unwrap().history_listed);
+        assert!(none.merged(listed.clone()).unwrap().history_listed);
+        assert!(!listed.guards_without_entry());
+        listed.check().unwrap();
     }
 
     /// An in-place restore keeps the doubt where either copy holds it.

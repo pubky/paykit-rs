@@ -3885,14 +3885,8 @@ impl Paykit {
             return Ok(false);
         };
         for attempt in named.attempt_ids()? {
-            let seen = self
-                .attempt_facts(&attempt)
-                .await?
-                .and_then(|facts| facts.paid_seen)
-                .filter(|seen| seen.source.is_strong());
-            if seen.is_none_or(|seen| &seen.obligation != obligation) {
-                return Err(PaykitError::corrupt());
-            }
+            let facts = self.attempt_facts(&attempt).await?;
+            state::ObligationPaidSeen::named_sighting(obligation, facts.as_ref())?;
         }
         Ok(true)
     }
@@ -8317,7 +8311,7 @@ impl Paykit {
     /// `RailFailed` entry's write is judged again at the writer ([`Paykit::write_outcome`]).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let verdict = self
-            .verdict(
+            .verdict_once(
                 entry.attempt()?,
                 self.app_id(),
                 &entry.obligation,
@@ -8351,13 +8345,16 @@ impl Paykit {
         &self,
         attempt_id: AttemptId,
         maker: [u8; 16],
+        once: bool,
     ) -> std::result::Result<MethodAnswer, RailError> {
         let own = self.rail.handoff_answer(attempt_id, maker);
         let history = if reads_history(own.as_ref(), self.rail.declaration().history) {
-            // This app's attempt asked about once already in this resume, by any step or by
-            // the Allowance ledger's own lookups, takes that answer, a failed lookup's error
-            // included, and isn't asked again (Paykit spec 7.2).
-            let cached = if maker == self.app_id() {
+            // The follow-up of this app's attempt asks the history at most once per resume:
+            // asked already in this resume, by a step of the follow-up or by the Allowance
+            // ledger's own lookups, it takes that answer, a failed lookup's error included,
+            // and is asked again at the next resume (`once`; Paykit spec 7.2).
+            let once = once && maker == self.app_id();
+            let cached = if once {
                 self.resume_lookups.get(&attempt_id)
             } else {
                 None
@@ -8366,7 +8363,7 @@ impl Paykit {
                 Some(read) => read,
                 None => {
                     let read = self.rail.payment_by(attempt_id, maker).await;
-                    if maker == self.app_id() {
+                    if once {
                         self.resume_lookups.note(attempt_id, read.clone());
                     }
                     read
@@ -8402,7 +8399,36 @@ impl Paykit {
         restored: bool,
         journaled_at_ms: Option<u64>,
     ) -> Result<Verdict> {
-        let answer = self.method_answer(attempt_id, maker).await;
+        let answer = self.method_answer(attempt_id, maker, false).await;
+        let own = maker == self.app_id();
+        self.verdict_on(
+            attempt_id,
+            answer,
+            own.then_some(obligation),
+            restored,
+            journaled_at_ms,
+        )
+        .await
+    }
+
+    /// [`Paykit::verdict`] for a step of the follow-up of this app's own attempt in a resume
+    /// (its journal step, its own step and the recheck): the history is asked at most once per
+    /// attempt per resume, and an answer already got in the resume, a failed lookup's
+    /// included, is taken as it is (Paykit spec 7.2). The checks that decide a write, before a
+    /// `failed` over `unknown` and before a new payment, read the history afresh.
+    ///
+    /// # Errors
+    ///
+    /// As [`Paykit::verdict`].
+    async fn verdict_once(
+        &mut self,
+        attempt_id: AttemptId,
+        maker: [u8; 16],
+        obligation: &[u8; 32],
+        restored: bool,
+        journaled_at_ms: Option<u64>,
+    ) -> Result<Verdict> {
+        let answer = self.method_answer(attempt_id, maker, true).await;
         let own = maker == self.app_id();
         self.verdict_on(
             attempt_id,
@@ -8433,7 +8459,7 @@ impl Paykit {
             .as_ref()
             .is_some_and(JournalEntry::restored_for_history);
         let journaled_at = entry.as_ref().and_then(JournalEntry::handoff_journaled_at);
-        let answer = match self.method_answer(attempt_id, self.app_id()).await {
+        let answer = match self.method_answer(attempt_id, self.app_id(), true).await {
             Ok(answer) => answer,
             Err(error) => return Ok(Err(error)),
         };
@@ -8475,6 +8501,7 @@ impl Paykit {
         journaled_at_ms: Option<u64>,
     ) -> Result<Verdict> {
         let answer = answer?;
+        let listed = matches!(answer.history, Shown::Failed | Shown::Pending | Shown::Paid);
         let declaration = self.rail.declaration();
         let held = self.attempt_facts(&attempt_id).await?;
         let running_seen = held
@@ -8490,35 +8517,46 @@ impl Paykit {
             journaled_at_ms,
             now_ms,
         );
-        if let Some(obligation) = own.filter(|_| judged.raises_doubt) {
-            self.keep_running_seen(&attempt_id, obligation, held)
+        if let Some(obligation) = own.filter(|_| judged.raises_doubt || listed) {
+            self.keep_seen(&attempt_id, obligation, held, judged.raises_doubt, listed)
                 .await?;
         }
         Ok(judged.verdict)
     }
 
-    /// Keep that the method showed `attempt`'s payment on the claim `obligation` running, or
-    /// made on a record that can't vouch for it after a restore
-    /// ([`AttemptFacts::running_seen`]): one local commit
-    /// of its facts alone, whether or not the attempt is journaled, so the reconcile and the
-    /// recheck keep it as the resume does. Facts that hold the method's proof are left as
-    /// they are: the proof decides.
-    async fn keep_running_seen(
+    /// Keep beside this app's attempt what the method's answer showed of it: the doubt a
+    /// running payment leaves, on the claim `obligation` (`doubt`,
+    /// [`AttemptFacts::running_seen`]), and that its history listed it (`listed`,
+    /// [`AttemptFacts::history_listed`]), only for an attempt the journal holds, the only one
+    /// ever repeated, so no facts are left that nothing ends. Nothing is written where the
+    /// facts hold them already; the doubt isn't kept beside a proof.
+    async fn keep_seen(
         &mut self,
         attempt: &AttemptId,
         obligation: &[u8; 32],
         held: Option<AttemptFacts>,
+        doubt: bool,
+        listed: bool,
     ) -> Result<()> {
         let held = held.unwrap_or_else(|| AttemptFacts::of(attempt));
-        if held.proof.is_some() || held.running_seen.is_some() {
+        let mut next = held.clone();
+        if doubt && held.proof.is_none() && held.running_seen.is_none() {
+            next.running_seen = Some(crate::journal::RunningSeen {
+                obligation: *obligation,
+            });
+        }
+        if listed
+            && !held.history_listed
+            && self
+                .local_get::<state::StoredEntry>(&key::journal(attempt))
+                .await?
+                .is_some()
+        {
+            next.history_listed = true;
+        }
+        if next == held {
             return Ok(());
         }
-        let next = AttemptFacts {
-            running_seen: Some(crate::journal::RunningSeen {
-                obligation: *obligation,
-            }),
-            ..held.clone()
-        };
         next.check()?;
         if !held.grows_to(&next) {
             return Err(PaykitError::corrupt());
@@ -8791,7 +8829,7 @@ impl Paykit {
             // the next recheck, any other failure is kept and judged at the end, and only a
             // wallet-wide stop ends the call; the entries after it are asked all the same.
             let verdict = match self
-                .verdict(
+                .verdict_once(
                     attempt_id,
                     self.app_id(),
                     &entry.obligation,
@@ -8855,7 +8893,7 @@ impl Paykit {
         asked.insert(attempt_id);
         let declaration = self.rail.declaration();
         let verdict = self
-            .verdict(
+            .verdict_once(
                 attempt_id,
                 self.app_id(),
                 &entry.obligation,
@@ -8879,8 +8917,9 @@ impl Paykit {
 
     /// An attempt the method gave no word about and no doubt is kept for
     /// ([`Verdict::NoWord`]): an idempotent method is asked again within its retention, for
-    /// an entry no restore left in doubt, while the claim still shows this app's attempt open;
-    /// anything else stays "may be paid" (Paykit spec 7.2).
+    /// an entry no restore left in doubt, whose handoff the method's history never listed
+    /// ([`AttemptFacts::history_listed`]), while the claim still shows this app's attempt open;
+    /// anything else stays "may be paid" (Paykit spec 7.2, No second execution).
     async fn repeat_or_wait(
         &mut self,
         mut entry: JournalEntry,
@@ -8889,7 +8928,14 @@ impl Paykit {
         let attempt_id = entry.attempt()?;
         let now = self.now();
         let within = |retention: Option<u64>| retained(retention, entry.journaled_at_ms, now);
-        if !entry.restored && declaration.idempotent && within(declaration.idempotency_retention_ms)
+        let listed = self
+            .attempt_facts(&attempt_id)
+            .await?
+            .is_some_and(|facts| facts.history_listed);
+        if !entry.restored
+            && !listed
+            && declaration.idempotent
+            && within(declaration.idempotency_retention_ms)
         {
             // A repeat may execute money: only while the claim still shows this app's own
             // attempt open. One resolved meanwhile is never carried out again, and one in
