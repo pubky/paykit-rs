@@ -1384,8 +1384,7 @@ impl Paykit {
         }
         // The client names the batch it keeps of this write at the answer's marker
         // (`crate::stored::holding`), so its give-up waits on it.
-        let batch = crate::stored::holding(batch, reply);
-        match crate::stored::submitted(self.submit(batch).await) {
+        match crate::stored::submitted(self.submit_holding(batch, reply).await) {
             Ok(crate::stored::Placed::Done) => {
                 if track_application {
                     Box::pin(self.applied_original_approval(&permanent_key)).await?;

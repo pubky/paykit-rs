@@ -110,6 +110,11 @@ pub struct RailDeclaration {
     /// A Lightning method reading its own node's settle time needs its precision and that
     /// node's clock skew: a few minutes. A value reaching before 1970 disables the bound.
     pub payment_time_tolerance_ms: u64,
+    /// The method can state, for a payment it confirms, that the identity that sent a proof
+    /// is the one that paid ([`Rail::paid_by`]). One that doesn't declare it never states it,
+    /// and a payment without a request it confirms waits for its user to pick who paid
+    /// (Paykit spec 7.2, "What a payment method declares"; 8.4, "Who paid").
+    pub states_payer: bool,
 }
 
 impl RailDeclaration {
@@ -126,6 +131,7 @@ impl RailDeclaration {
             history_survives_restore: false,
             longest_completion_ms,
             payment_time_tolerance_ms,
+            states_payer: false,
         }
     }
 
@@ -163,6 +169,13 @@ impl RailDeclaration {
     #[must_use]
     pub fn with_history_survives_restore(mut self, survives: bool) -> Self {
         self.history_survives_restore = survives;
+        self
+    }
+
+    /// The method can state who paid a payment it confirms ([`RailDeclaration::states_payer`]).
+    #[must_use]
+    pub fn with_states_payer(mut self, states: bool) -> Self {
+        self.states_payer = states;
         self
     }
 }
@@ -693,6 +706,24 @@ pub trait Rail: Send + Sync {
         endpoint_id: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>>;
+
+    /// Whether the method states, for the payment `check` names, which it confirms, that
+    /// `sender`, the identity that sent the proof, is the one that paid (Paykit spec 7.2,
+    /// "What a payment method declares"; 8.4, "Who paid"). Asked only of a method that
+    /// declares [`RailDeclaration::states_payer`]. `false` says only that it doesn't state
+    /// it: the payment then waits for its user to pick who paid. The default states nothing.
+    ///
+    /// # Errors
+    ///
+    /// A [`RailError`] when the method can't answer now; the proof waits as one unconfirmed.
+    fn paid_by(
+        &self,
+        check: ProofCheck,
+        sender: [u8; 32],
+    ) -> BoxFuture<'_, Result<bool, RailError>> {
+        let _ = (check, sender);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 #[cfg(test)]
