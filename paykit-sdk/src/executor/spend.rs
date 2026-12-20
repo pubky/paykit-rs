@@ -972,6 +972,41 @@ impl Paykit {
         })
     }
 
+    /// Whether a confirmed resume counted `entry`'s attempt, or another attempt of its
+    /// obligation, spent: such an attempt is never handed off automatically again, by any
+    /// kind of handoff, first, staged or repeated, and whatever the payment method declares
+    /// (Paykit spec 8.3, Resuming on confirmation). Read once from the app's own store, before
+    /// the reads every automatic handoff makes ([`Paykit::automatic_handoff_held`]); a
+    /// user's own payment by hand isn't held by it.
+    pub(crate) async fn counted_by_a_resume(&self, entry: &JournalEntry) -> Result<bool> {
+        let Some(under) = &entry.allowance else {
+            return Ok(false);
+        };
+        if entry.user_started {
+            return Ok(false);
+        }
+        let id = under.id()?;
+        let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
+        let Some(history) = self
+            .local_get::<ExecutorHistory>(&key::executor_checkpoint(&key))
+            .await?
+        else {
+            return Ok(false);
+        };
+        for copy in &history.0 {
+            let Some(resumed) = &copy.resumed else {
+                continue;
+            };
+            let spent = resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?;
+            if spent.iter().any(|(attempt, obligation)| {
+                attempt.to_text() == entry.attempt_id || *obligation == entry.obligation
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn executor_handoff_held(
         &mut self,
         entry: &JournalEntry,
@@ -987,27 +1022,6 @@ impl Paykit {
         let target = allowance_target(&entry.payee, &id);
         let key = self.app.record_key(&target)?;
         let ledger_key = self.app.record_key(&ledger_target(&entry.payee, &id))?;
-        // What a confirmed resume counted spent is never handed off automatically again, by
-        // any kind of handoff and whatever the payment method declares: neither the attempt
-        // nor another of its obligation (Paykit spec 8.3, Resuming on confirmation).
-        if !entry.user_started {
-            if let Some(history) = self
-                .local_get::<ExecutorHistory>(&key::executor_checkpoint(&key))
-                .await?
-            {
-                for copy in &history.0 {
-                    let Some(resumed) = &copy.resumed else {
-                        continue;
-                    };
-                    let spent = resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?;
-                    if spent.iter().any(|(attempt, obligation)| {
-                        attempt.to_text() == entry.attempt_id || *obligation == entry.obligation
-                    }) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
         let (checked, _) = match self.current_executor_record(&target).await {
             Ok(read) => read,
             Err(error) => {
