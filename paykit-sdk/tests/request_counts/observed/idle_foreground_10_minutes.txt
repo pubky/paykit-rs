@@ -15,7 +15,7 @@ totals
   long-polls: 24, 2.4 per minute
   other requests: 3
   wire bytes: up 0, down 7331
-  store calls: get 106, scan 71, commit 10, commit_if 0, acquire 0
+  store calls: get 102, scan 71, commit 10, commit_if 0, acquire 0
   store bytes: read 4584, scanned 132, written 3777
   timers armed: none
   rail calls: none
