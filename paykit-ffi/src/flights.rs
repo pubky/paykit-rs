@@ -5,17 +5,19 @@
 //!
 //! A wallet command waits for the host's `pay` at most its limit. The host's call runs as a
 //! task of its own, so it always runs to its end. While it runs, the attempt is never
-//! handed off again and the host's lookup is not asked: both answer "pending", the method's
-//! own answer for a payment in flight. When the host's `pay` answers after the limit, the
-//! wallet open for that App ID resumes its payments. A paid or failed outcome the SDK can read
-//! is kept under its attempt ID, so that resume takes it without asking the host; it stays kept,
-//! and the resume is retried, until a resume completes, or the next wallet to open for that App
-//! ID records it. A `pay` that never answers stops counting as in
-//! flight after [`STALE_AFTER`] times its limit: the host's lookup, which answers "pending"
-//! for any attempt `pay` was called with and that has not settled, then decides. Everything
-//! here is in memory: a kept answer, with its proof, and the entry of a `pay` that never
-//! answers stay until a wallet of that app records it or the process ends. After a restart
-//! the host's lookup answers instead.
+//! handed off again, the handoff's own answer is "pending", and the host's lookup is not
+//! asked: the SDK reads that as no word of the history, never as an empty one. When the
+//! host's `pay` answers after the limit, the wallet open for that App ID resumes its payments.
+//! A paid or failed outcome the SDK can read is kept under its attempt ID for that App ID, as
+//! the method's answer to that handoff, given to whoever judges the attempt without asking the
+//! host. It stays kept, and the resume is retried, until a resume completes, or the next
+//! wallet to open for that App ID records it. A new handoff of the attempt by that App ID is
+//! answered with a kept `Paid`, and the attempt is not paid again; a kept `Failed` is dropped,
+//! and the new call's own answer comes back or is kept in its place. A `pay` that never
+//! answers stops counting as in flight after [`STALE_AFTER`] times its limit: the host's
+//! lookup then decides. Everything here is in memory: a kept answer, with its proof, and the
+//! entry of a `pay` that never answers stay until a wallet of that app records it or the
+//! process ends. After a restart the host's lookup answers instead.
 use crate::{MethodError, MethodOutcome};
 use std::{
     collections::HashMap,
@@ -74,7 +76,8 @@ impl Flights {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Run `pay` for `app`'s attempt as its own task and wait for it at most `limit`.
+    /// Run `pay` for `app`'s attempt as its own task and wait for it at most `limit`, unless a
+    /// `Paid` kept for `app`'s attempt already answers it: then `pay` is not run.
     pub(crate) async fn handoff<F>(
         &self,
         attempt: String,
@@ -90,6 +93,23 @@ impl Flights {
             let mut state = self.state();
             if state.running.contains_key(&attempt) {
                 return Waited::AlreadyRunning;
+            }
+            // A new handoff of the attempt by the app that made it. A verified `Paid` kept
+            // from an earlier one is the method's answer: the attempt is not paid again, and
+            // the answer stays kept until that app's journal records it. A kept `Failed` no
+            // longer answers: this call's own answer comes back or is kept in its place. An
+            // answer kept for another app, or for none, is neither given here nor dropped
+            // (Paykit spec 7.1, No new attempt once paid; 7.2).
+            match state.late.get(&attempt) {
+                Some((Some(owner), paid @ MethodOutcome::Paid { .. }))
+                    if app.as_ref() == Some(owner) =>
+                {
+                    return Waited::Answered(Ok(paid.clone()));
+                }
+                Some((owner, MethodOutcome::Failed)) if owner.is_some() && *owner == app => {
+                    state.late.remove(&attempt);
+                }
+                _ => {}
             }
             let stale_at = Instant::now() + limit.saturating_mul(STALE_AFTER);
             let running = Running {
