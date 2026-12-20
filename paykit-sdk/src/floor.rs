@@ -1785,18 +1785,21 @@ impl Paykit {
     /// entry's step opened the record. The mark is never lifted, and an executor's batch built
     /// on the version before it fails (Paykit spec 8.3, Manual only). Each record checked
     /// drops its note, but one whose write meets a conflict, kept for the next receive.
-    pub(crate) async fn sweep_floor(&mut self) -> Result<()> {
+    /// Whether no record waits on its check after it, but one held for the user, so the
+    /// floor may be rewritten in this read (Paykit wire 5.6, Rewriting the floor).
+    pub(crate) async fn sweep_floor(&mut self) -> Result<bool> {
         self.require_first_read()?;
         let notes = self.local_scan::<bool>(key::FLOOR_OPENED).await?;
         if notes.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         // A floor that needs rewriting marks every open one-time request; an unknown one
         // waits.
         let floor = self.shared_floor().await?;
         if matches!(floor, SharedFloor::Unknown(_)) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut checked = true;
         let owed = self.owed_floor().await?;
         let own = self.identity();
         for (rest, _) in notes {
@@ -1804,6 +1807,8 @@ impl Paykit {
             let record_key = pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                 .map_err(|_| crate::error::PaykitError::corrupt())?;
             let held = self.app.shared_record(&record_key).await?;
+            // A record whose base changed is held for the user and pays only once they
+            // confirm it (`crate::divergent`): its check doesn't hold the rewrite.
             if crate::records::activity_base_changed(held.as_ref()) {
                 continue;
             }
@@ -1838,13 +1843,22 @@ impl Paykit {
                     .await
                 {
                     Ok(_) => {}
-                    Err(error) if error.code() == Some(ErrorCode::Conflict) => continue,
+                    Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                        checked = false;
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
             self.local_delete(&note).await?;
         }
-        Ok(())
+        Ok(checked)
+    }
+
+    /// Whether a record a read opened without `manual_only` still waits for its check
+    /// against the floor ([`Paykit::sweep_floor`]).
+    pub(crate) async fn floor_checks_pending(&self) -> Result<bool> {
+        Ok(!self.local_scan::<bool>(key::FLOOR_OPENED).await?.is_empty())
     }
 }
 

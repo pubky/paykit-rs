@@ -1936,10 +1936,17 @@ impl Paykit {
         // before a rewrite can make it look settled: one opened while the floor needed
         // rewriting counts as dated before it (Paykit wire 5.6, Rewriting the floor). Then a
         // floor that needs rewriting is written again (`crate::floor`).
-        if !on_heap(|| self.payer_waits(keys)).await? {
-            on_heap(|| self.sweep_floor()).await?;
+        // While a record so opened isn't checked yet, as while the payer's side waits or the
+        // floor isn't known, the rewrite waits with it, so the check never sees a floor
+        // rewritten after the read that opened it.
+        let swept = if on_heap(|| self.payer_waits(keys)).await? {
+            !on_heap(|| self.floor_checks_pending()).await?
+        } else {
+            on_heap(|| self.sweep_floor()).await?
+        };
+        if swept {
+            on_heap(|| self.rewrite_floor()).await?;
         }
-        on_heap(|| self.rewrite_floor()).await?;
         // The replies and period details kept for requests whose record wasn't held yet,
         // unless the payer's side waits (`Paykit::payer_waits`), as above; each record they
         // go into that is absent while its side isn't listed waits on its own. The messages
