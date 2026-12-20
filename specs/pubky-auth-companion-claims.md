@@ -40,9 +40,9 @@ The URL must also contain one valid 32-byte base64url-no-pad `secret` and one
 absolute HTTP(S) `relay` URL. Duplicate, missing, empty, or mismatched values
 are invalid.
 
-Dispatch enrollment uses the separate signer flow below. The generic
-helper's unsigned payload, capability selection and signup steps do not
-apply to it.
+Pubky Dispatch app approvals and renewals use the separate signer flow
+below. The generic helper's unsigned payload, capability selection and
+signup steps do not apply to them.
 
 ## Request-Bound Signature
 
@@ -97,10 +97,10 @@ POST, retains them across GETs and supports DELETE and acknowledgment
 status. Reject synchronous `/link` endpoints before delivery.
 
 The signer must already have a Homeserver account. It checks the signed
-app request against the sign-in (Dispatch wire 3.9). It delivers
+app request against the sign-in ([Dispatch wire 3.9]). It delivers
 `identity.json` to the Dispatch and publishes it on the Homeserver before
 releasing the approval. Encrypt the exact signed `ApprovedRequest::claim`
-bytes once as above (Dispatch wire 3.10). Never append another signature.
+bytes once as above ([Dispatch wire 3.10]). Never append another signature.
 
 ### Sending
 
@@ -111,59 +111,107 @@ integers are unsigned and big-endian.
 1. Let `size` be the encrypted body's byte length and `digest` its 32-byte
    BLAKE3 hash. Cut it into `count = ceil(size / 2048)` consecutive pieces.
    Only the last may be shorter. Each piece is the whole HTTP request body.
-2. Post piece `i`, numbered from zero, to the same relay on channel
+2. Post pieces with bounded concurrency. Post piece `i`, numbered from
+   zero, to the same relay on channel
    `base64url_no_pad(BLAKE3(UTF8("pubky-dispatch.v1.approval.part|") || decoded_auth_secret || digest || i[2]))`.
 3. After every piece succeeds, post the index on the original companion
    channel. Encrypt its 42 bytes with the same secretbox format and a fresh
    nonce. The plaintext contains `UTF8("PKA1")` at offsets `0..4`, `size`
    at `4..8`, `count` at `8..10` and `digest` at `10..42` (ends exclusive).
 
-Before posting, check the configured inbox capacity for the whole delivery,
-including the grant. A single message needs two slots. A split body needs
-`count + 2` for pieces, index and grant. The default of 100 outstanding
-messages per client network fits at most 98 pieces (200,704 bytes).
-The format limit of 1,048,576 bytes needs 514 slots. Exceeding the format
-limit is an invalid claim. Insufficient capacity is a delivery error.
-Other senders can share the quota. A successful size check reserves no room.
+Before posting, check the encrypted size against the format limit of
+1,048,576 bytes and the configured relay limits. A single message needs
+two slots. A split body needs `count + 2` for pieces, index and grant.
+The default `http-relay` 0.8.1 quota of 100 unacknowledged messages per
+IPv4 address or IPv6 /56 fits at most 98 pieces (200,704 bytes). The full
+format needs at least 514 free slots. The relay offers no reservation.
+Other senders can share this quota.
+
+Each message expires separately. Bound the time from first POST through
+grant delivery, including suspension, leaving time to fetch the earliest
+piece. For example, allow 60 seconds with the default 300-second retention
+and post up to six pieces at once. Check the window again before granting.
 
 Save the encrypted body with the pending request before posting. On retry
 of the same signed approval, repost all pieces from those exact bytes,
 including the original nonce, to refresh the same channels. A different
-approval requires fresh encryption. Bound the attempt from the first POST
-through the grant by the relay retention time, including suspension. Check
-again before granting. If delivery failed or the window elapsed, stop and
-repeat delivery before attempting a grant.
+approval requires a fresh random nonce. Never derive it from the request
+secret.
 
 Only after successful companion delivery, grant exactly
 `ApprovedRequest::caps` in request order, excluding declined paths. Record
 the attempt durably before sending. If the outcome is uncertain, check the
 requesting app and never retry the grant automatically.
 
+### If delivery stops
+
+Exceeding the format limit is an invalid claim. Insufficient relay capacity
+is a delivery error. If an upload fails, is cancelled or runs out of time,
+stop without granting. Do not repeat an oversized POST (413) unchanged.
+For quota or capacity errors (429 or 503), back off and honor `Retry-After`
+when present. A retry before granting must refresh the whole companion
+within a new window.
+
+On final abandonment before any grant attempt, stop all retries. If no
+other delivery can use these channels, the signer should make a bounded
+best effort to DELETE the original message or index and any pieces it
+attempted to post. A lost POST response can still mean a stored message.
+Uncleared messages can occupy slots until expiry. Never clean up this way
+when a grant may have gone out.
+
+Relay failure leaves the published `identity.json` in place. A newly
+listed app that never delivered its app record cannot renew. If delivery
+is impossible, offer the user revocation of that app. Revocation retires
+its App ID permanently. A new app request then needs fresh app keys.
+
 ### Reading and acknowledgment
 
-Limit the original channel response to 2,048 bytes while reading. Decrypt
-it once. A signed claim is at least 64 bytes. For shorter plaintext require
-the exact index length, `PKA1` prefix, `2048 < size <= 1048576` and the count
-implied by the size. Fetch pieces with bounded concurrency under one
-deadline. Enforce each piece's expected length while streaming, including
-the shorter last piece. Stop remaining reads on validation failure.
+Use one deadline for the original GET and all pieces. Limit the original
+channel response to 2,048 bytes while reading. Reject bodies shorter than
+40 bytes (24-byte nonce and 16-byte tag) before decrypting. Decrypt the
+original message once. A signed claim is at least 64 bytes. For shorter
+plaintext require the exact index length, `PKA1` prefix,
+`2048 < size <= 1048576` and the count implied by the size.
+
+Keep concurrent piece reads well below the relay's waiting limit (for
+example six reads against the default 100 waits per client network).
+Enforce each piece's expected length while streaming, including the
+shorter last piece. Stop remaining reads on validation failure.
 Concatenate in order, check the digest and decrypt the body as a signed
 claim. Never interpret the result as another index.
 
-Save the request before sign-in and the authenticated session or grant
-credential, including its issuer, as soon as received. While messages
-remain, a restart can reread the companion from the saved request. This
-cannot recover a grant already consumed by the sign-in listener. If that
-grant was lost before saving a usable credential or session, leave
-enrollment incomplete and explicitly reconnect with a new request. Never
-request another grant to retrieve pieces.
+An absent message holds a waiting slot until the long poll ends (default
+25 seconds). HTTP 408 ends this read as pending. After an index arrives,
+a piece that times out may be missing or expired. Back off on 429 or 503
+and honor `Retry-After`. Stop at the deadline. Retrying a read can recover
+stored messages after interruption but cannot recreate expired pieces.
 
-A GET timeout (HTTP 408) leaves the read pending. Missing, expired or mixed
-pieces cannot complete enrollment. Verify the signature with the authenticated
-issuer and check the original request and approval under Dispatch wire 3.10.
-Only after durable acceptance, acknowledge the pieces first and the original
-channel last. DELETE returning 404 counts as already gone. Retry a failed
-acknowledgment separately, without undoing acceptance or repeating installation.
+The one-shot rules in the [SDK](paykit-sdk.md#pubkysessionprovider) and
+[bindings](paykit-sdk-bindings.md#pubky-session-binding-shape) apply to
+the grant. Securely save the complete pending auth state, including the
+client proof-of-possession key, before handoff. The sign-in listener tries
+to acknowledge the grant as soon as it reads it. Save the authenticated
+session or usable credential and issuer immediately. Delete pending auth
+state on completion, expiry or abandonment. Losing a consumed grant before
+saving a usable session or credential requires a new auth request.
+
+Keep the Dispatch companion link separately in protected storage. Reads
+leave the single message, index and pieces available until acknowledgment
+or expiry. A restart can use that link to retry the companion read or
+acknowledgment. It cannot restore a consumed grant. Never request another
+grant to retrieve pieces. Delete the link after acknowledgment, expiry
+or abandonment.
+
+Missing, expired or mixed pieces cannot complete the app approval or
+renewal. Verify the signature with the authenticated issuer and check
+the original request and approval under [Dispatch wire 3.10]. Only after
+durable acceptance, acknowledge the single message or, for a split body,
+the pieces first and the original channel last. DELETE returning 404 counts
+as already gone. Retry a failed acknowledgment separately with a bounded
+wait, without undoing acceptance or repeating installation.
+
+[Dispatch wire 3.9]: https://github.com/pubky/pubky-dispatch/blob/9914f7c26195144c67d64940427d82adcdfcb811/spec/wire-format.md#39-app-request
+[Dispatch wire 3.10]: https://github.com/pubky/pubky-dispatch/blob/9914f7c26195144c67d64940427d82adcdfcb811/spec/wire-format.md#310-approval
 
 ## Approval Ordering And Errors
 
