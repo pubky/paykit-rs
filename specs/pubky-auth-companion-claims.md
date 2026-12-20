@@ -96,8 +96,11 @@ HTTP(S) inbox URL ending in `/inbox` or `/inbox/` that stores messages on
 POST, retains them across GETs and supports DELETE and acknowledgment
 status. Reject synchronous `/link` endpoints before delivery.
 
-The signer must already have a Homeserver account. It checks the signed
-app request against the sign-in ([Dispatch wire 3.9]). It delivers
+The signer must already have a Homeserver account. Before calling
+`Signer::approve` or publishing `identity.json`, validate the full Pubky
+`signin_grant` URL for the selected identity. If the URL names an expected
+signer (`spk`), that identity must match. Separately check the signed app
+request against the sign-in ([Dispatch wire 3.9]). The signer delivers
 `identity.json` to the Dispatch and publishes it on the Homeserver before
 releasing the approval. Encrypt the exact signed `ApprovedRequest::claim`
 bytes once as above ([Dispatch wire 3.10]). Never append another signature.
@@ -132,16 +135,28 @@ grant delivery, including suspension, leaving time to fetch the earliest
 piece. For example, allow 60 seconds with the default 300-second retention
 and post up to six pieces at once. Check the window again before granting.
 
-Save the encrypted body with the pending request before posting. On retry
-of the same signed approval, repost all pieces from those exact bytes,
+Save the encrypted body with the pending request before posting. Before
+retrying, reconcile the signer and check `Signer::approved` for the request
+hash. Require the same `claim` and `caps` before reusing the saved body.
+If the signer withholds or replaces the approval, stop without posting or
+granting, discard the saved body and follow the pre-grant cleanup below.
+An error checking the signer also stops delivery.
+
+For a retry of the same approval, repost all pieces from those exact bytes,
 including the original nonce, to refresh the same channels. A different
 approval requires a fresh random nonce. Never derive it from the request
 secret.
 
 Only after successful companion delivery, grant exactly
-`ApprovedRequest::caps` in request order, excluding declined paths. Record
-the attempt durably before sending. If the outcome is uncertain, check the
-requesting app and never retry the grant automatically.
+`ApprovedRequest::caps` in request order, excluding declined paths. If
+signer state can change during upload, repeat the same release check before
+granting. Record the attempt durably before sending. If the outcome is
+uncertain, check the requesting app and never retry the grant automatically.
+
+On confirmed grant delivery, record success durably, call
+`Signer::claim_delivered` for the request hash, then delete the pending
+request and saved body. After a restart with confirmation recorded, finish
+only that notification and cleanup. Never resend the approval or grant.
 
 ### If delivery stops
 
@@ -248,8 +263,10 @@ report an invalid local identity key before entering the protocol operation.
 
 For both flows, auth URLs, decoded secrets, local Pubky secret keys, signed
 claims, plaintext payloads, derived channel IDs and full relay channel URLs
-are sensitive and must stay out of logs and error messages. Configure
-network deadlines on the Pubky client within the delivery window.
+are sensitive and must stay out of logs and error messages. Suppress or
+redact dependency diagnostics too, including relay URLs logged by the Pubky
+SDK. Configure network deadlines on the Pubky client within the delivery
+window.
 
 ## Bitkit Watch-Only Account Example
 
