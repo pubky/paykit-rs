@@ -962,10 +962,11 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
     // Paykit wire 5.6, Rewriting the floor: the loss bound is the later of every end of a
     // window kept plus the tolerance and the declaration plus the widest window, whatever
     // raised the window. The wallet followed a first loss and keeps a bound. Restored after
-    // a second loss, on a fresh device or in place over the installation, every window it
-    // keeps then raises the bound with it.
+    // a second loss, on a fresh device or in place over the installation, from a backup
+    // taken before that loss or after the wallet moved to its generation but before its
+    // registration measured the loss, every window it keeps then raises the bound with it.
     let mut failures = Vec::new();
-    for in_place in [false, true] {
+    for (in_place, moved) in [(false, false), (true, false), (false, true), (true, true)] {
         let w = World::new();
         let storage = store();
         let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
@@ -973,10 +974,14 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
         declare_loss(&w);
         follow_loss(&mut wallet).await;
         assert!(bound_kept(&wallet).await.is_some());
-        let backup = wallet.backup().await.unwrap();
-        drop(wallet);
+        let mut backup = wallet.backup().await.unwrap();
         w.clock.advance_ms(10 * 60_000);
         declare_second_loss(&w);
+        if moved {
+            wallet.app_mut().refresh_identity().await.unwrap();
+            backup = wallet.backup().await.unwrap();
+        }
+        drop(wallet);
         let mut restored = Box::pin(Paykit::restore(
             w.env(
                 &w.alice,
@@ -994,13 +999,17 @@ async fn test_floor_rewrite_bound_kept_never_below_the_window_kept() {
         .await
         .unwrap();
         if let Err(failure) = bound_covers_the_window(&restored).await {
-            failures.push(format!("in place {in_place}, restored: {failure}"));
+            failures.push(format!(
+                "in place {in_place}, moved {moved}, restored: {failure}"
+            ));
         }
         for step in 0..4 {
             let _ = restored.receive(None).await;
             crate::common::finish_listing(&mut restored).await;
             if let Err(failure) = bound_covers_the_window(&restored).await {
-                failures.push(format!("in place {in_place}, receive {step}: {failure}"));
+                failures.push(format!(
+                    "in place {in_place}, moved {moved}, receive {step}: {failure}"
+                ));
             }
         }
     }
@@ -1751,6 +1760,77 @@ async fn test_floor_rewrite_lower_write_after_a_loss_not_named_and_rewritten() {
         floor.is_some_and(|floor| floor >= high),
         "{floor:?} below {high}"
     );
+}
+
+#[tokio::test]
+async fn test_floor_rewrite_lower_write_after_a_restore_named_in_continuous_history() {
+    // Paykit wire 5.6, Seen floor and permanence: after a loss, the wallet sees a floor
+    // written in the new generation. What it has seen, the generation included, comes back
+    // with its backup. Restored on a fresh device or in place, with no loss since that floor,
+    // it refuses the phone's lower write, above the loss bound, in the first receive after
+    // the restore, and names it.
+    let mut failures = Vec::new();
+    for in_place in [false, true] {
+        let w = World::new();
+        let storage = store();
+        let mut wallet = w.wallet_on("wallet", Arc::clone(&storage)).await;
+        let mut phone = w.wallet("phone").await;
+        w.clock.advance_ms(60_000);
+        declare_loss(&w);
+        let bound = follow_loss(&mut phone).await + CLOCK_TOLERANCE_MS;
+        follow_loss(&mut wallet).await;
+        let high = w.clock.now_ms() + 2 * 3_600_000;
+        assert!(bound + 3_600_000 < high);
+        phone
+            .app_mut()
+            .put_record(
+                &floor_record(&w),
+                &paykit_lib::records::BlockFloorRecord::new(high)
+                    .to_json()
+                    .unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        wallet.receive(None).await.unwrap();
+        assert_eq!(floor_seen_kept(&wallet).await, Some(high));
+        let backup = wallet.backup().await.unwrap();
+        drop(wallet);
+        let mut restored = Box::pin(Paykit::restore(
+            w.env(
+                &w.alice,
+                if in_place {
+                    Arc::clone(&storage)
+                } else {
+                    store()
+                },
+            ),
+            PaykitConfig::default(),
+            &backup,
+            Arc::clone(&w.rail) as Arc<dyn Rail>,
+            w.timer(),
+        ))
+        .await
+        .unwrap();
+        phone
+            .app_mut()
+            .put_record(
+                &floor_record(&w),
+                &paykit_lib::records::BlockFloorRecord::new(high - 3_600_000)
+                    .to_json()
+                    .unwrap(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        let _ = restored.receive(None).await;
+        let key = restored.app().record_key(&floor_record(&w)).unwrap();
+        let flagged = restored.app().flagged_writes().await.unwrap();
+        if !flagged.iter().any(|write| write.key == key) {
+            failures.push(format!("in place {in_place}: {flagged:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]
