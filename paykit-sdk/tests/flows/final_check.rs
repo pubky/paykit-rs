@@ -54,6 +54,8 @@ struct HookedStore {
     history_hook: Mutex<Option<Hook>>,
     seen_read_hook: Mutex<Option<Hook>>,
     pass_write_hook: Mutex<Option<Hook>>,
+    fail_after_this: std::sync::atomic::AtomicBool,
+    fail_next: std::sync::atomic::AtomicBool,
     journal_limits: Mutex<Option<bool>>,
     fail_read_limits: std::sync::atomic::AtomicBool,
     watching: std::sync::atomic::AtomicBool,
@@ -145,6 +147,12 @@ impl HookedStore {
     /// read limits, before it applies.
     fn on_pass_write(&self, hook: Hook) {
         *self.pass_write_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Fail the commit after the one being made, applying nothing of it.
+    fn fail_the_commit_after_this(&self) {
+        self.fail_after_this
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the journal entry last written holds read limits; `None` before any.
@@ -251,6 +259,12 @@ impl HookedStore {
         >,
     ) -> Result<pubky_dispatch_client::store::CommitOutcome, pubky_dispatch_client::error::StoreError>
     {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable);
+        }
         const SIGNED: &[u8] = b"\"acceptance_msg_id\":\"";
         const PAYING: &[u8] = b"\"stage\":\"paying\"";
         let journals = |marker: &[u8]| {
@@ -366,6 +380,13 @@ impl HookedStore {
         }
         if journaled {
             *self.journal_limits.lock().unwrap() = Some(keeps_limits);
+        }
+        if self
+            .fail_after_this
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.fail_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if self.watching.load(std::sync::atomic::Ordering::SeqCst) {
             let at = self
@@ -6428,17 +6449,24 @@ async fn longer_window_on_reads(
 
 #[tokio::test]
 async fn test_final_check_funding_not_bound_by_a_pass_the_late_dispatch_answer_discards() {
-    funding_after_a_late_dispatch_answer(During::Judging).await;
+    funding_after_a_late_dispatch_answer(During::Judging, false).await;
 }
 
 #[tokio::test]
 async fn test_final_check_funding_not_bound_by_a_pass_the_dispatch_answers_in_its_write() {
-    funding_after_a_late_dispatch_answer(During::Write).await;
+    funding_after_a_late_dispatch_answer(During::Write, false).await;
+}
+
+#[tokio::test]
+async fn test_final_check_pass_ended_by_an_error_after_its_write_gives_back_its_limits() {
+    funding_after_a_late_dispatch_answer(During::Write, true).await;
 }
 
 /// The late Dispatch answer closing the earlier certificate's renewal comes `during` a pass
-/// of the funding check's read.
-async fn funding_after_a_late_dispatch_answer(during: During) {
+/// of the funding check's read. With `fail_after_write`, the commit after the pass's write
+/// fails: the funding ends with that error, and the journal holds the limits it held before
+/// the pass, none.
+async fn funding_after_a_late_dispatch_answer(during: During, fail_after_write: bool) {
     // Bob's shop is renewed: its new certificate is listed, the earlier one still open.
     // Alice's staged payment, which she confirmed, is planned on the shop's record under the
     // new certificate, which runs for a day. Bob then publishes the same payload under the
@@ -6508,6 +6536,7 @@ async fn funding_after_a_late_dispatch_answer(during: During) {
     let judged = Arc::clone(&store);
     let release = Arc::clone(&slow);
     reads.on_record(Box::new(move || {
+        let failing = Arc::clone(&judged);
         arm(
             &judged,
             during,
@@ -6516,6 +6545,9 @@ async fn funding_after_a_late_dispatch_answer(during: During) {
                 let now = world.clock.now_ms();
                 serve_shop_under(&world, &renewed, now, Some(now + 2 * DAY_MS));
                 release.release();
+                if fail_after_write {
+                    failing.fail_the_commit_after_this();
+                }
             }),
         );
     }));
@@ -6524,6 +6556,12 @@ async fn funding_after_a_late_dispatch_answer(during: During) {
         w.clock.now_ms() > funded_at + 30_000,
         "{during:?}: {funded:?}"
     );
+    if fail_after_write {
+        assert!(funded.is_err(), "{funded:?}");
+        assert_eq!(store.journal_limits(), Some(false), "{funded:?}");
+        assert!(w.rail.all_executions().is_empty());
+        return;
+    }
     assert!(funded.is_ok(), "{funded:?}");
     assert_eq!(w.rail.pay_calls(&attempt_id), 1, "{funded:?}");
 }

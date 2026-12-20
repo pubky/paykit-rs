@@ -644,7 +644,9 @@ impl Paykit {
     /// whatever that record's time, in the commit that keeps its records seen
     /// ([`ReadBind`]); a pass discarded binds nothing. At return, the limits bound are
     /// those of a pass that was valid at a moment after its last commit; a pass found
-    /// invalid leaves the limits as they were before it.
+    /// invalid, or ended by an error after its write, leaves the entry's limits as they were
+    /// before it, in memory always and in the journal unless that write fails too, which
+    /// leaves the pass's tighter limits there until the entry is next journaled.
     pub(crate) async fn public_records(
         &mut self,
         payee: &[u8; 32],
@@ -758,42 +760,58 @@ impl Paykit {
                 // were judged under, as `current` compares its hash (Paykit spec 4, 7.2).
                 let judged_by = kept.then_some((&identity.doc, now));
                 let prior = bind.as_deref().map(|bind| bind.entry.read_limits);
-                self.keep_pass(writes, judged_by, bind.as_deref_mut())
-                    .await?;
-                if kept {
+                let written = self.keep_pass(writes, judged_by, bind.as_deref_mut()).await;
+                // Every exit from here but the return of a pass checked again gives the
+                // entry back `prior`: in memory first, which can't fail, then in the journal.
+                let refused = match written {
+                    Err(error) => Err(error),
+                    Ok(()) if !kept => Ok(None),
                     // The write awaited: a Dispatch answer or the end of the observation may
                     // have come during it. The pass is checked again after it, with nothing
                     // awaited between this check and the return; found invalid now, it gives
                     // back the limits it bound and the read goes on as for any pass discarded.
-                    let answered = match self.take_kept_lookup(payee).await? {
-                        Ok(answered) => answered,
-                        Err(refusal) => {
-                            self.restore_limits(bind.as_deref_mut(), prior).await?;
-                            return Ok(Err(refusal));
+                    Ok(()) => match self.take_kept_lookup(payee).await {
+                        Err(error) => Err(error),
+                        Ok(Err(refusal)) => Ok(Some(refusal)),
+                        Ok(Ok(answered)) => {
+                            if let Some(answered) = answered {
+                                identity = answered;
+                            }
+                            let checked_at = self.now();
+                            if observed.current(&identity, checked_at)
+                                && payee_copy_usable(
+                                    checked_at,
+                                    &identity,
+                                    Need::DispatchCopy,
+                                    by,
+                                    confirmed,
+                                )
+                            {
+                                match records
+                                    .iter()
+                                    .map(|r| r.record.signed().doc_hash())
+                                    .collect::<std::result::Result<_, _>>()
+                                {
+                                    Ok(offered) => {
+                                        observed.offered = offered;
+                                        self.last_public_read = Some(observed);
+                                        return Ok(Ok((identity, records)));
+                                    }
+                                    Err(error) => Err(PaykitError::from(error)),
+                                }
+                            } else {
+                                Ok(None)
+                            }
                         }
-                    };
-                    if let Some(answered) = answered {
-                        identity = answered;
-                    }
-                    let checked_at = self.now();
-                    if observed.current(&identity, checked_at)
-                        && payee_copy_usable(
-                            checked_at,
-                            &identity,
-                            Need::DispatchCopy,
-                            by,
-                            confirmed,
-                        )
-                    {
-                        observed.offered = records
-                            .iter()
-                            .map(|r| r.record.signed().doc_hash())
-                            .collect::<std::result::Result<_, _>>()?;
-                        self.last_public_read = Some(observed);
-                        return Ok(Ok((identity, records)));
-                    }
-                    self.restore_limits(bind.as_deref_mut(), prior).await?;
+                    },
+                };
+                let restored = self.restore_limits(bind.as_deref_mut(), prior).await;
+                // The first error is the one told.
+                if let Some(refusal) = refused? {
+                    restored?;
+                    return Ok(Err(refusal));
                 }
+                restored?;
                 failures.truncate(start);
             }
             if refreshes == MAX_REFRESHES {
@@ -1035,8 +1053,10 @@ impl Paykit {
         Ok(usable_records)
     }
 
-    /// Give the entry in `bind` back the read limits `prior` it held before a pass found
-    /// invalid after its write, journaling it again when it is journaled and they changed.
+    /// Give the entry in `bind` back the read limits `prior` it held before a pass not
+    /// returned: in memory first, then journaling it again when it is journaled and they
+    /// changed. When that write fails, the journal may keep the pass's tighter limits until
+    /// the entry is next journaled, the strict side.
     async fn restore_limits(
         &mut self,
         bind: Option<&mut ReadBind<'_>>,
