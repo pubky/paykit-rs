@@ -2750,21 +2750,6 @@ impl Paykit {
         if body.is_recurring() {
             return Err(Refusal::Recurring.into());
         }
-        // No automatic one-time payment while the block floor needs rewriting (Paykit wire
-        // 5.6, Rewriting the floor).
-        // Nor of one an own write of the floor settled as dated before it, which the floor holds
-        // for good ([`Paykit::floor_settled`]): refused before any journal entry or claim.
-        if by == Initiator::Automatic {
-            if self.floor_settled(&stored).await? {
-                return Err(
-                    Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
-                );
-            }
-            let floor = self.shared_floor().await?;
-            if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
-                return Err(AutomaticHold::Floor(floor).refusal().into());
-            }
-        }
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -2782,6 +2767,22 @@ impl Paykit {
         let obligation = self.obligation(&request.payee, &request.request_hash, 0);
         if self.obligation_seen_paid(&obligation).await? {
             return Err(Refusal::AlreadyPaid.into());
+        }
+        // No automatic one-time payment while the block floor needs rewriting (Paykit wire
+        // 5.6, Rewriting the floor), nor of one an own write of the floor settled as dated
+        // before it, which the floor holds for good ([`Paykit::floor_settled`]). Refused after
+        // the terminal refusals, which answer first as in `wait_ended` and `requests()`, and
+        // before any journal entry, claim or reservation.
+        if by == Initiator::Automatic {
+            if self.floor_settled(&stored).await? {
+                return Err(
+                    Refusal::HeldForUser(crate::HeldForUserReason::HeldFromAutomatic).into(),
+                );
+            }
+            let floor = self.shared_floor().await?;
+            if matches!(floor, crate::floor::SharedFloor::Rewrite(_)) {
+                return Err(AutomaticHold::Floor(floor).refusal().into());
+            }
         }
         // Held after a restore: paid only once the user has seen the payee may have
         // cancelled it, which ends the hold (Paykit spec 7.2, "What a restore loses").

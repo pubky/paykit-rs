@@ -827,6 +827,12 @@ pub struct Paykit {
     /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
     /// floor).
+    /// Whether the continuity copy of what this app has seen of the floor may hold what a
+    /// read told it of a commit that never applied: set before every client read, cleared
+    /// once the read ends well or the copy started again from what the app keeps
+    /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
+    /// leaves it set, and the next read starts the copy again first.
+    pub(crate) floor_seen_unsettled: bool,
     pub(crate) floor_rewrite_due: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
@@ -923,6 +929,7 @@ impl Paykit {
             identity_told: Vec::new(),
             raise_unwritten: false,
             floor_rewrite_due: false,
+            floor_seen_unsettled: false,
             lists_read_this_pass: false,
             raise_tried_in_read: false,
             raise_clock_seen: std::sync::atomic::AtomicU64::new(0),
@@ -1640,14 +1647,21 @@ impl Paykit {
         let paused_before = on_heap(|| self.paused_records()).await?;
         // Whether the client may list at this read's start ([`Paykit::records_listed`]).
         let keys_held_before = self.holds_scope_keys();
+        // A read that failed or was dropped before may have told the copy of a commit that
+        // never applied: it starts again from what the app keeps before this read judges
+        // with it, and this read's failure is the call's if that can't be read.
+        if self.floor_seen_unsettled {
+            self.start_floor_seen().await?;
+        }
+        self.floor_seen_unsettled = true;
         self.sync_continuity();
         let received = Box::pin(self.app.receive(wait)).await;
         // A read that ends well committed every write `observe_record` told the continuity
-        // copy of, and kept the floor after it; one that fails may have told one its commit
-        // never applied, or stopped before the floor was kept, so the copy starts again from
-        // what the app keeps. A store that fails that read too leaves the copy as it was.
-        if received.is_err() {
-            let _ = self.start_floor_seen().await;
+        // copy of; one that fails may have told one its commit never applied, so the copy
+        // starts again from what the app keeps, now or, if that read fails too, before the
+        // next read.
+        if received.is_ok() || self.start_floor_seen().await.is_ok() {
+            self.floor_seen_unsettled = false;
         }
         self.sync_continuity();
         // A read that stopped before any page got no response to observe (Paykit spec 8.1).
@@ -2064,6 +2078,9 @@ impl Paykit {
             self.remember_read(summary);
         }
         self.send_outbox().await?;
+        // A kept own floor write the outbox's resends ended unapplied leaves its marker; it is
+        // cleared here, as the client no longer keeps the batch ([`Paykit::floor_write_is_kept`]).
+        self.floor_write_is_kept().await?;
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;

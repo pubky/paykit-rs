@@ -7225,6 +7225,213 @@ async fn test_blocked_return_unblock_retries_a_floor_write_another_app_won() {
     );
 }
 
+/// Make the next `n` writes to the Dispatch meet `409 conflict`.
+fn conflict_next(w: &World, n: usize) {
+    for _ in 0..n {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
+}
+
+/// Leave the next write to the Dispatch unanswered, so the client keeps its batch.
+fn unanswer_next(w: &World) {
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Unanswered {
+            path: "/ops".into(),
+            after: 0,
+        });
+}
+
+/// Whether `request` is shown held for payment by hand only, and what an automatic payment
+/// of it gives.
+async fn automatic_outcome(
+    wallet: &mut Paykit,
+    request: &paykit_sdk::RequestRef,
+) -> (
+    bool,
+    std::result::Result<paykit_sdk::PayOutcome, paykit_sdk::PaykitError>,
+) {
+    let manual_only = request_view(wallet, request).await.manual_only;
+    let paid = wallet
+        .pay_request_automatically(request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    (manual_only, paid)
+}
+
+#[tokio::test]
+async fn test_blocked_return_refused_unblock_raise_leaves_later_requests_automatic() {
+    // Paykit wire 5.6, Raising and Rewriting the floor: the wallet's unblock meets
+    // `409 conflict` on its raise and on the retry, so the unblock is refused and no floor is
+    // written. The next own write of the floor, a second unblock, is accepted, and a request
+    // dated past the floor it wrote, arriving at the next receive, is paid automatically.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    conflict_next(&w, 2);
+    let refused = wallet.unblock(&w.carol_id()).await;
+    let again = wallet.unblock(&w.carol_id()).await;
+    // Past the floor the second unblock raised, and its tolerance.
+    let floor = shared_floor(&wallet).await.unwrap_or(0);
+    w.clock.advance_ms(
+        floor.saturating_sub(w.clock.now_ms())
+            + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
+            + 1_000,
+    );
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let (manual_only, paid) = automatic_outcome(&mut wallet, &later).await;
+    assert!(
+        refused.is_err() && again.is_ok() && !manual_only && paid.is_ok(),
+        "refused {refused:?}, again {again:?}, manual_only {manual_only}, {paid:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_rewrite_another_app_won_leaves_later_requests_automatic() {
+    // Paykit wire 5.6, Rewriting the floor: a floor that doesn't read needs rewriting. The
+    // wallet's rewrite meets `409 conflict`, and the phone's rewrite is the one that goes.
+    // A request dated past that floor and its tolerance, arriving at the wallet's next
+    // receive, is paid automatically.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    conflict_next(&w, 1);
+    let _ = wallet.receive(None).await;
+    phone.receive(None).await.unwrap();
+    let floor = shared_floor(&phone).await.expect("the phone's rewrite");
+    w.clock.advance_ms(
+        floor.saturating_sub(w.clock.now_ms())
+            + pubky_dispatch_core::records::CLOCK_TOLERANCE_MS
+            + 1_000,
+    );
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let (manual_only, paid) = automatic_outcome(&mut wallet, &later).await;
+    assert!(
+        !manual_only && paid.is_ok(),
+        "manual_only {manual_only}, {paid:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_kept_floor_write_refused_later_leaves_requests_automatic() {
+    // Paykit wire 5.6, Raising: the wallet's unblock goes unanswered, so the client keeps its
+    // raise. The client sends it again and it meets `409 conflict`, ending it unapplied: in
+    // the same receive as a new request, or in a flush before the request's receive. Either
+    // way the request is paid automatically, and the next own write of the floor is accepted.
+    let mut failures = Vec::new();
+    for in_flush in [false, true] {
+        let w = World::new();
+        let mut wallet = contacts_wallet(&w, store()).await;
+        let mut shop = w.shop().await;
+        request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+        wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        unanswer_next(&w);
+        let kept = wallet.unblock(&w.carol_id()).await;
+        conflict_next(&w, 1);
+        if in_flush {
+            let _ = wallet.flush().await;
+        }
+        let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+        let _ = wallet.receive(None).await;
+        let _ = wallet.receive(None).await;
+        let (manual_only, paid) = automatic_outcome(&mut wallet, &later).await;
+        // Carol is still denied: the unblock's raise never applied.
+        let next = wallet.unblock(&w.carol_id()).await;
+        if manual_only || paid.is_err() || next.is_err() {
+            failures.push(format!(
+                "in flush {in_flush}: kept {kept:?}, manual_only {manual_only}, {paid:?}, \
+                 next {next:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settled() {
+    // Paykit wire 5.6, Rewriting the floor: the wallet's unblock goes unanswered, so the
+    // client keeps its raise, built before a later request opened. The request is held from
+    // automatic payment while the raise is kept, and once the raise applies it is marked for
+    // payment by hand: the raise must not answer its check.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    unanswer_next(&w);
+    let kept = wallet.unblock(&w.carol_id()).await;
+    let later = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    unanswer_next(&w);
+    let _ = wallet.receive(None).await;
+    let still_kept = wallet
+        .app()
+        .protocol_get("paykit", b"fb")
+        .await
+        .unwrap()
+        .is_some();
+    let held = wallet
+        .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    let manual_only = request_view(&wallet, &later).await.manual_only;
+    assert!(
+        still_kept && held.is_err() && manual_only && w.rail.all_executions().is_empty(),
+        "kept {kept:?}, still kept {still_kept}, {held:?}, manual_only {manual_only}"
+    );
+}
+
+#[tokio::test]
+async fn test_blocked_return_terminal_refusal_answers_before_the_floor_hold() {
+    // Paykit spec 8.1; Paykit wire 5.6, Rewriting the floor: a rejected request an own floor
+    // write also settled as dated before the floor is refused for its rejection, as the
+    // request list and an automatic wait answer, not for the floor.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    wallet.reject_request(&request, None).await.unwrap();
+    crate::common::put_floor_note(&mut wallet, "fh/", &request).await;
+    let refused = wallet
+        .pay_request_automatically(&request, paykit_sdk::PayOptions::default())
+        .await
+        .outcome;
+    assert!(
+        matches!(
+            refused,
+            Err(paykit_sdk::PaykitError::Refused(
+                paykit_sdk::Refusal::Rejected
+            ))
+        ),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_blocked_return_lower_write_refused_holds_the_handoff_read() {
     // Paykit wire 5.6, Final handoff authorization: the client's answer to the read before

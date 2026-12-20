@@ -1403,22 +1403,58 @@ impl Paykit {
             return Ok(false);
         }
         let record_key = self.request_record_key(stored)?;
+        // One opened while an own floor write was kept is held until the check after a read
+        // learns what became of that write ([`Paykit::resolve_floor_waits`]).
         Ok(self
             .local_get::<bool>(&key::floor_held(&record_key))
             .await?
-            .is_some())
+            .is_some()
+            || self
+                .local_get::<[u8; 16]>(&key::floor_waits(&record_key))
+                .await?
+                .is_some())
     }
 
-    /// The record keys an own write of the floor settled (`fh/`), read once for a list.
+    /// The record keys an own write of the floor settled (`fh/`), or opened while one was
+    /// kept (`fw/`), read once for a list.
     async fn floor_settled_records(&self) -> Result<std::collections::BTreeSet<[u8; 32]>> {
-        self.local_scan::<bool>(key::FLOOR_HELD)
-            .await?
-            .into_iter()
-            .map(|(rest, _)| {
+        let held = self.local_scan::<bool>(key::FLOOR_HELD).await?;
+        let waits = self.local_scan::<[u8; 16]>(key::FLOOR_WAITS).await?;
+        held.into_iter()
+            .map(|(rest, _)| rest)
+            .chain(waits.into_iter().map(|(rest, _)| rest))
+            .map(|rest| {
                 pubky_dispatch_core::enc::unb64_array::<32>(&rest)
                     .map_err(|_| crate::error::PaykitError::corrupt())
             })
             .collect()
+    }
+
+    /// Ask the client what became of the own floor write each record opened while it was kept
+    /// waits on (`fw/`), and move the note as that answers (Paykit wire 5.6, Rewriting the
+    /// floor): applied, the write may have answered the record's check, so it is settled as
+    /// dated before the floor (`fh/`); refused, dropped or no longer known, as after a
+    /// restore, the write never applied, and the record is checked against the floor as it is
+    /// (`fo/`); still kept, it waits. The answer comes from the client's kept batch, never
+    /// from the marker the receive step read.
+    pub(crate) async fn resolve_floor_waits(&mut self) -> Result<()> {
+        let waits = self.local_scan::<[u8; 16]>(key::FLOOR_WAITS).await?;
+        if waits.is_empty() {
+            return Ok(());
+        }
+        let mut tx = Tx::default();
+        for (rest, batch) in waits {
+            let next = match self.app.kept_batch(batch).await? {
+                Some(pubky_dispatch_client::app::KeptBatchStatus::Kept { .. }) => continue,
+                Some(pubky_dispatch_client::app::KeptBatchStatus::Applied { .. }) => {
+                    key::FLOOR_HELD
+                }
+                _ => key::FLOOR_OPENED,
+            };
+            tx.delete(&format!("{}{rest}", key::FLOOR_WAITS));
+            tx.put(&format!("{next}{rest}"), &true)?;
+        }
+        self.local_commit(tx).await
     }
 
     /// The key of the payer's record of `stored`, a request.
@@ -1446,6 +1482,11 @@ impl Paykit {
     /// A store failure, the client's alarm, or the rollback alarm for a floor seen live that
     /// reads absent with no provider loss.
     pub(crate) async fn floor_read_now(&mut self) -> Result<Option<Option<SharedRecord>>> {
+        // A copy a failed or dropped read may have left is started again first.
+        if self.floor_seen_unsettled {
+            self.start_floor_seen().await?;
+            self.floor_seen_unsettled = false;
+        }
         self.keep_held_floor().await?;
         let read = match self
             .app
@@ -1632,6 +1673,14 @@ impl Paykit {
     /// [`Refusal::NotNow`] while the floor can't be read; the rollback alarm for a floor
     /// deleted or unlawfully absent; the client's errors.
     async fn floor_batch(&mut self, to_ms: Option<u64>) -> Result<Option<OpBatch>> {
+        // One own floor write at a time: while the client keeps one, the floor waits for it;
+        // a marker whose batch has ended is cleared here, so the next write's marker is free
+        // ([`Paykit::floor_write_is_kept`]). The records opened while the last one was kept
+        // learn what became of it before this write settles the waiting ones.
+        if self.floor_write_is_kept().await? {
+            return Err(unreadable_floor());
+        }
+        self.resolve_floor_waits().await?;
         let (shared, at_dispatch) = self.floor_for_write(to_ms).await?;
         let target = floor_target(&self.identity());
         let key = self.app.record_key(&target)?;
@@ -1708,6 +1757,9 @@ impl Paykit {
             // earlier write.
             Ok(_) => self.keep_held_floor().await,
             Err(error) => {
+                // A batch that ended unapplied leaves its marker, which only an applied batch
+                // deletes: it is cleared here, and one the client still keeps stays.
+                self.floor_write_is_kept().await?;
                 if error.code() == Some(ErrorCode::Conflict) {
                     let target = floor_target(&self.identity());
                     if let Some(read) = self.app.read_record(&target).await? {
@@ -1726,8 +1778,14 @@ impl Paykit {
             .ok_or_else(unreadable_floor)
     }
 
-    /// An unanswered raise still owns its applied-only local writes. A new list read
-    /// waits for the client to settle them before preparing another snapshot.
+    /// Whether an own write of the floor is kept now, from what the client holds: the kept
+    /// batch under the ID the marker (`fb`) stores. The client deletes the marker only with a
+    /// batch that applies, so a marker whose batch ended any other way, refused or dropped, is
+    /// cleared here as part of answering. Every reader of the marker outside the receive step
+    /// asks this; the receive step, which can't reach the client's kept batches, notes the ID
+    /// for the check after the read to ask ([`Paykit::resolve_floor_waits`]). An unanswered
+    /// raise still owns its applied-only local writes: a new list read waits for the client
+    /// to settle them before preparing another snapshot.
     pub(crate) async fn floor_write_is_kept(&mut self) -> Result<bool> {
         let Some(id) = self.local_get::<[u8; 16]>(key::FLOOR_BATCH).await? else {
             return Ok(false);
@@ -1848,8 +1906,12 @@ impl Paykit {
                     self.note_raise_unwritten().await?;
                 }
             }
-            // A batch the client keeps is retried by the client: nothing waits on a try.
-            Err(error) if error.code() == Some(ErrorCode::Conflict) => {}
+            // A rewrite the client keeps, whatever kept it (no answer, a failed send, or a
+            // conflict answered to a batch it keeps), is sent again by the client. Nothing
+            // waits on a try and the receive goes on; while it is kept, its marker holds the
+            // next own write of the floor, and the records opened meanwhile wait on what
+            // becomes of it ([`Paykit::resolve_floor_waits`]).
+            Err(error) if error.kept_batch().is_some() => {}
             Err(error) => return Err(error),
         }
         self.settle_raise_waiting().await
@@ -1868,6 +1930,7 @@ impl Paykit {
     /// [`Paykit::settle_floor_checks`]) is marked whatever the floor reads now.
     pub(crate) async fn sweep_floor(&mut self) -> Result<()> {
         self.require_first_read()?;
+        self.resolve_floor_waits().await?;
         let opened = self.local_scan::<bool>(key::FLOOR_OPENED).await?;
         let settled = self.local_scan::<bool>(key::FLOOR_HELD).await?;
         // A floor that needs rewriting marks every open one-time request; an unknown one

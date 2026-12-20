@@ -1280,6 +1280,13 @@ pub(crate) fn restore_paykit_layer(
                 writes.push(LocalWrite::Put { key, value });
                 continue;
             }
+            // Its batch isn't carried by the restore, which the check after the read takes
+            // as a batch that never applied: the record is checked against the floor.
+            StateKey::FloorWaits(_) => {
+                state::restored::<[u8; 16]>(&key, &value, &binder).map_err(|_| unread())?;
+                writes.push(LocalWrite::Put { key, value });
+                continue;
+            }
             // The index of the limit on requests not yet accepted is the records': the
             // restore's listing, which comes before any request is judged, observes every
             // record again (`open_requests.rs`).
@@ -2176,13 +2183,17 @@ pub(crate) fn restore_paykit_layer(
     // The installation's records waiting for their check against the floor, or settled as
     // dated before it, are kept beside the backup's, as the backup's are: a note taken after
     // the backup still holds its request.
-    for prefix in [key::FLOOR_OPENED, key::FLOOR_HELD] {
+    for prefix in [key::FLOOR_OPENED, key::FLOOR_HELD, key::FLOOR_WAITS] {
         for (key, value) in restoring
             .previous_local_scan(prefix.as_bytes())
             .map_err(|_| "the installation's floor checks cannot be read")?
         {
-            state::restored::<bool>(&key, &value, &binder)
-                .map_err(|_| "the installation's floor checks cannot be read")?;
+            let read = if prefix == key::FLOOR_WAITS {
+                state::restored::<[u8; 16]>(&key, &value, &binder).map(|_| ())
+            } else {
+                state::restored::<bool>(&key, &value, &binder).map(|_| ())
+            };
+            read.map_err(|_| "the installation's floor checks cannot be read")?;
             writes.push(LocalWrite::Put { key, value });
         }
     }
