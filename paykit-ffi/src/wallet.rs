@@ -338,7 +338,9 @@ impl WalletHost {
                 // Neither set loads: the first refusal says why.
                 .map_err(|error| if is_usage(&error) { refused } else { error })?;
                 if app.app().reconcile_mode() {
-                    crate::reconcile::withdraw_swap_commits(&mut app).await?;
+                    // Only the commits a restore held: reconcile mode also follows a feed gap or a
+                    // provider loss with no restore, whose commits Section 9.3 keeps.
+                    crate::reconcile::withdraw_swap_commits(&mut app, false).await?;
                 }
                 Ok(app)
             }

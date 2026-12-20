@@ -40,6 +40,7 @@ mod review;
 mod runtime;
 mod self_enroll;
 mod store;
+mod swap;
 mod wallet;
 // A group's module may export nothing yet; the allow stays, so binding a group never edits this file.
 #[allow(unused_imports)]
@@ -85,6 +86,7 @@ pub use restore::*;
 pub use review::*;
 pub use self_enroll::*;
 pub use store::*;
+pub use swap::*;
 pub use wallet::*;
 uniffi::setup_scaffolding!();
 #[cfg(test)]

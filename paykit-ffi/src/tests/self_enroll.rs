@@ -333,8 +333,16 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     assert_eq!(held, requests);
     assert_eq!(queued, requests);
     assert!(!queued.contains(&commit));
-    // A load while the app reconciles withdraws a commit the restore left, as one would be
-    // if the restore stopped before its withdrawal.
+    // A wallet that reconciles commits to no new swap (Section 9.3).
+    let refused = restored
+        .swap_commit("provider".into(), "{}".into(), "{}".into(), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(error) if format!("{error:?}").contains("client_not_now")),
+        "{refused:?}"
+    );
+    // A load while the app reconciles withdraws only the commits the restore held: one
+    // queued since, as after a feed gap or a provider loss with no restore, stays.
     let left = restored
         .with_wallet(move |app| {
             Box::pin(async move {
@@ -352,14 +360,16 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     restored.shutdown().await?;
     let restored = restored_host.load(app_id.clone()).await?;
     let (held, queued) = swap_messages(&restored).await?;
-    assert!(!queued.contains(&left), "{queued:?}");
+    assert!(queued.contains(&left), "{queued:?}");
     assert_eq!(held, requests);
     restored.end_swap_reconciliation().await?;
     assert!(!restored.restore_state().await?.reconciling);
     // Section 9.3: the requests are released.
     let (held, queued) = swap_messages(&restored).await?;
     assert!(held.is_empty(), "{held:?}");
-    assert_eq!(queued, requests);
+    let mut owed = vec![status.clone(), list.clone(), left.clone()];
+    owed.sort();
+    assert_eq!(queued, owed);
     // Outside reconcile mode it changes nothing: a commit queued now stays queued.
     let later = restored
         .with_wallet(move |app| {
