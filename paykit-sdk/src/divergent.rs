@@ -247,7 +247,7 @@ impl DivergentMark {
     }
 
     /// The mark's collection; a mark is read only bound, so it names one of Paykit's, never
-    /// `block_floor`, whose divergence is held for good with no mark (`crate::floor`).
+    /// `block_floor`, whose divergence is kept with no mark and rewritten (`crate::floor`).
     fn collection(&self) -> Result<Collection> {
         Collection::from_name(&self.collection)
             .filter(|collection| *collection != Collection::BlockFloor)
@@ -575,8 +575,8 @@ impl Pause {
 
 /// The collections whose records the load's sweep and [`Paykit::divergent_records`] look at:
 /// every collection of Paykit's (`Collection::ALL`), `allowance_ledgers` included (Paykit
-/// spec 6), but `block_floor`, whose divergence is held for good rather than paused for the
-/// user (`crate::floor`, Paykit wire 5.6).
+/// spec 6), but `block_floor`, whose divergence is kept and rewritten rather than paused for
+/// the user (`crate::floor`, Paykit wire 5.6, Rewriting the floor).
 fn divergent_collections() -> impl Iterator<Item = &'static str> {
     Collection::ALL
         .into_iter()
@@ -1343,7 +1343,8 @@ impl Paykit {
     /// Take the view of `held`, keeping the mark it sets, and tell what it allows.
     pub(crate) async fn pause_of(&mut self, held: &SharedRecord) -> Result<Pause> {
         if held.collection == Collection::BlockFloor.name() {
-            // No mark the user could confirm: the floor's divergence is held for good.
+            // No mark the user could confirm: the floor's divergence is kept, and the floor is
+            // rewritten (Paykit wire 5.6, Rewriting the floor).
             self.keep_floor_view(held, false).await?;
             return Ok(Pause::default());
         }
@@ -1555,8 +1556,9 @@ impl Paykit {
                 .app
                 .record_key(&crate::floor::floor_target(&self.identity()))?
         {
-            // Kept before the event is taken, held or not (Paykit wire 5.6, Divergent floor).
-            return self.keep_floor(crate::floor::FloorKept::divergent()).await;
+            // Kept before the event is taken, held or not: the floor needs rewriting (Paykit
+            // wire 5.6, Rewriting the floor).
+            return self.keep_floor_divergent(event).await;
         }
         let (marked, Some(view)) = self.mark_and_view(record).await? else {
             return Ok(());
@@ -1981,13 +1983,17 @@ impl Paykit {
         let _delivery = self.delivery_operation();
         self.refresh_own()?;
         let record = &shown.record;
-        // The floor's divergence is no record the user confirms (`crate::floor`).
+        // The floor's divergence is no record the user confirms: the floor is rewritten
+        // (`crate::floor`).
         if *record
             == self
                 .app
                 .record_key(&crate::floor::floor_target(&self.identity()))?
         {
-            return Err(Refusal::FloorHeld.into());
+            return Err(Refusal::Usage(
+                "Paykit wire 5.6: the block floor is rewritten, not confirmed".into(),
+            )
+            .into());
         }
         let (marked, view) = self.mark_and_view(record).await?;
         if marked == Marked::Clear && !view.is_some_and(|view| view.divergent) {

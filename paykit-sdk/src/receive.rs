@@ -236,7 +236,10 @@ pub(crate) fn effect(
                 // the user's confirmation (`manual_only`).
                 let one_time =
                     matches!(stored.body(), Body::PaymentRequest(r) if !r.is_recurring());
-                if held.is_none() && one_time && came_back_from_block(cx, &sender, stored)? {
+                if held.is_none()
+                    && one_time
+                    && came_back_from_block(cx, &sender, stored, continuity)?
+                {
                     place_manual_only(
                         cx,
                         &target,
@@ -261,6 +264,11 @@ pub(crate) fn effect(
                     // read is done: a raise of the block floor the read took before this
                     // entry isn't committed yet, so this step doesn't see it
                     // (`crate::floor`).
+                    // One opened while an own write of the floor is still kept waits the same
+                    // way: the check runs only once the client no longer keeps that write, and
+                    // then against the floor this app holds, the higher of the floor when it
+                    // opened and the floor that write wrote (Paykit wire 5.6, Rewriting the
+                    // floor).
                     if held.is_none() && one_time {
                         keep_local(cx, local(&key::floor_opened(&record_key), &true)?);
                     }
@@ -713,22 +721,82 @@ fn mark_blocked(
 /// Whether `stored`, a request from `sender`, may have come back after a block (`marks.rs`):
 /// its signed `created_at` is earlier than its sender's block mark's latest time, or the
 /// block floor, the identity's or the raise this app owes, plus the clock tolerance, or the
-/// floor can't be read (`crate::floor`). Such a request is paid only by hand: it is never paid
+/// floor can't be read or needs rewriting, with `continuity`: the loss the client follows, as
+/// it has told it in this read, and its lower floor writes refused; and the loss bound kept
+/// (`crate::floor`). Such a request is paid only by hand: it is never paid
 /// automatically, by this app or another own app's executor (`manual_only`, Paykit wire 5.3;
 /// Paykit spec 8.1, "Blocked counterparties").
 fn came_back_from_block(
     cx: &ReceiveContext<'_>,
     sender: &[u8; 32],
     stored: &StoredMessage,
+    continuity: crate::loss::Continuity,
 ) -> Result<bool, Fail> {
+    let (lost, refused_lower) = (continuity.recovery_from, continuity.floor_refused_lower);
     let mark = state::cx_get::<crate::marks::DropMark>(cx, &MarkFamily::Blocked.key(sender))?;
     let owed = crate::floor::owed_raises_at(cx)?.to_ms();
     let target = crate::floor::floor_target(&cx.identity());
     let held = cx.record(&target)?;
     let seen = cx.record_seen(&cx.record_key(&target)?)?;
     let kept = state::cx_get::<crate::floor::FloorKept>(cx, key::FLOOR_KEPT)?.unwrap_or_default();
-    // The receive step can't tell the loss: an absence after a live floor holds the request.
-    let shared = crate::floor::shared_floor_of(held.as_ref(), seen.as_deref(), kept, None);
+    // The loss bound kept: the loss step writes it in the receive that follows a loss. One
+    // whose declaration time isn't known holds (Paykit wire 5.6, Rewriting the floor); with
+    // no loss named, no window is kept for one.
+    let window = match (lost, kept.loss_bound_ms) {
+        (None, None) => None,
+        _ => state::cx_get::<crate::loss::LossBoundary>(cx, key::LOSS_BOUNDARY)?,
+    };
+    // The same rule as every other reader ([`crate::loss::loss_bound_of`]); the step can't
+    // read the client's view of a loss it follows, whose step writes its bound first.
+    let bound = crate::loss::loss_bound_of(&kept, window.as_ref(), None);
+    // The record as the service holds it now ([`crate::floor::FloorView`]): the condition
+    // the client gives tells an absence since, and the refused lower write read before the
+    // step one this write still is.
+    let condition = match held.as_ref() {
+        Some(record) if record.flagged || !kept.absence_unlawful(lost) => {
+            Some(cx.record_condition(&cx.record_key(&target)?)?)
+        }
+        _ => None,
+    };
+    // A lower floor refused in this read is the one the client's regression check has just
+    // judged, against the mark it still holds, when the verdict names the write the client
+    // flagged: the first write after the version the app holds, at the condition's version
+    // ([`crate::loss::Continuity::floor_verdict`]). One refused before it, the version the
+    // client's flagged writes gave, counts while the condition still names it
+    // ([`crate::floor::FloorView::of`]). Any other flagged write needs rewriting.
+    let seen_floor = seen
+        .as_deref()
+        .and_then(|seen| paykit_lib::records::BlockFloorRecord::read(seen).ok())
+        .map(|record| record.floor_ms);
+    let refused_now = match (&condition, held.as_ref(), continuity.floor_verdict) {
+        (
+            Some(pubky_dispatch_core::ops::Condition::RecordVersion { version, .. }),
+            Some(record),
+            Some(verdict),
+        ) if record.flagged
+            && verdict.refused_lower
+            && verdict.built_on == record.version
+            && seen_floor == Some(verdict.over) =>
+        {
+            Some(*version)
+        }
+        _ => None,
+    };
+    let view = match (held.as_ref(), condition.as_ref()) {
+        (Some(_), Some(condition)) => {
+            crate::floor::FloorView::of(
+                held.as_ref(),
+                condition,
+                refused_now.or(refused_lower),
+                lost,
+                // Taken as listed: a write the listing may yet show counts as absent, which
+                // holds a request rather than letting one through.
+                true,
+            )
+        }
+        _ => crate::floor::FloorView::from(held.as_ref()),
+    };
+    let shared = crate::floor::shared_floor_of(view, seen.as_deref(), kept, lost, bound);
     Ok(came_back_by(
         stored,
         mark.map(|mark| mark.latest_ms),
@@ -4494,8 +4562,8 @@ impl Paykit {
             // a newer deny list or delete a block the user has made since this read.
             match Box::pin(self.commit_with_floor(pending.to_ms, tx)).await {
                 Ok(()) => {}
-                // A raise that can't be written, for now or while the divergence hold stands,
-                // or that still conflicts after its retry, leaves the unblock's senders held
+                // A raise that can't be written now, or that still conflicts after its retry,
+                // leaves the unblock's senders held
                 // (`bf`) and is tried again at the next read; it never leaves the lists unread,
                 // which would hold every payment, intake and send (Paykit spec 8.1; Paykit
                 // wire 5.6).

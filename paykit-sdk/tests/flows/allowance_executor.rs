@@ -8220,17 +8220,17 @@ async fn test_executor_older_in_place_restore_keeps_a_kept_end_and_its_removal()
 }
 
 #[tokio::test]
-async fn test_executor_pays_nothing_under_the_shared_post_loss_hold() {
-    // Paykit spec 8.1; Paykit wire 5.6, Shared post-loss hold: after a declared provider loss
-    // the executor pays no one-time request under the Allowance, one created long after the
-    // loss included. A confirmation of the executor after the loss writes the grant again at
-    // the current generation, and the shared hold still pays nothing.
+async fn test_executor_pays_no_one_time_request_after_a_loss() {
+    // Paykit spec 8.3: after a declared provider loss the executor pays no one-time request
+    // under the Allowance, one created long after the loss included. A confirmation of the
+    // executor after the loss writes the grant again at the current generation, and the
+    // Allowance still doesn't resume.
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     world.clock.advance_ms(60_000);
     crate::provider_loss::declare_loss(&world);
     let until = Box::pin(crate::provider_loss::follow_loss(&mut payer)).await;
     // The user's confirmation after the loss writes the grant once more, at the current
-    // generation; it establishes no usage authority, and the shared hold stays.
+    // generation; it establishes no usage authority.
     let hold = payer.allowance(&key).await.unwrap().hold;
     let (_, grants) = Box::pin(regrant::confirmed(&payer, &key)).await;
     Box::pin(payer.confirm_allowance_executor(&hold, UserConfirmed::new()))
@@ -8257,11 +8257,11 @@ async fn test_executor_pays_nothing_under_the_shared_post_loss_hold() {
         .await
         .outcome
         .unwrap_err();
-    assert!(
-        matches!(
-            refused.refusal(),
-            Some(paykit_sdk::Refusal::NotAutomatic(why)) if why.contains("provider loss")
-        ),
+    assert_eq!(
+        refused.refusal(),
+        Some(&paykit_sdk::Refusal::HeldForUser(
+            paykit_sdk::HeldForUserReason::AllowanceNotResumed
+        )),
         "{refused}"
     );
     assert!(world.rail.all_pay_calls().is_empty());

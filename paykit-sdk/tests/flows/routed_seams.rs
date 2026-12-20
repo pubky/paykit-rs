@@ -2308,6 +2308,27 @@ async fn test_handoff_window_floor_kept_past_the_request_ends_the_automatic_wait
 }
 
 #[tokio::test]
+async fn test_handoff_window_floor_settled_request_ends_the_automatic_wait() {
+    // An automatic payment waits; an own write of the block floor then settles its request as
+    // dated before the floor (`fh/`), before the check after a read marks the record. The
+    // floor holds it from automatic payment for good, so the wait ends and the attempt is
+    // written `failed` (Paykit wire 5.6, Rewriting the floor).
+    let (w, mut payer, mut shop, key) = setup_allowance(allowance_terms(None)).await;
+    let (request, attempt_id) =
+        waiting_under_allowance(&mut payer, &mut shop, &key, draft("63", w.clock.now_ms())).await;
+    crate::common::put_floor_note(&mut payer, "fh/", &request).await;
+    let refused = payer.fund_staged_attempt(attempt_id).await.unwrap_err();
+    assert!(
+        attempt_failed_for(
+            &refused,
+            &Refusal::HeldForUser(paykit_sdk::HeldForUserReason::HeldFromAutomatic)
+        ),
+        "{refused:?}"
+    );
+    assert!(w.rail.all_executions().is_empty());
+}
+
+#[tokio::test]
 async fn test_handoff_window_allowance_conflicted_by_another_app_fails_the_waiting_attempt() {
     // While the payment waits, another own app receives a conflicting response from the
     // shop and records the Allowance conflicted: the executor's read when the wait ends

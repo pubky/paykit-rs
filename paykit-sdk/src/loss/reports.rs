@@ -68,6 +68,21 @@ impl RecoveryReport {
 }
 
 impl Paykit {
+    /// Read the own `identity.json` again (`App::refresh_identity`), the one way this app does
+    /// outside the client's reads: a renewal it takes is noted, and the loss it names is told
+    /// to the continuity copy before anything judges a write with it.
+    pub(crate) async fn refresh_own_identity(
+        &mut self,
+    ) -> std::result::Result<
+        pubky_dispatch_client::app::IdentityRefresh,
+        pubky_dispatch_client::app::AppError,
+    > {
+        let refreshed = self.app.refresh_identity().await;
+        self.note_own_record_write(&refreshed);
+        self.sync_continuity();
+        refreshed
+    }
+
     async fn original_report(
         &mut self,
         opening: &IdentityDoc,
@@ -149,8 +164,7 @@ impl Paykit {
     }
 
     async fn refresh_recovery_reader(&mut self) -> Result<()> {
-        let refreshed = self.app.refresh_identity().await;
-        self.note_own_record_write(&refreshed);
+        let refreshed = self.refresh_own_identity().await;
         if refreshed?.confirmed_at().is_none() {
             return Err(Refusal::NotNow(crate::NotNowReason::ReadAgain(
                 "current recovery access cannot be verified",

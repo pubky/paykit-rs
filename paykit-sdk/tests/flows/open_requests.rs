@@ -1375,29 +1375,32 @@ async fn test_open_requests_stored_one_time_request_held_while_its_senders_raise
         AppScopes::new().pay().contacts().build().unwrap(),
     )
     .await;
-    // Another own app's unblock of bob left the wallet owing the block floor's raise, which
-    // can't be written over a floor value that doesn't read: bob's one-time requests wait
-    // for it, at the count of his requests too, rather than being left out.
+    // Another own app's unblock of bob left the wallet owing the block floor's raise. The
+    // floor reads, so it needs no rewrite, but this receive's batches meet `409 conflict`,
+    // the raise's retry included, as other apps writing meanwhile give them: the raise stays
+    // owed (Paykit wire 5.6, Raising). Bob's one-time requests wait for it, at the count of
+    // his requests too, rather than being left out.
     other
         .app_mut()
-        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
-        .await
-        .unwrap();
-    let pending = json!({ "v": 3, "d": {
-        "to_ms": w.clock.now_ms(),
-        "senders": [w.bob_id()]
-    } });
-    wallet
-        .app_mut()
-        .protocol_commit(
-            "paykit",
-            &[LocalWrite::Put {
-                key: b"bf".to_vec(),
-                value: serde_json::to_vec(&pending).unwrap(),
-            }],
+        .put_record(
+            &floor_record(&w),
+            &paykit_lib::records::BlockFloorRecord::new(1)
+                .to_json()
+                .unwrap(),
+            Vec::new(),
         )
         .await
         .unwrap();
+    owe_raise_for_bob(&w, &mut wallet).await;
+    for _ in 0..4 {
+        w.alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                current: serde_json::Value::Null,
+            });
+    }
     wallet.receive(None).await.unwrap();
     assert!(wallet
         .app()
@@ -1413,6 +1416,40 @@ async fn test_open_requests_stored_one_time_request_held_while_its_senders_raise
     assert!(told(&wallet).await.is_empty());
 }
 
+#[tokio::test]
+async fn test_open_requests_stored_one_time_request_counted_once_a_floor_that_doesnt_read_is_rewritten(
+) {
+    // Paykit wire 5.6, Rewriting the floor: a block floor that doesn't read needs rewriting,
+    // and the wallet writes the rewrite at its receive with the raise it owes folded in, so
+    // nothing is owed afterwards. Bob's stored request then waits for nothing and is judged
+    // at the count: bob already has the most open requests a sender may have, so it is left
+    // out and told, as any request over the count is (Paykit spec 8.1).
+    let w = World::new();
+    let (mut wallet, mut other, request) = stored_request_with(
+        &w,
+        MAX_OPEN_REQUESTS_PER_SENDER,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    other
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    owe_raise_for_bob(&w, &mut wallet).await;
+    wallet.receive(None).await.unwrap();
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", b"bf")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(wallet.request(&request).await.is_err());
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
 /// The identity's `block_floor` record.
 fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
     pubky_dispatch_client::app::RecordTarget::new(
@@ -1422,6 +1459,26 @@ fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
         ),
         &paykit_lib::derive::natural_key::block_floor(&w.alice_id()),
     )
+}
+
+/// The wallet owes the block floor's raise for bob, to now, as another own app's unblock of
+/// him leaves it.
+async fn owe_raise_for_bob(w: &World, wallet: &mut Paykit) {
+    let pending = json!({ "v": 3, "d": {
+        "to_ms": w.clock.now_ms(),
+        "senders": [w.bob_id()]
+    } });
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Put {
+                key: b"bf".to_vec(),
+                value: serde_json::to_vec(&pending).unwrap(),
+            }],
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
