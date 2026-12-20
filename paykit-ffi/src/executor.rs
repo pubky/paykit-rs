@@ -55,8 +55,6 @@ pub enum ResumeUnavailable {
     RecoveryNotice,
     /// A rollback alarm stands: the signer resolves it first.
     RollbackAlarm,
-    /// The ledger shown is behind the backup's.
-    LedgerBehind,
     /// The ledger shown isn't accepted as built on the backup's.
     LedgerNotAccepted,
     /// The wallet's complete history can't be read now: try again later.
@@ -79,7 +77,6 @@ impl From<paykit_sdk::ResumeUnavailable> for ResumeUnavailable {
             R::ProviderLoss => Self::ProviderLoss,
             R::RecoveryNotice => Self::RecoveryNotice,
             R::RollbackAlarm => Self::RollbackAlarm,
-            R::LedgerBehind => Self::LedgerBehind,
             R::LedgerNotAccepted => Self::LedgerNotAccepted,
             R::HistoryUnreadable => Self::HistoryUnreadable,
             R::NoLastingLookups => Self::NoLastingLookups,

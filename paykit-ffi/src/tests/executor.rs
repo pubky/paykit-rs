@@ -783,7 +783,6 @@ fn test_resume_unavailable_maps_each_sdk_reason_to_its_own() {
         (Sdk::ProviderLoss, Ffi::ProviderLoss),
         (Sdk::RecoveryNotice, Ffi::RecoveryNotice),
         (Sdk::RollbackAlarm, Ffi::RollbackAlarm),
-        (Sdk::LedgerBehind, Ffi::LedgerBehind),
         (Sdk::LedgerNotAccepted, Ffi::LedgerNotAccepted),
         (Sdk::HistoryUnreadable, Ffi::HistoryUnreadable),
         (Sdk::NoLastingLookups, Ffi::NoLastingLookups),
