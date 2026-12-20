@@ -657,7 +657,10 @@ pub trait Rail: Send + Sync {
     /// and reads an attempt the lookup doesn't know as never handed off. It does so only when
     /// all of these hold; otherwise `None` holds automatic payment, and this history is what
     /// lets it pay:
-    /// - its state for the Allowance was never restored from a backup;
+    /// - its state for the Allowance was never restored from a backup, or its user confirmed
+    ///   a resume since the last restore: then the lookups answer for the attempts this
+    ///   installation journaled after that confirmation, and every attempt the confirmation
+    ///   counted spent stays spent without one (Paykit spec 8.3, Resuming on confirmation);
     /// - its app has held every grant of the Allowance, and it has written no repair;
     /// - the method keeps its history for good (no [`RailDeclaration::history_retention_ms`]);
     /// - the lookup answers for every installation that uses its App ID: a wallet that shares

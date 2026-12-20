@@ -214,11 +214,13 @@ pub(super) fn retired_paid(held: Ledger, newer: &Ledger) -> Vec<LedgerEntry> {
 }
 
 impl CompactionRead<'_> {
-    pub(super) fn payments(
+    /// The payments `receipts` show compacted, each verified, and the count and scaled amount
+    /// they add up to; `None` when one doesn't verify or names a payment twice.
+    fn covered(
         &self,
         app: &App,
         receipts: &[(LedgerCompaction, Purpose)],
-    ) -> Option<HashMap<AttemptId, Retired>> {
+    ) -> Option<(HashMap<AttemptId, Retired>, u64, u128)> {
         let mut retired = HashMap::new();
         for (receipt, purpose) in receipts {
             let entries = self.retired(app, receipt, *purpose)?;
@@ -230,9 +232,42 @@ impl CompactionRead<'_> {
         }
         let total = retired
             .values()
-            .try_fold(0u128, |total, e| total.checked_add(e.member().1.scaled()));
+            .try_fold(0u128, |total, e| total.checked_add(e.member().1.scaled()))?;
+        let count = u64::try_from(retired.len()).ok()?;
+        Some((retired, count, total))
+    }
+
+    /// The ledger's compacted totals no receipt in `receipts` accounts for: what a resume
+    /// the user confirms on this ledger stands for (Paykit spec 8.3, Resuming on
+    /// confirmation). `None` when a receipt doesn't verify, or they account for more than
+    /// the totals hold.
+    pub(super) fn uncovered(
+        &self,
+        app: &App,
+        receipts: &[(LedgerCompaction, Purpose)],
+    ) -> Option<(u64, u128)> {
+        let (_, count, total) = self.covered(app, receipts)?;
         let spent = self.ledger.spent.as_ref().map_or(0, |spent| spent.scaled());
-        if u64::try_from(retired.len()).ok() != Some(self.ledger.count) || total != Some(spent) {
+        Some((
+            self.ledger.count.checked_sub(count)?,
+            spent.checked_sub(total)?,
+        ))
+    }
+
+    /// The payments the ledger's compacted totals hold, each from a verified receipt, apart
+    /// from `confirmed`: totals a confirmed resume stands for, which need none (Paykit spec
+    /// 8.3, Resuming on confirmation). `None` unless they add up to the totals exactly.
+    pub(super) fn payments(
+        &self,
+        app: &App,
+        receipts: &[(LedgerCompaction, Purpose)],
+        confirmed: (u64, u128),
+    ) -> Option<HashMap<AttemptId, Retired>> {
+        let (retired, count, total) = self.covered(app, receipts)?;
+        let spent = self.ledger.spent.as_ref().map_or(0, |spent| spent.scaled());
+        if count.checked_add(confirmed.0) != Some(self.ledger.count)
+            || total.checked_add(confirmed.1) != Some(spent)
+        {
             return None;
         }
         Some(retired)

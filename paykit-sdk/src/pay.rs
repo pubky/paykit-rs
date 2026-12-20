@@ -6433,18 +6433,9 @@ impl Paykit {
     ) -> Result<std::result::Result<(), Refusal>> {
         if refresh || !self.own_identity_fresh() {
             // A Homeserver that can't be read now confirms nothing (`Unavailable`), and the
-            // confirmation held still counts if it is fresh once the read is over. An error
-            // is more: a copy that doesn't verify, a store that fails, or an alarm, such as
-            // the own identity.json equivocating (Dispatch wire 3.3), and it stops the payment.
-            // The refresh can take a renewal into the own record.
-            let refreshed = self.refresh_own_identity().await;
-            // A wallet-wide stop is returned as it is ([`unless_stop`]); any other failure
-            // refuses this payment.
-            if let Err(error) = refreshed {
-                let why =
-                    format!("Paykit spec 4: the own identity.json can't be read again: {error}");
-                unless_stop(error)?;
-                return Ok(Err(Refusal::IdentityUnavailable(why)));
+            // confirmation held still counts if it is fresh once the read is over.
+            if let Err(refusal) = Box::pin(self.read_own_identity()).await? {
+                return Ok(Err(refusal));
             }
         }
         // Freshness is judged on the clock after the read, never on a time read before it: a
@@ -6455,6 +6446,45 @@ impl Paykit {
         Ok(Err(Refusal::IdentityUnavailable(
             "Paykit spec 4: the own identity.json wasn't confirmed in the last 60 s".into(),
         )))
+    }
+
+    /// The own `identity.json` read afresh now, and confirmed by this read: unlike
+    /// [`Self::own_identity_confirmed`], an earlier confirmation, however recent, doesn't
+    /// stand in for a read that confirms nothing, so a Homeserver that can't be read now
+    /// refuses, to be tried again (Paykit spec 8.3, Resuming on confirmation: "read fresh").
+    pub(crate) async fn own_identity_read_now(
+        &mut self,
+    ) -> Result<std::result::Result<(), Refusal>> {
+        match Box::pin(self.read_own_identity()).await? {
+            Err(refusal) => Ok(Err(refusal)),
+            Ok(true) if self.own_identity_fresh() => Ok(Ok(())),
+            Ok(_) => Ok(Err(Refusal::IdentityUnavailable(
+                "Paykit spec 8.3: the own identity.json can't be confirmed afresh now".into(),
+            ))),
+        }
+    }
+
+    /// The own `identity.json` read again once: whether this read confirmed the copy held.
+    /// `Missing`, `Older` and `Unavailable` confirm nothing. An error is more: a copy that
+    /// doesn't verify, a store that fails, or an alarm, such as the own identity.json
+    /// equivocating (Dispatch wire 3.3); a wallet-wide stop is returned as it is
+    /// ([`unless_stop`]), and any other failure refuses (Paykit spec 4).
+    async fn read_own_identity(&mut self) -> Result<std::result::Result<bool, Refusal>> {
+        // The refresh notes a renewal it takes into the own record, and tells the continuity
+        // copy of a loss it names ([`Paykit::refresh_own_identity`]). An error is more than an
+        // unreadable Homeserver: a copy that doesn't verify, a store that fails, or an alarm,
+        // such as the own identity.json equivocating (Dispatch wire 3.3); a wallet-wide stop
+        // is returned as it is ([`unless_stop`]), and any other failure refuses.
+        let refreshed = self.refresh_own_identity().await;
+        match refreshed {
+            Ok(read) => Ok(Ok(read.confirmed_at().is_some())),
+            Err(error) => {
+                let why =
+                    format!("Paykit spec 4: the own identity.json can't be read again: {error}");
+                unless_stop(error)?;
+                Ok(Err(Refusal::IdentityUnavailable(why)))
+            }
+        }
     }
 
     /// Whether the own `identity.json` was confirmed less than [`REVALIDATION_MS`] before the
@@ -9842,6 +9872,9 @@ impl Paykit {
         kind: Handoff,
         crossing_payee: Option<[u8; 32]>,
     ) -> Result<bool> {
+        if self.counted_by_a_resume(entry).await? {
+            return Ok(true);
+        }
         let Some(judged) =
             on_heap(|| self.shared_collect(entry, kind, true, crossing_payee)).await?
         else {

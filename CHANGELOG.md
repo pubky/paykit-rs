@@ -7,6 +7,82 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The Allowance resume after a restore also covers a restore that isn't
+  clean: `AllowanceResumeOffer::confirms_allowance` tells the host to say the
+  backup may be older than an end, and the same confirmation lifts the
+  Allowance's hold (`AllowanceResumeOffer::hold`). `AllowanceView` gains
+  `resume_needed`. A restored executor whose ledger moved more than one own
+  write past the version it kept is offered a resume instead of being stopped
+  for good, also after an earlier resume. `ResumeUnavailable::GrantChanged`
+  covers any later write of the Allowance record in this release (Paykit
+  spec 8.3, Resuming on confirmation; Ends reach the executor).
+- An Allowance resume binds what the user saw: the confirmation is refused
+  with the new offer whenever the figures, or the period they are for,
+  differ; it is taken only while the terms are active, by the same rule as
+  every automatic payment; and it needs the own `identity.json` confirmed by
+  a read in the same call (`Refusal::IdentityUnavailable` otherwise, to retry).
+  What a confirmation counted spent stays spent on every later read, also one
+  with a complete history after a later restore; a `totals.failed` item it
+  counted needs no claim read; and the confirmed totals stand for compactions
+  this installation holds no receipt for. A payment method without lasting
+  history gives no own lookups, so no resume is offered for it:
+  `ResumeUnavailable::NoLastingLookups` (Paykit spec 8.3, Resuming on
+  confirmation; Own lookups outside a restore).
+- A resume confirmation reads the Allowance record and then the ledger, as its
+  last read, and commits only when both reads are at one signed head, judging
+  its figures at the service time of that read; a change landing after it is
+  refused at the payment. `AllowanceView::resume_needed` is false for a payment
+  method with neither lasting history nor a complete history that survives a
+  restore, for which no resume is offered; a complete history beside lookups
+  kept only for a time offers one. A restore in
+  place over an installation that confirmed a resume keeps that confirmation
+  and asks again, rather than losing the executor's state. A restored state
+  that holds a confirmation asks again also where the wallet supplies a
+  complete history, and a restore without one is offered a resume wherever
+  the history is complete but the ledger's continuation can't be verified.
+  The offer decides on one read of the wallet's history, and a history that
+  can't be read offers none. `resume_needed` turns true again once a read no
+  longer verifies a restore resumed without a confirmation. Counting an
+  attempt spent at a confirmation affects usage only: its claim and payer
+  record are still read, a `done` claim (verified, or signed without its
+  opening at hand) or dated proof is copied into the ledger, and a payment
+  seen made is kept as seen; an unreachable claim of it holds nothing, also
+  when the ledger's latest change is its outcome. The resume read raises the rollback alarm the payment read
+  raises for a ledger the service lost or one built before the kept version,
+  and reads again when a write lands between its two reads, for a refusal as
+  for an offer, refusing with `Refusal::NotNow` if writes keep landing. A
+  ledger write after a confirmation is judged for acceptance before `NotHeld`
+  is answered. No resume is offered while usage can't be established
+  (`ResumeUnavailable::UsageNotEstablished`): a complete history that doesn't
+  reconcile with the ledger, or a ledger write prepared before the backup that
+  is neither matched nor refused; a matched one is resolved in the
+  confirmation's own commit. Beside a complete history, the checkpoint a
+  confirmation would keep is read on that history before the offer and the
+  confirmation, so none is offered where it can't be reconciled. A claim read
+  tolerates an unreachable service only for the attempts a confirmation
+  counted, never for a later attempt of the same obligation. `resume_needed`
+  follows the wallet's last answer on its complete history in the session,
+  and turns true again when a confirmed resume falls behind the ledger. A
+  restored copy merged beside a confirmed one
+  passes every rule from one ledger version to the next but the step-by-step
+  continuation. Another installation's later
+  attempt stays reserved under a complete history too, and a rounded
+  compacted payment is matched by its transfer. An attempt or obligation a confirmation counted spent is never handed off
+  automatically again, whatever the payment method declares (Paykit spec
+  8.3, Resuming on confirmation; Resuming the same executor; 7.2, What a
+  restore loses).
+- An Allowance resumes after a phone restore on one confirmation by the
+  user (Paykit spec 8.3, Resuming on confirmation). Without a complete
+  payment history from the wallet, a restored executor now refuses with
+  `HeldForUserReason::AllowanceNotResumedAfterRestore`; the new
+  `Paykit::allowance_resume` gives the figures to show
+  (`AllowanceResume::Offered`), or why none is offered
+  (`ResumeUnavailable`), and `Paykit::confirm_allowance_resume` takes the
+  confirmation (`ResumeOutcome`). Every attempt the ledger lists that isn't
+  `done`, and every `totals.failed` item, is then counted spent for good and
+  its obligation is never paid automatically again, and the executor's own
+  lookups answer for the attempts it makes afterwards. `paykit_lib::allowances`
+  gains `resume_usage` and `unsettled_attempts`.
 - A proof of a payment without a request opens its payee record only once
   the payment method confirms the payment and who paid is settled (Paykit
   spec 8.4). Until then it is kept and listed by `waiting_proofs`, and

@@ -166,6 +166,22 @@ pub struct AllowanceView {
     /// Allowance is confirmed under it too, with `confirmation_needed` false. Where
     /// `confirmation_needed` is true, the host shows the Allowance before passing it back.
     pub hold: crate::AllowanceHold,
+    /// Whether this app executes the Allowance and was restored without a resume confirmed
+    /// since, so nothing is paid automatically under it until the user confirms a resume
+    /// (Paykit spec 8.3, Resuming on confirmation): always where the restored state holds an
+    /// earlier confirmation, and otherwise until a read verifies Resuming the same executor,
+    /// with the wallet's complete history and the ledger's continuation. False for a payment
+    /// method with neither lasting history nor a complete history that survives a restore,
+    /// which pays nothing automatically and for which no resume is offered
+    /// ([`crate::ResumeUnavailable::NoLastingLookups`]). Read from local
+    /// state and the method's declaration alone, so the host can show the step from the
+    /// list; [`Paykit::allowance_resume`] says whether a resume is offered and shows its
+    /// figures, and where Resuming the same executor holds it answers `NotHeld` and this
+    /// turns false. A payment refused with
+    /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] leads there too, also
+    /// where this is false: after a resume, another installation of the App ID can move the
+    /// ledger past the version it kept.
+    pub resume_needed: bool,
     /// Whether the Allowance's grant, or its proposal before a grant, is of a generation a
     /// provider loss ended (Paykit spec 8.3, "After provider loss").
     pub(crate) granted_before_loss: bool,
@@ -2804,7 +2820,11 @@ impl Paykit {
     /// or another certificate, or while one of them waits for its scope key; a store
     /// failure, also one reading a single record: the list is never partial.
     pub async fn allowances(&self) -> Result<Vec<AllowanceView>> {
-        Box::pin(self.allowances_inner()).await
+        let mut views = Box::pin(self.allowances_inner()).await?;
+        for view in &mut views {
+            view.resume_needed = Box::pin(self.resume_needed(view)).await?;
+        }
+        Ok(views)
     }
 
     async fn allowances_inner(&self) -> Result<Vec<AllowanceView>> {
@@ -2834,10 +2854,14 @@ impl Paykit {
     ///
     /// [`Refusal::NotFound`]; as [`Paykit::allowances`].
     pub async fn allowance(&self, record: &[u8; 32]) -> Result<AllowanceView> {
-        Box::pin(self.allowance_inner(record)).await
+        let mut view = Box::pin(self.allowance_inner(record)).await?;
+        view.resume_needed = Box::pin(self.resume_needed(&view)).await?;
+        Ok(view)
     }
 
-    async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
+    /// [`Paykit::allowance`] without [`AllowanceView::resume_needed`], which stays false:
+    /// for the payment and grant paths, which read the executor's state themselves.
+    pub(crate) async fn allowance_inner(&self, record: &[u8; 32]) -> Result<AllowanceView> {
         Box::pin(self.refuse_while_unlisted()).await?;
         Box::pin(self.refuse_while_awaiting_key(record)).await?;
         if let Some(held) = Box::pin(self.held_allowance(record)).await? {
@@ -2909,6 +2933,7 @@ impl Paykit {
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
+            resume_needed: false,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,
@@ -3016,6 +3041,7 @@ impl Paykit {
             executor_app_id: None,
             consented: false,
             confirmation_needed: false,
+            resume_needed: false,
             granted_before_loss: false,
             regranted_after_loss: false,
             record_write_waits: false,

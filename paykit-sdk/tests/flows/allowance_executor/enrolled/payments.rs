@@ -299,7 +299,13 @@ pub(super) async fn payment_after_restore(
                 .await
                 .outcome
                 .unwrap_err();
-            assert!(held.to_string().contains("wallet history"), "{held}");
+            assert_eq!(
+                held.refusal(),
+                Some(&paykit_sdk::Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore
+                )),
+                "{held}"
+            );
             assert_eq!(rail.all_executions().len(), 1);
             rail.set_history_payer(identity);
         }

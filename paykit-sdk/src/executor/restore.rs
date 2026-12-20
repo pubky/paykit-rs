@@ -1,6 +1,6 @@
 //! Check the ordinary direct successor of the backed-up executor ledger (Paykit spec 8.3).
 
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use paykit_lib::allowances::{
     check_successor, usage, AllowanceTerms, ClaimState, CompactedFailed, EntryOutcome, Ledger,
@@ -9,16 +9,16 @@ use paykit_lib::allowances::{
 use paykit_lib::records::{bind_ledger, ActivityRecord, RecordBinding, StoredMessage};
 use paykit_lib::{AllowanceId, Asset, Body, EndpointAmount, PaymentAmount};
 use pubky_dispatch_client::app::{Alarm, KeptOp, KeptReason, RecordRead};
-use pubky_dispatch_core::ops::Condition;
+use pubky_dispatch_core::ops::{Condition, RecordVersion};
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::approval::ApprovedOpening;
-use super::checkpoint::{ledger_target, ExecutorCheckpoint};
+use super::checkpoint::{ledger_target, needs_resume_confirmation, ExecutorCheckpoint};
 use super::compaction::{CompactionRead, LedgerCompaction, Retired};
 use super::evidence::{AppliedRecord, Purpose};
 use super::outcomes::PayerHistory;
 use super::ExecutorHistory;
-use super::{reconciled_usage, wallet_history, Accounting};
+use super::{reconciled_usage, Accounting};
 use crate::allowances::allowance_target;
 use crate::state::key;
 use crate::{Paykit, Result};
@@ -56,6 +56,15 @@ pub(super) struct ReconciledLedger {
     pub(super) at: u64,
     pub(super) compaction: Option<LedgerCompaction>,
     pub(super) at_initial_ledger: bool,
+    /// The obligations a confirmed resume holds from automatic payment: those of the
+    /// attempts it counted spent for good, and of each attempt another installation of this
+    /// App ID wrote after it that isn't `done` (Paykit spec 8.3, Resuming on confirmation;
+    /// Doubtful obligations).
+    pub(super) resume_held: std::collections::HashSet<[u8; 32]>,
+    /// A restored executor that holds no confirmation resumed under Resuming the same
+    /// executor in this read: the wallet's complete history answered and the ledger's
+    /// continuation from its checkpoint verified (Paykit spec 8.3).
+    pub(super) same_executor: bool,
 }
 
 fn compacted_transfer_matches(
@@ -114,6 +123,16 @@ fn classify_claim(
         None if signed_done => super::ClaimShows::SignedDone,
         None => super::ClaimShows::Gone,
     })
+}
+
+/// What the read keeps of what an unverified claim shows for an attempt a confirmed resume
+/// counted spent. It counts spent whatever the claim shows, so only a signed `done` adds
+/// anything: it is checked evidence whether or not its opening is at hand, and it stays the
+/// payment seen made and the outcome to copy into the ledger. A `done` only the read shows,
+/// or a claim that is gone, adds nothing to what was counted (Paykit spec 7.1, No new
+/// attempt once paid; 8.3, Resuming on confirmation).
+fn counted_shown(shown: super::ClaimShows) -> Option<super::ClaimShows> {
+    (shown == super::ClaimShows::SignedDone).then_some(shown)
 }
 
 /// Each attempt the ledger lists, an entry or a compacted failure, with its obligation.
@@ -228,7 +247,7 @@ impl Paykit {
         source: crate::journal::PaidSource,
         held: Option<Option<crate::journal::PaidSeen>>,
         again: bool,
-        reads: &mut HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
+        reads: &mut ClaimReads,
     ) -> Result<Option<Option<u64>>> {
         let seen = match held {
             Some(seen) => seen,
@@ -237,14 +256,8 @@ impl Paykit {
         if !again && seen.is_some_and(|seen| seen.source.standing() >= source.standing()) {
             return Ok(None);
         }
-        let read = match reads.get(&obligation) {
-            Some(read) => read.clone(),
-            None => {
-                let read = self.app.read_claim(&obligation).await?;
-                reads.insert(obligation, read.clone());
-                read
-            }
-        };
+        let counted = reads.counts(id);
+        let read = reads.read(&mut self.app, &obligation, counted).await?;
         let lists = read
             .as_ref()
             .is_some_and(|read| read.view.attempt(&id.to_bytes()).is_some());
@@ -306,6 +319,159 @@ fn unverified_claim(
     }
 }
 
+/// The ledger the service shows judged against the version this executor kept (Paykit spec
+/// 8.3, Last ledger version; Paykit wire 5.5): the reason of the rollback alarm it raises, or
+/// none. `shown` is the current write's application and the version it was built on, `None`
+/// where the service confirms the ledger absent; `kept` is the kept write's application. A
+/// confirmed absence, or a write other than the kept one built before it, means the service
+/// lost writes this executor accepted. Every read that compares the two takes this one
+/// judgement: the payment read ([`Paykit::restore_executor_ledger`]) and the resume read.
+pub(super) fn ledger_behind_kept(
+    shown: Option<(ApplicationRef, RecordVersion)>,
+    kept: ApplicationRef,
+) -> Option<&'static str> {
+    let kept_version = RecordVersion {
+        generation: kept.generation,
+        version: kept.seq,
+    };
+    match shown {
+        None => Some(MISSING_LEDGER),
+        Some((revision, expected)) if revision != kept && expected < kept_version => {
+            Some(EARLIER_LEDGER)
+        }
+        Some(_) => None,
+    }
+}
+
+impl Paykit {
+    /// Raise the rollback alarm [`ledger_behind_kept`] names, and return it as the read's
+    /// error: the alarm stops every write of the wallet until the signer resolves it.
+    pub(super) async fn ledger_rollback(&mut self, reason: &str) -> crate::PaykitError {
+        match self
+            .app
+            .raise_rollback(crate::protocol::BACKUP_NAME, reason)
+            .await
+        {
+            Ok(alarm) => pubky_dispatch_client::app::AppError::Alarm(alarm).into(),
+            Err(error) => error.into(),
+        }
+    }
+}
+
+/// A claim read for the restore read: `Some` with what the claim shows, or `None` where the
+/// claim couldn't be reached. Only a read for attempts a confirmed resume all counted spent
+/// (`counted`) tolerates an unreachable Dispatch service: what the confirmation counted spends
+/// whatever the claim shows, so it never holds the read (Paykit spec 8.3, Resuming on
+/// confirmation). That is no completed read: an attempt the confirmation didn't count needs
+/// its claim read even where another attempt of the same obligation was counted. Every other
+/// failure is the read's.
+pub(super) async fn claim_read_counted(
+    app: &mut pubky_dispatch_client::app::App,
+    obligation: &[u8; 32],
+    counted: bool,
+) -> Result<Option<Option<pubky_dispatch_client::app::ClaimRead>>> {
+    match app.read_claim(obligation).await {
+        Err(error)
+            if counted
+                && matches!(
+                    error.unkept(),
+                    pubky_dispatch_client::app::AppError::Transport(_)
+                ) =>
+        {
+            Ok(None)
+        }
+        read => Ok(Some(read?)),
+    }
+}
+
+/// The restore read's claim reads, by obligation, the obligations whose claim couldn't be
+/// reached for attempts a confirmation counted ([`claim_read_counted`]), and those attempts.
+struct ClaimReads {
+    reads: HashMap<[u8; 32], Option<pubky_dispatch_client::app::ClaimRead>>,
+    unreached: HashSet<[u8; 32]>,
+    counted: HashSet<paykit_lib::AttemptId>,
+}
+
+impl ClaimReads {
+    fn new(counted: HashSet<paykit_lib::AttemptId>) -> Self {
+        Self {
+            reads: HashMap::new(),
+            unreached: HashSet::new(),
+            counted,
+        }
+    }
+
+    /// Whether a confirmed resume counted the attempt `id` spent.
+    fn counts(&self, id: &paykit_lib::AttemptId) -> bool {
+        self.counted.contains(id)
+    }
+
+    /// What the claim of `obligation` shows, read once for attempts that are all `counted`,
+    /// and read again for any attempt that isn't where the earlier read didn't reach it.
+    async fn read(
+        &mut self,
+        app: &mut pubky_dispatch_client::app::App,
+        obligation: &[u8; 32],
+        counted: bool,
+    ) -> Result<Option<pubky_dispatch_client::app::ClaimRead>> {
+        if let Some(read) = self.reads.get(obligation) {
+            if counted || !self.unreached.contains(obligation) {
+                return Ok(read.clone());
+            }
+        }
+        let read = claim_read_counted(app, obligation, counted).await?;
+        self.unreached.remove(obligation);
+        let read = read.unwrap_or_else(|| {
+            self.unreached.insert(*obligation);
+            None
+        });
+        self.reads.insert(*obligation, read.clone());
+        Ok(read)
+    }
+
+    /// Keeps `read`, a completed read of the claim of `obligation`.
+    fn keep(&mut self, obligation: [u8; 32], read: Option<pubky_dispatch_client::app::ClaimRead>) {
+        self.unreached.remove(&obligation);
+        self.reads.insert(obligation, read);
+    }
+
+    /// The read held for `obligation`, if any.
+    fn held(&self, obligation: &[u8; 32]) -> Option<&pubky_dispatch_client::app::ClaimRead> {
+        self.reads.get(obligation).and_then(Option::as_ref)
+    }
+}
+
+/// Whether the payments of an Allowance that a complete history lists and that no ledger
+/// entry or compaction receipt here accounts for, by their scaled amounts, are the compacted
+/// payments a confirmed resume's totals stand for (`confirmed`: the count and the scaled
+/// amount): only if they add up to those totals exactly, in number and in amount (Paykit spec
+/// 8.3, Resuming on confirmation; Paykit wire 5.5). An overflow matches nothing.
+fn confirmed_compaction_matches(unaccounted: &[u128], confirmed: Option<(u64, u128)>) -> bool {
+    let Some((count, spent)) = confirmed else {
+        return false;
+    };
+    let total = unaccounted
+        .iter()
+        .try_fold(0u128, |total, amount| total.checked_add(*amount));
+    u64::try_from(unaccounted.len()).ok() == Some(count) && total == Some(spent)
+}
+
+/// What a read on the wallet's complete history establishes for a restored executor that
+/// holds no confirmation ([`Paykit::executor_base_on_history`]), named so a resume offer
+/// decides on the reason and never on a missing base alone.
+pub(super) enum HistoryBase {
+    /// The ledger's continuation verifies and usage is known: Resuming the same executor
+    /// holds, and no confirmation is needed.
+    Verified,
+    /// The ledger moved past the version the backup kept in a way the read can't follow
+    /// step by step ([`restored_behind`]): its user's confirmation takes it on.
+    Behind,
+    /// Usage can't be established: the history and the ledger don't reconcile, a preparation
+    /// is left unmatched, or a read can't be answered now. A confirmation would leave usage
+    /// unknown.
+    NotEstablished,
+}
+
 /// `read` with a restored executor's refusal for being behind its own ledger read as no base.
 fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<ReconciledLedger>> {
     match read {
@@ -321,16 +487,17 @@ fn not_resumed_as_none(read: Result<Option<ReconciledLedger>>) -> Result<Option<
     }
 }
 
-/// Whether a restored executor's checkpoint is behind its own ledger for good: the current
-/// write, this executor's own under its grant (`own`), is built on a version after the one
-/// the backup accepted, so a write between them is missing. Once a later write supersedes
-/// it, that write reads only as a stub, so no later read brings back what it held, and this
-/// version makes no repair (Paykit spec 8.3, "Resuming the same executor": "If it cannot
-/// establish the current complete ledger, automatic payment waits for the missing evidence,
-/// a valid handoff or a complete-authority repair"). A write built on the accepted version
-/// itself is a single step the restore checks as usual; one this installation wasn't
-/// restored into is never behind this way.
-fn restored_behind(
+/// Whether a restored executor's checkpoint is behind its own ledger: the current write,
+/// this executor's own under its grant (`own`), is built on a version after the one the
+/// backup accepted, or the one a resume kept, so a write between them is missing. Once a
+/// later write supersedes it, that write reads only as a stub, so no later read brings back
+/// what it held, and this version makes no repair (Paykit spec 8.3, "Resuming the same
+/// executor": "If it cannot establish the current complete ledger, automatic payment waits
+/// for the missing evidence, a valid handoff or a complete-authority repair"). Its user's
+/// confirmed resume takes it on (Paykit spec 8.3, Resuming on confirmation). A write built on
+/// the accepted version itself is a single step the restore checks as usual; one this
+/// installation wasn't restored into is never behind this way.
+pub(super) fn restored_behind(
     restored: bool,
     current: &AppliedRecord,
     accepted: &AppliedRecord,
@@ -567,16 +734,20 @@ impl Paykit {
 
     /// Reconcile this app's accepted Allowance ledger (Paykit spec 8.3). Returns the verified
     /// usage, counting outstanding reservations in full. When the wallet gives no complete
-    /// account history, an executor never restored that has held every grant of the
-    /// Allowance counts from its own method's lookups (Own lookups outside a restore); when
-    /// it can't, or the current signed grant, ledger and claim cannot be reconciled with its
+    /// account history, an executor never restored, or one whose user confirmed a resume
+    /// since its last restore, that has held every grant of the Allowance counts from its own
+    /// method's lookups (Own lookups outside a restore, Resuming on confirmation); when it
+    /// can't, or the current signed grant, ledger and claim cannot be reconciled with its
     /// checkpoint, automatic use remains held.
     ///
     /// # Errors
     ///
-    /// The stored or signed evidence cannot be read, the client raises a rollback alarm,
-    /// or the service or storage operation fails. A successful reconciliation durably
-    /// accepts the complete current ledger before reporting its usage.
+    /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] for an executor restored
+    /// without a complete history until its user confirms a resume
+    /// ([`Paykit::allowance_resume`]), or restored behind its own ledger. The stored or
+    /// signed evidence cannot be read, the client raises a rollback alarm, or the service or
+    /// storage operation fails. A successful reconciliation durably accepts the complete
+    /// current ledger before reporting its usage.
     pub async fn reconcile_allowance(&mut self, record: &[u8; 32]) -> Result<Option<Usage>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -586,7 +757,7 @@ impl Paykit {
     }
 
     /// The executor's base for deciding a payment: as [`Self::executor_base`], but an
-    /// executor restored behind its own ledger refuses for good with
+    /// executor restored behind its own ledger refuses with
     /// [`crate::HeldForUserReason::AllowanceNotResumedAfterRestore`] instead of reading as
     /// no base, so the user is told the ways forward.
     pub(super) async fn paying_base(
@@ -598,7 +769,42 @@ impl Paykit {
         let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
             return Ok(None);
         };
-        Box::pin(self.executor_ledger(record, source_kind, history)).await
+        Box::pin(self.executor_ledger(record, source_kind, history, None)).await
+    }
+
+    /// What a full read on the wallet's complete history the caller already read,
+    /// `complete`, establishes for a restored executor that holds no confirmation: the read
+    /// asks the method for nothing more, so one history read decides (Paykit spec 8.3,
+    /// Resuming the same executor).
+    pub(super) async fn executor_base_on_history(
+        &mut self,
+        record: &[u8; 32],
+        complete: Vec<crate::rail::AllowanceHandoff>,
+    ) -> Result<HistoryBase> {
+        let local = key::executor_checkpoint(record);
+        let Some(history) = self.local_get::<ExecutorHistory>(&local).await? else {
+            return Ok(HistoryBase::NotEstablished);
+        };
+        let read =
+            Box::pin(self.executor_ledger(record, LedgerRead::Inventory, history, Some(complete)))
+                .await;
+        match read {
+            Ok(Some(_)) => Ok(HistoryBase::Verified),
+            Ok(None) => Ok(HistoryBase::NotEstablished),
+            // For a restored copy that holds no confirmation, read with a complete history,
+            // this refusal comes only from the ledger having moved past the version kept
+            // ([`restored_behind`]): the other refusals of this kind need a confirmation held
+            // or no complete history.
+            Err(error)
+                if error.refusal()
+                    == Some(&crate::Refusal::HeldForUser(
+                        crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                    )) =>
+            {
+                Ok(HistoryBase::Behind)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The executor's verified base for the Allowance at `record`, or none. An executor
@@ -620,7 +826,9 @@ impl Paykit {
         source_kind: LedgerRead,
         history: ExecutorHistory,
     ) -> Result<Option<ReconciledLedger>> {
-        not_resumed_as_none(Box::pin(self.executor_ledger(record, source_kind, history)).await)
+        not_resumed_as_none(
+            Box::pin(self.executor_ledger(record, source_kind, history, None)).await,
+        )
     }
 
     async fn executor_ledger(
@@ -628,6 +836,7 @@ impl Paykit {
         record: &[u8; 32],
         source_kind: LedgerRead,
         history: ExecutorHistory,
+        complete: Option<Vec<crate::rail::AllowanceHandoff>>,
     ) -> Result<Option<ReconciledLedger>> {
         let Some(opening) = Box::pin(self.approved_opening(record)).await? else {
             return Ok(None);
@@ -636,14 +845,57 @@ impl Paykit {
             return Ok(None);
         };
         let mut checkpoint = Box::pin(self.finish_executor_grant(record, source, &opening)).await?;
-        let Some(checked) =
-            Box::pin(self.restore_executor_ledger(record, &checkpoint, &opening, source_kind))
-                .await?
-        else {
+        let read = Box::pin(self.restore_executor_ledger(
+            record,
+            &checkpoint,
+            &opening,
+            source_kind,
+            complete,
+            false,
+        ))
+        .await;
+        let not_resumed = matches!(&read, Err(error) if error.refusal()
+        == Some(&crate::Refusal::HeldForUser(
+            crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+        )));
+        let held_back = not_resumed || matches!(read, Ok(None));
+        // Resuming the same executor, once kept, holds only while a read still verifies it:
+        // one that doesn't, such as after another installation moved the ledger past what
+        // this one can follow, ends it in its own commit, so the view names a resume needed
+        // again (Paykit spec 8.3). A kept flag is only ever on a single copy: every restore
+        // clears it.
+        // Likewise a resume confirmed since the restore that a read refuses for being behind
+        // the ledger no longer continues: the user is asked again, and the view says so.
+        if held_back {
+            if let [kept] = history.0.as_slice() {
+                let confirmed_behind =
+                    not_resumed && kept.resumed.as_ref().is_some_and(|resumed| resumed.current);
+                if kept.same_executor || confirmed_behind {
+                    let mut cleared = kept.clone();
+                    cleared.same_executor = false;
+                    if confirmed_behind {
+                        if let Some(resumed) = cleared.resumed.as_mut() {
+                            resumed.current = false;
+                        }
+                    }
+                    let mut tx = crate::state::Tx::default();
+                    tx.put(
+                        &key::executor_checkpoint(record),
+                        &ExecutorHistory(vec![cleared]),
+                    )?;
+                    self.local_commit(tx).await?;
+                }
+            }
+        }
+        let Some(checked) = read? else {
             return Ok(None);
         };
+        // Kept once, so the view can say no resume confirmation is needed.
+        let newly_same_executor = checked.same_executor && !checkpoint.same_executor;
+        checkpoint.same_executor |= checked.same_executor;
         if !checked.applied_proposals.is_empty()
             || history.0.len() > 1
+            || newly_same_executor
             || !checked.dropped.is_empty()
             || (!checked.at_initial_ledger && checkpoint.later.as_ref() != Some(&checked.evidence))
         {
@@ -685,18 +937,31 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
-    async fn restore_executor_ledger(
+    pub(super) async fn restore_executor_ledger(
         &mut self,
         permanent_key: &[u8; 32],
         checkpoint: &ExecutorCheckpoint,
         approval: &ApprovedOpening,
         source: LedgerRead,
+        complete: Option<Vec<crate::rail::AllowanceHandoff>>,
+        trial: bool,
     ) -> Result<Option<ReconciledLedger>> {
         let mut payer_history = PayerHistory::default();
         let Some(accepted) = checkpoint.accepted(&self.app, permanent_key, approval) else {
             return Ok(None);
         };
         let id = AllowanceId::parse(&checkpoint.allowance_id)?;
+        // What every confirmed resume counted spent for good: an unreachable claim of one of
+        // those attempts never holds the read, since what it counted spends whatever the claim
+        // shows ([`claim_read_counted`]).
+        let spent_for_good = match &checkpoint.resumed {
+            Some(resumed) => resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?,
+            None => Vec::new(),
+        };
+        // A claim read tolerates an unreachable service only for attempts counted here, never
+        // for a later attempt of the same obligation ([`ClaimReads`]).
+        let counted_attempts: std::collections::HashSet<paykit_lib::AttemptId> =
+            spent_for_good.iter().map(|(id, _)| *id).collect();
         let allowance = allowance_target(&checkpoint.counterparty, &id);
         let ledger_target = ledger_target(&checkpoint.counterparty, &id);
         let ledger_key = self.app.record_key(&ledger_target)?;
@@ -713,11 +978,9 @@ impl Paykit {
                 reason: KeptReason::NotFound,
                 ..
             } => {
-                let alarm = self
-                    .app
-                    .raise_rollback(crate::protocol::BACKUP_NAME, MISSING_LEDGER)
-                    .await?;
-                return Err(pubky_dispatch_client::app::AppError::Alarm(alarm).into());
+                let reason = ledger_behind_kept(None, accepted.application.revision)
+                    .ok_or_else(crate::PaykitError::corrupt)?;
+                return Err(self.ledger_rollback(reason).await);
             }
             RecordRead::Kept { reason, .. } => {
                 return crate::pay::kept_read_stop(&reason).map_or(Ok(None), Err)
@@ -763,14 +1026,11 @@ impl Paykit {
             revision: grant.revision,
             deleted: false,
         };
-        if current.revision != accepted.application.revision
-            && current.expected < accepted.application.version()
-        {
-            let alarm = self
-                .app
-                .raise_rollback(crate::protocol::BACKUP_NAME, EARLIER_LEDGER)
-                .await?;
-            return Err(pubky_dispatch_client::app::AppError::Alarm(alarm).into());
+        if let Some(reason) = ledger_behind_kept(
+            Some((current.revision, current.expected)),
+            accepted.application.revision,
+        ) {
+            return Err(self.ledger_rollback(reason).await);
         }
         let Some(applied_proposals) =
             Box::pin(self.prepared_ledger(permanent_key, &accepted, &current, &exact_grant))
@@ -780,7 +1040,7 @@ impl Paykit {
         };
         let mut signers = checkpoint.signers.clone();
         let mut compaction = None;
-        let mut reads = HashMap::new();
+        let mut reads = ClaimReads::new(counted_attempts.clone());
         let mut unverified = HashMap::new();
         let mut recovered_copy = false;
         if current.revision != accepted.application.revision {
@@ -870,10 +1130,17 @@ impl Paykit {
                             });
                         }
                         claims.insert(entry.attempt_id, opening);
-                        reads.insert(entry.obligation, Some(claim));
+                        reads.keep(entry.obligation, Some(claim));
                     }
                     Some(LedgerChange::Outcome(entry)) => {
-                        let claim = self.app.read_claim(&entry.obligation).await?;
+                        // An unreachable claim of an attempt a confirmation counted spent
+                        // reads as no read, as everywhere else in this read: the copy below
+                        // then answers for the outcome (Paykit spec 8.3, Resuming on
+                        // confirmation).
+                        let counted = counted_attempts.contains(&entry.attempt_id);
+                        let claim = reads
+                            .read(&mut self.app, &entry.obligation, counted)
+                            .await?;
                         let joined = if let Some(claim) = &claim {
                             self.app.shared_evidence().await?.ops.iter().any(|op| {
                                 current
@@ -883,7 +1150,6 @@ impl Paykit {
                         } else {
                             false
                         };
-                        reads.insert(entry.obligation, claim);
                         recovered_copy = !joined;
                     }
                     None => recovered_copy = true,
@@ -896,6 +1162,7 @@ impl Paykit {
                             &current,
                             &ledger,
                             &exact_grant,
+                            &counted_attempts,
                             &mut payer_history,
                         ))
                         .await?)
@@ -944,8 +1211,40 @@ impl Paykit {
             .map(|(id, _)| id)
             .filter(|id| !listed.contains(id))
             .collect();
-        let result =
-            |usage, ledger, grant, compaction, facts, pending_at_method| ReconciledLedger {
+        // What every confirmed resume counted spent for good is spent whatever is read, on
+        // every path that counts, a complete history's included, and its obligation is never
+        // paid automatically again: a later restore keeps it (Paykit spec 8.3, Resuming on
+        // confirmation). Only a resume confirmed since the last restore lets the executor's own
+        // lookups answer, for the attempts this installation journaled after it, and stands
+        // for the compaction receipts it had none for.
+        let resume = checkpoint
+            .resumed
+            .as_ref()
+            .filter(|resumed| resumed.current)
+            .map(|resumed| {
+                resumed
+                    .uncovered
+                    .get()
+                    .ok_or_else(crate::PaykitError::corrupt)
+            })
+            .transpose()?;
+        let mut resume_held: std::collections::HashSet<[u8; 32]> = spent_for_good
+            .iter()
+            .map(|(_, obligation)| *obligation)
+            .collect();
+        let resume_spent: std::collections::HashSet<_> =
+            spent_for_good.iter().map(|(id, _)| *id).collect();
+        let result = |usage,
+                      ledger,
+                      grant,
+                      compaction,
+                      facts,
+                      pending_at_method,
+                      resume_held,
+                      same_executor| {
+            ReconciledLedger {
+                resume_held,
+                same_executor,
                 signers,
                 facts,
                 pending_at_method,
@@ -964,13 +1263,15 @@ impl Paykit {
                     revision: current.revision,
                     deleted: false,
                 },
-            };
+            }
+        };
         if !needs_inventory {
             // Counted with no claim read, but never without a payment this installation saw.
             let seen: HashMap<_, _> = self
                 .sighted_of(&ledger, asks_without_reads)
                 .await?
                 .into_iter()
+                .chain(resume_spent.iter().copied())
                 .map(|id| {
                     let paid = paykit_lib::allowances::AttemptEvidence {
                         paid: true,
@@ -989,26 +1290,69 @@ impl Paykit {
                 compaction,
                 Default::default(),
                 Vec::new(),
+                resume_held,
+                false,
             )));
         }
         // The account-wide history when the method gives one; else, for an executor never
-        // restored that has held every grant of the Allowance, its own method's answer for
-        // each attempt its ledger lists (Paykit spec 8.3, Own lookups outside a restore). A
-        // restored executor needs the account-wide history (Paykit spec 8.3, Resuming the
-        // same executor). This version writes no repair.
+        // restored, or confirmed resumed since its last restore, that has held every grant of
+        // the Allowance, its own method's answer for each attempt its ledger lists (Paykit
+        // spec 8.3, Own lookups outside a restore). A restored executor needs the
+        // account-wide history (Paykit spec 8.3, Resuming the same executor) or its user's
+        // confirmation (Resuming on confirmation). This version writes no repair.
         let own_grants = accepted
             .record
             .grants
             .iter()
             .all(|entry| entry.grant.app_id == self.app_id());
         let mut own_lookups = false;
-        let inventory = match wallet_history(&*self.rail, self.identity()).await {
-            Some(Some(inventory)) => Some(inventory),
-            Some(None) if !checkpoint.restored && own_grants => {
-                own_lookups = true;
-                let (inventory, unjournaled) = self
-                    .own_attempts_inventory(&proposed.terms.asset, &ledger)
+        let mut same_executor = false;
+        // A complete history the caller already read is the one this read takes: the method
+        // is asked once (Paykit spec 8.3, Resuming the same executor).
+        let history_read = match complete {
+            Some(complete) => Some(Some(complete)),
+            None => self.read_wallet_history().await,
+        };
+        let inventory = match history_read {
+            // The continuation from the checkpoint is verified above, so the complete history
+            // is all Resuming the same executor needs, unless the restored state holds an
+            // earlier confirmation: then the user is asked again (Paykit spec 8.3, Resuming on
+            // confirmation).
+            Some(Some(_)) if needs_resume_confirmation(checkpoint, true, true) => {
+                return Err(crate::Refusal::HeldForUser(
+                    crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                )
+                .into())
+            }
+            Some(Some(mut inventory)) => {
+                same_executor = checkpoint.restored && checkpoint.resumed.is_none();
+                // After a resume confirmed since the restore, another installation's later
+                // attempt stays reserved until it is `done`, whatever the history answers
+                // short of paid, as under the own lookups (Paykit spec 8.3, Resuming on
+                // confirmation).
+                if resume.is_some() {
+                    let later = Box::pin(self.later_attempts_of_others(
+                        &proposed.terms.asset,
+                        &ledger,
+                        &resume_spent,
+                    ))
                     .await?;
+                    resume_held.extend(later.iter().map(|(_, obligation)| *obligation));
+                    super::hold_later_attempts(
+                        &mut inventory,
+                        later.into_iter().map(|(handoff, _)| handoff).collect(),
+                    );
+                }
+                Some(inventory)
+            }
+            // Own lookups only for an executor that needs no resume confirmation without a
+            // complete history: never restored, or confirmed since its last restore.
+            Some(None) if !needs_resume_confirmation(checkpoint, false, true) && own_grants => {
+                own_lookups = true;
+                let resumed = resume.as_ref().map(|_| &resume_spent);
+                let (inventory, unjournaled) =
+                    Box::pin(self.own_attempts_inventory(&proposed.terms.asset, &ledger, resumed))
+                        .await?;
                 // A paid answer is kept as seen at once, whether or not the rest of the
                 // lookups answer: one for an attempt this installation never journaled, such
                 // as another installation's of the App ID, takes the claim's deadline, as the
@@ -1025,7 +1369,21 @@ impl Paykit {
                     )
                     .await?;
                 }
-                inventory
+                match inventory {
+                    Some((inventory, others)) => {
+                        resume_held.extend(others);
+                        Some(inventory)
+                    }
+                    None => None,
+                }
+            }
+            // Held until the user confirms a resume, where one can be offered: the host
+            // learns so, and how to go on (Paykit spec 8.3, Resuming on confirmation).
+            Some(None) if own_grants => {
+                return Err(crate::Refusal::HeldForUser(
+                    crate::HeldForUserReason::AllowanceNotResumedAfterRestore,
+                )
+                .into())
             }
             Some(None) | None => None,
         };
@@ -1081,6 +1439,13 @@ impl Paykit {
         // counts as sighted ([`skips_claim_read`]). This rests on a `done` entry counting
         // spent whatever is seen: the skip can lift a hold, never lower the usage counted
         // (Paykit spec 8.3).
+        //
+        // An attempt a confirmed resume counted spent for good is not one of them: it counts
+        // spent whatever is read (`sighted` below), but its claim and its payer record are
+        // still read, so a `done` claim or a dated proof is copied into the ledger and a
+        // payment seen made is kept as seen, as for any attempt (Paykit spec 8.3, Outcomes in
+        // the ledger; 7.1, No new attempt once paid). Counting spent alone writes nothing and
+        // keeps no sighting.
         let settled: std::collections::HashSet<_> = ledger
             .entries
             .iter()
@@ -1105,15 +1470,23 @@ impl Paykit {
                         || handed_off.contains_key(&entry.attempt_id))
             })
             .collect();
-        let failed = &ledger.failed;
-        for obligation in entries
+        let failed: Vec<_> = ledger
+            .failed
             .iter()
-            .map(|e| e.obligation)
-            .chain(failed.iter().map(|e| e.obligation))
+            .filter(|item| !settled.contains(&item.attempt_id))
+            .collect();
+        // An obligation's claim read tolerates an unreachable service only where every
+        // attempt of it here was counted.
+        let mut uncounted: HashMap<[u8; 32], bool> = HashMap::new();
+        for (obligation, attempt) in entries
+            .iter()
+            .map(|e| (e.obligation, e.attempt_id))
+            .chain(failed.iter().map(|e| (e.obligation, e.attempt_id)))
         {
-            if let Entry::Vacant(slot) = reads.entry(obligation) {
-                slot.insert(self.app.read_claim(&obligation).await?);
-            }
+            *uncounted.entry(obligation).or_default() |= !counted_attempts.contains(&attempt);
+        }
+        for (obligation, uncounted) in &uncounted {
+            reads.read(&mut self.app, obligation, !uncounted).await?;
         }
         if !entries.is_empty() || !failed.is_empty() {
             let ops = self.app.shared_evidence().await?;
@@ -1138,7 +1511,7 @@ impl Paykit {
                 )
             };
             for entry in entries {
-                let read = reads.get(&entry.obligation).and_then(Option::as_ref);
+                let read = reads.held(&entry.obligation);
                 let candidates: Vec<_> = read
                     .map(|read| {
                         openings()
@@ -1167,6 +1540,14 @@ impl Paykit {
                 let shown = match class {
                     ClaimClass::Verified(claim) => {
                         claims.insert(entry.attempt_id, claim);
+                        continue;
+                    }
+                    // Counted spent whatever else the claim shows, or whether it can be read:
+                    // only a verified claim or a signed `done` adds anything ([`counted_shown`]).
+                    ClaimClass::Shown(shown) if resume_spent.contains(&entry.attempt_id) => {
+                        if let Some(kept) = counted_shown(shown) {
+                            unverified.insert(entry.attempt_id, kept);
+                        }
                         continue;
                     }
                     ClaimClass::Shown(shown) => shown,
@@ -1209,7 +1590,7 @@ impl Paykit {
                 }
             }
             for entry in failed {
-                let read = reads.get(&entry.obligation).and_then(Option::as_ref);
+                let read = reads.held(&entry.obligation);
                 let candidates: Vec<_> = read
                     .map(|read| {
                         openings()
@@ -1239,6 +1620,13 @@ impl Paykit {
                 ) {
                     ClaimClass::Verified(claim) => {
                         claims.insert(entry.attempt_id, claim);
+                    }
+                    // Counted spent whatever else the claim shows; a signed `done` is still
+                    // kept ([`counted_shown`]).
+                    ClaimClass::Shown(shown) if resume_spent.contains(&entry.attempt_id) => {
+                        if let Some(kept) = counted_shown(shown) {
+                            unverified.insert(entry.attempt_id, kept);
+                        }
                     }
                     // An uncertain view, or one that still lists the attempt without its
                     // bound opening, doesn't establish that the claim is gone: it is kept as
@@ -1287,6 +1675,8 @@ impl Paykit {
             .collect();
         let mut corroborated = Vec::new();
         for (id, obligation) in ledger_attempts(&ledger) {
+            // Counting an attempt spent at a confirmation is no sighting, and suppresses none:
+            // only what was read below shows a payment made.
             let Some(shown) = inventory_sighting(
                 facts.get(&id).is_some_and(|fact| fact.paid),
                 claims.get(&id).map(|claim| claim.state),
@@ -1297,6 +1687,13 @@ impl Paykit {
             ) else {
                 continue;
             };
+            // The claim's deadline for the sighting: an unreachable claim of a counted
+            // obligation gives none, and the sighting takes the journal's (Paykit spec 8.3,
+            // Resuming on confirmation).
+            let counted = counted_attempts.contains(&id);
+            if counted {
+                reads.read(&mut self.app, &obligation, true).await?;
+            }
             let pending = corroborating.contains(&id);
             let proof = crate::journal::PaidSource::MethodProof;
             let source = if pending && shown.standing() > proof.standing() {
@@ -1332,6 +1729,9 @@ impl Paykit {
             })
             .await?;
         sighted.extend(&settled);
+        // What a confirmation counted spent counts as seen paid, for the count only: its
+        // verdict writes only what a claim or a dated proof read above shows ([`Verdict`]).
+        sighted.extend(&resume_spent);
         let mut retired = if ledger.count == 0 {
             HashMap::new()
         } else {
@@ -1343,7 +1743,8 @@ impl Paykit {
                 current: &current,
                 ledger: &ledger,
             };
-            let Some(retired) = read.payments(&self.app, &compactions) else {
+            let Some(retired) = read.payments(&self.app, &compactions, resume.unwrap_or_default())
+            else {
                 return Ok(None);
             };
             retired
@@ -1385,6 +1786,11 @@ impl Paykit {
         else {
             return Ok(None);
         };
+        // Payments of this Allowance the complete history lists that the ledger and every
+        // receipt here leave unaccounted: under a confirmed resume they may be the compacted
+        // payments its totals stand for, and only if they add up to those totals exactly
+        // (Paykit spec 8.3, Resuming on confirmation; Paykit wire 5.5).
+        let mut confirmed_compacted: Vec<u128> = Vec::new();
         if !unclassified.is_empty() || !settled_payments.is_empty() {
             let records: Vec<_> = payer_history
                 .activities(self)
@@ -1392,6 +1798,7 @@ impl Paykit {
                 .into_iter()
                 .map(|(_, activity)| activity)
                 .collect();
+            let settled: HashSet<_> = settled_payments.iter().map(|h| h.attempt_id).collect();
             for handoff in unclassified.into_iter().chain(settled_payments) {
                 let crate::rail::RailOutcome::Paid(method) = &handoff.outcome else {
                     return Ok(None);
@@ -1404,6 +1811,12 @@ impl Paykit {
                     (paid.attempt_id == handoff.attempt_id).then_some((activity, proof, paid))
                 });
                 let Some((activity, proof, paid)) = related.next() else {
+                    // A ledger entry's settled payment whose proof this installation hasn't
+                    // received yet is read once it has; a trial of the checkpoint a
+                    // confirmation would keep takes it as accounted by its entry.
+                    if trial && settled.contains(&handoff.attempt_id) {
+                        continue;
+                    }
                     return Ok(None);
                 };
                 if related.next().is_some()
@@ -1509,7 +1922,25 @@ impl Paykit {
                     retired.remove(&handoff.attempt_id);
                     continue;
                 }
-                if signed_amount != Some(&handoff.amount) {
+                // A transfer that differs from the amount signed, as an endpoint's rounding
+                // gives, counts only where the journal or the payee's receipt binds it. A
+                // payment of this Allowance is bound otherwise, under a confirmed resume
+                // only: the ledger's signed totals count transfers, and the transfers here
+                // must add up to the totals the confirmation holds exactly, below
+                // ([`confirmed_compaction_matches`]; Paykit spec 8.3, Resuming on
+                // confirmation; Paykit wire 5.5).
+                let confirmed_totals = this_allowance && resume.is_some_and(|(count, _)| count > 0);
+                // A transfer is never less than the amount requested, in its asset (Paykit
+                // wire 5.5): a rounded transfer below it binds nothing.
+                if confirmed_totals
+                    && signed_amount.is_some_and(|signed| {
+                        signed.asset != handoff.amount.asset
+                            || handoff.amount.value.scaled() < signed.value.scaled()
+                    })
+                {
+                    return Ok(None);
+                }
+                if signed_amount != Some(&handoff.amount) && !confirmed_totals {
                     let Some(obligation) = obligation.filter(|_| !this_allowance) else {
                         return Ok(None);
                     };
@@ -1536,9 +1967,13 @@ impl Paykit {
                     // The opening after the accepted ledger excludes lawful compaction
                     // before that checkpoint. A direct reservation successor only
                     // compacts existing final entries by the ordinary ledger rule.
-                    if !reads.contains_key(&obligation) {
-                        let _ = self.app.read_claim(&obligation).await?;
-                    }
+                    // The claim is read for the evidence it brings. That of an attempt a
+                    // confirmation counted spent that can't be reached is no read: the check
+                    // below runs on the evidence already held, and the confirmed totals answer
+                    // for the payment. A later attempt of the same obligation isn't counted, so
+                    // its claim must be read (Paykit spec 8.3, Resuming on confirmation).
+                    let counted = resume_spent.contains(&handoff.attempt_id);
+                    reads.read(&mut self.app, &obligation, counted).await?;
                     if self.app.shared_evidence().await?.ops.iter().any(|op| {
                         accepted.application.opening_after(
                             &self.app,
@@ -1555,8 +1990,19 @@ impl Paykit {
                         return Err(pubky_dispatch_client::app::AppError::Alarm(alarm).into());
                     }
                 }
+                if resume.is_some_and(|(count, _)| count > 0)
+                    && handoff.amount.asset == proposed.terms.asset
+                {
+                    confirmed_compacted.push(handoff.amount.value.scaled());
+                    continue;
+                }
                 return Ok(None);
             }
+        }
+        if !confirmed_compacted.is_empty()
+            && !confirmed_compaction_matches(&confirmed_compacted, resume)
+        {
+            return Ok(None);
         }
         // A later signed claim can confirm a compacted failure even after method
         // history has expired. Its accepted transition already accounts for it once.
@@ -1577,6 +2023,8 @@ impl Paykit {
             compaction,
             writes,
             pending_at_method,
+            resume_held,
+            same_executor,
         )))
     }
 }
@@ -1616,6 +2064,86 @@ mod tests {
     use super::*;
     use crate::state::named_deadline;
     use paykit_lib::allowances::EntryOutcome;
+
+    #[test]
+    fn test_counted_shown_keeps_only_a_signed_done() {
+        // A signed `done` held without its opening, of an attempt a confirmation counted
+        // spent, stays the payment seen made and an outcome the ledger takes; nothing else
+        // the claim shows adds to the count (Paykit spec 7.1; 8.3, Resuming on confirmation).
+        use super::super::{attempt_verdict, ClaimShows, MethodShows, Seen};
+        let kept = counted_shown(ClaimShows::SignedDone);
+        assert_eq!(kept, Some(ClaimShows::SignedDone));
+        assert_eq!(
+            inventory_sighting(false, None, kept, false),
+            Some(crate::journal::PaidSource::SignedDone)
+        );
+        let verdict = attempt_verdict(Seen {
+            claim: kept.unwrap_or(ClaimShows::Gone),
+            dated_proof: false,
+            undated_proof: false,
+            sighted: true,
+            method: MethodShows::Nothing,
+        });
+        assert_eq!(verdict.writes.claim, Some(ClaimState::Done));
+        for shown in [ClaimShows::ShownDone, ClaimShows::Gone] {
+            assert_eq!(counted_shown(shown), None, "{shown:?}");
+        }
+        // Counted spent alone, with nothing kept, writes no outcome.
+        let alone = attempt_verdict(Seen {
+            claim: ClaimShows::Gone,
+            dated_proof: false,
+            undated_proof: false,
+            sighted: true,
+            method: MethodShows::Nothing,
+        });
+        assert!(alone.counts.paid);
+        assert_eq!(
+            alone.writes,
+            paykit_lib::allowances::AttemptEvidence::default()
+        );
+    }
+
+    #[test]
+    fn test_ledger_behind_kept_names_each_rollback() {
+        // The one judgement of the ledger shown against the version kept (Paykit spec 8.3,
+        // Last ledger version; Paykit wire 5.5).
+        let at = |seq| ApplicationRef {
+            generation: 1,
+            seq,
+            item_hash: [seq as u8; 32],
+        };
+        let version = |version| RecordVersion {
+            generation: 1,
+            version,
+        };
+        // A confirmed absence.
+        assert_eq!(ledger_behind_kept(None, at(5)), Some(MISSING_LEDGER));
+        // Another write built before the kept version.
+        assert_eq!(
+            ledger_behind_kept(Some((at(7), version(4))), at(5)),
+            Some(EARLIER_LEDGER)
+        );
+        // The kept write itself, and writes built on it or later, raise nothing.
+        assert_eq!(ledger_behind_kept(Some((at(5), version(4))), at(5)), None);
+        assert_eq!(ledger_behind_kept(Some((at(7), version(5))), at(5)), None);
+        assert_eq!(ledger_behind_kept(Some((at(9), version(7))), at(5)), None);
+    }
+
+    #[test]
+    fn test_confirmed_compaction_matches_only_the_exact_totals() {
+        // The history's unaccounted payments stand for the confirmed compacted totals only
+        // when they add up to them in number and amount (Paykit spec 8.3, Resuming on
+        // confirmation; Paykit wire 5.5).
+        assert!(confirmed_compaction_matches(&[1, 2, 3], Some((3, 6))));
+        // A payment more or less, or another amount, refuses.
+        assert!(!confirmed_compaction_matches(&[1, 2, 3, 4], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[1, 2], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[1, 2, 4], Some((3, 6))));
+        assert!(!confirmed_compaction_matches(&[3, 3], Some((3, 6))));
+        // No confirmed totals, or a sum that overflows, matches nothing.
+        assert!(!confirmed_compaction_matches(&[1], None));
+        assert!(!confirmed_compaction_matches(&[u128::MAX, 1], Some((2, 0))));
+    }
 
     #[test]
     fn test_inventory_sighting_takes_the_settled_evidence_before_the_history() {

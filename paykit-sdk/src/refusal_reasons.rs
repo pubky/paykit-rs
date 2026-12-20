@@ -163,15 +163,17 @@ pub enum HeldForUserReason {
          new one"
     )]
     AllowanceNotResumed,
-    /// After a restore this installation can't establish the Allowance's ledger history: the
-    /// ledger moved on by more than one write since the backup, and the write between is no
-    /// longer readable, so no later read brings it back, and this version makes no repair.
-    /// The user ends the Allowance and sets up a new one, or pays by hand; a newer backup of
-    /// this app that holds the ledger as it is now also resumes it (Paykit spec 8.3,
-    /// "Resuming the same executor").
+    /// After a restore this installation can't establish the Allowance's usage on its own:
+    /// the wallet supplies no complete payment history, or the ledger moved on by more than
+    /// one write since the backup and this version makes no repair. Where
+    /// [`crate::Paykit::allowance_resume`] offers it, the user confirms the usage shown and
+    /// automatic payment resumes ([`crate::Paykit::confirm_allowance_resume`]); the user can
+    /// always end the Allowance and set up a new one, or pay by hand (Paykit spec 8.3,
+    /// "Resuming the same executor", "Resuming on confirmation").
     #[error(
-        "after a restore this installation can't establish the Allowance's ledger history: \
-         the user ends it and sets up a new one, or pays by hand"
+        "after a restore this installation can't establish the Allowance's usage on its own: \
+         the user confirms a resume where one is offered, or ends it and sets up a new one, or \
+         pays by hand"
     )]
     AllowanceNotResumedAfterRestore,
     /// This app's execution of the Allowance is held until the user or the host acts, as the

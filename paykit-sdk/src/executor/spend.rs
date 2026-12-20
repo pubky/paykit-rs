@@ -92,6 +92,11 @@ fn seen_paid_for(
     Ok(!sightings.is_empty())
 }
 
+/// Why a resume after a restore holds an obligation from automatic payment.
+const RESUME_HELD: &str = "Paykit spec 8.3: an attempt of this obligation was unsettled when \
+     the Allowance resumed after a restore, or another installation's is still open: it is \
+     paid only by hand";
+
 /// A payment the Allowance's terms don't cover: final for automatic payment, though the
 /// user may still pay it by hand (Paykit spec 8.3).
 fn not_automatic(why: &str) -> crate::PaykitError {
@@ -167,6 +172,26 @@ fn terms_not_active() -> crate::PaykitError {
     waits(crate::NotNowReason::CallAgain(
         "the Allowance's terms aren't active yet",
     ))
+}
+
+/// Why the Allowance's terms pay nothing at service time `at`: ended once `expires_at` is
+/// reached, and not active before `active_from` (Paykit spec 8.3). Every automatic payment
+/// and every resume after a restore ([`crate::Paykit::allowance_resume`]) asks this one rule.
+pub(crate) fn outside_window(
+    terms: &paykit_lib::allowances::AllowanceTerms,
+    at: u64,
+) -> Option<crate::PaykitError> {
+    if terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
+        return Some(Refusal::AllowanceEnded.into());
+    }
+    if terms
+        .active_from
+        .as_ref()
+        .is_some_and(|from| at < from.ms())
+    {
+        return Some(terms_not_active());
+    }
+    None
 }
 
 /// A payment that waits: a later read, an earlier attempt's answer or room in a limit
@@ -553,7 +578,20 @@ impl AllowanceReservation {
     /// ([`Paykit::saw_paid`]), which may be one the claim's check, read before, didn't yet
     /// see answered paid (Paykit spec 7.1, No new attempt once paid; 7.2, "a payment reported
     /// failed may still complete").
+    ///
+    /// Then refused as not automatic when a confirmed resume after a restore holds
+    /// `obligation`: an attempt of it it counted spent for good, or another installation's
+    /// attempt written since that isn't `done`. The user can still pay it by hand (Paykit
+    /// spec 8.3, Resuming on confirmation; Doubtful obligations).
     pub(crate) async fn refuse_seen_paid(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
+        self.refuse_seen_paid_only(app, obligation).await?;
+        if self.checked.resume_held.contains(obligation) {
+            return Err(not_automatic(RESUME_HELD));
+        }
+        Ok(())
+    }
+
+    async fn refuse_seen_paid_only(&self, app: &Paykit, obligation: &[u8; 32]) -> Result<()> {
         let ledger = &self.checked.ledger;
         let attempts: Vec<_> = ledger
             .entries
@@ -665,17 +703,10 @@ impl AllowanceReservation {
                 "the transfer does not satisfy the Allowance terms",
             ));
         }
-        if self.expired() || terms.expires_at.as_ref().is_some_and(|e| at >= e.ms()) {
-            return Err(Refusal::AllowanceEnded.into());
+        match outside_window(terms, at) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
-        if terms
-            .active_from
-            .as_ref()
-            .is_some_and(|from| at < from.ms())
-        {
-            return Err(terms_not_active());
-        }
-        Ok(())
     }
 
     /// Check whether a candidate rounded transfer `amount` satisfies the Allowance's asset
@@ -898,7 +929,7 @@ impl Paykit {
                 "the accepted executor grant, ledger or wallet history is unavailable",
             ))
         };
-        let view = self.allowance(record).await?;
+        let view = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         let standing = standing(self, &view, consent);
         if standing == Standing::Confirm {
@@ -940,6 +971,41 @@ impl Paykit {
             id: view.allowance_id,
             checked,
         })
+    }
+
+    /// Whether a confirmed resume counted `entry`'s attempt, or another attempt of its
+    /// obligation, spent: such an attempt is never handed off automatically again, by any
+    /// kind of handoff, first, staged or repeated, and whatever the payment method declares
+    /// (Paykit spec 8.3, Resuming on confirmation). Read once from the app's own store, before
+    /// the reads every automatic handoff makes ([`Paykit::automatic_handoff_held`]); a
+    /// user's own payment by hand isn't held by it.
+    pub(crate) async fn counted_by_a_resume(&self, entry: &JournalEntry) -> Result<bool> {
+        let Some(under) = &entry.allowance else {
+            return Ok(false);
+        };
+        if entry.user_started {
+            return Ok(false);
+        }
+        let id = under.id()?;
+        let key = self.app.record_key(&allowance_target(&entry.payee, &id))?;
+        let Some(history) = self
+            .local_get::<ExecutorHistory>(&key::executor_checkpoint(&key))
+            .await?
+        else {
+            return Ok(false);
+        };
+        for copy in &history.0 {
+            let Some(resumed) = &copy.resumed else {
+                continue;
+            };
+            let spent = resumed.attempts().ok_or_else(crate::PaykitError::corrupt)?;
+            if spent.iter().any(|(attempt, obligation)| {
+                attempt.to_text() == entry.attempt_id || *obligation == entry.obligation
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) async fn executor_handoff_held(

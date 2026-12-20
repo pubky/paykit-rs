@@ -29,7 +29,7 @@ fn regrant_waits() -> Refusal {
 
 /// The executor can't establish the original grant and ledger: as after a restore that
 /// lost what verifies them, or a paused record, which no read alone mends.
-fn held() -> Refusal {
+pub(super) fn held() -> Refusal {
     Refusal::HeldForUser(crate::HeldForUserReason::AllowanceExecutionHeld(
         "the executor cannot establish the original Allowance grant and ledger",
     ))
@@ -54,6 +54,46 @@ impl Paykit {
             .into_iter()
             .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
             .ok_or_else(|| held().into())
+    }
+
+    /// [`Self::current_executor_record`], with the position of the signed head the read was
+    /// verified at (Dispatch wire 6.7, 7.4.9), and the local evidence gathered before the
+    /// read: a write this app already holds is matched against it, so nothing is awaited
+    /// after the Dispatch answers; only a write new to this app gathers it again. `None`
+    /// where the Dispatch confirms the record absent, for the caller to judge.
+    pub(super) async fn current_executor_record_at(
+        &mut self,
+        target: &RecordTarget,
+    ) -> Result<
+        Option<(
+            AppliedRecord,
+            KeptOp,
+            pubky_dispatch_client::app::FeedPosition,
+        )>,
+    > {
+        let held_before = self.app.shared_evidence().await?;
+        let (read, head) = self.app.read_record_fresh_with_head(target).await?;
+        let record = match read {
+            RecordRead::Fresh(record) => record,
+            RecordRead::Kept {
+                reason: pubky_dispatch_client::app::KeptReason::NotFound,
+                ..
+            } => return Ok(None),
+            RecordRead::Kept { reason, .. } => {
+                return Err(crate::pay::kept_read_stop(&reason).unwrap_or_else(|| held().into()))
+            }
+            _ => return Err(held().into()),
+        };
+        let head = head.ok_or_else(held)?;
+        let matched = |ops: Vec<KeptOp>| {
+            ops.into_iter()
+                .find_map(|op| Some((AppliedRecord::current(&self.app, target, &record, &op)?, op)))
+        };
+        if let Some((applied, op)) = matched(held_before.ops) {
+            return Ok(Some((applied, op, head)));
+        }
+        let (applied, op) = matched(self.app.shared_evidence().await?.ops).ok_or_else(held)?;
+        Ok(Some((applied, op, head)))
     }
 
     /// Complete this app's previously authorized first grant after the original reply,
@@ -113,7 +153,7 @@ impl Paykit {
         Box::pin(self.apply_executor_grant(&hold.record(), Some(hold))).await
     }
 
-    async fn apply_executor_grant(
+    pub(super) async fn apply_executor_grant(
         &mut self,
         record: &[u8; 32],
         confirmed: Option<&crate::AllowanceHold>,
@@ -131,7 +171,7 @@ impl Paykit {
         self.refuse_while_payer_pass_owed().await?;
         // An Allowance already known to have stopped for good refuses so first, kept grant or
         // not: nothing sent again changes it.
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         if let Standing::Final(refusal) = standing(self, &shown, consent) {
             return Err(refusal.into());
@@ -141,7 +181,7 @@ impl Paykit {
         Box::pin(self.land_kept_grant(record)).await?;
         // Where the Allowance stands decides then, by the classification a payment under it
         // follows: the user is asked to confirm only where confirming lifts the refusal.
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         let standing = standing(self, &shown, consent);
         match standing {
@@ -179,7 +219,7 @@ impl Paykit {
             let accepted = checkpoint
                 .accepted(&self.app, record, &opening)
                 .ok_or_else(held)?;
-            let view = self.allowance(record).await?;
+            let view = Box::pin(self.allowance_inner(record)).await?;
             let allow = allowance_target(&view.counterparty, &view.allowance_id);
             let (fresh, _) = self.current_executor_record(&allow).await?;
             let ledger = ledger_target(&view.counterparty, &view.allowance_id);
@@ -284,7 +324,7 @@ impl Paykit {
         if confirmed.is_none() && !self.execution_approved(record).await? {
             return Err(held().into());
         }
-        let view = self.allowance(record).await?;
+        let view = Box::pin(self.allowance_inner(record)).await?;
         if view.role != Some(AllowanceRole::Allower)
             || view.status != AllowanceStatus::Accepted
             || view.blocked != Some(false)
@@ -378,6 +418,8 @@ impl Paykit {
             allowance_id: view.allowance_id.as_str().into(),
             later: None,
             signers: Default::default(),
+            resumed: None,
+            same_executor: false,
             grant: GrantEvidence::AwaitingProof {
                 value_hash: hash(&value),
             },
@@ -576,7 +618,7 @@ impl Paykit {
             .await?
             .ok_or_else(regrant_waits)?;
         Box::pin(self.still_standing(record)).await?;
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         if shown.hold != view.hold {
             return Err(Refusal::AllowanceConfirmationNeeded { hold: shown.hold }.into());
         }
@@ -603,7 +645,7 @@ impl Paykit {
     /// the records, which bring the service time up to date: an Allowance that expired
     /// since the last receive refuses as ended before anything is written.
     async fn still_standing(&self, record: &[u8; 32]) -> Result<()> {
-        let shown = self.allowance(record).await?;
+        let shown = Box::pin(self.allowance_inner(record)).await?;
         let consent = Box::pin(self.consent_state(record)).await?;
         match standing(self, &shown, consent) {
             Standing::Final(refusal) => Err(refusal.into()),

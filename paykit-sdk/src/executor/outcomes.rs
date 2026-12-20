@@ -351,6 +351,9 @@ impl Paykit {
     /// proved outcomes already present before the signed successor can explain it.
     /// This reads each changed attempt's claim again, and [`successor_from_reads`] decides
     /// from that read.
+    // Each input is a separate piece of evidence the check must see, as for
+    // `reconciled_usage`: bundling them would hide which one a caller lacks.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn copied_successor(
         &mut self,
         accepted: &super::checkpoint::AcceptedLedger,
@@ -358,6 +361,7 @@ impl Paykit {
         current: &AppliedRecord,
         ledger: &Ledger,
         grant: &Condition,
+        counted: &HashSet<paykit_lib::AttemptId>,
         history: &mut PayerHistory,
     ) -> Result<bool> {
         let before = &accepted.ledger;
@@ -368,8 +372,16 @@ impl Paykit {
             return Ok(false);
         };
         let mut second = HashMap::new();
+        // An unreachable claim of an attempt a confirmed resume counted spent is read as none
+        // (`counted`, [`super::restore::claim_read_counted`]): only a dated proof then explains
+        // the copy, and without one it doesn't verify. Each attempt reads for itself, so an
+        // uncounted attempt of the same obligation needs a read that reaches the claim.
         for (attempt, _) in &copied {
-            if let Some(read) = self.app.read_claim(&attempt.obligation).await? {
+            let counted = counted.contains(&attempt.id);
+            if let Some(Some(read)) =
+                super::restore::claim_read_counted(&mut self.app, &attempt.obligation, counted)
+                    .await?
+            {
                 second.insert(attempt.obligation, read);
             }
         }
@@ -435,7 +447,9 @@ impl Paykit {
     /// count spent but aren't copied into the ledger. A failure counts only from a verified
     /// claim or a recorded outcome, never from this installation's own journal. The payer
     /// records of the `done` entries in `settled` aren't read: those already count as
-    /// sighted, whatever a record shows (Paykit spec 8.3, Outcomes in the ledger).
+    /// sighted, whatever a record shows (Paykit spec 8.3, Outcomes in the ledger). Those of
+    /// the attempts a confirmed resume counted spent are read as any other: a dated proof of
+    /// one is copied into the ledger, though it counts spent whatever a proof shows.
     pub(super) async fn allowance_outcomes(
         &mut self,
         ledger: &Ledger,
@@ -462,6 +476,7 @@ impl Paykit {
                 ledger
                     .failed
                     .iter()
+                    .filter(|e| !settled.contains(&e.attempt_id))
                     .map(|e| (e.attempt_id, (e.obligation, &e.value))),
             )
             .collect();

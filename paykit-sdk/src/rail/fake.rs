@@ -87,6 +87,8 @@ struct Inner {
     lookups_failing: u64,
     scripted_lookups: VecDeque<Option<RailOutcome>>,
     history_unavailable: bool,
+    /// Reads of the complete history still answered before every later one fails.
+    history_reads_left: Option<u64>,
     unavailable_lookups: Vec<AttemptId>,
     unanswered_payers: Vec<[u8; 32]>,
     refused_lookups: Vec<AttemptId>,
@@ -500,6 +502,13 @@ impl FakeRail {
         self.lock().history_unavailable = unavailable;
     }
 
+    /// Answer the next `reads` reads of the payer's complete history as usual, and make every
+    /// one after them fail as [`FakeRail::set_history_unavailable`] does, as a method that
+    /// becomes unreachable between two reads.
+    pub fn fail_history_after(&self, reads: u64) {
+        self.lock().history_reads_left = Some(reads);
+    }
+
     /// Make every lookup of `key`'s payment fail as the method's history being unreachable
     /// for now ([`RailError::Unavailable`]), until `unavailable` is false again.
     pub fn set_lookup_unavailable(&self, key: &AttemptId, unavailable: bool) {
@@ -897,7 +906,14 @@ impl Rail for FakeRail {
         payer: [u8; 32],
     ) -> BoxFuture<'_, Result<Option<Vec<AllowanceHandoff>>, RailError>> {
         let declaration = self.declaration();
-        let inner = self.lock();
+        let mut inner = self.lock();
+        if let Some(left) = inner.history_reads_left {
+            if left == 0 {
+                inner.history_unavailable = true;
+            } else {
+                inner.history_reads_left = Some(left - 1);
+            }
+        }
         if inner.history_unavailable {
             return Box::pin(async { Err(RailError::Unavailable("history unreachable".into())) });
         }

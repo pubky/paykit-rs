@@ -8,11 +8,17 @@ mod grant;
 mod ledger;
 #[cfg(feature = "test-support")]
 pub use ledger::with_early_ledger_compaction;
+#[cfg(feature = "test-support")]
+pub use resume::with_pause_before_last_resume_read;
 mod outcomes;
 mod preparation;
 pub(crate) use evidence::OwnWrite;
 pub(crate) use preparation::LedgerProposal;
 mod restore;
+mod resume;
+pub use resume::{
+    AllowanceResume, AllowanceResumeOffer, AllowanceResumeToken, ResumeOutcome, ResumeUnavailable,
+};
 mod spend;
 pub(crate) use checkpoint::ExecutorHistory;
 pub(crate) use compaction::LedgerCompaction;
@@ -57,16 +63,59 @@ struct Accounting {
 /// one that doesn't survive a restore, gives none without being asked
 /// ([`Rail::allowance_history`]).
 async fn wallet_history(rail: &dyn Rail, payer: [u8; 32]) -> Option<Option<Vec<AllowanceHandoff>>> {
-    let declaration = rail.declaration();
-    if !declaration.history || !declaration.history_survives_restore {
+    if !declares_complete_history(&rail.declaration()) {
         return Some(None);
     }
     rail.allowance_history(payer).await.ok()
 }
 
+impl crate::Paykit {
+    /// The wallet's complete history ([`wallet_history`]), keeping in memory whether it gave
+    /// one, for the view (`complete_history_answer`).
+    async fn read_wallet_history(&mut self) -> Option<Option<Vec<AllowanceHandoff>>> {
+        let read = wallet_history(&*self.rail, self.identity()).await;
+        if let Some(answer) = &read {
+            self.complete_history_answer = Some(answer.is_some());
+        }
+        read
+    }
+}
+
+/// Whether a method that declares `declaration` gives the payer's complete history across a
+/// restore ([`wallet_history`]): it keeps a history, and that history survives the restore.
+fn declares_complete_history(declaration: &crate::rail::RailDeclaration) -> bool {
+    declaration.history && declaration.history_survives_restore
+}
+
 /// A lookup's answer for one attempt, as a resume keeps it: the method's error for a lookup
 /// that failed, `Ok(None)` for an attempt the method doesn't know.
 pub(crate) type LookupAnswer = Result<Option<RailOutcome>, crate::rail::RailError>;
+
+/// What an executor's own lookups give ([`crate::Paykit::own_attempts_inventory`]): the
+/// handoffs and the obligations held for another installation, once every lookup answered;
+/// and every paid answer for an attempt this installation never journaled, whatever the rest
+/// answered.
+/// A complete history's inventory with another installation's later attempts held, as
+/// [`Paykit::later_attempts_of_others`] gives them: one the history doesn't show paid counts
+/// pending, a `Failed` answer included, so it stays reserved until it is `done`; one it shows
+/// paid stays paid (Paykit spec 8.3, Resuming on confirmation).
+fn hold_later_attempts(inventory: &mut Vec<AllowanceHandoff>, later: Vec<AllowanceHandoff>) {
+    for held in later {
+        match inventory
+            .iter_mut()
+            .find(|listed| listed.attempt_id == held.attempt_id)
+        {
+            Some(listed) if matches!(listed.outcome, RailOutcome::Paid(_)) => {}
+            Some(listed) => listed.outcome = RailOutcome::Pending,
+            None => inventory.push(held),
+        }
+    }
+}
+
+type OwnInventory = (
+    Option<(Vec<AllowanceHandoff>, Vec<[u8; 32]>)>,
+    Vec<(AttemptId, [u8; 32])>,
+);
 
 /// The method lookups a resume made, by attempt, kept only while that resume runs: each
 /// attempt is asked at most once per resume (Paykit spec 7.2). The resume holds a
@@ -194,15 +243,82 @@ impl crate::Paykit {
     /// attempt and writes its ledger entry and claim opening in one batch before the handoff
     /// (Paykit spec 8.3 step 3, 7.2), and a ledger that drops an entry the executor kept is a
     /// rollback the kept ledger version catches (Paykit spec 8.3, Last ledger version).
+    ///
+    /// After a confirmed resume (`resumed`, the attempts it counted spent for good) the
+    /// lookups answer only for attempts this installation journaled after it (Paykit spec
+    /// 8.3, Resuming on confirmation): an attempt the resume counted is asked nothing, and
+    /// one this installation's journal doesn't hold as its own, unrestored, was written by
+    /// another installation of the App ID. That one is listed pending, so it stays reserved
+    /// until it is `done` while usage stays known, and its obligation is returned with the
+    /// others the resume holds from automatic payment.
+    /// The attempts of `ledger` that aren't `done`, open entries and compacted failures, that
+    /// another installation of the App ID wrote after a confirmed resume (`spent`, the
+    /// attempts every confirmation counted spent for good): neither counted nor held as its
+    /// own, unrestored, by this installation's journal. Each is given as a pending handoff,
+    /// with its obligation. Every read counts them so (Paykit spec 8.3, Resuming on
+    /// confirmation: "An attempt another installation of the same App ID writes later stays
+    /// reserved until it is `done`, its obligation not paid automatically meanwhile, and
+    /// doesn't make usage unknown"), under its own lookups and under a complete history alike
+    /// ([`hold_later_attempts`]).
+    pub(super) async fn later_attempts_of_others(
+        &self,
+        asset: &paykit_lib::Asset,
+        ledger: &Ledger,
+        spent: &HashSet<AttemptId>,
+    ) -> crate::Result<Vec<(AllowanceHandoff, [u8; 32])>> {
+        let open = ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.outcome != Some(paykit_lib::allowances::EntryOutcome::Done))
+            .map(|entry| {
+                (
+                    entry.attempt_id,
+                    entry.obligation,
+                    &entry.asset,
+                    &entry.value,
+                )
+            });
+        let compacted = ledger
+            .failed
+            .iter()
+            .map(|item| (item.attempt_id, item.obligation, asset, &item.value));
+        let mut later = Vec::new();
+        for (attempt_id, obligation, asset, value) in open.chain(compacted) {
+            if spent.contains(&attempt_id) {
+                continue;
+            }
+            let own = self
+                .journal_entry_on(&attempt_id, &obligation)
+                .await?
+                .is_some_and(|entry| !entry.restored);
+            if !own {
+                later.push((
+                    AllowanceHandoff {
+                        attempt_id,
+                        amount: paykit_lib::PaymentAmount {
+                            value: value.clone(),
+                            asset: asset.clone(),
+                        },
+                        outcome: RailOutcome::Pending,
+                    },
+                    obligation,
+                ));
+            }
+        }
+        Ok(later)
+    }
+
     pub(super) async fn own_attempts_inventory(
         &mut self,
         asset: &paykit_lib::Asset,
         ledger: &Ledger,
-    ) -> crate::Result<(Option<Vec<AllowanceHandoff>>, Vec<(AttemptId, [u8; 32])>)> {
+        resumed: Option<&HashSet<AttemptId>>,
+    ) -> crate::Result<OwnInventory> {
         let declaration = self.rail.declaration();
         if !declaration.history || declaration.history_retention_ms.is_some() {
             return Ok((None, Vec::new()));
         }
+        let mut others = Vec::new();
         let open = ledger
             .entries
             .iter()
@@ -222,7 +338,27 @@ impl crate::Paykit {
         let mut handoffs = Vec::new();
         let mut unjournaled = Vec::new();
         let mut answered = true;
+        let later: HashSet<AttemptId> = match resumed {
+            Some(spent) => Box::pin(self.later_attempts_of_others(asset, ledger, spent))
+                .await?
+                .into_iter()
+                .map(|(handoff, obligation)| {
+                    others.push(obligation);
+                    let id = handoff.attempt_id;
+                    handoffs.push(handoff);
+                    id
+                })
+                .collect(),
+            None => HashSet::new(),
+        };
         for (attempt_id, obligation, asset, value) in open.chain(compacted) {
+            // A resume's counted attempt is asked nothing; another installation's later one
+            // is listed pending above.
+            if resumed.is_some_and(|spent| spent.contains(&attempt_id))
+                || later.contains(&attempt_id)
+            {
+                continue;
+            }
             // The method's answer goes through the one verdict on a handoff, as every reader's
             // does ([`Paykit::own_verdict`]): a resume's lookup of the attempt is taken from
             // its cache there, at most one per attempt per resume (Paykit spec 7.2).
@@ -264,7 +400,7 @@ impl crate::Paykit {
                 });
             }
         }
-        Ok((answered.then_some(handoffs), unjournaled))
+        Ok((answered.then_some((handoffs, others)), unjournaled))
     }
 
     /// Keep the own method's paid answer for an attempt of this app's journal, with its

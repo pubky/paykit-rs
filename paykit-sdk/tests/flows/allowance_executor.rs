@@ -4,6 +4,7 @@ mod enrolled;
 mod pending;
 mod refusals;
 mod regrant;
+mod resume;
 mod sightings;
 
 use paykit_lib::allowances::{AllowanceTerms, EntryOutcome, Ledger};
@@ -1434,7 +1435,8 @@ async fn test_allowance_failed_complete_history_read_takes_no_own_lookups() {
 #[tokio::test]
 async fn test_allowance_restored_executor_still_needs_complete_history() {
     // A restored executor takes no own lookups: without the payer's complete history it
-    // pays nothing automatically (Paykit spec 8.3, Resuming the same executor).
+    // pays nothing automatically until its user confirms a resume (Paykit spec 8.3,
+    // Resuming the same executor, Resuming on confirmation).
     let store = crate::common::store();
     let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
     world.rail.set_history_payer(payer.identity());
@@ -1443,10 +1445,16 @@ async fn test_allowance_restored_executor_still_needs_complete_history() {
     drop(payer);
     let mut restored = Box::pin(restore_funded_wallet(&world, store, &backup)).await;
     world.rail.set_history_payer(shop.identity());
-    assert!(Box::pin(restored.reconcile_allowance(&key))
+    let held = Box::pin(restored.reconcile_allowance(&key))
         .await
-        .unwrap()
-        .is_none());
+        .unwrap_err();
+    assert_eq!(
+        held.refusal(),
+        Some(&paykit_sdk::Refusal::HeldForUser(
+            paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore
+        )),
+        "{held:?}"
+    );
     Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
     world.rail.set_history_payer(restored.identity());
     assert!(Box::pin(restored.reconcile_allowance(&key))
@@ -1997,11 +2005,19 @@ async fn restore_grant_proof_order(installed_verified: bool, evidence: RestoredG
         .unwrap();
         assert!(restored.allowance(&key).await.unwrap().consented);
         if matches!(evidence, RestoredGrantEvidence::LaterReservations) {
+            // Without the complete history the restored executor waits for its user to
+            // confirm a resume (Paykit spec 8.3, Resuming on confirmation).
             world.rail.set_history_payer(shop.identity());
-            assert!(Box::pin(restored.reconcile_allowance(&key))
+            let held = Box::pin(restored.reconcile_allowance(&key))
                 .await
-                .unwrap()
-                .is_none());
+                .unwrap_err();
+            assert_eq!(
+                held.refusal(),
+                Some(&paykit_sdk::Refusal::HeldForUser(
+                    paykit_sdk::HeldForUserReason::AllowanceNotResumedAfterRestore
+                )),
+                "{held:?}"
+            );
             world.rail.set_history_payer(restored.identity());
             Box::pin(assert_reserved_usage(&world, &mut restored, &key, "70", 2)).await;
         }
