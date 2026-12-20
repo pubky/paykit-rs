@@ -1492,6 +1492,100 @@ async fn test_resume_reconcile_running_then_silent_history_keeps_unjournaled_ope
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 
+/// A doubt kept with no entry, after a restore from a backup that predates the attempt, whose
+/// payment the method then shows made: the same reconcile keeps the sighting, rebuilds the
+/// entry, learns the proof and settles the claim, and retiring the doubt keeps all of that, so
+/// the store reads, backs up and reconciles again (Paykit spec 7.1, 7.2).
+#[tokio::test]
+async fn test_resume_retired_doubt_keeps_what_its_reconcile_learned() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    drop(wallet);
+    let mut restored = Paykit::restore(
+        w.env(&w.alice, store()),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    crate::common::finish_listing(&mut restored).await;
+    // The history shows the payment running: the doubt is kept with no entry.
+    restored.reconcile().await.unwrap();
+    let facts = format!("jf/{}", attempt_id.to_text());
+    let held = crate::local_state::held_json(&restored, &facts).await;
+    assert!(held["d"]["running_seen"].is_object(), "{held}");
+    // The payment completes: one reconcile learns it and settles the claim.
+    w.rail.settle(&attempt_id, true);
+    restored.reconcile().await.unwrap();
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Done);
+    let held = crate::local_state::held_json(&restored, &facts).await;
+    assert!(held["d"]["running_seen"].is_null(), "{held}");
+    assert!(held["d"]["paid_seen"].is_object(), "{held}");
+    assert!(held["d"]["proof"].is_object(), "{held}");
+    restored.backup().await.unwrap();
+    restored.reconcile().await.unwrap();
+    assert!(restored.resume_payments().await.is_ok());
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// The method's own `Pending` beside a lookup of its history that can't answer now, such as
+/// one not asked while the handoff's own call runs: the payment is running. Later in the same
+/// resume the own answer is gone; the lookup's answer kept for the resume is still no word that
+/// the history lists nothing, and no `failed` is written (Paykit spec 7.2).
+#[tokio::test]
+async fn test_resume_unanswered_lookup_kept_for_the_resume_writes_no_failed() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    w.rail.next(Behaviour::Hang);
+    let PayOutcome::Pending { attempt_id, .. } = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap()
+    else {
+        panic!("expected an open attempt");
+    };
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    w.rail.forget_history(&attempt_id);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Pending);
+    w.rail.set_lookup_unavailable(&attempt_id, true);
+    let rail = Arc::clone(&w.rail);
+    w.rail
+        .during_next_lookup(move || rail.forget_handoff_answer(&attempt_id));
+    let outcomes = wallet.resume_payments().await;
+    assert!(
+        !outcomes
+            .iter()
+            .flatten()
+            .any(|outcome| matches!(outcome, PayOutcome::Failed { .. })),
+        "{outcomes:?}"
+    );
+    let (outcome, _) = claim_attempt(&mut wallet, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Open);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
 /// An attempt that ended its wait before the handoff, written `failed` by the host, was never
 /// handed to the method: the next payment of the request asks the method nothing about it, and
 /// it is paid once (Paykit spec 7.2, "Waiting before the handoff").
@@ -1920,6 +2014,47 @@ async fn test_resume_journaled_failure_over_unknown_reads_the_claim_again() {
     );
     let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
     assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Done);
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}
+
+/// A restored entry whose claim shows the attempt `unknown`, with its failure journaled and
+/// its write refused. At the next resume the check before the `failed` asks the method's
+/// history, which shows the handoff failed, and the failure is written; the recheck of
+/// finished failures in that resume takes that answer and doesn't ask the history again
+/// (Paykit spec 7.2, at most once per entry per resume).
+#[tokio::test]
+async fn test_resume_journaled_failure_over_unknown_asks_the_history_once_per_resume() {
+    let (w, mut restored, obligation, attempt_id) = restored_handoff(true).await;
+    w.rail.forget_history(&attempt_id);
+    w.rail
+        .keep_handoff_answer(&attempt_id, paykit_sdk::rail::RailOutcome::Failed);
+    w.alice.dispatch().fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    });
+    let _ = restored.resume_payments().await;
+    assert_eq!(stage(&restored, &attempt_id).await, Stage::RailFailed);
+    w.rail.remember_history(&attempt_id);
+    w.rail.settle(&attempt_id, false);
+    // Every lookup of the history, counted apart from the reads of the method's own answer.
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    fn count(rail: Arc<paykit_sdk::rail::FakeRail>, asked: Arc<std::sync::atomic::AtomicUsize>) {
+        let again = Arc::clone(&rail);
+        rail.during_next_lookup(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            count(again, asked);
+        });
+    }
+    count(Arc::clone(&w.rail), Arc::clone(&asked));
+    let outcomes = restored.resume_payments().await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [PayOutcome::Failed { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let (outcome, _) = claim_attempt(&mut restored, &obligation, attempt_id).await;
+    assert_eq!(outcome, pubky_dispatch_core::claims::Outcome::Failed);
     assert_eq!(w.rail.all_pay_calls().len(), 1);
 }
 

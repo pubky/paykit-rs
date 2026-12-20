@@ -81,9 +81,24 @@ async fn first_grant_as(
     terms: AllowanceTerms,
     scopes: paykit_sdk::RequestedScopes,
 ) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
+    Box::pin(first_grant_configured(
+        store,
+        terms,
+        scopes,
+        paykit_sdk::PaykitConfig::default(),
+    ))
+    .await
+}
+
+/// The first grant, the payer's wallet joined with `scopes` and `config`.
+async fn first_grant_configured(
+    store: std::sync::Arc<dyn pubky_dispatch_client::store::StateStore>,
+    terms: AllowanceTerms,
+    scopes: paykit_sdk::RequestedScopes,
+    config: paykit_sdk::PaykitConfig,
+) -> (World, paykit_sdk::Paykit, paykit_sdk::Paykit, [u8; 32]) {
     let world = World::new();
-    let mut payer =
-        Box::pin(world.join_with(&world.alice, "wallet", scopes, Default::default(), store)).await;
+    let mut payer = Box::pin(world.join_with(&world.alice, "wallet", scopes, config, store)).await;
     let mut shop = Box::pin(world.join(
         &world.bob,
         "shop",
@@ -1063,6 +1078,56 @@ async fn test_allowance_own_lookups_keep_a_payment_shown_running_counted_once_un
         .unwrap()
         .unwrap();
     assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+#[tokio::test]
+async fn test_allowance_complete_history_listing_an_attempt_stops_its_repeat() {
+    const RETENTION_MS: u64 = 2 * crate::common::HOUR_MS;
+    const DAY_MS: u64 = 24 * crate::common::HOUR_MS;
+
+    // The payer's complete history lists an open Allowance payment running; the method's own
+    // answer is then lost and its lookup's history window passes with no record left, while
+    // its idempotency key is still kept. The history once listed the attempt, so it is never
+    // handed to the method again (Paykit spec 7.2, No second execution; 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_configured(
+        crate::common::store(),
+        terms(),
+        AppScopes::new().allowance_execute().build().unwrap(),
+        paykit_sdk::PaykitConfig::default().with_orphan_after_s(10 * DAY_MS / 1000),
+    ))
+    .await;
+    world.rail.set_history_payer(payer.identity());
+    world.rail.keep_complete_history_beside_retention();
+    world.rail.set_declaration(
+        paykit_sdk::RailDeclaration::new(
+            paykit_sdk::rail::FAKE_LONGEST_COMPLETION_MS,
+            paykit_sdk::rail::FAKE_PAYMENT_TIME_TOLERANCE_MS,
+        )
+        .with_history(true)
+        .with_history_survives_restore(true)
+        .with_history_retention_ms(RETENTION_MS)
+        .with_idempotent(true)
+        .with_idempotency_retention_ms(10 * DAY_MS),
+    );
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    world.rail.forget_handoff_answer(&attempt_id);
+    world.rail.forget_history(&attempt_id);
+    world.clock.advance_ms(RETENTION_MS);
+    let outcomes = Box::pin(payer.resume_payments()).await.unwrap();
+    assert!(
+        matches!(outcomes.as_slice(), [paykit_sdk::PayOutcome::Uncertain { attempt_id: id, .. }] if *id == attempt_id),
+        "{outcomes:?}"
+    );
+    assert_eq!(world.rail.pay_calls(&attempt_id), 1);
+    assert_eq!(world.rail.all_pay_calls().len(), 1);
 }
 
 #[tokio::test]
@@ -5513,6 +5578,9 @@ async fn repeat_after(change: AllowanceChange) {
     else {
         panic!("the Allowance payment was not pending")
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     match change {
         AllowanceChange::Conflict => {
             let held = payer.app().shared_record(&key).await.unwrap().unwrap();
@@ -5673,6 +5741,9 @@ async fn test_started_allowance_payment_requires_both_confirmations_after_an_inb
     else {
         panic!("the Allowance payment was not pending");
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     let now = world.clock.now_ms();
     world.alice.dispatch().push_missed(1, now - 1_000, now);
     Box::pin(crate::common::finish_listing(&mut payer)).await;
@@ -7352,6 +7423,9 @@ async fn test_executor_started_payment_repeats_after_a_conflict_across_a_change(
     else {
         panic!("the Allowance payment was not pending")
     };
+    // The method's history never lists the attempt: a repeat is only for a handoff its
+    // history never showed (Paykit spec 7.2, No second execution).
+    world.rail.forget_history(&attempt_id);
     let held = payer.app().shared_record(&key).await.unwrap().unwrap();
     let record = paykit_lib::records::AllowanceRecord::read(
         held.content.value().unwrap(),

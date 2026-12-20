@@ -156,12 +156,15 @@ async fn test_host_calls_running_pay_stops_counting_as_in_flight() {
     let waited = within(rail.flights().handoff(id.to_text(), None, never, limit)).await;
     assert!(matches!(waited, Waited::StillRunning));
     // Until its bound, the running attempt's own answer is pending, and its history lookup
-    // answers nothing in the host's name without asking the host, whose lookup would never
-    // answer here.
+    // can't answer now, without asking the host, whose lookup would never answer here: never
+    // "the history lists nothing", which would read as the payment never made.
     let bound = limit * STALE_AFTER;
     tokio::time::sleep(bound - limit - std::time::Duration::from_millis(1)).await;
     assert!(rail.flights().in_flight(&id.to_text()));
-    assert!(matches!(within(rail.payment(id)).await, Ok(None)));
+    assert!(matches!(
+        within(rail.payment(id)).await,
+        Err(paykit_sdk::rail::RailError::Unavailable(_))
+    ));
     assert!(matches!(
         rail.handoff_answer(id, [0; 16]),
         Some(paykit_sdk::RailOutcome::Pending)
@@ -231,7 +234,10 @@ async fn test_host_calls_payments_in_flight_are_shared_by_every_host() {
     // the handoff's own answer is pending, and nothing is answered in its history's name.
     assert!(second.flights().in_flight(&attempt));
     let id = AttemptId::parse(&attempt).unwrap();
-    assert!(matches!(within(second.payment(id)).await, Ok(None)));
+    assert!(matches!(
+        within(second.payment(id)).await,
+        Err(paykit_sdk::rail::RailError::Unavailable(_))
+    ));
     assert!(matches!(
         second.handoff_answer(id, [0; 16]),
         Some(paykit_sdk::RailOutcome::Pending)

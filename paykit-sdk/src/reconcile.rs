@@ -608,16 +608,18 @@ impl Paykit {
         mut read: HashMap<[u8; 32], Option<ClaimSeen>>,
         may_read: bool,
     ) -> Result<()> {
-        let doubts: Vec<(crate::journal::AttemptFacts, [u8; 32])> = loose
+        // Only which attempts held a doubt, and on which claim, is taken from the facts read
+        // with the journal: the facts themselves are read again where a doubt is retired, after
+        // this pass's own writes ([`Paykit::retire_doubt`]).
+        let doubts: Vec<(String, [u8; 32])> = loose
             .into_iter()
             .filter_map(|facts| {
                 let claim = facts.running_seen?.obligation;
-                Some((facts, claim))
+                Some((facts.attempt_id, claim))
             })
             .collect();
-        for (facts, claim) in doubts {
-            let attempt =
-                AttemptId::parse(&facts.attempt_id).map_err(|_| PaykitError::corrupt())?;
+        for (attempt, claim) in doubts {
+            let attempt = AttemptId::parse(&attempt).map_err(|_| PaykitError::corrupt())?;
             let marked = self
                 .local_get::<crate::state::SettledObligation>(&key::settled_obligation(&claim))
                 .await?
@@ -640,21 +642,29 @@ impl Paykit {
                 seen.is_none_or(|seen| seen.settled || !seen.attempts.contains(&attempt.to_bytes()))
             };
             if ended {
-                self.retire_doubt(&attempt, &claim, facts).await?;
+                self.retire_doubt(&attempt, &claim).await?;
             }
         }
         Ok(())
     }
 
-    /// Clear `attempt`'s doubt on the claim `claim`, and delete its facts where nothing else in
-    /// them still guards the attempt with no entry ([`crate::journal::AttemptFacts::guards_without_entry`])
-    /// and no record of the obligation seen paid names it.
-    async fn retire_doubt(
-        &mut self,
-        attempt: &AttemptId,
-        claim: &[u8; 32],
-        facts: crate::journal::AttemptFacts,
-    ) -> Result<()> {
+    /// Clear `attempt`'s doubt on the claim `claim` in its facts as they are now, the writes
+    /// this reconcile made to them included (a sighting, a proof), and delete the facts only
+    /// where no journal entry holds the attempt, nothing else in them still guards it with no
+    /// entry ([`crate::journal::AttemptFacts::guards_without_entry`]) and no record of the
+    /// obligation seen paid names it. Facts that no longer hold that doubt are left as they
+    /// are.
+    async fn retire_doubt(&mut self, attempt: &AttemptId, claim: &[u8; 32]) -> Result<()> {
+        let Some(facts) = self.attempt_facts(attempt).await? else {
+            return Ok(());
+        };
+        if facts.running_seen.map(|seen| seen.obligation) != Some(*claim) {
+            return Ok(());
+        }
+        let journaled = self
+            .local_get::<crate::state::StoredEntry>(&key::journal(attempt))
+            .await?
+            .is_some();
         let next = crate::journal::AttemptFacts {
             running_seen: None,
             ..facts
@@ -667,7 +677,7 @@ impl Paykit {
             None => false,
         };
         let mut tx = crate::state::Tx::default();
-        if next.guards_without_entry() || named {
+        if journaled || next.guards_without_entry() || named {
             next.check()?;
             tx.put(&key::attempt_facts(attempt), &next)?;
         } else {
