@@ -79,7 +79,6 @@
 //! | `rr` | the block floor raises this app owes, tried and left unwritten: how many such tries in a row (`tries`) and the last one's time on this device's clock (`tried_at_ms`); each raise owed then, named apart from its time (`tried`: the unblocks' raise as one, each widening by its hold or restore, window and floor); the floor record held then, named by its state and the exact write the next write builds on (`floor`); and which parts the floor needs to read were there (`ready`: the scope keys, the listing, an open value). The wait is derived from the tries. Only a hint: one that doesn't read is taken as none (`crate::floor::RaiseRetry`, Paykit wire 5.6, Raising); never restored | |
 //! | `fo/<record key>` | a request record a read opened without `manual_only`, checked against the block floor once the read is done and marked if dated before it (`crate::floor`); kept by a restore, fresh or in place, since a clean restore lifts its hold with no raise of the floor | |
 //! | `fh/<record key>` | a request record an own write of the block floor settled as dated before it, in that write's batch: held from automatic payment until the check after a read marks it `manual_only` (`crate::floor`); kept by a restore, as `fo/` is | |
-//! | `fw/<record key>` | a request record a read opened while an own write of the block floor was kept, with the batch ID the client kept it under (the `fb` marker as the receive step read it). The check after the read asks the client whether that batch has ended: once it has, however it ended, the note becomes `fo/` and the record is checked by date against the floor the app holds, the higher of the floor when it opened and the floor the write wrote; while the client still keeps it, it waits and is held from automatic payment (`crate::floor`); kept by a restore, as `fo/` is | |
 //! | `oc/<window>/<record key>` | a request record that counts toward the limit on requests not yet accepted, by the window of 30 days its request's acceptance falls in: its sender and that acceptance time (`open_requests.rs`, Paykit spec 8.1); kept from the records as the client takes them, never restored, a restore's listing observing every record again | |
 //! | `oa/<record key>` | an Allowance under which the user is the Allower: its Allowee, whether its record holds its acceptance with no end, rejection or conflict, and its terms' window, for the count of all senders (`open_requests.rs`); never restored | |
 //! | `on/<sender>` | the host was told that a request of `sender` was left out for the limit on requests not yet accepted, and the app has recorded none of its requests since (`open_requests.rs`) | |
@@ -714,7 +713,6 @@ impl Stored for [u8; 16] {
             | StateKey::HeldWrite { .. }
             | StateKey::EndBatch(_)
             | StateKey::FloorBatch
-            | StateKey::FloorWaits(_)
             | StateKey::GrantBatch(_) => Ok(()),
             _ => corrupt(),
         }
@@ -2550,9 +2548,6 @@ pub(crate) mod key {
     /// The request records an own write of the block floor settled as dated before it,
     /// marked `manual_only` by the next check (`crate::floor`).
     pub(crate) const FLOOR_HELD: &str = "fh/";
-    /// The request records a read opened while an own write of the block floor was kept, each
-    /// with the batch ID it was kept under (`crate::floor`).
-    pub(crate) const FLOOR_WAITS: &str = "fw/";
     pub(crate) const KEY_WAITS: &str = "kw/";
     pub(crate) const DIVERGENT: &str = "dv/";
     pub(crate) const DIVERGENT_WRITES: &str = "dw/";
@@ -2914,10 +2909,6 @@ pub(crate) mod key {
 
     pub(crate) fn floor_held(record_key: &[u8; 32]) -> String {
         format!("{FLOOR_HELD}{}", b64(record_key))
-    }
-
-    pub(crate) fn floor_waits(record_key: &[u8; 32]) -> String {
-        format!("{FLOOR_WAITS}{}", b64(record_key))
     }
 
     /// The index of counted request records (`open_requests.rs`).
@@ -3330,10 +3321,6 @@ pub(crate) enum StateKey {
     /// `fh/<record key>`: a request record opened without `manual_only` whose check against
     /// the block floor this app's own write of the floor settled as dated before it.
     FloorHeld([u8; 32]),
-    /// `fw/<record key>`: a request record opened without `manual_only` while the own floor
-    /// write kept under the batch ID it holds may still apply, its check waiting on what the
-    /// client says became of that batch.
-    FloorWaits([u8; 32]),
     /// `oc/<window>/<record key>`: a request record that counts, in its window.
     OpenRequest {
         window: u64,
@@ -3649,7 +3636,6 @@ impl StateKey {
                     "ps" => Self::ObligationPaidSeen(b64_32(rest)?),
                     "fo" => Self::FloorOpened(b64_32(rest)?),
                     "fh" => Self::FloorHeld(b64_32(rest)?),
-                    "fw" => Self::FloorWaits(b64_32(rest)?),
                     "oc" => {
                         let (window, record) = rest.split_once('/')?;
                         Self::OpenRequest {
@@ -4968,7 +4954,6 @@ mod tests {
             (key::FLOOR_BATCH.into(), StateKey::FloorBatch),
             (key::floor_opened(&pubky), StateKey::FloorOpened(pubky)),
             (key::floor_held(&pubky), StateKey::FloorHeld(pubky)),
-            (key::floor_waits(&pubky), StateKey::FloorWaits(pubky)),
             (
                 key::open_request(3, &pubky),
                 StateKey::OpenRequest {

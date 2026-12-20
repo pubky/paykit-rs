@@ -264,22 +264,13 @@ pub(crate) fn effect(
                     // read is done: a raise of the block floor the read took before this
                     // entry isn't committed yet, so this step doesn't see it
                     // (`crate::floor`).
-                    // An own write of the floor the client may still keep carries only the
-                    // records waiting when it was built, and must not answer this one's check
-                    // if it applies later (Paykit wire 5.6, Rewriting the floor). The step
-                    // can't ask the client what became of it, so it notes the batch ID the
-                    // marker names (`fw/`), and the check after the read asks
-                    // ([`crate::floor`]): the marker's presence decides nothing by itself.
+                    // One opened while an own write of the floor is still kept waits the same
+                    // way: the check runs only once the client no longer keeps that write, and
+                    // then against the floor this app holds, the higher of the floor when it
+                    // opened and the floor that write wrote (Paykit wire 5.6, Rewriting the
+                    // floor).
                     if held.is_none() && one_time {
-                        let write = match state::cx_get::<[u8; 16]>(cx, key::FLOOR_BATCH)? {
-                            // The batch ID as the client writes it, sixteen bytes.
-                            Some(batch) => LocalWrite::Put {
-                                key: key::floor_waits(&record_key).into_bytes(),
-                                value: batch.to_vec(),
-                            },
-                            None => local(&key::floor_opened(&record_key), &true)?,
-                        };
-                        keep_local(cx, write);
+                        keep_local(cx, local(&key::floor_opened(&record_key), &true)?);
                     }
                 }
                 if opens && cx.len() > ops {

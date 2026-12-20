@@ -7381,12 +7381,82 @@ async fn test_blocked_return_kept_floor_write_refused_later_leaves_requests_auto
 }
 
 #[tokio::test]
+async fn test_blocked_return_unblock_after_two_conflicts_tried_again_at_once() {
+    // Paykit wire 5.6, Raising: the wallet's unblock meets `409 conflict` on its raise and on
+    // the retry, and returns the conflict. An unblock made again at once builds a new raise,
+    // never waiting on the first one's batch, which has ended: with nothing in its way it is
+    // written; meeting two conflicts again, it returns the conflict.
+    let conflict = |result: &paykit_sdk::Result<()>| {
+        matches!(
+            result,
+            Err(error) if error.code() == Some(pubky_dispatch_core::http::ErrorCode::Conflict)
+        )
+    };
+    let mut failures = Vec::new();
+    for conflicts_again in [0, 2] {
+        let w = World::new();
+        let mut wallet = contacts_wallet(&w, store()).await;
+        wallet.app_mut().deny(&w.carol_id()).await.unwrap();
+        wallet.receive(None).await.unwrap();
+        conflict_next(&w, 2);
+        let first = wallet.unblock(&w.carol_id()).await;
+        conflict_next(&w, conflicts_again);
+        let again = wallet.unblock(&w.carol_id()).await;
+        let again_as_meant = if conflicts_again == 0 {
+            again.is_ok()
+        } else {
+            conflict(&again)
+        };
+        if !conflict(&first) || !again_as_meant {
+            failures.push(format!(
+                "conflicts again {conflicts_again}: first {first:?}, again {again:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[tokio::test]
+async fn test_blocked_return_rewrite_kept_unanswered_leaves_the_rest_of_the_receive() {
+    // Paykit wire 5.6, Rewriting the floor: a floor that doesn't read needs rewriting, and the
+    // wallet's rewrite goes unanswered, so the client keeps it to send again. The receive goes
+    // on past it and ends well; the next receive sends the kept rewrite, and the floor reads
+    // again.
+    let w = World::new();
+    let mut wallet = contacts_wallet(&w, store()).await;
+    let mut phone = payer_app(&w, "phone").await;
+    let mut shop = w.shop().await;
+    request_from(&mut shop, w.alice_id(), draft("0", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    phone
+        .app_mut()
+        .put_record(&floor_record(&w), br#"{"v":1}"#, Vec::new())
+        .await
+        .unwrap();
+    unanswer_next(&w);
+    let received = wallet.receive(None).await;
+    let kept = wallet
+        .app()
+        .protocol_get("paykit", b"fb")
+        .await
+        .unwrap()
+        .is_some();
+    wallet.receive(None).await.unwrap();
+    let floor = shared_floor(&wallet).await;
+    assert!(
+        received.is_ok() && kept && floor.is_some(),
+        "{received:?}, kept {kept}, floor {floor:?}"
+    );
+}
+
+#[tokio::test]
 async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settled() {
     // Paykit wire 5.6, Rewriting the floor and Raising: the wallet's unblock goes unanswered,
-    // so the client keeps its raise, built before a later request opened. The request is held
-    // from automatic payment while the raise is kept. Once the raise applies, the ordinary
-    // check against the floor it wrote decides: the request, dated before that floor plus the
-    // tolerance, is marked for payment by hand.
+    // so the client keeps its raise, built before a later request opened. Nothing is paid
+    // while the raise is kept, and the request's check waits. Once the raise applies, the
+    // ordinary check against the floor it wrote decides: the request, dated before that floor
+    // plus the tolerance, is marked for payment by hand.
     let w = World::new();
     let mut wallet = contacts_wallet(&w, store()).await;
     let mut shop = w.shop().await;
@@ -7408,12 +7478,13 @@ async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settl
         .pay_request_automatically(&later, paykit_sdk::PayOptions::default())
         .await
         .outcome;
+    let paid_while_kept = rail_calls(&w, &held);
     for _ in 0..2 {
         wallet.receive(None).await.unwrap();
     }
     let manual_only = request_view(&wallet, &later).await.manual_only;
     assert!(
-        still_kept && held.is_err() && manual_only && w.rail.all_executions().is_empty(),
+        still_kept && paid_while_kept == 0 && manual_only && w.rail.all_executions().is_empty(),
         "kept {kept:?}, still kept {still_kept}, {held:?}, manual_only {manual_only}"
     );
 }
@@ -7422,7 +7493,7 @@ async fn test_blocked_return_request_opened_while_an_unblock_raise_is_kept_settl
 async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_once_it_ends() {
     // Paykit wire 5.6, Raising and Rewriting the floor: the wallet's unblock goes unanswered,
     // so the client keeps its raise. Two requests open while it is kept, one signed before the
-    // floor that raise writes plus the tolerance and one past it; both are held meanwhile.
+    // floor that raise writes plus the tolerance and one past it; their checks wait meanwhile.
     // Once the batch has ended, each is checked by date against the floor the wallet holds,
     // however it ended: the raise applies; it applies but the wallet stops before its next
     // check and is restored in place, the restore no longer knowing the batch; or it is
@@ -7454,14 +7525,10 @@ async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_
         let _ = wallet.receive(None).await;
         let notes = wallet
             .app()
-            .protocol_scan("paykit", b"fw/")
+            .protocol_scan("paykit", b"fo/")
             .await
             .unwrap()
             .len();
-        let held = wallet
-            .pay_request_automatically(&past, paykit_sdk::PayOptions::default())
-            .await
-            .outcome;
         let mut wallet = match end {
             "applied" => {
                 for _ in 0..2 {
@@ -7475,7 +7542,7 @@ async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_
                 wallet.app_mut().invite(&w.carol_id()).await.unwrap();
                 let waiting = wallet
                     .app()
-                    .protocol_scan("paykit", b"fw/")
+                    .protocol_scan("paykit", b"fo/")
                     .await
                     .unwrap()
                     .len();
@@ -7525,7 +7592,6 @@ async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_
         let past_calls = rail_calls(&w, &past_paid);
         let floor_written = end != "refused";
         if notes != 2
-            || held.is_ok()
             || floor.is_some() != floor_written
             || before_manual != floor_written
             || (before_calls == 0) == !floor_written
@@ -7533,8 +7599,7 @@ async fn test_blocked_return_requests_opened_under_a_kept_raise_checked_by_date_
             || past_calls == 0
         {
             failures.push(format!(
-                "{end}: notes {notes}, held {held:?}, floor {floor:?}, before manual_only \
-                 {before_manual} {before_paid:?} calls {before_calls}, past manual_only \
+                "{end}: notes {notes}, floor {floor:?}, before manual_only {before_manual} {before_paid:?} calls {before_calls}, past manual_only \
                  {past_manual} {past_paid:?} calls {past_calls}"
             ));
         }

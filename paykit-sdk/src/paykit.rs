@@ -827,13 +827,13 @@ pub struct Paykit {
     /// (`Paykit::keep_floor_view`): only then is the floor read for a rewrite, so a receive
     /// with no loss and a floor that is fine reads nothing more (Paykit wire 5.6, Rewriting the
     /// floor).
+    pub(crate) floor_rewrite_due: bool,
     /// Whether the continuity copy of what this app has seen of the floor may hold what a
     /// read told it of a commit that never applied: set before every client read, cleared
     /// once the read ends well or the copy started again from what the app keeps
     /// ([`Paykit::start_floor_seen`]). A read that failed, or whose future was dropped,
     /// leaves it set, and the next read starts the copy again first.
     pub(crate) floor_seen_unsettled: bool,
-    pub(crate) floor_rewrite_due: bool,
     /// Whether the lists were read since this handle's last receive or flush began: a raise
     /// owed asks for no second read before the next one ([`Paykit::raise_owed`]).
     pub(crate) lists_read_this_pass: bool,
@@ -2078,13 +2078,6 @@ impl Paykit {
             self.remember_read(summary);
         }
         self.send_outbox().await?;
-        // A kept own floor write the outbox's resends ended unapplied leaves its marker; it is
-        // cleared here, as the client no longer keeps the batch ([`Paykit::floor_write_is_kept`]),
-        // and the records opened while it was kept learn what became of it here, not only at
-        // the next read ([`Paykit::resolve_floor_waits`]).
-        if !self.floor_write_is_kept().await? {
-            self.resolve_floor_waits().await?;
-        }
         // Flushing can settle a kept deletion. Its signed reply can leave only
         // once Paykit has verified the applied operation and its service result.
         on_heap(|| self.recover_pending_replies()).await?;
