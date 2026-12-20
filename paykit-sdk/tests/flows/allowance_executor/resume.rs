@@ -2438,6 +2438,125 @@ async fn test_allowance_resume_reads_a_counted_attempts_outcome_while_its_claim_
 }
 
 #[tokio::test]
+async fn test_allowance_resume_keeps_a_counted_attempts_signed_done_without_its_opening() {
+    // An open attempt the confirmation counted spent is marked `done` on its claim by the
+    // restored owner, as a resolution behind the journal's back would, while its method still
+    // reports it pending and no payer proof exists. The claim then can't be read, so the
+    // signed `done` is held without the opening it follows. It is checked evidence on its
+    // own: the read keeps it as the payment seen made, copies `done` into the ledger entry,
+    // and a payment by hand is refused as already paid (Paykit spec 7.1, No new attempt once
+    // paid; 8.3, Outcomes in the ledger and Resuming on confirmation).
+    use pubky_dispatch_core::claims::ClaimType;
+    use pubky_dispatch_core::ops::{OpKind, SignedOp};
+
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store(), terms())).await;
+    let (open, request) = Box::pin(paid_and_open(&world, &mut payer, &mut shop, &key)).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_history_payer(shop.identity());
+    let mut restored = Box::pin(restored_from(&world, &backup)).await;
+    let offer = offered(&mut restored, &key).await;
+    Box::pin(restored.confirm_allowance_resume(&offer, UserConfirmed::new()))
+        .await
+        .unwrap();
+    let obligation = obligation_of(&restored, &open).await;
+    let step = restored
+        .app_mut()
+        .read_claim(&obligation)
+        .await
+        .unwrap()
+        .unwrap()
+        .view
+        .step;
+    restored
+        .app_mut()
+        .write_claim(
+            pubky_dispatch_client::app::ClaimOp::done(
+                obligation,
+                step,
+                open.to_bytes(),
+                pubky_dispatch_core::claims::Basis::Owner,
+                None,
+            )
+            .unwrap(),
+            Vec::new(),
+            pubky_dispatch_client::app::ObligationDeadline::NotKnown,
+        )
+        .await
+        .unwrap();
+    // The signed `done` is in the shared evidence, and nothing else shows the payment: no
+    // proof was sent and the method reports nothing paid.
+    let signed_done = restored
+        .app()
+        .shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .iter()
+        .any(|kept| {
+            SignedOp::peek(&kept.op).is_ok_and(|op| {
+                matches!(&op.body().kind, OpKind::Claim(fields) if fields.kind == ClaimType::Done)
+            })
+        });
+    assert!(signed_done);
+    let facts = crate::local_state::held_json(&restored, &format!("jf/{}", open.to_text())).await;
+    assert!(facts["d"]["proof"].is_null(), "{facts}");
+    assert!(facts["d"]["proof_msg_id"].is_null(), "{facts}");
+    assert!(facts["d"]["paid_seen"].is_null(), "{facts}");
+    let calls = world.rail.all_pay_calls();
+    let executions = world.rail.all_executions();
+    for _ in 0..2 {
+        for _ in 0..3 {
+            world
+                .alice
+                .dispatch()
+                .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                    path: format!("/claims/{}", pubky_dispatch_core::enc::b64(&obligation)),
+                    after: 0,
+                });
+        }
+        assert_eq!(lifetime(&mut restored, &key).await, "12");
+    }
+    // The outcome is copied by the next resume, while the claim still can't be read.
+    for _ in 0..3 {
+        world
+            .alice
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Unreachable {
+                path: format!("/claims/{}", pubky_dispatch_core::enc::b64(&obligation)),
+                after: 0,
+            });
+    }
+    Box::pin(restored.resume_payments()).await.unwrap();
+    let facts = crate::local_state::held_json(&restored, &format!("jf/{}", open.to_text())).await;
+    assert_eq!(
+        facts["d"]["paid_seen"]["source"],
+        serde_json::json!({"kind": "signed_done"}),
+        "{facts}"
+    );
+    assert_eq!(
+        facts["d"]["paid_seen"]["obligation"],
+        serde_json::json!(pubky_dispatch_core::enc::b64(&obligation)),
+        "{facts}"
+    );
+    let (ledger, _) = super::only_ledger(&restored).await;
+    let entry = ledger.entries.iter().find(|e| e.attempt_id == open);
+    assert_eq!(
+        entry.and_then(|e| e.outcome),
+        Some(paykit_lib::allowances::EntryOutcome::Done),
+        "{ledger:?}"
+    );
+    let by_hand = Box::pin(restored.pay_request(&request, paykit_sdk::PayOptions::default())).await;
+    assert_eq!(
+        by_hand.outcome.as_ref().err().and_then(|e| e.refusal()),
+        Some(&Refusal::AlreadyPaid),
+        "{by_hand:?}"
+    );
+    assert_eq!(world.rail.all_pay_calls(), calls);
+    assert_eq!(world.rail.all_executions(), executions);
+}
+
+#[tokio::test]
 async fn test_allowance_resume_offers_nothing_once_the_service_lost_the_ledger() {
     // The service lost the ledger the backup kept, in a history with no provider loss since:
     // the read that first finds it confirmed absent raises the rollback alarm the ledger
