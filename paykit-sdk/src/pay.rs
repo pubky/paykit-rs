@@ -3492,6 +3492,16 @@ impl Paykit {
         self.local_commit(tx).await
     }
 
+    /// Keep a resume's lookup of `attempt` for the rest of the resume, a failed one
+    /// included, so no later step asks the method again (Paykit spec 7.2).
+    pub(crate) fn note_lookup(
+        &mut self,
+        attempt: AttemptId,
+        answer: crate::executor::LookupAnswer,
+    ) {
+        self.resume_lookups.note(attempt, answer);
+    }
+
     /// Keep that this installation saw `attempt`'s payment made, for `obligation`, where
     /// `source` shows it ([`AttemptFacts::paid_seen`]), whether this installation journaled
     /// the attempt or not, and name the obligation paid, by `deadline`, in the same local
@@ -3613,14 +3623,8 @@ impl Paykit {
             return Ok(false);
         };
         for attempt in named.attempt_ids()? {
-            let seen = self
-                .attempt_facts(&attempt)
-                .await?
-                .and_then(|facts| facts.paid_seen)
-                .filter(|seen| seen.source.is_strong());
-            if seen.is_none_or(|seen| &seen.obligation != obligation) {
-                return Err(PaykitError::corrupt());
-            }
+            let facts = self.attempt_facts(&attempt).await?;
+            state::ObligationPaidSeen::named_sighting(obligation, facts.as_ref())?;
         }
         Ok(true)
     }
@@ -7015,6 +7019,10 @@ impl Paykit {
             }
             if step.is_some() {
                 batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
+                // The ledger's read may have seen the payment made: no failure goes over it.
+                if !paid && self.paid_seen(&entry.attempt()?).await?.is_some() {
+                    return Ok(Written::PaidSeen);
+                }
             }
             let mut finished = entry.clone();
             if paid {
@@ -7501,6 +7509,9 @@ impl Paykit {
     /// [`Paykit::payments`] lists every payment with [`crate::PaymentView::paid_by_method`].
     pub async fn resume_payments(&mut self) -> Result<Vec<PayOutcome>> {
         let _delivery = self.delivery_operation();
+        // Each attempt's method lookup is made once per resume (Paykit spec 7.2): the answers
+        // are kept for this call only, whatever it returns.
+        let _lookups = self.resume_lookups.start();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.resume_payments_inner()).await
     }
@@ -7672,7 +7683,8 @@ impl Paykit {
     /// acceptance of a payment made released with it, unless the payer's side waits for its
     /// keys (`payer_waits`), when the report releases it later; a restored entry, which reads
     /// its claim first, and an offline one wait for their own step. A lookup the method
-    /// can't answer leaves that entry as it is, for its own step to ask again; a wallet-wide
+    /// can't answer leaves that entry as it is, and its own step takes that same answer, kept
+    /// for the rest of the resume, without asking again (Paykit spec 7.2); a wallet-wide
     /// stop, such as a store failure, is returned. What it learns is kept beside the entry
     /// ([`Paykit::learn`]), where no batch kept from before can take it back.
     async fn journal_method_answers(
@@ -7972,11 +7984,18 @@ impl Paykit {
     /// (Paykit spec 7.2).
     async fn journal_method_answer(&mut self, entry: &mut JournalEntry) -> Result<()> {
         let declaration = self.rail.declaration();
-        match self
-            .rail
-            .payment_by(entry.attempt()?, self.app_id())
-            .await?
-        {
+        let attempt_id = entry.attempt()?;
+        // An answer this resume already got, such as the ledger's own lookup of the attempt,
+        // is taken as it is (Paykit spec 7.2).
+        let answer = match self.resume_lookups.get(&attempt_id) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                self.note_lookup(attempt_id, answer.clone());
+                answer
+            }
+        };
+        match answer? {
             Some(RailOutcome::Paid(_))
                 if entry.restored && !declaration.history_survives_restore =>
             {
@@ -8210,6 +8229,15 @@ impl Paykit {
             let Some(mut entry) = on_heap(|| self.at_its_turn(listed)).await? else {
                 continue;
             };
+            // An entry the ledger's own lookups learned paid in this resume has its proof
+            // journaled: its outcome is written and the proof sent here (Paykit spec 7.2).
+            let attempt_id = entry.attempt()?;
+            if self.resume_lookups.learned_paid(&attempt_id) {
+                if entry.stage == Stage::RailPaid && asked.insert(attempt_id) {
+                    out.push(self.report(&mut entry).await?);
+                }
+                continue;
+            }
             if entry.stage != Stage::Finished || (!entry.failed_by_method && !entry.ask_method) {
                 continue;
             }
@@ -8228,14 +8256,23 @@ impl Paykit {
                     .await?;
                 continue;
             }
-            let attempt_id = entry.attempt()?;
             if !asked.insert(attempt_id) {
                 continue;
             }
             // Each entry's lookup is judged as the entries' steps are: a wait leaves it for
             // the next recheck, any other failure is kept and judged at the end, and only a
-            // wallet-wide stop ends the call; the entries after it are asked all the same.
-            let answer = match self.rail.payment_by(attempt_id, self.app_id()).await {
+            // wallet-wide stop ends the call; the entries after it are asked all the same. An
+            // attempt this resume already asked about takes that answer, a failed lookup's
+            // error included, and isn't asked again (Paykit spec 7.2).
+            let answer = match self.resume_lookups.get(&attempt_id) {
+                Some(answer) => answer,
+                None => {
+                    let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                    self.note_lookup(attempt_id, answer.clone());
+                    answer
+                }
+            };
+            let answer = match answer {
                 Ok(answer) => answer,
                 Err(error) => {
                     let error = PaykitError::from(error);
@@ -8256,25 +8293,7 @@ impl Paykit {
                 Some(RailOutcome::Paid(RailPaid {
                     proof, paid_at_ms, ..
                 })) => {
-                    let was_method_failed = entry.failed_by_method;
-                    // The attempt is `failed` on the claim: no claim entry is written, and the
-                    // payee's receipt settles it by evidence (Dispatch spec 10.2 row 3), or,
-                    // once the claim is gone, tells the user it was paid. Unless the user's
-                    // `done` or `unknown` resolved the claim instead, which no receipt finds
-                    // failed.
-                    entry.failed_on_claim = if was_method_failed {
-                        (entry.offline.is_none() || entry.step.is_some())
-                            && !matches!(
-                                entry.user_resolved,
-                                Some(
-                                    crate::journal::UserResolution::Done
-                                        | crate::journal::UserResolution::Unknown
-                                )
-                            )
-                    } else {
-                        entry.user_resolved == Some(crate::journal::UserResolution::Failed)
-                            && (entry.offline.is_none() || entry.step.is_some())
-                    };
+                    entry.failed_on_claim = failed_on_claim_when_paid(&entry);
                     entry.step = None;
                     // Opened again, so the outcome's batch is built afresh rather than taken
                     // as done.
@@ -8312,7 +8331,17 @@ impl Paykit {
         let declaration = self.rail.declaration();
         let history =
             declaration.history && (!entry.restored || declaration.history_survives_restore);
-        if let Some(outcome) = self.rail.payment_by(attempt_id, self.app_id()).await? {
+        // An answer this resume already got for the attempt is taken as it is (Paykit spec
+        // 7.2).
+        let answer = match self.resume_lookups.get(&attempt_id) {
+            Some(answer) => answer,
+            None => {
+                let answer = self.rail.payment_by(attempt_id, self.app_id()).await;
+                self.note_lookup(attempt_id, answer.clone());
+                answer
+            }
+        };
+        if let Some(outcome) = answer? {
             let stale_paid = entry.restored
                 && !declaration.history_survives_restore
                 && matches!(&outcome, RailOutcome::Paid(_));
@@ -9926,6 +9955,25 @@ struct SharedState {
     record: Option<WriteStamp>,
     floor: Option<Option<WriteStamp>>,
     period: Option<Box<[crate::periods::AutomaticPeriodWrite; 2]>>,
+}
+
+/// Whether a finished entry the method now reports paid is `failed` on its claim: no claim
+/// entry is written, and the payee's receipt settles it by evidence (Dispatch spec 10.2 row
+/// 3), or, once the claim is gone, tells the user it was paid. Unless the user's `done` or
+/// `unknown` resolved the claim instead, which no receipt finds failed.
+pub(crate) fn failed_on_claim_when_paid(entry: &JournalEntry) -> bool {
+    let written = entry.offline.is_none() || entry.step.is_some();
+    if entry.failed_by_method {
+        written
+            && !matches!(
+                entry.user_resolved,
+                Some(
+                    crate::journal::UserResolution::Done | crate::journal::UserResolution::Unknown
+                )
+            )
+    } else {
+        entry.user_resolved == Some(crate::journal::UserResolution::Failed) && written
+    }
 }
 
 #[cfg(test)]

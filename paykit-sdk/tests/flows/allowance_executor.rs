@@ -1,6 +1,7 @@
 //! The approving app's first grant from its retained original acceptance.
 
 mod enrolled;
+mod pending;
 mod refusals;
 mod regrant;
 mod sightings;
@@ -463,11 +464,26 @@ async fn test_original_grant_and_ledger_require_the_payers_complete_history() {
     let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
     // This hand payment shares the wallet account but spends none of the Allowance.
     Box::pin(hand_payment(&world, &mut payer, &mut shop, "0.4999999991")).await;
+    // Without the payer's complete history, an executor never restored answers from its own
+    // method's lookups of the attempts its ledger lists: none yet (Paykit spec 8.3, Own
+    // lookups outside a restore).
     world.rail.set_history_payer(shop.identity());
+    assert_eq!(
+        Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap()
+            .lifetime()
+            .as_str(),
+        "0"
+    );
+    // A method whose history keeps attempts only for a while gives no answer this way.
+    let declared = history_without_answer(&world);
     assert!(Box::pin(payer.reconcile_allowance(&key))
         .await
         .unwrap()
         .is_none());
+    world.rail.set_declaration(declared);
     world.rail.set_history_payer(payer.identity());
     let usage = Box::pin(payer.reconcile_allowance(&key))
         .await
@@ -526,6 +542,763 @@ async fn test_original_grant_and_ledger_require_the_payers_complete_history() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_pay_and_release_without_complete_history() {
+    use paykit_sdk::rail::Behaviour;
+
+    // No complete history of the payer: an executor never restored pays from its own
+    // method's lookups, and a failure that method reports releases (Paykit spec 8.3, Own
+    // lookups outside a restore; `failed` releases).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.clock.advance_ms(60_001);
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(failed, paykit_sdk::PayOutcome::Failed { .. }));
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (usage.lifetime().as_str(), usage.spent(), usage.released()),
+        ("7", 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_pay_with_a_history_kept_on_the_device() {
+    use paykit_sdk::Rail;
+
+    // A method whose history is kept for good but only on the device supplies no complete
+    // history: an executor never restored pays from its own lookups (Paykit spec 8.3, Own
+    // lookups outside a restore).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    let declared = world.rail.declaration();
+    world
+        .rail
+        .set_declaration(declared.with_history_survives_restore(false));
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_release_a_compacted_failure() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A failed attempt a compaction moved into the totals releases once its own method's
+    // lookup answers failed (Paykit spec 8.3, Own lookups outside a restore; Compaction).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        world.rail.set_history_payer(shop.identity());
+        Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+        world.clock.advance_ms(60_001);
+        let request = Box::pin(request_from(
+            &mut shop,
+            payer.identity(),
+            draft("5", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(payer.receive(None)).await.unwrap();
+        world.rail.next(Behaviour::Fail);
+        Box::pin(payer.pay_under_allowance(&request, &key))
+            .await
+            .outcome
+            .unwrap();
+        world.clock.advance_ms(60_001);
+        for amount in ["2", "3"] {
+            Box::pin(assert_pays_under(
+                &world, &mut shop, &mut payer, &key, amount,
+            ))
+            .await;
+            world.clock.advance_ms(60_001);
+        }
+        let (ledger, _) = only_ledger(&payer).await;
+        assert!(!ledger.failed.is_empty(), "{ledger:?}");
+        let usage = Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.lifetime().as_str(), "12");
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_keep_a_paid_answer_when_a_later_lookup_fails() {
+    use paykit_sdk::rail::Rail;
+    use paykit_sdk::Resolution;
+
+    // A paid answer is kept with its proof as soon as it comes, for a payment the user
+    // confirmed failed and for one still in progress, though a later lookup fails and leaves
+    // usage unknown. A backup restored into a new store carries both proofs, with a method
+    // whose history doesn't survive the restore, and the restored wallet sends them
+    // (Paykit spec 7.2, 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let mut attempts = Vec::new();
+    for amount in ["7", "2", "3"] {
+        attempts.push(
+            Box::pin(open_funded_request(
+                &world, &mut payer, &mut shop, &key, amount,
+            ))
+            .await,
+        );
+        world.clock.advance_ms(60_001);
+    }
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation_of = |attempt| {
+        ledger
+            .entries
+            .iter()
+            .find(|entry| entry.attempt_id == attempt)
+            .unwrap()
+            .obligation
+    };
+    for attempt in [attempts[0], attempts[2]] {
+        Box::pin(payer.resolve_attempt(
+            &obligation_of(attempt),
+            attempt,
+            Resolution::Failed,
+            UserConfirmed::new(),
+        ))
+        .await
+        .unwrap();
+    }
+    world.rail.settle(&attempts[0], true);
+    world.rail.settle(&attempts[1], true);
+    world.rail.set_lookup_unavailable(&attempts[2], true);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    let paid = |views: Vec<paykit_sdk::PaymentView>, attempt| {
+        views
+            .into_iter()
+            .find(|view| view.attempt_id == attempt)
+            .is_some_and(|view| view.paid_by_method)
+    };
+    let views = payer.payments().await.unwrap();
+    assert!(paid(views.clone(), attempts[0]));
+    assert!(paid(views, attempts[1]));
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_declaration(
+        world
+            .rail
+            .declaration()
+            .with_history_survives_restore(false),
+    );
+    world.rail.set_lookup_unavailable(&attempts[2], false);
+    world.rail.settle(&attempts[2], false);
+    let mut restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    let views = restored.payments().await.unwrap();
+    assert!(paid(views.clone(), attempts[0]));
+    assert!(paid(views, attempts[1]));
+    let outcomes = Box::pin(restored.resume_payments()).await.unwrap();
+    let views = restored.payments().await.unwrap();
+    for attempt in [attempts[0], attempts[1]] {
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                paykit_sdk::PayOutcome::Paid { attempt_id, proof_msg_id: Some(_), .. }
+                    if *attempt_id == attempt
+            )),
+            "{outcomes:?}"
+        );
+        let view = views
+            .iter()
+            .find(|view| view.attempt_id == attempt)
+            .unwrap();
+        assert_eq!(view.stage, paykit_sdk::Stage::Finished, "{view:?}");
+        assert!(view.paid_by_method, "{view:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_failure_confirmed_over_a_payment_the_ledger_read_sees_made() {
+    use paykit_sdk::rail::Rail;
+    use paykit_sdk::Resolution;
+
+    // Another installation of the app writes the ledger, so confirming a failure reads the
+    // ledger again through the executor's own lookups. A lookup there that shows the payment
+    // made refuses the confirmation, writes no failure, and journals the proof, which a
+    // backup restored into a new store carries (Paykit spec 7.2, "Failed means definitively
+    // not paid"; 8.3).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger
+        .entries
+        .iter()
+        .find(|entry| entry.attempt_id == attempt)
+        .unwrap()
+        .obligation;
+    // The other installation, a restored copy, takes up the Allowance with the complete
+    // history; this one keeps to its own lookups.
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    world.rail.set_history_payer(payer.identity());
+    let mut other = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+    Box::pin(other.resume_allowance_executor(&key))
+        .await
+        .unwrap();
+    let hold = other.allowance(&key).await.unwrap().hold;
+    Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+        .await
+        .unwrap();
+    world.clock.advance_ms(60_001);
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("1", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(other.receive(None)).await.unwrap();
+    world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+    let pending = Box::pin(other.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(pending, paykit_sdk::PayOutcome::Pending { .. }),
+        "{pending:?}"
+    );
+    world.rail.set_history_payer(shop.identity());
+    world.rail.settle(&attempt, true);
+    let refused = Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await;
+    assert_eq!(
+        refused
+            .as_ref()
+            .err()
+            .and_then(paykit_sdk::PaykitError::refusal),
+        Some(&paykit_sdk::Refusal::AlreadyPaid),
+        "{refused:?}"
+    );
+    let (ledger, _) = only_ledger(&payer).await;
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|entry| entry.attempt_id == attempt && entry.outcome.is_none()),
+        "{ledger:?}"
+    );
+    let paid = |views: Vec<paykit_sdk::PaymentView>| {
+        views
+            .into_iter()
+            .find(|view| view.attempt_id == attempt)
+            .is_some_and(|view| view.paid_by_method)
+    };
+    assert!(paid(payer.payments().await.unwrap()));
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    world.rail.set_declaration(
+        world
+            .rail
+            .declaration()
+            .with_history_survives_restore(false),
+    );
+    let restored = Box::pin(restore_funded_wallet(
+        &world,
+        crate::common::store(),
+        &backup,
+    ))
+    .await;
+    assert!(paid(restored.payments().await.unwrap()));
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookup_keeps_another_installations_paid_answer() {
+    use paykit_sdk::Resolution;
+
+    // Another installation of the app has a payment in flight under the Allowance, which
+    // this installation never journaled. The method then reports it paid, and this
+    // installation's own lookups read that answer in a pass where the lookup of its own
+    // open attempt fails, so the pass gives no usage. The paid answer is kept all the same:
+    // confirming that payment failed is refused, and no failure is written over it (Paykit
+    // spec 7.2, "Failed means definitively not paid"; 8.3, Own lookups outside a restore).
+    // The control: with every lookup answering, the pass keeps it too.
+    for other_lookup_fails in [false, true] {
+        let case = format!("another lookup fails: {other_lookup_fails}");
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        world.rail.set_history_payer(shop.identity());
+        let own = Box::pin(open_funded_request(
+            &world, &mut payer, &mut shop, &key, "7",
+        ))
+        .await;
+        let backup = Box::pin(payer.backup()).await.unwrap();
+        world.rail.set_history_payer(payer.identity());
+        let mut other = Box::pin(restored_on_a_new_device(&world, &backup)).await;
+        Box::pin(other.resume_allowance_executor(&key))
+            .await
+            .unwrap();
+        let hold = other.allowance(&key).await.unwrap().hold;
+        Box::pin(other.confirm_allowance_executor(&hold, UserConfirmed::new()))
+            .await
+            .unwrap();
+        world.clock.advance_ms(60_001);
+        let next = Box::pin(request_from(
+            &mut shop,
+            payer.identity(),
+            draft("1", world.clock.now_ms()),
+        ))
+        .await;
+        Box::pin(other.receive(None)).await.unwrap();
+        world.rail.next(paykit_sdk::rail::Behaviour::Hang);
+        let theirs = Box::pin(other.pay_under_allowance(&next, &key))
+            .await
+            .outcome
+            .unwrap()
+            .attempt_id();
+        let (ledger, _) = only_ledger(&other).await;
+        let obligation = ledger
+            .entries
+            .iter()
+            .find(|entry| entry.attempt_id == theirs)
+            .unwrap()
+            .obligation;
+        world.rail.set_history_payer(shop.identity());
+        world.rail.settle(&theirs, true);
+        world.rail.set_lookup_unavailable(&own, other_lookup_fails);
+        let usage = Box::pin(payer.reconcile_allowance(&key)).await;
+        assert_eq!(
+            usage.as_ref().ok().map(Option::is_none),
+            Some(other_lookup_fails),
+            "{case}: {usage:?}"
+        );
+        let refused = Box::pin(payer.resolve_attempt(
+            &obligation,
+            theirs,
+            Resolution::Failed,
+            UserConfirmed::new(),
+        ))
+        .await;
+        assert_eq!(
+            refused
+                .as_ref()
+                .err()
+                .and_then(paykit_sdk::PaykitError::refusal),
+            Some(&paykit_sdk::Refusal::AlreadyPaid),
+            "{case}: {refused:?}"
+        );
+        let claim = payer
+            .app_mut()
+            .read_claim(&obligation)
+            .await
+            .unwrap()
+            .unwrap();
+        let shown = claim.view.attempt(&theirs.to_bytes()).unwrap();
+        assert_ne!(
+            shown.outcome,
+            pubky_dispatch_core::claims::Outcome::Failed,
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_resume_asks_each_failed_attempt_once() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A resume asks the method about each attempt at most once: the ledger's own lookups
+    // take the answer the recheck of failed entries got (Paykit spec 7.2).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    for _ in 0..2 {
+        let asked = world.rail.lookups_asked(&attempt_id);
+        Box::pin(payer.resume_payments()).await.unwrap();
+        assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
+    }
+}
+
+#[tokio::test]
+async fn test_allowance_resume_asks_a_failing_lookup_once_and_reports_it() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A lookup that fails is kept with its error for the rest of the resume: it isn't asked
+    // again in that resume, its failure still reaches the caller, and the next resume asks
+    // anew (Paykit spec 7.2).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    world.rail.set_lookup_refused(&attempt_id, true);
+    for _ in 0..2 {
+        let asked = world.rail.lookups_asked(&attempt_id);
+        assert!(Box::pin(payer.resume_payments()).await.is_err());
+        assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
+    }
+    world.rail.set_lookup_refused(&attempt_id, false);
+    let asked = world.rail.lookups_asked(&attempt_id);
+    Box::pin(payer.resume_payments()).await.unwrap();
+    assert_eq!(world.rail.lookups_asked(&attempt_id), asked + 1);
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_keep_a_pending_failure_counted() {
+    use paykit_sdk::Resolution;
+
+    // The user confirms a failure while the executor's own method still reports the
+    // payment pending: it stays reserved (Paykit spec 8.3, Pending holds a failure).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger.entries[0].obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "7");
+    world.rail.settle(&attempt_id, false);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.lifetime().as_str(), "0");
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_count_a_failure_the_method_reports_paid() {
+    use paykit_sdk::Resolution;
+
+    // A failure the user confirmed, which the executor's own method then reports paid,
+    // counts spent (Paykit spec 8.3, Pending holds a failure; Paid).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let attempt_id = Box::pin(open_funded_request(
+        &world, &mut payer, &mut shop, &key, "7",
+    ))
+    .await;
+    let (ledger, _) = only_ledger(&payer).await;
+    let obligation = ledger.entries[0].obligation;
+    Box::pin(payer.resolve_attempt(
+        &obligation,
+        attempt_id,
+        Resolution::Failed,
+        UserConfirmed::new(),
+    ))
+    .await
+    .unwrap();
+    world.rail.settle(&attempt_id, true);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (usage.lifetime().as_str(), usage.spent(), usage.released()),
+        ("7", 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_need_a_method_that_keeps_history() {
+    use paykit_sdk::Rail;
+
+    // A method that keeps no history gives own lookups no answer: usage is unknown
+    // (Paykit spec 8.3, Own lookups outside a restore; No answer).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let declared = world.rail.declaration();
+    world.rail.set_declaration(declared.with_history(false));
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    Box::pin(assert_pay_refused(&world, &mut payer, &mut shop, &key)).await;
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_release_an_attempt_the_method_does_not_know() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A failed attempt the own method's lookup doesn't know is not listed: it releases
+    // (Paykit spec 8.3, Own lookups outside a restore; Not listed).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    world.rail.forget_history(&attempt_id);
+    let usage = Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((usage.lifetime().as_str(), usage.released()), ("0", 1));
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookup_that_fails_holds() {
+    use paykit_sdk::rail::Behaviour;
+
+    // A failing own lookup is no answer: usage is unknown and nothing pays automatically
+    // until it answers (Paykit spec 8.3, No answer).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(shop.identity());
+    let request = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("5", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    world.rail.next(Behaviour::Fail);
+    let failed = Box::pin(payer.pay_under_allowance(&request, &key))
+        .await
+        .outcome
+        .unwrap();
+    let paykit_sdk::PayOutcome::Failed { attempt_id, .. } = failed else {
+        panic!("{failed:?}");
+    };
+    world.rail.set_lookup_unavailable(&attempt_id, true);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    let next = Box::pin(request_from(
+        &mut shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let before = world.rail.all_executions();
+    assert!(Box::pin(payer.pay_under_allowance(&next, &key))
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(world.rail.all_executions(), before);
+    world.rail.set_lookup_unavailable(&attempt_id, false);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_count_compacted_payments() {
+    // Payments a compaction moved into the totals are answered by own lookups too, so the
+    // executor goes on paying (Paykit spec 8.3, Own lookups outside a restore; Compaction).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        world.rail.set_history_payer(shop.identity());
+        for amount in ["7", "2", "3"] {
+            Box::pin(assert_pays_under(
+                &world, &mut shop, &mut payer, &key, amount,
+            ))
+            .await;
+            world.clock.advance_ms(60_001);
+        }
+        let (ledger, _) = only_ledger(&payer).await;
+        assert!(ledger.count > 0, "{ledger:?}");
+        let usage = Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.lifetime().as_str(), "12");
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowance_own_lookups_keep_a_compacted_payment_spent() {
+    // A payment a compaction took out of the entries stays spent and is never looked up,
+    // so a method that can't answer for it, or no longer knows it, changes nothing (Paykit
+    // spec 8.3, Own lookups outside a restore; Compaction).
+    paykit_sdk::with_early_ledger_compaction(Box::pin(async {
+        let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+        world.rail.set_history_payer(shop.identity());
+        let mut first = None;
+        for amount in ["7", "2", "3"] {
+            Box::pin(assert_pays_under(
+                &world, &mut shop, &mut payer, &key, amount,
+            ))
+            .await;
+            if first.is_none() {
+                first = Some(Box::pin(only_ledger(&payer)).await.0.entries[0].attempt_id);
+            }
+            world.clock.advance_ms(60_001);
+        }
+        let (ledger, _) = only_ledger(&payer).await;
+        let first = first.unwrap();
+        assert!(ledger.entries.iter().all(|entry| entry.attempt_id != first));
+        world.rail.set_lookup_unavailable(&first, true);
+        let asked = world.rail.lookups_asked(&first);
+        let usage = Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.lifetime().as_str(), "12");
+        assert_eq!(world.rail.lookups_asked(&first), asked);
+        world.rail.forget_history(&first);
+        let usage = Box::pin(payer.reconcile_allowance(&key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.lifetime().as_str(), "12");
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn test_allowance_failed_complete_history_read_takes_no_own_lookups() {
+    // A complete history the method declares but fails to read is no answer: the executor
+    // never falls back to its own lookups (Paykit spec 8.3, No answer).
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    world.rail.set_history_unavailable(true);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    Box::pin(assert_pay_refused(&world, &mut payer, &mut shop, &key)).await;
+    world.rail.set_history_unavailable(false);
+    assert!(Box::pin(payer.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn test_allowance_restored_executor_still_needs_complete_history() {
+    // A restored executor takes no own lookups: without the payer's complete history it
+    // pays nothing automatically (Paykit spec 8.3, Resuming the same executor).
+    let store = crate::common::store();
+    let (world, mut payer, mut shop, key) = Box::pin(first_grant_in(store.clone(), terms())).await;
+    world.rail.set_history_payer(payer.identity());
+    Box::pin(assert_pays_under(&world, &mut shop, &mut payer, &key, "7")).await;
+    let backup = Box::pin(payer.backup()).await.unwrap();
+    drop(payer);
+    let mut restored = Box::pin(restore_funded_wallet(&world, store, &backup)).await;
+    world.rail.set_history_payer(shop.identity());
+    assert!(Box::pin(restored.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_none());
+    Box::pin(assert_pay_refused(&world, &mut restored, &mut shop, &key)).await;
+    world.rail.set_history_payer(restored.identity());
+    assert!(Box::pin(restored.reconcile_allowance(&key))
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// A payment under the Allowance at `key` is refused, and nothing reaches the method.
+async fn assert_pay_refused(
+    world: &World,
+    payer: &mut paykit_sdk::Paykit,
+    shop: &mut paykit_sdk::Paykit,
+    key: &[u8; 32],
+) {
+    let request = Box::pin(request_from(
+        shop,
+        payer.identity(),
+        draft("3", world.clock.now_ms()),
+    ))
+    .await;
+    Box::pin(payer.receive(None)).await.unwrap();
+    let before = world.rail.all_executions();
+    assert!(Box::pin(payer.pay_under_allowance(&request, key))
+        .await
+        .outcome
+        .is_err());
+    assert_eq!(world.rail.all_executions(), before);
+}
+
+/// Give the method's history a retention, so neither the payer's complete history nor the
+/// own lookups of an executor never restored answer for an Allowance (Paykit spec 8.3, No
+/// answer). Returns the declaration to put back.
+fn history_without_answer(world: &World) -> paykit_sdk::rail::RailDeclaration {
+    use paykit_sdk::Rail;
+    let declared = world.rail.declaration();
+    world
+        .rail
+        .set_declaration(declared.with_history_retention_ms(u64::MAX / 2));
+    declared
 }
 
 async fn hand_payment(
@@ -1930,13 +2703,15 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
         Box::pin(payer.receive(None)).await.unwrap();
         let before = world.rail.all_executions();
         if amount == "70" || amount == "30" {
-            world.rail.set_history_payer(shop.identity());
+            // With no answer from the method's history, nothing pays (Paykit spec 8.3, No
+            // answer).
+            let declared = history_without_answer(&world);
             let held = Box::pin(payer.pay_under_allowance(&request, &key))
                 .await
                 .outcome;
             assert!(held.unwrap_err().to_string().contains("wallet history"));
             assert_eq!(world.rail.all_executions(), before);
-            world.rail.set_history_payer(payer.identity());
+            world.rail.set_declaration(declared);
         }
         let outcome = Box::pin(payer.pay_under_allowance(&request, &key))
             .await
@@ -1947,11 +2722,11 @@ async fn test_allowance_payment_enforces_the_remaining_lifetime_amount() {
             };
             assert_eq!(world.rail.executions(&attempt_id), 1);
             if amount == "70" {
-                world.rail.set_history_payer(shop.identity());
+                let declared = history_without_answer(&world);
                 assert!(Box::pin(payer.resume_allowance_executor(&key))
                     .await
                     .is_err());
-                world.rail.set_history_payer(payer.identity());
+                world.rail.set_declaration(declared);
                 Box::pin(payer.resume_allowance_executor(&key))
                     .await
                     .unwrap();
@@ -2788,6 +3563,7 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
     // The individual payment completes while the account-wide inventory is unavailable.
     // The seller issues the receipt and the payer applies it to the original failed claim.
     world.rail.set_history_payer(shop.identity());
+    let declared = history_without_answer(&world);
     world.rail.complete_after_failure(&attempt_id);
     Box::pin(payer.resume_payments()).await.unwrap();
     Box::pin(crate::common::finish_listing(&mut shop)).await;
@@ -2828,6 +3604,7 @@ async fn compacted_failure_paid_by_receipt(retire_copy_key: bool) {
         None
     };
     world.rail.set_history_payer(identity);
+    world.rail.set_declaration(declared);
     let inventory = world
         .rail
         .allowance_history(identity)
@@ -8365,9 +9142,11 @@ async fn test_allowance_executor_wait_holds_while_the_inventory_shows_an_earlier
 
 #[tokio::test]
 async fn test_allowance_executor_wait_holds_without_the_account_inventory() {
-    // The method keeps no account inventory for the payer once the retry waits, so only
-    // the lookup of the earlier attempt, which answers failed, is read of it: the retry
-    // isn't handed off on that alone (Paykit spec 7.1, 8.3).
+    // The method keeps no account inventory for the payer once the retry waits, and its
+    // history has a retention, so the executor's own lookups give no answer either: only
+    // the lookup of the earlier attempt, which answers failed, is read of it, and the retry
+    // isn't handed off on that alone (Paykit spec 7.1, 8.3, No answer).
+    use paykit_sdk::Rail;
     for ends in [WaitEnds::Proceed, WaitEnds::Fund] {
         let (world, mut payer, mut shop, key) = Box::pin(first_grant()).await;
         let (request, attempt) =
@@ -8381,6 +9160,8 @@ async fn test_allowance_executor_wait_holds_without_the_account_inventory() {
             move || {
                 assert!(rail.hold_lookup_outcome(&attempt));
                 rail.set_history_payer([0; 32]);
+                let declared = rail.declaration();
+                rail.set_declaration(declared.with_history_retention_ms(u64::MAX / 2));
             },
         ))
         .await;

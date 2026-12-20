@@ -390,16 +390,60 @@ fn seen_attempted(seen: Option<&[u8]>, own: &[u8; 32], sender: &[u8; 32]) -> Vec
         .unwrap_or_default()
 }
 
+/// What this app keeps of one obligation's claim, read by [`step_evidence`] in a receive
+/// step and by [`Paykit::obligation_evidence`] outside one.
+struct ObligationEvidence {
+    /// The client's claim view.
+    condition: Condition,
+    /// The durable SETTLED mark (`so/`) is kept.
+    settled: bool,
+    /// An attempt the obligation's record of payments seen (`ps/`) names holds a verified
+    /// signed `done` of it (`jf/`), read through
+    /// [`state::ObligationPaidSeen::named_sighting`].
+    signed_done: bool,
+}
+
 /// Whether this app's evidence of an obligation shows an attempt on it (Paykit spec 8.1,
-/// "a claim it has read"): the claim view it holds past its first step, or its durable
-/// SETTLED mark (`so/`), which outlives the view across a provider loss, the tombstone's
-/// expiry and a restore (Paykit spec 7.2). The journal is checked per request
-/// ([`journal_shows`]).
-fn evidence_shows_attempt(
-    condition: &Condition,
-    settled: Option<state::SettledObligation>,
-) -> bool {
-    settled.is_some() || matches!(condition, Condition::ClaimStep { step, .. } if *step > 0)
+/// "a claim it has read"), the one rule both admission paths ask: the claim view past its
+/// first step; the SETTLED mark; or a signed `done` it verified on the claim. The last two
+/// outlive the view across a provider loss, the claim's expiry and a restore (Paykit spec
+/// 7.2). A payment only the method's history or a payer proof shows is no claim read, and
+/// counts here for nothing. The journal is checked per request ([`journal_shows`]).
+fn evidence_shows_attempt(evidence: &ObligationEvidence) -> bool {
+    evidence.settled
+        || evidence.signed_done
+        || matches!(evidence.condition, Condition::ClaimStep { step, .. } if step > 0)
+}
+
+/// [`ObligationEvidence`] of `obligation`, read in the receive step.
+fn step_evidence(
+    cx: &mut ReceiveContext<'_>,
+    obligation: &[u8; 32],
+) -> Result<ObligationEvidence, Fail> {
+    let named =
+        state::cx_get::<state::ObligationPaidSeen>(cx, &key::obligation_paid_seen(obligation))?;
+    let mut signed_done = false;
+    for attempt in named
+        .map_or(Ok(Vec::new()), |named| named.attempt_ids())
+        .map_err(|_| Fail::corrupt())?
+    {
+        let kept = state::cx_get::<state::StoredFacts>(cx, &key::attempt_facts(&attempt))?;
+        let source = state::ObligationPaidSeen::named_sighting(
+            obligation,
+            kept.as_ref().map(state::StoredFacts::facts),
+        )
+        .map_err(|_| Fail::corrupt())?;
+        signed_done |= source == crate::journal::PaidSource::SignedDone;
+    }
+    Ok(ObligationEvidence {
+        condition: cx.claim_condition(obligation)?,
+        settled: state::cx_get::<state::SettledObligation>(
+            cx,
+            &key::settled_obligation(obligation),
+        )?
+        .is_some(),
+        signed_done,
+    })
 }
 
 /// Whether the user's confirmation to a blocked payee shows the request `hash` of `payee`
@@ -846,8 +890,7 @@ pub(crate) fn step_admits(
     for obligation in obligations(stored, until, &attempted, |start| {
         crate::receive::obligation(cx, &sender, &hash, start)
     }) {
-        let settled = state::cx_get(cx, &key::settled_obligation(&obligation))?;
-        if evidence_shows_attempt(&cx.claim_condition(&obligation)?, settled) {
+        if evidence_shows_attempt(&step_evidence(cx, &obligation)?) {
             return Ok(true);
         }
     }
@@ -1145,14 +1188,40 @@ impl Paykit {
         for obligation in obligations(stored, until, attempted, |start| {
             paykit_lib::derive::request_obligation_blinded(&blinded_payee, &blinded_hash, start)
         }) {
-            let settled = self
-                .local_get(&key::settled_obligation(&obligation))
-                .await?;
-            if evidence_shows_attempt(&self.app.claim_condition(&obligation).await?, settled) {
+            if evidence_shows_attempt(&self.obligation_evidence(&obligation).await?) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// [`ObligationEvidence`] of `obligation`, read outside a receive step.
+    async fn obligation_evidence(
+        &self,
+        obligation: &[u8; 32],
+    ) -> crate::Result<ObligationEvidence> {
+        let named = self
+            .local_get::<state::ObligationPaidSeen>(&key::obligation_paid_seen(obligation))
+            .await?;
+        let mut signed_done = false;
+        for attempt in named.map_or(Ok(Vec::new()), |named| named.attempt_ids())? {
+            let kept = self
+                .local_get::<state::StoredFacts>(&key::attempt_facts(&attempt))
+                .await?;
+            let source = state::ObligationPaidSeen::named_sighting(
+                obligation,
+                kept.as_ref().map(state::StoredFacts::facts),
+            )?;
+            signed_done |= source == crate::journal::PaidSource::SignedDone;
+        }
+        Ok(ObligationEvidence {
+            condition: self.app.claim_condition(obligation).await?,
+            settled: self
+                .local_get::<state::SettledObligation>(&key::settled_obligation(obligation))
+                .await?
+                .is_some(),
+            signed_done,
+        })
     }
 }
 
@@ -1366,25 +1435,56 @@ mod tests {
     }
 
     #[test]
+    fn test_open_requests_named_sighting_is_strong_and_of_its_obligation() {
+        use crate::journal::{AttemptFacts, PaidSeen, PaidSource};
+        let obligation = [1; 32];
+        let seen = |source, obligation| AttemptFacts {
+            paid_seen: Some(PaidSeen {
+                source,
+                obligation,
+                first_seen_ms: 1,
+            }),
+            ..AttemptFacts::default()
+        };
+        let read = |facts: Option<&AttemptFacts>| {
+            state::ObligationPaidSeen::named_sighting(&obligation, facts)
+        };
+        let signed = seen(PaidSource::SignedDone, obligation);
+        assert_eq!(read(Some(&signed)).unwrap(), PaidSource::SignedDone);
+        // The method's history is a strong sighting, valid beside the record, but no claim
+        // read: admission counts it for nothing, and the record still reads.
+        let history = seen(PaidSource::PaidHistory, obligation);
+        assert_eq!(read(Some(&history)).unwrap(), PaidSource::PaidHistory);
+        // Missing facts, none sighted, a weak sighting or one of another obligation break
+        // what the record promises: a corrupt store.
+        assert!(read(None).is_err());
+        assert!(read(Some(&AttemptFacts::default())).is_err());
+        assert!(read(Some(&seen(
+            PaidSource::PayerProof { dated: false },
+            obligation
+        )))
+        .is_err());
+        assert!(read(Some(&seen(PaidSource::ClaimShowsDone, obligation))).is_err());
+        assert!(read(Some(&seen(PaidSource::SignedDone, [2; 32]))).is_err());
+    }
+
+    #[test]
     fn test_open_requests_claim_step_shows_an_attempt_only_past_its_first() {
         let key = [1; 32];
-        let first = Condition::ClaimStep {
-            claim_key: key,
-            step: 0,
-        };
-        assert!(!evidence_shows_attempt(&first, None));
-        assert!(evidence_shows_attempt(
-            &Condition::ClaimStep {
+        let evidence = |step, settled, signed_done| ObligationEvidence {
+            condition: Condition::ClaimStep {
                 claim_key: key,
-                step: 1
+                step,
             },
-            None
-        ));
-        // The kept SETTLED mark shows one whatever view the client holds now.
-        let settled = state::SettledObligation {
-            deletable_from_ms: None,
+            settled,
+            signed_done,
         };
-        assert!(evidence_shows_attempt(&first, Some(settled)));
+        assert!(!evidence_shows_attempt(&evidence(0, false, false)));
+        assert!(evidence_shows_attempt(&evidence(1, false, false)));
+        // The kept SETTLED mark, or a verified signed `done`, shows one whatever view the
+        // client holds now.
+        assert!(evidence_shows_attempt(&evidence(0, true, false)));
+        assert!(evidence_shows_attempt(&evidence(0, false, true)));
     }
 
     #[test]

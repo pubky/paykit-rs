@@ -518,6 +518,18 @@ async fn test_open_requests_stored_request_past_the_count_no_longer_stored() {
     assert_eq!(told(&wallet).await.len(), 1);
 }
 
+/// `request` is written into its record, which the wallet holds, and no entry waits.
+async fn assert_written(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let view = wallet.request(request).await.unwrap();
+    assert!(wallet
+        .app()
+        .shared_record(&view.record)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(wallet.app_mut().parked_entries().await.unwrap().is_empty());
+}
+
 /// Keep the SETTLED mark of `request`'s obligation (`so/`) on `wallet`, as another own app
 /// settling it leaves once the claim view is gone, after a provider loss among others.
 async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
@@ -540,6 +552,270 @@ async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
         .unwrap();
 }
 
+/// The obligation of `request`'s period starting at `start` (seconds; 0 for a one-time
+/// request), as `wallet` blinds it.
+fn obligation_of(wallet: &Paykit, request: &paykit_sdk::RequestRef, start: u64) -> [u8; 32] {
+    paykit_lib::derive::request_obligation_blinded(
+        &wallet.app().blind(&request.payee),
+        &wallet.app().blind(&request.request_hash),
+        start,
+    )
+}
+
+/// Keep on `wallet` the record of `obligation`'s payments seen (`ps/`), naming each of
+/// `seen`'s attempts, and beside each the facts holding its sighting from the source named
+/// (`jf/`, a `PaidSource` as its record spells it), or no facts for `None`: as reading the
+/// claim or the method leaves once the claim view and the SETTLED mark are both gone.
+async fn mark_seen_paid(wallet: &mut Paykit, obligation: [u8; 32], seen: &[(&str, Option<&str>)]) {
+    let attempts: Vec<_> = seen.iter().map(|(attempt, _)| *attempt).collect();
+    let named = json!({ "v": 3, "d": { "attempts": attempts, "deadline": null } });
+    let mut writes = vec![LocalWrite::Put {
+        key: format!("ps/{}", b64(&obligation)).into_bytes(),
+        value: serde_json::to_vec(&named).unwrap(),
+    }];
+    for (attempt, source) in seen {
+        let Some(source) = source else { continue };
+        let facts = json!({ "v": 3, "d": {
+            "attempt_id": attempt, "proof": null, "paid_at_ms": null, "proof_msg_id": null,
+            "method_failed": false, "failed_on_claim": false, "ask_again": false,
+            "paid_seen": {
+                "source": { "kind": source },
+                "obligation": b64(&obligation),
+                "first_seen_ms": 1
+            },
+            "ledger_dropped": false
+        }});
+        writes.push(LocalWrite::Put {
+            key: format!("jf/{attempt}").into_bytes(),
+            value: serde_json::to_vec(&facts).unwrap(),
+        });
+    }
+    wallet
+        .app_mut()
+        .protocol_commit("paykit", &writes)
+        .await
+        .unwrap();
+}
+
+const ATTEMPT: &str = "mAFdg5_0tVNjmrgiTUZW4g";
+const OTHER_ATTEMPT: &str = "nAFdg5_0tVNjmrgiTUZW4g";
+
+/// Keep a verified signed `done` of `request`'s obligation on `wallet`.
+async fn mark_signed_done(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
+    let obligation = obligation_of(wallet, request, 0);
+    mark_seen_paid(wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+}
+
+/// The wallet at the count of bob's requests, and bob's next request, not received yet.
+async fn at_the_count(w: &World) -> (Paykit, paykit_sdk::RequestRef) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    (wallet, request)
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_by_history_beside_a_signed_done_recorded() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[
+            (ATTEMPT, Some("paid_history")),
+            (OTHER_ATTEMPT, Some("signed_done")),
+        ],
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_only_by_history_left_out() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // The method's history is no claim read: the request is judged on the rest, and left out.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("paid_history"))]).await;
+    wallet.receive(None).await.unwrap();
+    assert!(lacks_request(&wallet, &request).await);
+    assert_eq!(told(&wallet).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_paid_without_its_sighting_is_a_corrupt_store() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // The record names an attempt with no facts: the store breaks its rule, and nothing is
+    // judged on it. The client keeps the message, stored as refused by the store, and the
+    // request is neither left out nor its sender told.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, None)]).await;
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(
+        parked[0].reason,
+        pubky_dispatch_client::app::ParkReason::StoreRejected
+    );
+    assert!(told(&wallet).await.is_empty());
+    assert!(wallet
+        .app()
+        .protocol_scan("paykit", b"lo/")
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_request_seen_signed_done_then_without_a_sighting_is_a_corrupt_store() {
+    let w = World::new();
+    let (mut wallet, request) = at_the_count(&w).await;
+    // A valid signed `done` named first decides nothing alone: every attempt the record
+    // names is read, and the next has no facts.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[(ATTEMPT, Some("signed_done")), (OTHER_ATTEMPT, None)],
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(
+        parked[0].reason,
+        pubky_dispatch_client::app::ParkReason::StoreRejected
+    );
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_seen_signed_done_then_of_another_obligation_held() {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    // The record names a valid signed `done`, then an attempt whose facts are of another
+    // obligation: the store breaks its rule, and the stored request stays stored.
+    let obligation = obligation_of(&wallet, &request, 0);
+    let another = obligation_of(&wallet, &request, 1_769_817_600);
+    mark_seen_paid(
+        &mut wallet,
+        obligation,
+        &[(ATTEMPT, Some("signed_done")), (OTHER_ATTEMPT, None)],
+    )
+    .await;
+    mark_seen_paid(
+        &mut wallet,
+        another,
+        &[(OTHER_ATTEMPT, Some("signed_done"))],
+    )
+    .await;
+    assert!(wallet.receive(None).await.is_err());
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_recurring_request_with_a_period_seen_signed_done_written() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _shop = w.shop().await;
+    let body = json!({
+        "amount": { "asset": "btc", "value": "1" },
+        "payment_reference": "plan-1",
+        "proposal_expires_at": pubky_dispatch_core::time::rfc3339(w.clock.now_ms() + 24 * HOUR_MS),
+        "payment_endpoints": { "btc-lightning-bolt11": "lnbc1invoice" },
+        "recurrence": {
+            "anchor": "2026-01-31T00:00:00.000Z",
+            "ends_at": null,
+            "every": 1,
+            "starts_at": "2026-01-31T00:00:00.000Z",
+            "unit": "month"
+        }
+    });
+    w.inject(
+        &w.bob,
+        "shop",
+        &w.alice,
+        &[wallet.app_id()],
+        "paykit.payment_request",
+        Vec::new(),
+        body.as_object().cloned().unwrap(),
+    );
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let parked = wallet.app_mut().parked_entries().await.unwrap();
+    assert_eq!(parked.len(), 1);
+    let request = paykit_sdk::RequestRef {
+        payee: w.bob_id(),
+        request_hash: parked[0].hash,
+    };
+    let other = w.wallet("other").await;
+    requests(&w, &other, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    // A signed `done` of its first Billing Period, starting 2026-01-31.
+    let obligation = obligation_of(&wallet, &request, 1_769_817_600);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+    let mut other = other;
+    other.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_request_with_its_obligation_seen_signed_done_recorded_past_the_count() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    requests(&w, &wallet, MAX_OPEN_REQUESTS_PER_SENDER, "a");
+    wallet.receive(None).await.unwrap();
+    // The wallet keeps a verified signed `done` of the obligation, and neither a claim view,
+    // a SETTLED mark nor a journal entry of it: an attempt is shown.
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    mark_signed_done(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_with_its_obligation_seen_signed_done_written_past_the_count(
+) {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    mark_signed_done(&mut wallet, &request).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_seen_paid_without_its_sighting_held_until_repaired() {
+    let w = World::new();
+    let (mut wallet, _other, request) =
+        stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
+    // The record names an attempt with no facts: the store breaks its rule, the receive
+    // fails, and the stored request is judged on none of it, neither written nor left out.
+    let obligation = obligation_of(&wallet, &request, 0);
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, None)]).await;
+    assert!(wallet.receive(None).await.is_err());
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+    // Once the facts are back, the signed `done` they hold counts, and the request is
+    // written.
+    mark_seen_paid(&mut wallet, obligation, &[(ATTEMPT, Some("signed_done"))]).await;
+    wallet.receive(None).await.unwrap();
+    assert_written(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
 #[tokio::test]
 async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_past_the_count() {
     let w = World::new();
@@ -552,7 +828,7 @@ async fn test_open_requests_request_with_its_obligation_marked_settled_recorded_
     let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
     mark_settled(&mut wallet, &request).await;
     wallet.receive(None).await.unwrap();
-    assert!(wallet.request(&request).await.is_ok());
+    assert_written(&mut wallet, &request).await;
     assert!(told(&wallet).await.is_empty());
 }
 
@@ -564,7 +840,7 @@ async fn test_open_requests_stored_request_with_its_obligation_marked_settled_wr
         stored_request(&w, MAX_OPEN_REQUESTS_PER_SENDER, store()).await;
     mark_settled(&mut wallet, &request).await;
     wallet.receive(None).await.unwrap();
-    assert!(wallet.request(&request).await.is_ok());
+    assert_written(&mut wallet, &request).await;
     assert!(told(&wallet).await.is_empty());
 }
 
@@ -808,6 +1084,180 @@ async fn test_open_requests_stored_request_judged_by_the_flagged_senders_the_hos
         paykit_sdk::RequestStatus::Unrecorded
     );
     assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_a_stopped_receive_owes_the_lists() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // Another own app blocks bob, and the host reads the lists through the client, which
+    // owes Paykit the change. The next receive stops before the client tells it: the
+    // stored request isn't judged on the copy this app kept before.
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    allow_unreachable(&w);
+    let stopped = wallet.receive(None).await.unwrap();
+    assert!(stopped.report.stopped);
+    still_parked(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_an_unfinished_listing_owes_the_lists() {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A `missed` item leaves a listing of the collections owed, which takes more than one
+    // read. Another own app blocks bob, and the host reads the lists through the client.
+    let earlier = w.alice.dispatch().tip_seq();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    crate::common::delay_listing_pages(&w.alice, earlier);
+    wallet.receive(None).await.unwrap();
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    // The next read's listing is unfinished: the client skips its owed calls and tells
+    // nothing, and the read doesn't stop. The stored request isn't judged on the copy this
+    // app kept before.
+    // As a listing an upload makes the client owe, which marks none of this app's records
+    // unlisted: the `missed` item's own mark goes.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[LocalWrite::Delete {
+                key: b"ml".to_vec(),
+            }],
+        )
+        .await
+        .unwrap();
+    crate::common::delay_listing_pages(&w.alice, earlier);
+    let unfinished = wallet.receive(None).await.unwrap();
+    assert!(!unfinished.report.stopped);
+    assert!(wallet.app().listing_owed().await.unwrap());
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    // Once the listing finishes and the lists are told, the request is judged on them: bob
+    // is blocked, and it stays stored.
+    crate::common::finish_listing(&mut wallet).await;
+    still_parked(&mut wallet, &request).await;
+}
+
+#[tokio::test]
+async fn test_open_requests_stored_request_held_while_this_app_finishes_the_listing_owing_the_lists(
+) {
+    let w = World::new();
+    let (mut wallet, _other, request) = stored_request_with(
+        &w,
+        0,
+        store(),
+        AppScopes::new().pay().contacts().build().unwrap(),
+    )
+    .await;
+    // A `missed` item leaves a listing of the collections owed, unfinished at the read.
+    let earlier = w.alice.dispatch().tip_seq();
+    let now = w.clock.now_ms();
+    w.alice.dispatch().push_missed(1, now - 1_000, now);
+    let mut blocker = w
+        .join_with(
+            &w.alice,
+            "blocker",
+            AppScopes::new()
+                .pay()
+                .contacts()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            PaykitConfig::default(),
+            store(),
+        )
+        .await;
+    stale_listing_page(&w, earlier);
+    wallet.receive(None).await.unwrap();
+    // Another own app blocks bob, and the host reads the lists through the client.
+    blocker.block(&w.bob_id()).await.unwrap();
+    wallet.app_mut().allow_list().await.unwrap();
+    // This app's records listed under no certificate yet, as before its first listing ends:
+    // after the client's read, which leaves its listing unfinished and tells nothing, the
+    // receive lists them itself, and that finishes the client's listing. Nothing is owed
+    // once the receive ends, yet the lists were never told.
+    wallet
+        .app_mut()
+        .protocol_commit(
+            "paykit",
+            &[
+                LocalWrite::Delete {
+                    key: b"ml".to_vec(),
+                },
+                LocalWrite::Delete {
+                    key: b"lc".to_vec(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    stale_listing_page(&w, earlier);
+    let read = wallet.receive(None).await.unwrap();
+    assert!(!read.report.stopped);
+    assert!(read.report.more);
+    assert!(read.records_unlisted.is_none(), "{read:?}");
+    assert!(!wallet.app().listing_owed().await.unwrap());
+    // The request isn't judged on the copy this app kept before.
+    assert_eq!(wallet.app_mut().parked_entries().await.unwrap().len(), 1);
+    assert!(told(&wallet).await.is_empty());
+    // The next read tells the lists: bob is blocked, and it stays stored.
+    crate::common::finish_listing(&mut wallet).await;
+    still_parked(&mut wallet, &request).await;
+    assert!(told(&wallet).await.is_empty());
+}
+
+/// The next page of a listing answers under a head from before `earlier`'s newer
+/// directory, which leaves the listing that reads it unfinished.
+fn stale_listing_page(w: &World, earlier: u64) {
+    w.alice
+        .dispatch()
+        .fail_next(pubky_dispatch_client::testing::Fault::Head {
+            path: "records?collection".into(),
+            at: Some(earlier),
+            forked: false,
+        });
 }
 
 /// The wallet's own `GET /allow` in its next read can't be reached.
@@ -1533,6 +1983,36 @@ async fn test_open_requests_left_out_mark_without_its_entry_dropped_after_a_rest
         report.events
     );
     assert!(lacks_request(&restored, &request).await);
+}
+
+#[tokio::test]
+async fn test_open_requests_left_out_sweep_failing_leaves_reconcile_open_until_ended_again() {
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let backup = wallet.backup().await.unwrap();
+    let backup = PaykitBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    drop(wallet);
+    let failing = Arc::new(crate::common::FailingRecordReads::default());
+    let mut restored = Paykit::restore(
+        w.env(
+            &w.alice,
+            Arc::clone(&failing) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        ),
+        PaykitConfig::default(),
+        &backup,
+        Arc::clone(&w.rail) as Arc<dyn Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    restored.reconcile().await.unwrap();
+    // The sweep of the left-out marks fails: reconcile mode stays open, and ending it
+    // again sweeps and ends it.
+    failing.fail_next_scan(b"lo/");
+    assert!(restored.end_reconcile(UserConfirmed::new()).await.is_err());
+    assert!(restored.app().reconcile_mode());
+    restored.end_reconcile(UserConfirmed::new()).await.unwrap();
+    assert!(!restored.app().reconcile_mode());
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ axis: records
   history: records held: another seller sends the wallet and the shop each the items in requests, which they receive and leave open
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 221 at N, 221 at 8N
   entries read or scanned: 42 at N, 70 at 8N
   store bytes scanned: 7850 at N, 12148 at 8N
   reads by key family (calls; entries; bytes):
@@ -29,8 +29,8 @@ axis: records
     hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 946 at N, 950 at 8N
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
@@ -60,7 +60,7 @@ axis: records
     p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
-    p/paykit/fk: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
     p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -87,12 +87,13 @@ axis: records
     p/paykit/oc/: 3 at N, 3 at 8N; 2 at N, 16 at 8N; 350 at N, 2800 at 8N
     p/paykit/on/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -116,7 +117,7 @@ axis: messages
   history: messages sent in the last 30 days: another seller sends the wallet and the shop each the items in requests, which they receive and reject
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 221 at N, 221 at 8N
   entries read or scanned: 48 at N, 118 at 8N
   store bytes scanned: 13124 at N, 54340 at 8N
   reads by key family (calls; entries; bytes):
@@ -133,8 +134,8 @@ axis: messages
     hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 950 at N, 954 at 8N
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
@@ -164,7 +165,7 @@ axis: messages
     p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
-    p/paykit/fk: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
     p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -191,12 +192,13 @@ axis: messages
     p/paykit/oc/: 3 at N, 3 at 8N; 2 at N, 16 at 8N; 350 at N, 2800 at 8N
     p/paykit/on/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -220,7 +222,7 @@ axis: journal
   history: payment journal entries: the wallet and the shop each pay the items in requests of another seller
   requests: 2 at N, 2 at 8N
   rounds: 2 at N, 2 at 8N
-  store calls: 216 at N, 216 at 8N
+  store calls: 221 at N, 221 at 8N
   entries read or scanned: 52 at N, 150 at 8N
   store bytes scanned: 19758 at N, 107412 at 8N
   reads by key family (calls; entries; bytes):
@@ -237,8 +239,8 @@ axis: journal
     hw/: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ident/: 2 at N, 2 at 8N; 1 at N, 1 at 8N; 946 at N, 950 at 8N
     lc/: 4 at N, 4 at 8N; 2 at N, 2 at 8N; 50 at N, 50 at 8N
-    list_due: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    loss: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    list_due: 8 at N, 8 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    loss: 7 at N, 7 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mchgo: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     mv: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     ocert/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 904 at N, 904 at 8N
@@ -268,7 +270,7 @@ axis: journal
     p/paykit/ex/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fb: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fg: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 14 at N, 14 at 8N
-    p/paykit/fk: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/fk: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/fo/: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 71 at N, 71 at 8N
     p/paykit/ha/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/hm: 4 at N, 4 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -295,12 +297,13 @@ axis: journal
     p/paykit/oc/: 3 at N, 3 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/on/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/pl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/pl: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/pr/: 2 at N, 2 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/qs/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ra/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rh: 6 at N, 6 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ri/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
+    p/paykit/rl: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ro: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/rr: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/sb/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N

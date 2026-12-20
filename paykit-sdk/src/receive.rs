@@ -813,9 +813,6 @@ impl Paykit {
     }
 }
 
-/// Keep the flagged senders a read of the lists gave (`fg`), in `tx`: none past
-/// [`crate::marks::MAX_FLAGGED_COPY`], so that every sender's flagged state counts as not
-/// known, which holds every ask of a block's mark (`marks.rs`).
 /// Whether a read of the lists failed only because its answer is too large for one commit of
 /// the client's copy (Dispatch wire 7.4.6): the read is taken as one that failed
 /// ([`Paykit::lists_read_not_kept`]), never as a store that stopped.
@@ -826,6 +823,9 @@ pub(crate) fn lists_not_kept(error: &AppError) -> bool {
     )
 }
 
+/// Keep the flagged senders a read of the lists gave (`fg`), in `tx`: none past
+/// [`crate::marks::MAX_FLAGGED_COPY`], so that every sender's flagged state counts as not
+/// known, which holds every ask of a block's mark (`marks.rs`).
 fn put_flagged(
     tx: &mut Tx,
     flagged: &[pubky_dispatch_client::client::answers::Flagged],
