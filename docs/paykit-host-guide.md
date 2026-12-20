@@ -912,6 +912,10 @@ The question lists only receive key registrations of this app made after the bac
 
 A payment refused with `Refusal::HeldAfterRestore` is for a request the payee may have cancelled. Show the hold; `confirm_possibly_cancelled` with that exact hold releases it on the user's confirmation.
 
+### Stores and backups of another version
+
+Paykit's local state carries a schema version, 4 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. `Paykit::load` and `Paykit::attach` refuse a store holding it as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings), and `Paykit::restore` refuses a backup holding it, or a restore in place over an installation holding it, with `AppError::InvalidData` (`invalid_data` in the wallet bindings). Each refuses before anything is written, and a refused restore sends nothing. Neither answer tells this case from damaged state, and the way on is the same: tell the user this version can't use the wallet's saved state, then start from an empty store, by enrolling again or restoring into an empty store, or restore a backup this version made. Stores and backups made by the earlier release candidate are refused this way.
+
 ### Resuming an Allowance after a restore
 
 A restored app that executes an Allowance pays nothing automatically under it until it can account for every attempt since the backup. Where the payment method keeps a complete history that survives the restore, the restored state holds no earlier resume confirmation, and the ledger's continuation since the backup can be verified, that history answers and nothing is asked. Otherwise the user confirms a resume, with a complete history too (Paykit spec 8.3, Resuming on confirmation). The Allowance's view shows `resume_needed` from local state, and a payment under it is refused with `HeldForUserReason::AllowanceNotResumedAfterRestore`.

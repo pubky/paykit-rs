@@ -145,11 +145,13 @@ use crate::receive::{Fail, QueuedAnswer};
 use crate::records::{list_target, KeptMessage};
 use crate::stored::{BoundNote, StoredNote};
 
-/// The schema version of Paykit's local records: 3. A record of another version, such as
-/// state an earlier development build wrote, is refused where it is read, as a stored value
-/// that doesn't read; no earlier format is read or converted. Such state is not used: start
-/// from an empty store, or from a backup this build made.
-pub(crate) const LOCAL_VERSION: u32 = 3;
+/// The schema version of Paykit's local records: 4. A record of another version, such as
+/// state an earlier development build or release candidate wrote, is refused where it is
+/// read, as a stored value that doesn't read; no earlier format is read or converted. Every
+/// way in refuses such state before it reads or writes anything else of Paykit's
+/// ([`Paykit::refuse_other_version`], and [`other_version_held`] at a restore): start from
+/// an empty store, or from a backup this build made.
+pub(crate) const LOCAL_VERSION: u32 = 4;
 
 #[derive(Serialize)]
 struct Out<'a, T: Serialize> {
@@ -181,6 +183,49 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         return Err(PaykitError::corrupt());
     }
     Ok(read.d)
+}
+
+/// The envelope of a local record, read for its version alone, whatever its record.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    v: u32,
+    #[serde(rename = "d")]
+    _record: serde::de::IgnoredAny,
+}
+
+/// Whether `value`, held at Paykit key `key`, is a record of a version other than
+/// [`LOCAL_VERSION`]. A family that holds the client's raw batch IDs has no envelope and is
+/// never of another version. Bytes that don't read as an envelope at all are not judged
+/// here: they are damage, which each read of the value handles as its family requires.
+fn of_other_version(key: &[u8], value: &[u8]) -> bool {
+    let raw = match StateKey::parse(key) {
+        Some(
+            StateKey::Publication(_)
+            | StateKey::OfflineBatch(_)
+            | StateKey::FloorBatch
+            | StateKey::HeldWrite { .. }
+            | StateKey::LedgerBatch { .. }
+            | StateKey::EndBatch(_)
+            | StateKey::GrantBatch(_),
+        ) => true,
+        // A receipt's batch is its raw ID until the batch applies, a record after.
+        Some(StateKey::ReceiptBatch { .. }) => value.len() == 16,
+        // Every other family, and a key no family of this build names, holds records.
+        Some(_) | None => false,
+    };
+    !raw && serde_json::from_slice::<Envelope>(value).is_ok_and(|read| read.v != LOCAL_VERSION)
+}
+
+/// Whether any of `values`, Paykit's local state as `(key, value)` pairs, holds a record of
+/// another version ([`of_other_version`]): state an earlier build wrote, which nothing of
+/// this build reads, in part or whole.
+pub(crate) fn other_version_held<'a>(
+    values: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+) -> bool {
+    values
+        .into_iter()
+        .any(|(key, value)| of_other_version(key, value))
 }
 
 /// A local write the client commits for the protocol: put `value` at `key`.
@@ -234,6 +279,29 @@ impl Paykit {
     /// derivations through the Dispatch client.
     pub(crate) fn binding<R>(&self, read: impl FnOnce(&Binder<'_>) -> R) -> R {
         read(&Binder::for_app(&self.app))
+    }
+
+    /// Refuse a store holding Paykit state of another version ([`other_version_held`]), as
+    /// a corrupt store, before anything else of Paykit's is read or written: run first at a
+    /// load and an attach. Not every way in reads every value before it acts, so a store an
+    /// earlier build wrote would otherwise be used in part, with old values read later, mid
+    /// flow, or misread where a member this build added reads as its default.
+    ///
+    /// # Errors
+    ///
+    /// A corrupt store for state of another version; a store failure.
+    pub(crate) async fn refuse_other_version(&self) -> Result<()> {
+        let held = self
+            .app
+            .protocol_scan(crate::protocol::BACKUP_NAME, b"")
+            .await?;
+        if other_version_held(
+            held.iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice())),
+        ) {
+            return Err(PaykitError::corrupt());
+        }
+        Ok(())
     }
 
     /// The value at protocol key `key`, read whole and bound to it ([`Stored::bind`]): `Err`
@@ -4189,7 +4257,7 @@ mod tests {
 
     /// `value` read at `key` as a `T`, through a reader without the naming key.
     fn reads<T: Stored>(key: &str, value: serde_json::Value) -> bool {
-        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 3, "d": value })).unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({ "v": 4, "d": value })).unwrap();
         bound::<T>(key.as_bytes(), &bytes, &Binder::unblinded([1; 32])).is_ok()
     }
 
@@ -4234,7 +4302,7 @@ mod tests {
             null[member] = serde_json::Value::Null;
             assert!(!reads::<LossBoundary>(key::LOSS_BOUNDARY, null));
             let bytes = format!(
-                r#"{{"v":3,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
+                r#"{{"v":4,"d":{{"generation":2,"declared_at_ms":5,"uncertain_until_ms":9,"{member}":7}}}}"#
             );
             assert!(bound::<LossBoundary>(
                 key::LOSS_BOUNDARY.as_bytes(),
@@ -4728,13 +4796,53 @@ mod tests {
         assert_eq!(decode::<u64>(&bytes).unwrap(), 7);
         assert!(decode::<u64>(br#"{"v":1,"d":7}"#).is_err());
         assert!(decode::<u64>(br#"{"v":2,"d":7}"#).is_err());
-        assert!(decode::<u64>(br#"{"v":4,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":3,"d":7}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":5,"d":7}"#).is_err());
         assert!(decode::<u64>(b"not json").is_err());
     }
 
     #[test]
+    fn test_local_version_finds_records_of_another_version() {
+        let current = encode(&7u64).unwrap();
+        let ct = key::CURSOR_TIME.as_bytes();
+        assert!(!other_version_held([(ct, current.as_slice())]));
+        for other in [br#"{"v":3,"d":7}"#.as_slice(), br#"{"v":5,"d":7}"#] {
+            assert!(other_version_held([(ct, current.as_slice()), (ct, other)]));
+        }
+        // A key no family of this build names is judged by its record all the same.
+        assert!(other_version_held([(
+            b"gone/1".as_slice(),
+            br#"{"v":3,"d":{}}"#.as_slice()
+        )]));
+        assert!(!other_version_held([(
+            b"gone/1".as_slice(),
+            current.as_slice()
+        )]));
+    }
+
+    #[test]
+    fn test_local_version_leaves_raw_batch_ids_and_damage_to_their_reads() {
+        // Sixteen bytes that also read as an envelope of another version.
+        let id = br#"{"v":9,"d":1234}"#;
+        assert_eq!(id.len(), 16);
+        let off = key::offline_batch(&AttemptId::from_bytes([5; 16]));
+        assert!(!other_version_held([(off.as_bytes(), id.as_slice())]));
+        let ct = key::CURSOR_TIME.as_bytes();
+        assert!(other_version_held([(ct, id.as_slice())]));
+        // Bytes that aren't an envelope are damage, which the value's own read handles.
+        for damage in [
+            b"not json".as_slice(),
+            br#"{"v":3}"#,
+            br#"{"d":7}"#,
+            br#"{"v":3,"d":7,"extra":1}"#,
+        ] {
+            assert!(!other_version_held([(ct, damage)]));
+        }
+    }
+
+    #[test]
     fn test_local_state_scalar_refuses_unknown_envelope_members() {
-        assert!(decode::<u64>(br#"{"v":3,"d":7,"extra":{"nested":[1]}}"#).is_err());
+        assert!(decode::<u64>(br#"{"v":4,"d":7,"extra":{"nested":[1]}}"#).is_err());
     }
 
     #[test]
@@ -4742,7 +4850,7 @@ mod tests {
         assert_eq!(decode::<u64>(&encode(&7u64).unwrap()).unwrap(), 7);
         for bytes in [
             br#"{"d":7}"#.as_slice(),
-            br#"{"v":3}"#,
+            br#"{"v":4}"#,
             br#"{"v":null,"d":7}"#,
             br#"{"v":2,"d":7}"#,
         ] {

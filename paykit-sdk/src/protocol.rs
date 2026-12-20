@@ -671,12 +671,43 @@ fn previous_floor_kept(
 /// most [`crate::marks::MAX_DROPPED_MARKS`] each). Retired reply windows and their
 /// unacknowledged loss notices together occupy at most [`crate::marks::MAX_LOST_OWED`]
 /// distinct sender and start-time pairs across both histories.
+/// A restore's refusal of a backup holding Paykit state of another version.
+pub(crate) const OTHER_VERSION_BACKUP: &str =
+    "the backup holds Paykit state of another version, such as an earlier build wrote \
+     (restore from a backup this version made, or start from an empty store)";
+
+/// A restore in place's refusal of an installation holding Paykit state of another version.
+pub(crate) const OTHER_VERSION_INSTALLED: &str =
+    "the installation holds Paykit state of another version, such as an earlier build wrote \
+     (restore into an empty store)";
+
 pub(crate) fn restore_paykit_layer(
     layer: Option<&ProtocolLayer>,
     restoring: &RestoreContext<'_>,
     settlement: crate::receive::Settlement<'_>,
     restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
+    // State an earlier build wrote is refused before any of it is read: the installation's
+    // a restore in place keeps, first, then the backup's (`state::LOCAL_VERSION`).
+    let installed = restoring
+        .previous_local_scan(b"")
+        .map_err(|_| "the installation's Paykit state cannot be read")?;
+    if state::other_version_held(
+        installed
+            .iter()
+            .map(|(key, value)| (key.as_slice(), value.as_slice())),
+    ) {
+        return Err(OTHER_VERSION_INSTALLED.into());
+    }
+    if let Some(state) = layer.and_then(|layer| decode_local_state(&layer.data)) {
+        if state::other_version_held(
+            state
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice())),
+        ) {
+            return Err(OTHER_VERSION_BACKUP.into());
+        }
+    }
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
     let binder = state::Binder::for_restore(restoring);
