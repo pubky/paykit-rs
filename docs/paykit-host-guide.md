@@ -912,6 +912,15 @@ The question lists only receive key registrations of this app made after the bac
 
 A payment refused with `Refusal::HeldAfterRestore` is for a request the payee may have cancelled. Show the hold; `confirm_possibly_cancelled` with that exact hold releases it on the user's confirmation.
 
+### Stores and backups of another version
+
+Paykit's local state carries a schema version, 4 in this release. State of another version, such as an earlier development build or release candidate wrote, is never read or converted. Stores and backups made by the earlier release candidate are refused as follows.
+
+- `Paykit::load` and `Paykit::attach` refuse a store holding such state as a corrupt store (`StoreError::Corrupt`, a `Storage` failure with `Corrupt` in the wallet bindings). They refuse before Paykit interprets any record's contents or writes any of its own state, and before anything is sent. The Dispatch client's own load runs first, and its own load housekeeping may already have written to the client's own state, such as checking stored deletions, noting a lost go-ahead or settling saved record edits. The store holds state of another version: discard it and start from an empty store, or restore a backup this version made into an empty store.
+- `Paykit::restore` refuses a backup holding such state, or a restore in place over an installation holding it, with `AppError::InvalidData` (`invalid_data` in the wallet bindings). It refuses before anything at all is written, and before anything is sent: a backup's Paykit layer is checked before the Dispatch client's restore starts. Nothing was written, so keep the installation and open it as before; if the installation is itself of another version, its load says so. If recovery is what is needed, use a backup this version made, into a separate empty store if the existing store can't be opened. Discarding an installation that still opens can lose payment journal entries and proofs held only on this device (Paykit spec 7.2). The wallet bindings don't tell which side a restore refused, so on a refused restore a host tries loading the existing store first.
+
+A store failure while the restore reads the installation comes as that store failure (a `Storage` failure in the wallet bindings), and the same restore may be retried. Neither answer tells state of another version from damaged state.
+
 ### Resuming an Allowance after a restore
 
 A restored app that executes an Allowance pays nothing automatically under it until it can account for every attempt since the backup. Where the payment method keeps a complete history that survives the restore, the restored state holds no earlier resume confirmation, and the ledger's continuation since the backup can be verified, that history answers and nothing is asked. Otherwise the user confirms a resume, with a complete history too (Paykit spec 8.3, Resuming on confirmation). The Allowance's view shows `resume_needed` from local state, and a payment under it is refused with `HeldForUserReason::AllowanceNotResumedAfterRestore`.

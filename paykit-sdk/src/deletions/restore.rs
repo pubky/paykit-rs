@@ -11,7 +11,7 @@ use crate::state;
 use paykit_lib::collections::Collection;
 use paykit_lib::records::{ActivityRecord, ActivitySide};
 use paykit_lib::Label;
-use pubky_dispatch_client::app::{LocalWrite, RestoreContext};
+use pubky_dispatch_client::app::LocalWrite;
 
 /// Positive credit evidence and restrictions selected before the atomic restore.
 /// Imported notice assertions never strengthen the previous installation's facts.
@@ -65,7 +65,7 @@ impl RestoredReceipts {
 
     pub(crate) fn previous_activity(
         &mut self,
-        restoring: &RestoreContext<'_>,
+        restoring: &crate::protocol::Restoring<'_, '_>,
         binder: &state::Binder<'_>,
         settlement: Settlement<'_>,
     ) -> Result<()> {

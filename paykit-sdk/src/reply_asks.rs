@@ -5,7 +5,7 @@ use pubky_dispatch_core::enc::b64;
 use std::collections::{BTreeMap, BTreeSet};
 
 use paykit_lib::bodies::{Body, ResendRequest};
-use pubky_dispatch_client::app::{AppEvent, Delivery, LocalWrite, RestoreContext};
+use pubky_dispatch_client::app::{AppEvent, Delivery, LocalWrite};
 use pubky_dispatch_core::enc::serde_b64;
 use serde::{Deserialize, Serialize};
 
@@ -357,7 +357,7 @@ fn retired_writes(
 
 /// Combine the selected history with evidence from this installation before replacing it.
 pub(crate) fn restore(
-    restoring: &RestoreContext<'_>,
+    restoring: &crate::protocol::Restoring<'_, '_>,
     binder: &Binder<'_>,
     state: &[(Vec<u8>, Vec<u8>)],
 ) -> std::result::Result<Vec<LocalWrite>, String> {
