@@ -900,9 +900,16 @@ impl Paykit {
         let bound = self
             .bind_held(held, ActivitySide::Payee, label.as_ref())
             .ok_or(Refusal::NotFound)?;
+        // The record's own proof is asked about through the call's answers, once per receive
+        // or credit, as every other reader of it (`Paykit::settlement_answer_of`).
+        let own = bound.proof.clone();
         let target = ActivityTarget::payee(
-            bound.natural_key_with(&self.identity(), &|endpoint, proof| {
-                self.rail.settlement_id(endpoint, proof)
+            bound.natural_key_with(&self.identity(), &|endpoint, proof| match &own {
+                Some(stored) => match self.settlement_answer_of(stored, endpoint, proof) {
+                    crate::rail::SettlementAnswer::Named(id) => Some(id),
+                    _ => None,
+                },
+                None => self.rail.settlement_id(endpoint, proof),
             })?,
             label.as_ref(),
         );

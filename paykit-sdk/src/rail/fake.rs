@@ -108,6 +108,11 @@ struct Inner {
     stated_payers: BTreeMap<AttemptId, [u8; 32]>,
     stated_once: BTreeMap<AttemptId, [u8; 32]>,
     settlement_not_now: bool,
+    /// The member whose absence from a proof makes the rail unable to say now which
+    /// settlement it names ([`FakeRail::settlement_not_now_without`]).
+    not_now_without: Option<String>,
+    /// The rail declares it can't state who paid ([`FakeRail::declare_no_payer`]).
+    declares_no_payer: bool,
     /// The endpoints on which the rail can't say now which settlement a proof names.
     not_now_on: Vec<String>,
     settlement_lookups: usize,
@@ -155,6 +160,28 @@ impl FakeRail {
     /// state as if never told ([`FakeRail::state_payer`]).
     pub fn state_payer_once(&self, key: &AttemptId, payer: [u8; 32]) {
         self.lock().stated_once.insert(*key, payer);
+    }
+
+    /// Whether the rail can't say now which settlement a proof names when it lacks the
+    /// member `member` ([`Rail::settlement_answer`]; [`Rail::settlement_id`] names none), whatever its endpoint: two proofs of one
+    /// payment on one endpoint can then answer apart. `None` ends it.
+    pub fn settlement_not_now_without(&self, member: Option<&str>) {
+        self.lock().not_now_without = member.map(str::to_owned);
+    }
+
+    /// Whether `proof` lacks the member the rail can't answer without
+    /// ([`FakeRail::settlement_not_now_without`]).
+    fn not_now_for(&self, proof: &Map<String, Value>) -> bool {
+        self.lock()
+            .not_now_without
+            .as_ref()
+            .is_some_and(|member| !proof.contains_key(member))
+    }
+
+    /// Whether the rail declares it can't state who paid (`states_payer` false), as every
+    /// method through the bindings does: the user's pick is then the only way to say.
+    pub fn declare_no_payer(&self, no_payer: bool) {
+        self.lock().declares_no_payer = no_payer;
     }
 
     /// Whether the rail can't say now which settlement any proof names
@@ -770,7 +797,7 @@ impl Rail for FakeRail {
             .with_idempotent(inner.idempotent)
             .with_history(true)
             .with_history_survives_restore(true)
-            .with_states_payer(true)
+            .with_states_payer(!inner.declares_no_payer)
     }
 
     fn transfer(
@@ -1044,7 +1071,7 @@ impl Rail for FakeRail {
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
         // As the bindings read a method's failure: no settlement named.
-        if self.lookup_fails(on) {
+        if self.lookup_fails(on) || self.not_now_for(proof) {
             return None;
         }
         fake_settlement_id(proof)
@@ -1055,7 +1082,7 @@ impl Rail for FakeRail {
         on: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> crate::rail::SettlementAnswer {
-        if self.lookup_fails(on) {
+        if self.lookup_fails(on) || self.not_now_for(proof) {
             return crate::rail::SettlementAnswer::NotNow;
         }
         match fake_settlement_id(proof) {
