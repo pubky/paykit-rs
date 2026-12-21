@@ -4661,7 +4661,7 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
             "paykit",
             &[pubky_dispatch_client::app::LocalWrite::Put {
                 key: b"rl".to_vec(),
-                value: br#"{"v":3,"d":3}"#.to_vec(),
+                value: br#"{"v":4,"d":3}"#.to_vec(),
             }],
         )
         .await

@@ -23,7 +23,7 @@
 //! record marks keep an own app from silently dropping a message another app recorded
 //! (Dispatch spec 8.2). Destinations never come from shared state alone (Paykit spec 6).
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use paykit_lib::bodies::check_body;
 use paykit_lib::collections::Collection;
@@ -43,7 +43,7 @@ use pubky_dispatch_client::app::{
     PutBack, ReceiveContext, ReceivedMessage, RecordDeletion, RecordExpiry, RecordMarkContext,
     ResendNeeded, RestoreContext, StoreFailure, WriteBase,
 };
-use pubky_dispatch_client::app::{DenyListChange, DenyListGap};
+use pubky_dispatch_client::app::{AppBackup, AppError, DenyListChange, DenyListGap, SharedRecord};
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_core::enc::{serde_b64, unb64_array};
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
@@ -163,6 +163,10 @@ pub struct PaykitProtocol {
     /// a receive step's answer about its proof is the one every later pass of the receive
     /// acts on (Paykit spec 8.4, "Opened once verified").
     pub(crate) answers: crate::waiting::AnswersCell,
+    /// The store failure that refused the last restore of Paykit's layer, if one did: the
+    /// restore step returns only text, so [`crate::Paykit`] takes it from here once the
+    /// client's restore has answered (`PaykitProtocol::take_restore_store_failure`).
+    restore_store_failure: Mutex<Option<StoreError>>,
 }
 
 /// [`PaykitProtocol`]'s publishing setting: not told yet.
@@ -197,7 +201,16 @@ impl PaykitProtocol {
             held_inventory: Default::default(),
             delivery: crate::send_holds::DeliveryClock::default(),
             answers: crate::waiting::AnswersCell::default(),
+            restore_store_failure: Mutex::new(None),
         }
+    }
+
+    /// Take the store failure that refused the last restore of Paykit's layer, leaving none.
+    pub(crate) fn take_restore_store_failure(&self) -> Option<StoreError> {
+        self.restore_store_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Set whether the app publishes its record, as its configuration says
@@ -539,7 +552,7 @@ pub const BACKUP_NAME: &str = "paykit";
 /// The newest provider loss the installation an in-place restore replaces has recorded
 /// (`rl`, the generation recovered at), if any. A fresh destination has none.
 fn previous_loss_recorded(
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
 ) -> Result<Option<u64>, String> {
     let mut recorded = None;
@@ -560,7 +573,7 @@ fn previous_loss_recorded(
 /// The provider loss window the installation an in-place restore replaces keeps (`pl`), if
 /// any. A fresh destination has none.
 fn previous_loss_boundary(
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
 ) -> Result<Option<crate::LossBoundary>, String> {
     let mut kept = None;
@@ -581,7 +594,7 @@ fn previous_loss_boundary(
 /// The installation's senders whose observed unblocks still owe a shared floor raise (`bf`).
 /// A fresh destination has none.
 fn previous_pending_unblocks(
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
 ) -> Result<Option<crate::floor::PendingUnblocks>, String> {
     let mut pending = None;
@@ -604,7 +617,7 @@ fn previous_pending_unblocks(
 /// either never lowers the floor or drops the hold (Paykit wire 5.6, Rewriting the floor). A fresh
 /// destination has none.
 fn previous_floor_kept(
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
 ) -> Result<crate::floor::FloorKept, String> {
     let mut kept = crate::floor::FloorKept::default();
@@ -635,6 +648,104 @@ fn previous_floor_kept(
     }
     Ok(kept)
 }
+
+/// The client's restore context, as Paykit's layer reads the installation through it: each
+/// read that fails in the store keeps the first such failure, so that a refused restore can
+/// answer it as the store failure it is rather than as the text the restore step returns
+/// (Dispatch spec 12.4). Every other method is the context's own.
+pub(crate) struct Restoring<'r, 'c> {
+    context: &'r RestoreContext<'c>,
+    store_failure: std::cell::Cell<Option<StoreError>>,
+}
+
+impl<'r, 'c> Restoring<'r, 'c> {
+    fn new(context: &'r RestoreContext<'c>) -> Self {
+        Self {
+            context,
+            store_failure: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Keep `error` if it is the first store failure seen.
+    fn note(&self, error: &AppError) {
+        if let AppError::Store(failure) = error {
+            let first = self.store_failure.take().unwrap_or_else(|| failure.clone());
+            self.store_failure.set(Some(first));
+        }
+    }
+
+    /// [`RestoreContext::previous_local_scan`], keeping a store failure.
+    pub(crate) fn previous_local_scan(
+        &self,
+        prefix: &[u8],
+    ) -> std::result::Result<Vec<pubky_dispatch_client::store::KeyValue>, AppError> {
+        self.context
+            .previous_local_scan(prefix)
+            .inspect_err(|error| self.note(error))
+    }
+
+    /// [`RestoreContext::previous_records_of`], keeping a store failure.
+    pub(crate) fn previous_records_of<'s>(
+        &'s self,
+        collection: &'s str,
+    ) -> impl Iterator<Item = std::result::Result<SharedRecord, AppError>> + 's {
+        self.context
+            .previous_records_of(collection)
+            .inspect(|held| {
+                if let Err(error) = held {
+                    self.note(error);
+                }
+            })
+    }
+}
+
+impl<'c> std::ops::Deref for Restoring<'_, 'c> {
+    type Target = RestoreContext<'c>;
+
+    fn deref(&self) -> &Self::Target {
+        self.context
+    }
+}
+
+/// Refuse a backup whose Paykit layer holds Paykit state of another version
+/// (`state::LOCAL_VERSION`), as the restore of the layer would, before the client's restore
+/// starts: a restore into an empty store from a backup without its naming part asks the
+/// Dispatch for the key bundle before it hands the layer over (Dispatch spec 12.4). A backup
+/// whose layers don't read, or that has no Paykit layer, is left to the client's restore and
+/// to the layer's own checks, which refuse it.
+pub(crate) fn refuse_backup_of_other_version(backup: &AppBackup) -> crate::Result<()> {
+    let Ok(layers) = backup.layers() else {
+        return Ok(());
+    };
+    let held = layers
+        .iter()
+        .filter(|layer| layer.protocol == BACKUP_NAME)
+        .filter_map(|layer| decode_local_state(&layer.data))
+        .any(|state| {
+            state::other_version_held(
+                state
+                    .iter()
+                    .map(|(key, value)| (key.as_slice(), value.as_slice())),
+            )
+        });
+    if held {
+        return Err(AppError::InvalidData(format!(
+            "the backup layer of `{BACKUP_NAME}`: {OTHER_VERSION_BACKUP}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// A restore's refusal of a backup holding Paykit state of another version.
+pub(crate) const OTHER_VERSION_BACKUP: &str =
+    "the backup holds Paykit state of another version, such as an earlier build wrote \
+     (restore from a backup this version made, or start from an empty store)";
+
+/// A restore in place's refusal of an installation holding Paykit state of another version.
+pub(crate) const OTHER_VERSION_INSTALLED: &str =
+    "the installation holds Paykit state of another version, such as an earlier build wrote \
+     (restore into an empty store)";
 
 /// The writes that install Paykit's backup layer (Dispatch spec 12.4): every key of its local
 /// state, as the default layer holds it, with the payment journal checked whole first and
@@ -678,10 +789,35 @@ fn previous_floor_kept(
 /// distinct sender and start-time pairs across both histories.
 pub(crate) fn restore_paykit_layer(
     layer: Option<&ProtocolLayer>,
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     settlement: crate::receive::Settlement<'_>,
     restore_unblock_bound: u64,
 ) -> Result<Vec<LocalWrite>, String> {
+    // State an earlier build wrote is refused before anything else is read: the
+    // installation's a restore in place keeps first, then the backup's
+    // (`state::LOCAL_VERSION`). The restore writes only once this returns.
+    let installed = restoring
+        .previous_local_scan(b"")
+        .map_err(|_| "the installation's Paykit state cannot be read")?;
+    if state::other_version_held(
+        installed
+            .iter()
+            .map(|(key, value)| (key.as_slice(), value.as_slice())),
+    ) {
+        return Err(OTHER_VERSION_INSTALLED.into());
+    }
+    let Some(layer) = layer else {
+        return Err("a Paykit App's backup carries Paykit's layer, with its journal".into());
+    };
+    let state = decode_local_state(&layer.data)
+        .ok_or_else(|| String::from("Paykit's layer doesn't read as local state"))?;
+    if state::other_version_held(
+        state
+            .iter()
+            .map(|(key, value)| (key.as_slice(), value.as_slice())),
+    ) {
+        return Err(OTHER_VERSION_BACKUP.into());
+    }
     // Every value is bound to its key by the function every runtime read binds it with
     // (`state::Stored`), with the backup's naming key.
     let binder = state::Binder::for_restore(restoring);
@@ -794,11 +930,6 @@ pub(crate) fn restore_paykit_layer(
     history
         .previous_activity(restoring, &binder, settlement)
         .map_err(|err| format!("the installation's payee activity cannot be retained: {err}"))?;
-    let Some(layer) = layer else {
-        return Err("a Paykit App's backup carries Paykit's layer, with its journal".into());
-    };
-    let state = decode_local_state(&layer.data)
-        .ok_or_else(|| String::from("Paykit's layer doesn't read as local state"))?;
     let keys: std::collections::BTreeSet<_> = state.iter().map(|(key, _)| key).collect();
     if keys.len() != state.len() {
         return Err("Paykit's local state in the backup repeats a key".into());
@@ -2422,7 +2553,7 @@ pub(crate) fn restore_paykit_layer(
 /// Allowance merge above kept, stays as written; a removal replaces the backup's entry for
 /// its Allowance, and the mark that this restore holds that consent goes with it.
 fn keep_installation_stops(
-    restoring: &RestoreContext<'_>,
+    restoring: &Restoring<'_, '_>,
     binder: &state::Binder<'_>,
     writes: &mut Vec<LocalWrite>,
 ) -> Result<(), String> {
@@ -2663,15 +2794,25 @@ impl Protocol for PaykitProtocol {
         // The certificate the restore installs passes Paykit's checks as every other does
         // (Paykit wire 3.1). Checked here, before the restore's one commit, a backup whose
         // certificate the Dispatch takes and Paykit refuses writes nothing.
+        // Each call leaves its own answer: a store failure only when one refused this call.
+        self.take_restore_store_failure();
         check_certificate(restoring.cert())
             .map_err(|error| format!("the backup's certificate: {error}"))?;
-        restore_paykit_layer(
+        let restoring = Restoring::new(restoring);
+        let restored = restore_paykit_layer(
             layer,
-            restoring,
+            &restoring,
             &|endpoint, proof| self.settlement_id(endpoint, proof),
             self.restore_unblock_bound
                 .load(std::sync::atomic::Ordering::SeqCst),
-        )
+        );
+        if restored.is_err() {
+            *self
+                .restore_store_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = restoring.store_failure.take();
+        }
+        restored
     }
 
     /// Check the applied original before delivering any Allowance reply (Paykit spec

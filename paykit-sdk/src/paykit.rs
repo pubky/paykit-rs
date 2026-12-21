@@ -1124,7 +1124,15 @@ impl Paykit {
     /// # Errors
     ///
     /// The client's errors; [`crate::PaykitError::Lib`] `Validation` for an
-    /// `orphan_after_s` below the rail's floor ([`orphan_floor_s`]).
+    /// `orphan_after_s` below the rail's floor ([`orphan_floor_s`]). A corrupt store
+    /// (`StoreError::Corrupt`) for a store holding Paykit state of another version, such
+    /// as one an earlier development build or release candidate wrote: refused before
+    /// Paykit interprets any record's contents or writes any of its own state, and with
+    /// nothing sent. The client's load runs first, and its own load housekeeping, such as
+    /// checking stored deletions, noting a lost go-ahead or settling saved record edits,
+    /// may have written to the client's own state by then. No earlier format is read:
+    /// discard the store and start from an empty one, or restore a backup this version made
+    /// into an empty store.
     pub async fn load(
         env: AppEnv,
         config: PaykitConfig,
@@ -1159,10 +1167,14 @@ impl Paykit {
             check_orphan_window(&config, rail.as_ref())?;
             let (protocol, protocols) = Self::protocols(&rail, &config, register)?;
             let app = App::load(env, protocols, config.app.clone(), app_id).await?;
-            protocol.set_own(app.identity(), app.cert().clone());
-            Self::assemble(app, protocol, config, rail, timer)
-                .finish_load()
-                .await
+            let (identity, cert) = (app.identity(), app.cert().clone());
+            let paykit = Self::assemble(app, Arc::clone(&protocol), config, rail, timer);
+            // State an earlier build wrote is refused before any record of it is interpreted
+            // or anything of Paykit's is written, and before the protocol is bound
+            // (`state::LOCAL_VERSION`).
+            paykit.refuse_other_version().await?;
+            protocol.set_own(identity, cert);
+            paykit.finish_load().await
         })
         .await
     }
@@ -1184,7 +1196,11 @@ impl Paykit {
     /// The client's `Usage` refusal if the protocol differs from the registered one,
     /// has different extension kinds, has no rail, already has an owner, or the app is in
     /// reconciliation or has an unfinished restore. As with [`Paykit::load`], returns an
-    /// error for an invalid orphan window or a store failure.
+    /// error for an invalid orphan window, a store holding Paykit state of another version
+    /// (a corrupt store, before the protocol is bound and before Paykit interprets any
+    /// record's contents or writes any of its own state; the client's own load
+    /// housekeeping in the host's `App::load` may have written the client's own state) or a
+    /// store failure.
     pub async fn attach(
         app: App,
         config: PaykitConfig,
@@ -1207,6 +1223,9 @@ impl Paykit {
             })?);
             check_orphan_window(&config, rail.as_ref())?;
             let wallet = Self::assemble(app, protocol, config, rail, timer);
+            // State an earlier build wrote is refused before anything of it is read or
+            // written, and before the protocol is bound (`state::LOCAL_VERSION`).
+            wallet.refuse_other_version().await?;
             if wallet.app.reconcile_mode()
                 || wallet
                     .local_get::<OwnResendOwed>(key::OWN_RESEND_OWED)
@@ -1283,7 +1302,14 @@ impl Paykit {
     /// made, or a journal with a malformed entry or two open entries for one obligation that
     /// no earlier restore left; for a restore in place, state of the installation's it keeps
     /// that doesn't verify, where a restore into an empty store, which reads none of it, is
-    /// the way to recover; a store failure.
+    /// the way to recover; Paykit state of another version, such as an earlier development
+    /// build or release candidate wrote, in the backup (restore from a backup this version
+    /// made, or start from an empty store) or, for a restore in place, in the installation
+    /// (restore into an empty store), refused before anything at all is written: the
+    /// installation is as it was and opens as before, unless its own state is of another
+    /// version, which its load refuses, and with nothing sent: the backup's Paykit layer is
+    /// checked before the client's restore starts. A store failure, also while Paykit's
+    /// layer reads the installation, as `AppError::Store`.
     pub async fn restore(
         env: AppEnv,
         config: PaykitConfig,
@@ -1327,7 +1353,20 @@ impl Paykit {
                         .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS),
                 );
             }
-            let app = App::restore(env, protocols, config.app.clone(), &backup.app).await?;
+            // A backup holding Paykit state of another version is refused before the
+            // client's restore, which may ask the Dispatch for the key bundle first
+            // (Dispatch spec 12.4): its layer is read here as the restore would read it.
+            crate::protocol::refuse_backup_of_other_version(&backup.app)?;
+            let restored = App::restore(env, protocols, config.app.clone(), &backup.app).await;
+            // A store failure while Paykit's layer read the installation is the caller's
+            // to retry, whatever text the client's restore gives for the refused layer.
+            let restore_store_failure = protocol.take_restore_store_failure();
+            let app = match (restored, restore_store_failure) {
+                (Err(AppError::InvalidData(_)), Some(failure)) => {
+                    return Err(AppError::Store(failure).into())
+                }
+                (restored, _) => restored?,
+            };
             protocol.set_own(app.identity(), app.cert().clone());
             let mut paykit = Self::assemble(app, protocol, config, rail, timer);
             // The continuity copy starts from what the restore wrote.
