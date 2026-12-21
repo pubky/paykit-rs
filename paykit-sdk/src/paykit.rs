@@ -785,7 +785,7 @@ pub struct Paykit {
     /// Whether this load made the restore's identity-confirmed first read.
     pub(crate) first_read_done: bool,
     /// Whether a read since this load processed a feed page to the end of the feed, with
-    /// nothing more to follow (`Paykit::reconcile_waits`): before one, a restore's own
+    /// nothing more to follow (`Paykit::reconcile_wait`): before one, a restore's own
     /// checks can't be done (Dispatch spec 12.4 step 2.4), and the next such read ends the
     /// wait.
     pub(crate) feed_end_read: bool,
