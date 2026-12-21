@@ -5071,18 +5071,15 @@ async fn test_blocked_return_in_place_restore_merges_pending_unblocks() {
 async fn test_blocked_return_in_place_restore_refuses_unreadable_retained_unblocks() {
     // A retained `bf` that can't be scanned or decoded is no absence of pending unblocks:
     // the restore writes nothing, and the original installation still holds its own bytes.
+    // A scan the store fails answers as the store's failure; a value that doesn't read, as
+    // the layer's refusal.
     for (case, fail_scan, malformed, expected) in [
-        (
-            "scan",
-            true,
-            false,
-            "the backup layer of `paykit`: the installation's pending unblocks cannot be read",
-        ),
+        ("scan", true, false, None),
         (
             "malformed",
             false,
             true,
-            "the backup layer of `paykit`: invalid retained pending unblocks",
+            Some("the backup layer of `paykit`: invalid retained pending unblocks"),
         ),
     ] {
         let w = World::new();
@@ -5123,15 +5120,21 @@ async fn test_blocked_return_in_place_restore_refuses_unreadable_retained_unbloc
         let Err(error) = result else {
             panic!("an unreadable retained pending unblock refuses restore: {case}")
         };
-        assert!(
-            matches!(
+        let answered = match expected {
+            Some(expected) => matches!(
                 &error,
                 paykit_sdk::PaykitError::Client(
                     pubky_dispatch_client::app::AppError::InvalidData(message)
                 ) if message == expected
             ),
-            "{case}: {error:?}"
-        );
+            None => matches!(
+                &error,
+                paykit_sdk::PaykitError::Client(pubky_dispatch_client::app::AppError::Store(
+                    pubky_dispatch_client::error::StoreError::Unavailable
+                ))
+            ),
+        };
+        assert!(answered, "{case}: {error:?}");
         assert_eq!(target.commits(), 0, "{case}");
 
         let original = w
