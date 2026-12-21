@@ -238,18 +238,21 @@ impl NativeWallet {
     ///   wallet runs has finished (a wallet that runs `swap` also calls
     ///   [`Self::finish_swap_reconciliation`]). Payments in doubt don't hold it: each stays
     ///   held on its own until the user decides it. The report it carries lists them, for
-    ///   information, a one-time request's row shows its own (`MayBePaid`), and
-    ///   [`Self::reconcile`] lists them again.
+    ///   information, a one-time request's row and a Billing Period's view show their own
+    ///   (`MayBePaid`, `may_be_paid`), and [`Self::reconcile`] lists the ones in doubt again.
     /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
     ///   read to the end of the feed, the records still listing, or a provider loss's
-    ///   evidence upload. Nothing ended; call again after the next `receive`, show nothing.
+    ///   evidence upload. The call makes none of these reads itself. Nothing ended; call
+    ///   again after the next `receive`, show nothing.
     /// - `NeedsUser`: the restore question, unverified continuity, a record sealed under a
     ///   key not held, or checks the client says only the user's decision ends. Show it. The
     ///   restore question is answered first ([`Self::confirm_restored_registrations`]), as the
     ///   confirmed end refuses while it is open; answer anything else with the confirmed end:
     ///   [`Self::end_confirmed_reconciliation`].
     ///
-    /// Transport, store and service failures stay errors, never `Later`.
+    /// Transport, store and service failures stay errors, never `Later`, and so does a
+    /// stopped wallet's refusal: an alarm, this app removed or having left, the account gone,
+    /// or a recovery the provider requires.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move { Ok(app.finish_reconcile().await?.into()) })
@@ -261,11 +264,13 @@ impl NativeWallet {
     /// Section 9.3; Dispatch spec 12.4). The host's own restore steps come first, as for
     /// [`Self::end_swap_reconciliation`]: it read `swap.swaps` and the swaps' claims and
     /// marked uncertain any own attempt missing from its journal. The call first judges the
-    /// state as `finish_reconciliation` does; only when nothing holds the end does it settle
-    /// the messages the restore held, as `end_swap_reconciliation` does, and end `swap`'s
-    /// part of reconcile mode with no confirmation:
+    /// state as `finish_reconciliation` does; only when nothing holds the end does it end
+    /// `swap`'s part of reconcile mode with no confirmation, and then settle the messages the
+    /// restore held, as `end_swap_reconciliation` does:
     ///
-    /// - `Done`: `swap`'s part is over; show nothing.
+    /// - `Done`: `swap`'s part is over and its held messages are settled; show nothing. Until
+    ///   the host has seen it, it calls again, even once reconcile mode is over: a call
+    ///   stopped between the end and the messages finishes them then.
     /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
     ///   read to the end of the feed, a listing, or a provider loss's evidence upload.
     ///   Nothing changed; call again after the next `receive`.
@@ -280,19 +285,22 @@ impl NativeWallet {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 require_swap(app)?;
-                // The one judge of every protocol's end, before the swap's steps change
-                // anything (Paykit spec 7.3; Dispatch spec 12.4).
+                // The one judge of every protocol's end, before anything changes (Paykit spec
+                // 7.3; Dispatch spec 12.4).
                 if let Some(held) = app
                     .protocol_reconcile_held("swap", swap_protocol::collection::SWAPS)
                     .await?
                 {
                     return Ok(held.into());
                 }
-                settle_swap_held(app).await?;
-                Ok(app
-                    .end_protocol_reconcile(swap_protocol::PROTOCOL)
-                    .await?
-                    .into())
+                let end = app.end_protocol_reconcile(swap_protocol::PROTOCOL).await?;
+                // What the restore held goes only once the client agreed to the end. A call
+                // stopped here leaves it held, and the next one, which finds `swap`'s part
+                // ended, settles it.
+                if matches!(end, paykit_sdk::ReconcileFinish::Done(_)) {
+                    settle_swap_held(app).await?;
+                }
+                Ok(end.into())
             })
         })
         .await
