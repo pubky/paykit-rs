@@ -416,7 +416,7 @@ impl Paykit {
     /// nothing shared and keeps no proof. Locally it drops the markers of a proof's later
     /// write whose batch the client no longer keeps. A proof whose sender the method states
     /// didn't pay isn't listed, and its kept copy goes locally at once, with no notice
-    /// ([`Paykit::judge`]).
+    /// (Paykit spec 8.4, "Who paid").
     ///
     /// # Errors
     ///
