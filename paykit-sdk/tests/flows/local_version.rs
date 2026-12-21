@@ -304,6 +304,44 @@ async fn test_local_version_restore_refuses_an_earlier_backup_into_an_empty_stor
     assert!(snapshot(&target, app_id).is_empty());
 }
 
+/// `backup` without its signed naming part, so that a restore into an empty store asks the
+/// Dispatch for the key bundle (Dispatch spec 12.4).
+fn without_naming_part(backup: &PaykitBackup) -> PaykitBackup {
+    let mut json: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    assert!(
+        !json["naming_part"].is_null(),
+        "the backup carries its naming part"
+    );
+    json["naming_part"] = Value::Null;
+    PaykitBackup::from_bytes(&serde_json::to_vec(&json).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn test_local_version_restore_refuses_an_earlier_backup_without_a_naming_part_sending_nothing(
+) {
+    let w = World::new();
+    let (backup, app_id) = wallet_with_a_request(&w, store()).await;
+    // The requests the restore of `backup` into an empty store sends, by the router's log.
+    let restore_counted = |backup: PaykitBackup| {
+        let w = &w;
+        async move {
+            let target = store();
+            let before = w.router.log().len();
+            let restored = restore(w, Arc::clone(&target), &backup).await;
+            (restored, w.router.log().len() - before, target)
+        }
+    };
+    // This version's backup without the part asks the Dispatch for the key bundle.
+    let (_, sent, _) = restore_counted(without_naming_part(&backup)).await;
+    assert!(sent > 0, "a restore without the naming part fetches it");
+    // An earlier backup without it is refused before the client's restore: nothing is sent.
+    let earlier = without_naming_part(&rewrite_backup(&backup, EARLIER));
+    let (restored, sent, target) = restore_counted(earlier).await;
+    assert!(refused_for_version(&restored), "{:?}", restored.err());
+    assert_eq!(sent, 0);
+    assert!(snapshot(&target, app_id).is_empty());
+}
+
 #[tokio::test]
 async fn test_local_version_restore_in_place_refuses_an_earlier_backup_writing_nothing() {
     let w = World::new();
@@ -360,15 +398,20 @@ async fn test_local_version_restore_in_place_refuses_an_earlier_backup_before_it
 
 #[tokio::test]
 async fn test_local_version_restore_answers_a_store_failure_as_the_stores() {
-    // The installation's first read, the whole of Paykit's state, and a later one, its
-    // journal: a store failure in either answers as the store's, writing nothing.
-    for prefix in [b"p/paykit/".as_slice(), b"p/paykit/j/"] {
+    // The installation's first read, the whole of Paykit's state, a later one, its journal,
+    // and its held shared records, read through the client's record iterator: a store
+    // failure in any answers as the store's, writing nothing.
+    // `None` fails one row of the held records, as the iterator pages them.
+    for prefix in [Some(b"p/paykit/".as_slice()), Some(b"p/paykit/j/"), None] {
         let w = World::new();
         let failing = Arc::new(crate::common::FailingRecordReads::default());
         let storage: Arc<dyn StateStore> = Arc::clone(&failing) as Arc<dyn StateStore>;
         let (backup, app_id) = wallet_with_a_request(&w, Arc::clone(&storage)).await;
         let before = snapshot(&storage, app_id);
-        failing.fail_next_scan(prefix);
+        match prefix {
+            Some(prefix) => failing.fail_next_scan(prefix),
+            None => failing.fail_next_record_row(),
+        }
         let restored = restore(&w, Arc::clone(&storage), &backup).await;
         assert!(
             matches!(
