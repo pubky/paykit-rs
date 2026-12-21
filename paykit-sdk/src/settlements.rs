@@ -236,12 +236,12 @@ impl Paykit {
         })))
     }
 
-    /// Tell the user that bucket `number` can't take a new mark, once per bucket
+    /// Tell the user that bucket `number` is full, once per bucket
     /// ([`crate::NoticeKind::SettlementBucketFull`]; Paykit wire 5.7), whichever barrier
-    /// found it full: its marks, or the service refusing its write for the value limit or
-    /// the bucket's record for the quota. Never for a payment without a request: its credit
-    /// is never made by hand, so there is nothing for its user to do (Paykit spec 8.1 step
-    /// 4).
+    /// found it so: its marks, or the service refusing its write for the value limit. Never
+    /// for a payment without a request: its credit is never made by hand, so there is
+    /// nothing for its user to do (Paykit spec 8.1 step 4). A bucket the quota refuses is
+    /// told for every occurrence, as that credit waits for room its user can free.
     async fn bucket_full_notice(
         &mut self,
         number: u16,
@@ -309,7 +309,7 @@ impl Paykit {
             // again once room frees (Dispatch spec 6.4).
             if creates_bucket && refused_record_key(cause) {
                 if let Err(storage) = self
-                    .bucket_full_notice(write.number, write.payer, write.kind)
+                    .raise_settlement_notice(SettlementSubject::Bucket(write.number), write.payer)
                     .await
                 {
                     return Err(crate::PaykitError::SettlementNoticeUnavailable {
