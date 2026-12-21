@@ -8,14 +8,19 @@ use super::{
 };
 use crate::{
     read_app_request, AppPermission, AppReviewView, AppScope, AppStandingView, NativeWallet,
-    StorageError, WalletEnrollment, WalletError, WalletHost, WalletScopes,
+    SelfEnrollmentApproval, StorageError, WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
-use pubky_dispatch_client::{approval::ApprovalLink, testing::TestIdentity};
+use pubky_dispatch_client::{
+    app::HomeserverWriter,
+    approval::ApprovalLink,
+    testing::TestIdentity,
+    transport::{BoxFuture, TransportError},
+};
 use pubky_dispatch_core::{
     enc::{b64, pubky_id, zbase32_encode},
     keys::{AppKeys, IdentityKey},
     labels,
-    records::{app_record_path, AuthRequest},
+    records::{app_record_path, AuthRequest, IDENTITY_PATH},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
 use std::{error::Error, path::Path, sync::Arc};
@@ -91,26 +96,21 @@ pub(super) async fn approve(
         .await?)
 }
 
-/// An identity whose own wallet, open, is its signer on this device.
-struct OwnSigner {
-    id: TestIdentity,
-    host: Arc<WalletHost>,
-    wallet: Arc<NativeWallet>,
-    /// The link of the wallet's own enrollment request.
-    own_link: String,
+const ORIGIN: &str = "https://own-signer.payments.test";
+
+/// A wallet's own enrollment request, waiting for its approval.
+struct OwnRequest {
+    enrollment: Arc<WalletEnrollment>,
+    auth: AuthRequest,
+    signed: Vec<u8>,
 }
 
-impl OwnSigner {
-    const ORIGIN: &str = "https://own-signer.payments.test";
+impl OwnRequest {
+    const REFERENCE: [u8; 16] = [42; 16];
 
-    async fn start(world: &World, root: &Path) -> TestResult<Self> {
-        let id = world.identity("own-signer")?;
-        world.add_dispatch(Self::ORIGIN, &[&id]).await?;
-        let account = Arc::new(Account::open(root, world.clock().clone()));
-        let host = host(world, root, account);
+    async fn prepare(root: &Path) -> TestResult<Self> {
         let enrollment = WalletEnrollment::new(Arc::new(DeviceStore::open(root)));
-        let reference = vec![42; 16];
-        let info = enrollment.begin_enrollment(reference.clone()).await?;
+        let info = enrollment.begin_enrollment(Self::REFERENCE.into()).await?;
         let auth = AuthRequest {
             client_id: "wallet.example".into(),
             client_key: [7; 32],
@@ -123,7 +123,7 @@ impl OwnSigner {
         };
         let request = enrollment
             .prepare_enrollment(
-                reference.clone(),
+                Self::REFERENCE.into(),
                 auth.client_id.clone(),
                 auth.client_key.into(),
                 auth.caps.clone(),
@@ -131,19 +131,52 @@ impl OwnSigner {
                 scopes,
             )
             .await?;
-        let own_link = link(&auth, &request.signed_request, None, None)?;
-        let approved = host
-            .approve_own_enrollment(
-                id.key().secret_bytes().into(),
-                Self::ORIGIN.into(),
-                request.signed_request,
-                auth.client_id.clone(),
-                auth.client_key.into(),
-                auth.caps.clone(),
-                auth.secret.into(),
-            )
-            .await?;
-        enrollment
+        Ok(Self {
+            enrollment,
+            auth,
+            signed: request.signed_request,
+        })
+    }
+
+    async fn approve(
+        &self,
+        host: &WalletHost,
+        id: &TestIdentity,
+    ) -> Result<SelfEnrollmentApproval, WalletError> {
+        host.approve_own_enrollment(
+            id.key().secret_bytes().into(),
+            ORIGIN.into(),
+            self.signed.clone(),
+            self.auth.client_id.clone(),
+            self.auth.client_key.into(),
+            self.auth.caps.clone(),
+            self.auth.secret.into(),
+        )
+        .await
+    }
+}
+
+/// An identity whose own wallet, open, is its signer on this device.
+struct OwnSigner {
+    id: TestIdentity,
+    host: Arc<WalletHost>,
+    wallet: Arc<NativeWallet>,
+    /// The link of the wallet's own enrollment request.
+    own_link: String,
+}
+
+impl OwnSigner {
+    async fn start(world: &World, root: &Path) -> TestResult<Self> {
+        let id = world.identity("own-signer")?;
+        world.add_dispatch(ORIGIN, &[&id]).await?;
+        let account = Arc::new(Account::open(root, world.clock().clone()));
+        let host = host(world, root, account);
+        let request = OwnRequest::prepare(root).await?;
+        let own_link = link(&request.auth, &request.signed, None, None)?;
+        let approved = request.approve(&host, &id).await?;
+        let reference: Vec<u8> = OwnRequest::REFERENCE.into();
+        request
+            .enrollment
             .accept_approval(reference.clone(), approved.identity, approved.claim)
             .await?;
         let wallet = host.complete_enrollment(reference).await?;
@@ -202,7 +235,7 @@ async fn review_shows_the_request(world: &World) -> TestResult {
     );
     assert_eq!(review.capabilities, books.auth.caps);
     // The identity's own Dispatch, not the one the link proposes.
-    assert_eq!(review.dispatch_origin, OwnSigner::ORIGIN);
+    assert_eq!(review.dispatch_origin, ORIGIN);
     assert!(!review.renews);
 
     // An app that asks to pay, by itself too.
@@ -343,6 +376,178 @@ async fn revocation_with_the_wallet_open(world: &World) -> TestResult {
     Ok(())
 }
 
+/// A Homeserver that reads as before and fails each write of `identity.json`.
+struct Unpublished {
+    files: Arc<dyn HomeserverWriter>,
+    failure: TransportError,
+}
+
+impl HomeserverWriter for Unpublished {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        if path == IDENTITY_PATH {
+            let failure = self.failure.clone();
+            return Box::pin(async move { Err(failure) });
+        }
+        self.files.put(identity, path, bytes)
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.files.delete(identity, path)
+    }
+}
+
+/// `host` on the same records, where publishing `identity.json` fails as `failure`.
+fn unpublished(host: &WalletHost, failure: TransportError) -> WalletHost {
+    let mut unpublished = host.clone();
+    unpublished.writer = Arc::new(Unpublished {
+        files: host.writer.clone(),
+        failure,
+    });
+    unpublished
+}
+
+async fn removed_once_published(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let revoking = AppStandingView::Revoking { at_dispatch: true };
+
+    // The version removing the app doesn't reach the Dispatch: the same call delivers it later.
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+    world.unreachable("PUT", "/identity");
+    let kept = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(kept.standing, revoking);
+    assert_eq!(own.standing(&app_id).await?, Some(revoking));
+    let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+
+    // The Dispatch takes the removal and the Homeserver isn't reached: not removed yet.
+    let films = asking(world, &own.id, "films", LABELLED, 22)?;
+    let app_id = films.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &films).await?;
+    let away = unpublished(&own.host, TransportError::Connect("away".into()));
+    for _ in 0..2 {
+        let kept = away.revoke_app(own.secret(), app_id.into()).await?;
+        assert_eq!(kept.standing, revoking);
+    }
+    // A Homeserver that refuses the write: the failure itself is answered, though the
+    // revocation is kept.
+    let refusing = unpublished(&own.host, TransportError::Refused("refused".into()));
+    assert!(matches!(
+        refusing.revoke_app(own.secret(), app_id.into()).await,
+        Err(WalletError::RetryLater { failure }) if failure.code == "homeserver"
+    ));
+    let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    Ok(())
+}
+
+async fn revocation_leaves_another_step(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+    // Another app's approval is cut off before its version reaches the Dispatch.
+    let films = asking(world, &own.id, "films", LABELLED, 22)?;
+    world.unreachable("PUT", "/identity");
+    assert!(approve(world, &own.host, &own.id, &films).await.is_err());
+
+    // The revocation reaches the Dispatch and answers what is in its way, and the approval
+    // doesn't go on with it.
+    assert!(matches!(
+        own.host.revoke_app(own.secret(), app_id.into()).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+    assert_eq!(
+        own.standing(&app_id).await?,
+        Some(AppStandingView::Revoking { at_dispatch: true })
+    );
+    assert_eq!(own.standing(&films.keys.app_id_bytes()).await?, None);
+    // The user isn't stuck with it: asking again finishes the revocation.
+    let done = own.host.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    Ok(())
+}
+
+async fn unfinished_restore_goes_no_further(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let books = asking(world, &own.id, "books", LABELLED, 21)?;
+    let app_id = books.keys.app_id_bytes();
+    approve(world, &own.host, &own.id, &books).await?;
+    let link = asking_link(&asking(world, &own.id, "books", LABELLED, 24)?)?;
+
+    // Another device takes over, and its first version doesn't reach the Dispatch.
+    let other_root = tempfile::tempdir()?;
+    let account = Arc::new(Account::open(other_root.path(), world.clock().clone()));
+    let other = host(world, other_root.path(), account);
+    world.unreachable("PUT", "/identity");
+    assert!(other.restore_own_signer(own.secret()).await.is_err());
+
+    // No call finishes the take-over, and nothing is sent.
+    let sent = world.requests_sent();
+    assert!(matches!(
+        other.revoke_app(own.secret(), app_id.into()).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+    assert!(matches!(
+        other.review_app(own.secret(), link).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+    assert!(matches!(
+        other.apps(own.secret()).await,
+        Err(WalletError::ApprovalRefused)
+    ));
+    assert_eq!(world.requests_sent(), sent);
+
+    // The call that started it does.
+    other.restore_own_signer(own.secret()).await?;
+    let done = other.revoke_app(own.secret(), app_id.into()).await?;
+    assert_eq!(done.standing, AppStandingView::Removed);
+    Ok(())
+}
+
+async fn failed_release_is_answered(world: &World) -> TestResult {
+    let root = tempfile::tempdir()?;
+    let own = OwnSigner::start(world, root.path()).await?;
+    let hold = root.path().join("hold-release");
+    let unavailable = |answer: Result<(), WalletError>| {
+        matches!(
+            answer,
+            Err(WalletError::Storage {
+                failure: StorageError::Unavailable
+            })
+        )
+    };
+
+    // What a call answered stays answered, and the next call retries the release.
+    std::fs::write(&hold, [])?;
+    assert_eq!(own.host.apps(own.secret()).await?.len(), 1);
+    std::fs::remove_file(&hold)?;
+    assert_eq!(own.host.apps(own.secret()).await?.len(), 1);
+    // A failed call answers that its records are still held.
+    std::fs::write(&hold, [])?;
+    let unknown = own.host.revoke_app(own.secret(), vec![9; 16]).await;
+    assert!(unavailable(unknown.map(drop)));
+    std::fs::remove_file(&hold)?;
+    assert!(matches!(
+        own.host.revoke_app(own.secret(), vec![9; 16]).await,
+        Err(WalletError::InvalidInput { field }) if field == "app id"
+    ));
+    Ok(())
+}
+
 /// Whether each call answers that `host`'s device isn't the identity's signer.
 async fn not_signer(host: &WalletHost, secret: &[u8], link: &str, app_id: [u8; 16]) -> bool {
     matches!(
@@ -367,6 +572,16 @@ async fn only_the_signer_answers(world: &World) -> TestResult {
     let other_root = tempfile::tempdir()?;
     let account = Arc::new(Account::open(other_root.path(), world.clock().clone()));
     let other = host(world, other_root.path(), account);
+    let sent = world.requests_sent();
+    assert!(not_signer(&other, &own.secret(), &again, app_id).await);
+    assert_eq!(world.requests_sent(), sent);
+
+    // It asks for its own approval, and finds the identity's account already there.
+    let request = OwnRequest::prepare(other_root.path()).await?;
+    assert!(matches!(
+        request.approve(&other, &own.id).await,
+        Err(WalletError::SignerRestoreRequired)
+    ));
     let sent = world.requests_sent();
     assert!(not_signer(&other, &own.secret(), &again, app_id).await);
     assert_eq!(world.requests_sent(), sent);
@@ -405,6 +620,26 @@ fn test_app_approval_lists_and_revokes_with_the_wallet_open() {
 #[test]
 fn test_app_approval_answers_only_on_the_identity_signer() {
     run(Backend::Scripted, only_the_signer_answers);
+}
+
+#[test]
+fn test_app_revocation_is_done_once_its_removal_is_published() {
+    run(Backend::Scripted, removed_once_published);
+}
+
+#[test]
+fn test_app_revocation_leaves_another_step_unfinished() {
+    run(Backend::Scripted, revocation_leaves_another_step);
+}
+
+#[test]
+fn test_app_approval_refuses_during_an_unfinished_restore() {
+    run(Backend::Scripted, unfinished_restore_goes_no_further);
+}
+
+#[test]
+fn test_app_approval_answers_a_failed_release() {
+    run(Backend::Scripted, failed_release_is_answered);
 }
 
 /// A request read from its link alone, with no identity key and no signer.

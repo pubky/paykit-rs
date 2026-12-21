@@ -10,11 +10,14 @@ use crate::{
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use pubky_dispatch_client::{
     approval::ApprovalLink,
+    error::{ClientError, TransportError},
     store::{client_namespace, StoreHandle},
 };
 use pubky_dispatch_core::{
-    records::{app_record_path, AppCert},
+    http::Retry,
+    records::{app_record_path, AppCert, IdentityDoc, IDENTITY_PATH},
     scopes::Permission,
+    sig::SignedDoc,
 };
 use pubky_dispatch_signer::{
     AppStanding, AppSummary, IdentityKeyring, Refusal, Signer, SignerError, SignerStatus,
@@ -213,13 +216,15 @@ impl ReviewedApp {
 pub enum AppStandingView {
     /// Approved and listed in `identity.json`.
     Listed,
-    /// The user revoked it, and `identity.json` still lists it: call `WalletHost::revoke_app`
-    /// again to finish.
+    /// The user revoked it, and the published `identity.json` still lists it: call
+    /// `WalletHost::revoke_app` again to finish.
     Revoking {
         /// Whether the Dispatch took the revocation, so it serves the app no more.
         at_dispatch: bool,
     },
-    /// Removed for good. Its App ID is never approved again.
+    /// Removed for good: its App ID is never approved again. `WalletHost::apps` shows it once
+    /// the Dispatch took the removal, `WalletHost::revoke_app` only once `identity.json` is
+    /// published without the app too.
     Removed,
     /// A standing these bindings don't know.
     Unknown,
@@ -289,8 +294,48 @@ fn call_error(error: SignerError) -> WalletError {
     }
 }
 
-/// Refuse the wallet's own app, whose client records this store holds: it is approved with
-/// `WalletHost::approve_own_enrollment`, and revoking it would cut the wallet off for good.
+/// Why no call goes on where the signer stands at `status`; `None` where this device signs.
+/// An alarm holds signing back, but never a revocation (Dispatch spec 12.2), so it holds
+/// nothing back here: the signer refuses by itself what it can't do meanwhile.
+fn held_back(status: SignerStatus) -> Option<SignerError> {
+    let refusal = match status {
+        SignerStatus::Signing | SignerStatus::Alarm => return None,
+        SignerStatus::ManagedBy { install } => return Some(SignerError::NotNamed { install }),
+        SignerStatus::FirstAccountPresent => Refusal::FirstAccountPresent,
+        SignerStatus::FirstEnrollmentHeld => Refusal::FirstEnrollmentHeld,
+        SignerStatus::RecordsBehind { version } => Refusal::RecordsBehind { version },
+        SignerStatus::HandingOver { to_app } => Refusal::HandingOver { to_app },
+        SignerStatus::TakingOver => Refusal::TakingOver,
+        SignerStatus::Recovering { .. } | SignerStatus::RecoveryRefused { .. } => {
+            Refusal::Recovering
+        }
+        SignerStatus::ErasedUnconfirmed { since_ms } => Refusal::ErasureUnconfirmed { since_ms },
+        SignerStatus::Erased => Refusal::Erased,
+        // `Enrolling`, `Erasing`, and a state these bindings don't know.
+        _ => Refusal::FlowInProgress,
+    };
+    Some(refusal.into())
+}
+
+/// Refuse a call where this device doesn't sign for the identity, by the signer's own records:
+/// nothing was sent, and no step an earlier call left unfinished went on.
+fn check_signing(signer: &Signer) -> Result<(), WalletError> {
+    if let Some(refused) = held_back(signer.status()) {
+        return Err(call_error(refused));
+    }
+    let newest = signer.identity_doc().map_err(call_error)?;
+    if newest.is_some_and(|doc| doc.body().signer == signer.install_id()) {
+        Ok(())
+    } else {
+        // A restore whose own version isn't delivered yet: the newest one still names the
+        // installation it was restored from (Dispatch wire 3.13).
+        Err(call_error(Refusal::FlowInProgress.into()))
+    }
+}
+
+/// Refuse the wallet's own app, installed by `WalletHost::complete_enrollment`: its client
+/// records are kept under its App ID. Revoking it would cut the wallet off for good. Before
+/// that an enrollment is kept under the host's reference only, which its App ID doesn't lead to.
 async fn refuse_own_app(store: &Arc<SignerStore>, app_id: &[u8; 16]) -> Result<(), WalletError> {
     let records = StoreHandle::new(store.clone())
         .scan(&client_namespace(app_id), &[], None, 1)
@@ -302,9 +347,34 @@ async fn refuse_own_app(store: &Arc<SignerStore>, app_id: &[u8; 16]) -> Result<(
     }
 }
 
+/// Where the signer's records show the app; `None` for an App ID the identity doesn't have.
+fn standing_of(signer: &Signer, app_id: &[u8; 16]) -> Result<Option<AppStanding>, SignerError> {
+    let apps = signer.apps()?;
+    Ok(apps
+        .iter()
+        .find(|app| app.app_id == *app_id)
+        .map(|app| app.standing))
+}
+
+/// Whether the Dispatch or the Homeserver wasn't reached, or the Dispatch asked to come back
+/// later (Dispatch spec 6.4): the same call can pass then.
+fn unreached(error: &SignerError) -> bool {
+    match error {
+        SignerError::Homeserver(transport)
+        | SignerError::Dispatch(ClientError::Transport(transport)) => matches!(
+            transport,
+            TransportError::Connect(_) | TransportError::Timeout | TransportError::Other(_)
+        ),
+        SignerError::Dispatch(
+            ClientError::Dispatch { code, .. } | ClientError::BodyUnread { code, .. },
+        ) => matches!(code.retry(), Retry::Yes | Retry::AfterRetryAfter),
+        _ => false,
+    }
+}
+
 impl WalletHost {
-    /// Run `work` with the signer this store holds for the identity, then close it. It never
-    /// creates or restores one, and runs nothing where the records name another signer.
+    /// Run `work` with the signer this store holds for the identity, where it signs
+    /// ([`check_signing`]), then close it. It never creates or restores one.
     pub(crate) async fn with_signer<T: Send + 'static>(
         &self,
         keyring: IdentityKeyring,
@@ -312,25 +382,77 @@ impl WalletHost {
     ) -> Result<T, WalletError> {
         let store = SignerStore::new(self.store.clone());
         let env = self.signer_env(keyring.public_key(), &store, paykit_protocols()?);
-        let mut signer = match Signer::open(env, keyring).await {
-            Ok(signer) => signer,
-            Err(error) => {
-                let _ = store.finish_leases().await;
-                return Err(call_error(error));
+        let answer = match Signer::open(env, keyring).await {
+            Ok(mut signer) => {
+                let answer = match check_signing(&signer) {
+                    Ok(()) => work(&mut signer, &store).await,
+                    Err(refused) => Err(refused),
+                };
+                let closed = signer.close().await.map_err(call_error);
+                answer.and_then(|answer| closed.map(|()| answer))
             }
+            Err(error) => Err(call_error(error)),
         };
-        let answer = match signer.status() {
-            SignerStatus::ManagedBy { .. } | SignerStatus::FirstAccountPresent => {
-                Err(WalletError::NotSigner)
-            }
-            _ => work(&mut signer, &store).await,
-        };
-        let closed = signer.close().await;
         let released = store.finish_leases().await;
-        let answer = answer?;
-        closed.map_err(call_error)?;
-        released?;
-        Ok(answer)
+        if answer.is_err() {
+            // As when an enrollment or an open fails: the host learns that the records are
+            // still held before it acts on the failure.
+            released?;
+        }
+        // What an answered call did stays done if releasing the records fails. The next call
+        // retries that exact release.
+        answer
+    }
+
+    /// Whether the published `identity.json` names the app as removed (Dispatch spec 12.2 step
+    /// 3). The signer answers a removal once the Dispatch took it, published or not.
+    async fn removal_published(
+        &self,
+        identity: [u8; 32],
+        app_id: &[u8; 16],
+    ) -> Result<bool, SignerError> {
+        let copy = self
+            .home
+            .get(identity, IDENTITY_PATH.to_owned())
+            .await
+            .map_err(SignerError::Homeserver)?;
+        Ok(copy
+            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
+            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok())
+            .is_some_and(|doc| doc.body().removed.iter().any(|r| r.app_id == *app_id)))
+    }
+
+    /// Revoke the app, which stood at `asked`, and publish its removal (Dispatch spec 12.2
+    /// steps 1 to 4). Answers whether the removal is published.
+    ///
+    /// An unfinished step goes on only where a revocation of this app was under way before this
+    /// call, or its removal isn't published. The signer doesn't say which step it is.
+    async fn remove_app(
+        &self,
+        signer: &mut Signer,
+        app_id: [u8; 16],
+        asked: AppStanding,
+    ) -> Result<bool, SignerError> {
+        let confirmed = UserConfirmed::shown_and_confirmed;
+        if asked != AppStanding::Removed {
+            match signer.revoke(app_id, None, confirmed()).await {
+                Ok(_) => {}
+                Err(SignerError::Refused(Refusal::FlowInProgress))
+                    if matches!(asked, AppStanding::Revoking { .. }) =>
+                {
+                    signer.resume().await?;
+                    if standing_of(signer, &app_id)? != Some(AppStanding::Removed) {
+                        signer.revoke(app_id, None, confirmed()).await?;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if self.removal_published(signer.identity(), &app_id).await? {
+            return Ok(true);
+        }
+        signer.resume().await?;
+        self.removal_published(signer.identity(), &app_id).await
     }
 }
 
@@ -345,9 +467,10 @@ impl WalletHost {
     /// `InvalidInput`, field `sign-in link`. `ApprovalRefused` answers a request made to
     /// another identity, the wallet's own app, scopes that are unknown or break their
     /// protocol's rules, and an App ID removed earlier. `NotSigner` answers a device that
-    /// isn't the identity's signer. This reads the device's own records, so a take-over by
-    /// another signer it hasn't seen yet passes here, and the signer refuses it at the
-    /// approval, before it signs.
+    /// isn't the identity's signer, and `SignerRestoreRequired` one whose signer records are
+    /// behind; an unfinished signer step, such as a restore, is refused too. This reads the
+    /// device's own records, so a take-over by another signer it hasn't seen yet passes here,
+    /// and the signer refuses it at the approval, before it signs.
     ///
     /// The link holds the sign-in secret: keep it out of logs. The wallet can stay open. The
     /// identity secret is handled as in `WalletHost::approve_own_enrollment`.
@@ -395,8 +518,9 @@ impl WalletHost {
     /// The identity's apps, the wallet's own included, then those removed, as this device's
     /// signer records show them (Dispatch spec 3.2, 12.2). Nothing is sent.
     ///
-    /// `NotSigner` answers a device that isn't the identity's signer. The wallet can stay
-    /// open. The identity secret is handled as in `WalletHost::approve_own_enrollment`.
+    /// A device that doesn't sign for the identity is answered as in `WalletHost::review_app`.
+    /// The wallet can stay open. The identity secret is handled as in
+    /// `WalletHost::approve_own_enrollment`.
     pub async fn apps(&self, identity_secret: Vec<u8>) -> Result<Vec<AppSummaryView>, WalletError> {
         let keyring = own_keyring(identity_secret)?;
         let this = self.clone();
@@ -415,14 +539,20 @@ impl WalletHost {
     /// seen which app it is and that the app can come back only with new keys, and confirmed.
     ///
     /// An answer means the revocation is kept, and `RevokedApp` says what is left: revoke the
-    /// app's Homeserver grants at once, and call this again while the standing is `Revoking`.
-    /// Calling it for a removed app changes nothing and answers the same. After an error,
-    /// `WalletHost::apps` shows whether the app is still listed.
+    /// app's Homeserver grants at once, and call this again while the standing is `Revoking`,
+    /// which it stays until the new `identity.json` is published. `Revoking` is answered only
+    /// where the Dispatch or the Homeserver wasn't reached or the publication still waits, so a
+    /// later call can finish it. Any other failure is an error, also where the revocation is
+    /// kept already: `WalletHost::apps` then no longer shows the app as `Listed`, and this call
+    /// goes on with it once the cause is fixed. Calling it for an app whose removal is
+    /// published changes nothing and answers the same.
     ///
-    /// The wallet's own app is `ApprovalRefused`: revoking it would cut the wallet off. An App
-    /// ID the identity doesn't have is `InvalidInput`, field `app id`. `NotSigner` answers a
-    /// device that isn't the identity's signer: the app is still connected, and is revoked
-    /// where the identity signs. The wallet can stay open. The identity secret is handled as in
+    /// The wallet's own app is `ApprovalRefused` once `WalletHost::complete_enrollment`
+    /// installed it: revoking it would cut the wallet off. Before that, never pass the App ID
+    /// that `WalletEnrollment::begin_enrollment` answered. An App ID the identity doesn't have
+    /// is `InvalidInput`, field `app id`. A device that doesn't sign for the identity is
+    /// answered as in `WalletHost::review_app`, and nothing is revoked: the app is revoked where
+    /// the identity signs. The wallet can stay open. The identity secret is handled as in
     /// `WalletHost::approve_own_enrollment`.
     pub async fn revoke_app(
         &self,
@@ -435,37 +565,127 @@ impl WalletHost {
         crate::runtime::run(move || async move {
             this.with_signer(keyring, async |signer, store| {
                 refuse_own_app(store, &app_id).await?;
-                // Finishes what an earlier call left. The revocation doesn't depend on it: it
-                // reaches the Dispatch also where nothing can be signed now (Dispatch spec 12.2).
-                let _ = signer.resume().await;
-                let revoked = signer
-                    .revoke(app_id, None, UserConfirmed::shown_and_confirmed())
-                    .await;
-                let apps = signer.apps().map_err(call_error)?;
-                let standing = apps
-                    .iter()
-                    .find(|app| app.app_id == app_id)
-                    .map(|app| app.standing);
-                let standing = match (standing, revoked) {
-                    // Another signer took over: the app stays listed there, also where this
-                    // device's records already keep the revocation.
-                    (_, Err(error @ SignerError::NotNamed { .. })) => {
-                        return Err(call_error(error))
+                let asked = standing_of(signer, &app_id)
+                    .map_err(call_error)?
+                    .ok_or_else(|| WalletError::invalid("app id"))?;
+                let standing = match this.remove_app(signer, app_id, asked).await {
+                    Ok(true) => AppStandingView::Removed,
+                    Err(error) if !unreached(&error) => return Err(call_error(error)),
+                    unfinished => {
+                        match (
+                            standing_of(signer, &app_id).map_err(call_error)?,
+                            unfinished,
+                        ) {
+                            (Some(kept @ AppStanding::Revoking { .. }), _) => kept.into(),
+                            // The Dispatch took the removal, which isn't published yet.
+                            (Some(AppStanding::Removed), _) => {
+                                AppStandingView::Revoking { at_dispatch: true }
+                            }
+                            // No revocation is kept, so no later call would finish one.
+                            (_, Err(error)) => return Err(call_error(error)),
+                            (_, Ok(_)) => return Err(WalletError::ApprovalRefused),
+                        }
                     }
-                    (Some(kept @ (AppStanding::Revoking { .. } | AppStanding::Removed)), _) => kept,
-                    (_, Ok(_)) => AppStanding::Removed,
-                    (_, Err(SignerError::Refused(Refusal::NotListed))) => {
-                        return Err(WalletError::invalid("app id"));
-                    }
-                    (_, Err(error)) => return Err(call_error(error)),
                 };
                 Ok(RevokedApp {
-                    standing: standing.into(),
+                    standing,
                     app_record_path: app_record_path(&app_id),
                 })
             })
             .await
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod signer_state_tests {
+    use super::*;
+    use pubky_dispatch_core::http::ErrorCode;
+
+    #[test]
+    fn test_app_calls_go_on_only_where_this_device_signs() {
+        for status in [SignerStatus::Signing, SignerStatus::Alarm] {
+            assert!(held_back(status).is_none());
+        }
+        let answer = |status| held_back(status).map(call_error);
+        let install = [1; 16];
+        for status in [
+            SignerStatus::ManagedBy { install },
+            SignerStatus::FirstAccountPresent,
+        ] {
+            assert!(matches!(answer(status), Some(WalletError::NotSigner)));
+        }
+        assert!(matches!(
+            answer(SignerStatus::RecordsBehind { version: 3 }),
+            Some(WalletError::SignerRestoreRequired)
+        ));
+        assert!(matches!(
+            answer(SignerStatus::FirstEnrollmentHeld),
+            Some(WalletError::EnrollmentConflict)
+        ));
+        let origin = "https://dispatch.example".to_owned();
+        for status in [
+            SignerStatus::Enrolling,
+            SignerStatus::Erasing,
+            SignerStatus::ErasedUnconfirmed { since_ms: 1 },
+            SignerStatus::Recovering {
+                origin: origin.clone(),
+            },
+            SignerStatus::RecoveryRefused { origin },
+        ] {
+            assert!(matches!(answer(status), Some(WalletError::ApprovalRefused)));
+        }
+        for status in [
+            SignerStatus::HandingOver { to_app: install },
+            SignerStatus::TakingOver,
+            SignerStatus::Erased,
+        ] {
+            assert!(matches!(
+                answer(status),
+                Some(WalletError::Recovery { failure }) if failure.code == "stopped"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_app_calls_answer_not_signer_after_a_hand_over() {
+        for error in [
+            SignerError::HandedOver { install: [1; 16] },
+            Refusal::NotSetUp.into(),
+        ] {
+            assert!(matches!(call_error(error), WalletError::NotSigner));
+        }
+    }
+
+    #[test]
+    fn test_app_revocation_waits_only_for_what_a_later_call_can_reach() {
+        let answered = |status, code| ClientError::Dispatch {
+            status,
+            code,
+            message: String::new(),
+            current: serde_json::Value::Null,
+            known_version: None,
+            retry_after: None,
+        };
+        for error in [
+            SignerError::Homeserver(TransportError::Connect(String::new())),
+            SignerError::Homeserver(TransportError::Timeout),
+            SignerError::Dispatch(TransportError::Timeout.into()),
+            SignerError::Dispatch(answered(503, ErrorCode::Unavailable)),
+            SignerError::Dispatch(answered(429, ErrorCode::RateLimited)),
+        ] {
+            assert!(unreached(&error), "{error}");
+        }
+        for error in [
+            SignerError::Homeserver(TransportError::Refused(String::new())),
+            SignerError::Dispatch(ClientError::BadServiceSignature { status: 502 }),
+            SignerError::Dispatch(answered(409, ErrorCode::Conflict)),
+            SignerError::NotNamed { install: [1; 16] },
+            Refusal::RecordsBehind { version: 3 }.into(),
+            Refusal::FlowInProgress.into(),
+        ] {
+            assert!(!unreached(&error), "{error}");
+        }
     }
 }

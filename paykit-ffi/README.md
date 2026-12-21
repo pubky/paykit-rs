@@ -51,7 +51,7 @@ The `WalletHomeserver` given to that `WalletHost` must act with a session of the
 
 ### Other apps of the identity
 
-A wallet that is its identity's signer can review another app's request to join (`reviewApp`), list the identity's apps (`apps`) and revoke one (`revokeApp`). They use the same `identitySecret` and Homeserver session. `readAppRequest` reads which app asks from the link alone, for a wallet that isn't the signer. The host guide's "Other apps of the identity" says what to show and what the host does after a revocation.
+A wallet that is its identity's signer can review another app's request to join (`reviewApp`), list the identity's apps (`apps`) and revoke one (`revokeApp`). They use the same `identitySecret` and Homeserver session. `readAppRequest` reads which app asks from the link alone, for a wallet that isn't the signer. The `link` of both holds the sign-in secret, so treat it as `identitySecret`: Paykit can't clear every copy, and the host clears its own and keeps them out of logs. The host guide's "Other apps of the identity" says what to show and what the host does after a revocation.
 
 ## Threads, waiting and the payment method
 

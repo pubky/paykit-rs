@@ -110,7 +110,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `WalletHost::review_app`, `apps` and `revoke_app` in the bindings. The
   review shows the scopes and permissions as typed values, and an app's
   client ID as the unverified text it is. Nothing approves another app yet.
-  A revocation names the path whose Homeserver grants the host revokes. The
+  A revocation names the path whose Homeserver grants the host revokes, and
+  is done once `identity.json` is published without the app. The
   new `WalletError::NotSigner` answers a device that isn't the identity's
   signer; exhaustive matches on `WalletError` need the new case.
 - `read_app_request` in the bindings tells which app asks to join from its
