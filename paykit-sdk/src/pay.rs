@@ -4332,7 +4332,7 @@ impl Paykit {
     /// `done`, committed only once the Dispatch applies it (Paykit spec 7.2, Kept proofs): the
     /// mark held, if any, merged with the one the `done` gives before its answer
     /// ([`state::SettledObligation::at_done`]), whose bound the answer's proof can only
-    /// raise ([`Paykit::keep_settled_mark`]).
+    /// raise, once the next read of the feed keeps it ([`Paykit::keep_settled_mark`]).
     pub(crate) async fn settled_mark_with_done(&self, entry: &JournalEntry) -> Result<LocalWrite> {
         let slot = key::settled_obligation(&entry.obligation);
         let at_done = state::SettledObligation::at_done(entry.deadline, self.service_time());
@@ -7600,11 +7600,6 @@ impl Paykit {
                     on_heap(|| self.keep_executor_reply(entry, &result.proofs)).await?;
                     *entry = finished;
                     self.learn_sent(entry).await?;
-                    // The answer's proof gives the mark its exact bound, best effort: the
-                    // mark the batch committed stands whatever happens here.
-                    if paid && step.is_some() {
-                        let _ = self.keep_settled_mark(&entry.obligation).await;
-                    }
                     return Ok(Written::Done);
                 }
                 // A repair builds on the version the user saw: one changed since is read
