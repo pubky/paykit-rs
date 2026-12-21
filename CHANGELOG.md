@@ -19,7 +19,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   with `list_app` and `endpoint`, which select as before: it is made only to
   that payload, and refused with the new
   `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
-  before any write otherwise. A request payment to public endpoints is
+  before any write when that destination is no longer offered, also when the
+  one offered instead needs a rate or a transfer confirmed: a confirmation
+  counts only for the destination shown. A request payment to public endpoints is
   unchanged. In the bindings, `expected_payload_hash` on `pay_request` no
   longer needs `public_endpoints_confirmed`.
 - A payment without a request is credited only to a sender its payment

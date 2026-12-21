@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use paykit_lib::bodies::{ListEndpoint, RequestDestination};
 use paykit_lib::PaymentEndpointPayload;
-use paykit_sdk::rail::Behaviour;
+use paykit_sdk::rail::{Behaviour, RailError};
 use paykit_sdk::{
     HeldForUserReason, PayOptions, PayOutcome, Paykit, PaykitError, PaymentMode, Refusal,
     RequestRef, RequestStatus, ShownDestination,
@@ -22,6 +22,7 @@ use crate::common::{
 
 const LIGHTNING: &str = "btc-lightning-bolt12";
 const ONCHAIN: &str = "btc-bitcoin-p2wpkh";
+const ACCOUNT: &str = "usd-ach-account";
 
 /// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
 /// reusable Lightning identifier.
@@ -32,9 +33,22 @@ async fn lightning_list(
     version: paykit_lib::ListVersion,
     payload: &str,
 ) {
+    list_of(w, shop, wallets, version, LIGHTNING, payload).await;
+}
+
+/// Bob's shop sends alice's `wallets` a list of `version` offering `payload` under the
+/// reusable identifier `id`.
+async fn list_of(
+    w: &World,
+    shop: &mut Paykit,
+    wallets: &[[u8; 16]],
+    version: paykit_lib::ListVersion,
+    id: &str,
+    payload: &str,
+) {
     let mut endpoints = BTreeMap::new();
     endpoints.insert(
-        endpoint(LIGHTNING),
+        endpoint(id),
         ListEndpoint {
             payload: PaymentEndpointPayload::new(payload).unwrap(),
             single_use: false,
@@ -1341,4 +1355,216 @@ async fn test_request_destination_name_offered_nothing_asks_nothing() {
         assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
         unpaid(&w, &wallet, applied).await;
     }
+}
+
+/// The payment with `options` is held as changed: it keeps nothing, asks for no list and
+/// pays nothing.
+async fn changed_and_unwritten(
+    w: &World,
+    wallet: &mut Paykit,
+    request: &RequestRef,
+    options: PayOptions,
+) {
+    wallet.flush().await.unwrap();
+    let sent = w.bob.dispatch().entries_from(&w.alice_id());
+    let applied = w.alice.dispatch().applied().len();
+    let before = kept(wallet).await;
+    let refused = wallet
+        .pay_request(request, options)
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(held_changed(&refused), "{refused:?}");
+    assert_eq!(changed(&before, &kept(wallet).await), Vec::<String>::new());
+    wallet.flush().await.unwrap();
+    assert_eq!(w.bob.dispatch().entries_from(&w.alice_id()), sent);
+    nothing_written(w, wallet, request, applied).await;
+}
+
+/// A request from bob's shop for 10 usd that any current list of his pays, with a rate for
+/// btc, received by `wallet`.
+async fn priced_list_request(w: &World, shop: &mut Paykit, wallet: &mut Paykit) -> RequestRef {
+    let mut draft = crate::conversion::priced(w.clock.now_ms(), &[], &[("btc", "0.0000123456")]);
+    draft.destination = RequestDestination::Any;
+    let request = request_from(shop, w.alice_id(), draft).await;
+    wallet.receive(None).await.unwrap();
+    request
+}
+
+#[tokio::test]
+async fn test_request_destination_priced_endpoint_replaced_by_a_plain_one_held() {
+    // The user confirms the rate of the endpoint shown, then bob's list offers one of the
+    // requested asset instead. The confirmation was for the old one: the payment is held as
+    // changed, not refused for an endpoint no rate prices (Paykit spec 7.2 step 1, 8.4).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ACCOUNT)]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    let version = |n| list_version(1, n);
+    list_of(&w, &mut shop, &wallets, version(1), LIGHTNING, "lno1shop").await;
+    let request = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = crate::conversion::priced_of(&refused);
+    let shown = wallet
+        .request_destination_preview(
+            &request,
+            PayOptions::default().with_rate_authorized(quote.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown.endpoint_id.as_str(), LIGHTNING);
+    list_of(&w, &mut shop, &wallets, version(2), ACCOUNT, "acct-1").await;
+    wallet.receive(None).await.unwrap();
+    let named = naming(&shown).with_rate_authorized(quote.clone());
+    changed_and_unwritten(&w, &mut wallet, &request, named).await;
+
+    // Shown again without that confirmation, the new one is paid. With the old confirmation
+    // still given, it is refused for that, not as changed: it is the one offered.
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.endpoint_id.as_str(), ACCOUNT);
+    let refused = wallet
+        .pay_request(&request, naming(&shown).with_rate_authorized(quote))
+        .await
+        .outcome
+        .unwrap_err();
+    assert!(
+        matches!(refused.refusal(), Some(Refusal::UnsupportedEndpoint(_))),
+        "{refused:?}"
+    );
+    let outcome = wallet
+        .pay_request(&request, naming(&shown))
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    assert_eq!(paid_payload(&w, &wallet).await, "acct-1");
+}
+
+#[tokio::test]
+async fn test_request_destination_replacement_needing_a_confirmation_held() {
+    // Bob's list drops the endpoint shown for another identifier, which needs its rate or
+    // its transfer confirmed, or which the method can't judge: the payment naming the old
+    // one is held as changed, never refused for what the user wasn't shown (Paykit spec 8.4).
+    let w = World::new();
+    w.rail.set_endpoint_identifiers(vec![
+        endpoint(LIGHTNING),
+        endpoint(ONCHAIN),
+        endpoint(ACCOUNT),
+    ]);
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let wallets = [wallet.app_id()];
+    let version = |n| list_version(1, n);
+    list_of(&w, &mut shop, &wallets, version(1), ACCOUNT, "acct-1").await;
+    let priced = priced_list_request(&w, &mut shop, &mut wallet).await;
+    let shown = wallet
+        .request_destination_preview(&priced, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.endpoint_id.as_str(), ACCOUNT);
+    list_of(&w, &mut shop, &wallets, version(2), LIGHTNING, "lno1shop").await;
+    wallet.receive(None).await.unwrap();
+    changed_and_unwritten(&w, &mut wallet, &priced, naming(&shown)).await;
+
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    w.rail.set_transfer_amount(Some(btc("3")));
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = quote_of(&refused);
+    let shown = wallet
+        .request_destination_preview(
+            &request,
+            PayOptions::default().with_transfer_confirmed(quote.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shown.endpoint_id.as_str(), LIGHTNING);
+    list_of(&w, &mut shop, &wallets, version(3), ONCHAIN, "bc1qshop").await;
+    wallet.receive(None).await.unwrap();
+    let named = naming(&shown).with_transfer_confirmed(quote);
+    changed_and_unwritten(&w, &mut wallet, &request, named.clone()).await;
+
+    w.rail
+        .set_selection(|_, _| Err(RailError::Unavailable("offline".into())));
+    changed_and_unwritten(&w, &mut wallet, &request, named).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_own_endpoint_named_under_another_app_held() {
+    // The request's own endpoint is its sender's. Named under another app, with a transfer
+    // of another amount, the payment is held as changed, not refused for that transfer, also
+    // with the transfer confirmed (Paykit spec 8.4).
+    let w = World::new();
+    w.rail.set_transfer_amount(Some(btc("3")));
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), draft("1", w.clock.now_ms())).await;
+    wallet.receive(None).await.unwrap();
+    let refused = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap_err();
+    let quote = quote_of(&refused);
+    let named = PayOptions::default()
+        .with_list_app(wallet.app_id())
+        .with_endpoint(endpoint("btc-lightning-bolt11"))
+        .with_expected_payload_hash(hash("lnbc1invoice"));
+    changed_and_unwritten(&w, &mut wallet, &request, named.clone()).await;
+    let named = named.with_transfer_confirmed(quote);
+    changed_and_unwritten(&w, &mut wallet, &request, named).await;
+}
+
+#[tokio::test]
+async fn test_request_destination_paused_list_named_held() {
+    // The list of the endpoint shown is seen divergent, and another app of bob's still
+    // offers one: the payment naming the paused one is held as changed, not for the paused
+    // record, and asks for no list (Paykit spec 6, 8.4).
+    let w = World::new();
+    w.rail
+        .set_endpoint_identifiers(vec![endpoint(LIGHTNING), endpoint(ONCHAIN)]);
+    let base = store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let mut shop = w.shop().await;
+    let mut seller = w
+        .join(
+            &w.bob,
+            "seller-wallet",
+            paykit_sdk::AppScopes::new().request().build().unwrap(),
+        )
+        .await;
+    seller.app_mut().invite(&w.alice_id()).await.unwrap();
+    let wallets = [wallet.app_id()];
+    lightning_list(&w, &mut shop, &wallets, list_version(1, 1), "lno1shop").await;
+    crate::destinations::list_from(
+        &w,
+        "seller-wallet",
+        wallet.app_id(),
+        list_version(1, 2),
+        ONCHAIN,
+        "bc1qwallet",
+    );
+    let request = any_list_request(&w, &mut shop, &mut wallet).await;
+    let shown = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(shown.app_id, shop.app_id());
+    let record = crate::divergent::list_record(&w, &wallet, &shop);
+    crate::divergent::set_divergent(&base, &wallet, &record, true);
+    let current = wallet
+        .request_destination_preview(&request, PayOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(current.app_id, seller.app_id());
+    changed_and_unwritten(&w, &mut wallet, &request, naming(&shown)).await;
 }

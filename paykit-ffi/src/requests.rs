@@ -132,9 +132,9 @@ pub struct PaymentOptions {
     /// `public_endpoints_confirmed`, the `payload_hash` of the `ShownDestination` the user was
     /// shown, with `list_app` and `endpoint` set to its `app_id` and `identifier`, which
     /// select as they always do: the payment is made only to that payload, and refused before
-    /// any write as `NeedsUser` with `destination_changed` when the destination selected
-    /// offers another, or with what a payment naming nothing would answer when it would wait
-    /// or be refused (Paykit spec 8.1, 8.4). Refused as invalid input without `list_app` or
+    /// any write as `NeedsUser` with `destination_changed` when that destination is no longer
+    /// the one offered, whatever the new one needs, or, when no destination can be paid at
+    /// all, with what a payment naming nothing would answer (Paykit spec 8.1, 8.4). Refused as invalid input without `list_app` or
     /// `endpoint`, and as `NotSent` with `usage` for a request that requires another app than
     /// `list_app`.
     #[uniffi(default = None)]
@@ -385,7 +385,8 @@ impl NativeWallet {
     /// (Paykit spec 8.1, "Showing the destination"). Build the payment's `options` once,
     /// preview with them, then set `list_app`, `endpoint` and `expected_payload_hash` from
     /// what was shown and pay with `pay_request`: only that destination is paid, and
-    /// `destination_changed` asks for a new preview.
+    /// `destination_changed` asks for a new preview, made without the rate and transfer
+    /// confirmations given for the old one.
     ///
     /// The preview never calls the payment method to pay or look a payment up, and writes no
     /// payment state; it answers from what the wallet keeps (paid, or a payment in progress)

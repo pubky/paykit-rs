@@ -134,11 +134,12 @@ pub struct PayOptions {
     /// `endpoint` to its `endpoint_id`. Those select as they always do, and the payment is
     /// made only when the destination selected offers that payload under that app and
     /// identifier; otherwise it is refused before an attempt, an activity record or a journal
-    /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], or, when nothing
-    /// the name selects is offered and a payment naming nothing would wait or be refused,
-    /// with that answer (Paykit spec 8.1, 8.4). Naming never widens what may be paid: every
-    /// check runs as without it, and a resumed attempt pays the destination its journal entry
-    /// holds. A request paid to public endpoints binds the read as above.
+    /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], whatever the
+    /// destination offered instead needs, or, when a payment naming nothing would find no
+    /// destination to pay either, with that answer (Paykit spec 8.1, 8.4). `rate_authorized`
+    /// and `transfer_confirmed` count only for the destination named. Naming never widens
+    /// what may be paid: every check runs as without it, and a resumed attempt pays the
+    /// destination its journal entry holds. A request paid to public endpoints binds the read as above.
     ///
     /// Refused as [`Refusal::Usage`] without `list_app` and `endpoint`, and for any other
     /// destination: a Private Payment List paid without a request, or a Billing Period.
@@ -3068,17 +3069,19 @@ impl Paykit {
                 chosen
             }
             (Ok(chosen), None) => chosen,
-            // Nothing the name selects is offered: the payment answers as one naming nothing
-            // would when that waits or is refused, and otherwise is held, the destination
-            // having changed.
-            (Err(error), Some(_)) if Named::offers_nothing(&error) => {
+            // Nothing the name selects is offered: what a payment naming nothing would use
+            // decides the answer. The user's rate and transfer confirmations are for the
+            // destination named, so none counts for another (Paykit spec 7.2 step 1, 8.4).
+            (Err(error), Some(named)) if Named::offers_nothing(&error) => {
                 let unnamed = PayOptions {
                     list_app: None,
                     endpoint: None,
                     named: None,
+                    rate_authorized: None,
+                    transfer_confirmed: None,
                     ..options.clone()
                 };
-                Box::pin(self.request_destination(
+                let current = Box::pin(self.request_destination(
                     &request.payee,
                     &stored,
                     &body,
@@ -3088,8 +3091,8 @@ impl Paykit {
                     &mut payee_identity,
                     public_failures,
                 ))
-                .await?;
-                return Err(Named::changed());
+                .await;
+                return Err(named.refusal_over(error, current));
             }
             (Err(error), _) => return Err(error),
         };
@@ -3255,11 +3258,16 @@ impl Paykit {
             }
             let allowed =
                 |id: &PaymentEndpointIdentifier| accepted.is_none_or(|ids| ids.contains(id));
+            // They are the sender's: a name of another app selects none (Paykit spec 8.4).
+            let sender = &stored.message().from.app_id;
+            let named_here = options.named.as_ref().is_none_or(|n| n.is_of(sender));
             // The request's endpoints the payment may use, by identifier.
             let gathered: Vec<Choice> = endpoints
                 .iter()
                 .filter(|(id, _)| {
-                    allowed(id) && options.endpoint.as_ref().is_none_or(|want| want == *id)
+                    named_here
+                        && allowed(id)
+                        && options.endpoint.as_ref().is_none_or(|want| want == *id)
                 })
                 .map(|(id, payload)| {
                     let destination = Destination::new(
@@ -5044,20 +5052,15 @@ impl Paykit {
         // which alone asks for a list (Paykit spec 8.4).
         if let Some(named) = &options.named {
             named.refuse_replaced(&lists.gathered)?;
-            return match self.choose(
-                payee,
-                lists.gathered,
-                pricing,
-                options,
-                lists.identity.as_ref(),
-            ) {
-                Ok(Some(chosen)) => Ok(chosen),
-                Ok(None) => Err(Named::not_offered()),
-                Err(error) if matches!(error.refusal(), Some(Refusal::UnsupportedEndpoint(_))) => {
-                    Err(Named::not_offered())
-                }
-                Err(error) => Err(error),
-            };
+            return self
+                .choose(
+                    payee,
+                    lists.gathered,
+                    pricing,
+                    options,
+                    lists.identity.as_ref(),
+                )?
+                .ok_or_else(Named::not_offered);
         }
         // Endpoints the conversion terms leave unusable refuse the payment for that, unless a
         // list has expired or is used up: a newer list may serve then, and the payee is asked

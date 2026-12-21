@@ -121,6 +121,11 @@ impl Named {
         }))
     }
 
+    /// Whether the name is of the payee app `app_id`.
+    pub(crate) fn is_of(&self, app_id: &[u8; 16]) -> bool {
+        self.app_id == *app_id
+    }
+
     /// Refused when a destination gathered under the named app and identifier offers
     /// another payload: the payee replaced it since it was shown. Judged before the payment
     /// method is asked to select or price any of them, so a replaced payload is held as
@@ -155,8 +160,8 @@ impl Named {
         chosen.moved_amount().map(drop)
     }
 
-    /// The refusal of a named lookup that selects nothing offered now: the payment then
-    /// answers as one naming nothing ([`Named::offers_nothing`]). A named lookup never asks
+    /// The refusal of a named lookup that selects nothing offered now: what a payment
+    /// naming nothing finds then decides ([`Named::refusal_over`]). A named lookup never asks
     /// the payee for a list: only a payment naming nothing does, once (Paykit spec 8.4, "No
     /// usable list").
     pub(crate) fn not_offered() -> PaykitError {
@@ -176,6 +181,28 @@ impl Named {
                     | Refusal::UnsupportedEndpoint(_)
             )
         )
+    }
+
+    /// The refusal of a payment whose named lookup ended with `lookup`, the name selecting
+    /// nothing offered now, where a payment naming nothing, with no rate or transfer
+    /// confirmed, ends with `current`. Another destination offered holds it as changed,
+    /// also one that needs a confirmation or that the method couldn't judge: the user was
+    /// shown neither. With no destination to pay at all, it is refused for that; and with the
+    /// one named itself offered, for what the lookup found (Paykit spec 8.4).
+    pub(crate) fn refusal_over(&self, lookup: PaykitError, current: Result<Chosen>) -> PaykitError {
+        match current {
+            Ok(chosen) if self.refuse_other(&chosen).is_ok() => lookup,
+            Ok(_) | Err(PaykitError::Rail(_)) => Self::changed(),
+            Err(error)
+                if matches!(
+                    error.refusal(),
+                    Some(Refusal::PricedByRate { .. } | Refusal::Transfer { .. })
+                ) =>
+            {
+                Self::changed()
+            }
+            Err(error) => error,
+        }
     }
 
     /// The refusal of a payment naming a destination it would no longer use.
