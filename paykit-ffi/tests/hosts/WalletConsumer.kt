@@ -340,6 +340,13 @@ fun main() = runBlocking {
         check(resumed.requestHash.contentEquals(original.requestHash))
         check(resumed.signedRequest.contentEquals(original.signedRequest))
         check(resumed.toString() == "EnrollmentRequest(<redacted>)")
+        // The test client key in z-base-32 (Dispatch wire 1.3). A zero wait verifies the link offline.
+        val cpk = "byryonyebyryonyebyryonyebyryonyebyryonyebyryonyebyry"
+        val encodedSecret = Base64.getUrlEncoder().withoutPadding().encodeToString(secret)
+        val grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=$cpk&caps=$caps" +
+            "&secret=$encodedSecret&relay=https://relay.example/inbox"
+        val link = dispatchAuthUrl(grant, resumed.signedRequest, null)
+        check(dispatchAwaitApproval(link, 0u) == null)
         try {
             wallet.prepareEnrollment(reference, "wallet.example", clientKey, caps, ByteArray(32) { 10 }, WalletScopes(pay = true))
             error("changed secret accepted")

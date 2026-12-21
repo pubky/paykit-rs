@@ -432,6 +432,14 @@ private enum WalletConsumer {
         precondition(resumed.requestHash == original.requestHash && resumed.signedRequest == original.signedRequest)
         precondition(String(reflecting: resumed) == "EnrollmentRequest(<redacted>)")
         precondition(Mirror(reflecting: resumed).children.isEmpty)
+        // The test client key in z-base-32 (Dispatch wire 1.3). A zero wait verifies the link offline.
+        let cpk = "byryonyebyryonyebyryonyebyryonyebyryonyebyryonyebyry"
+        let encodedSecret = secret.base64EncodedString().dropLast() // One padding character for 32 bytes.
+        let grant = "pubkyauth://signin_grant?cid=wallet.example&cpk=\(cpk)&caps=\(caps)" +
+            "&secret=\(encodedSecret)&relay=https://relay.example/inbox"
+        let link = try dispatchAuthUrl(grantUrl: grant, signedRequest: resumed.signedRequest, dispatchOrigin: nil)
+        let approval = try await dispatchAwaitApproval(authUrl: link, timeoutSecs: 0)
+        precondition(approval == nil)
         do {
             _ = try await next.prepareEnrollment(reference: reference, clientId: "wallet.example", clientKey: key, capabilities: caps, authSecret: Data(repeating: 10, count: 32), scopes: WalletScopes(pay: true))
             preconditionFailure("changed secret accepted")

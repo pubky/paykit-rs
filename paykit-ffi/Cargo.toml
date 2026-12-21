@@ -43,6 +43,14 @@ tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time"] }
 uniffi = { version = "=0.29.5", features = ["tokio"] }
 zeroize = "1"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The approval inbox uses the host's reqwest 0.13 client (Dispatch wire 3.10.1).
+pubky-dispatch-client = { workspace = true, features = ["approval-inbox"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["net"] }
+webpki-roots = "1"
+
 [dev-dependencies]
 paykit-sdk = { path = "../paykit-sdk", features = ["test-support"] }
 base64 = "0.22"

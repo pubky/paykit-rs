@@ -12,6 +12,38 @@ No production `WalletStore` ships for Kotlin or Swift: the host writes one that 
 2. Call `prepareEnrollment` with the original Pubky authentication request, secret and a nonempty `WalletScopes`. For a payer, use `WalletScopes(pay = true)` in Kotlin or `WalletScopes(pay: true)` in Swift. Set `swap` as well for a wallet that swaps: it adds the owner's `swap` scope (`specs/swap/spec.md` Section 2), and an approval without it is refused. The SDK adds required scopes, including contacts for a payer. Choose either `request` for all sales or `requestLabels` for labelled sales. Use prefixes such as `paykit-cap` in `extensions`. A retry with a different effective scope set returns `EnrollmentConflict` (Paykit spec 3.1, 3.2). Give the returned signed app request to the signer.
 3. Call `acceptApproval` with the user's selected identity and the original signed companion claim. It verifies the identity, the request, certificate and scope keys before committing the original result. An interrupted host reopens the same reference.
 
+### Receive the approval through Pubky Auth
+
+For a [Dispatch app approval](../specs/pubky-auth-companion-claims.md#dispatch-app-approvals),
+the host owns the original sign-in and its single grant listener.
+
+1. With the signed request from `prepareEnrollment`, call `dispatchAuthUrl`
+   on the original grant link. Use a host-approved public HTTPS inbox on
+   port 443. Save the complete pending sign-in, including its proof key,
+   and save the returned link separately in protected storage before handoff.
+2. Save the authenticated issuer and usable session as soon as the grant
+   arrives. Remove pending sign-in state on completion, expiry or abandonment.
+   Losing a consumed grant before saving the session requires a new sign-in.
+3. Call `dispatchAwaitApproval` with the saved link and a wait in seconds.
+   No result means pending, including a zero wait. Read again within retention
+   without starting another sign-in. Keep the grant and approval separate.
+   Verify the issuer, client and capabilities of the session. Call
+   `acceptApproval` on the original enrollment with that issuer and the
+   bytes from `claim()`. Never accept the claim on the strength of the link alone.
+4. Save acceptance and the entire `receipt()` together in one durable, protected
+   write for this request and link. If that write is missing, reread the
+   retained claim and repeat acceptance with the same inputs. Only after
+   that write succeeds call `dispatchAckApproval` with the link and receipt.
+5. On `Incomplete`, persist the returned progress and `retryAtMs` together.
+   Wait until that Unix millisecond time and retry only acknowledgment.
+   Keep just one cleanup in progress. A relay failure reports its HTTP
+   status and any minimum delay in milliseconds. Never shorten the delay
+   to fit the remaining window or repeat an unchanged 413.
+
+Delete the link and receipt on completion, expiry or abandonment. If expiry
+prevents joining, offer revocation and use fresh app keys for a new enrollment.
+Never log links, signed requests, claims, receipts or network diagnostics.
+
 ## Enroll with the user's identity key
 
 Use this path when the host holds the user's Pubky identity secret key itself. There is then no external signer, and no Pubky auth request to copy values from. The host approves its own request (Paykit spec 3.1, 3.2, Dispatch spec 12.1).
