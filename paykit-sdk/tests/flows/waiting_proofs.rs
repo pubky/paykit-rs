@@ -568,6 +568,35 @@ async fn test_waiting_proofs_unrequested_credit_never_made_by_hand() {
 }
 
 #[tokio::test]
+async fn test_waiting_proofs_proof_of_a_sender_who_did_not_pay_goes_where_it_is_learnt() {
+    // Alice's proof is kept while the method can't say who paid. The method then states that
+    // someone else paid. Whichever call first learns it, listing the waiting proofs or a
+    // check or credit of the record, the app keeps nothing of the proof at once: no copy,
+    // no drop mark asking for a re-send and no notice, with no receive in between (Paykit
+    // spec 8.4, "Who paid").
+    for call in ["waiting_proofs", "verify_payment", "confirm_payment"] {
+        let w = World::new();
+        let mut wallet = w.wallet("wallet").await;
+        let mut shop = w.shop().await;
+        let (attempt, alice) = alice_may_open(&w, &mut wallet, &mut shop).await;
+        assert_eq!(crate::stored::kept(&shop, "pr/").await.len(), 1, "{call}");
+        w.rail.state_payer(&attempt, w.carol_id());
+        match call {
+            "waiting_proofs" => assert!(shop.waiting_proofs().await.unwrap().is_empty()),
+            "verify_payment" => assert_eq!(shop.verify_payment(&alice.record).await.unwrap(), None),
+            _ => assert!(matches!(
+                shop.confirm_payment(&alice.record).await,
+                Ok(None)
+            )),
+        }
+        assert!(crate::stored::kept(&shop, "pr/").await.is_empty(), "{call}");
+        assert!(crate::stored::kept(&shop, "pd/").await.is_empty(), "{call}");
+        assert!(shop.notices().await.unwrap().is_empty(), "{call}");
+        assert!(shop.payee_activity().await.unwrap().is_empty(), "{call}");
+    }
+}
+
+#[tokio::test]
 async fn test_waiting_proofs_opening_marker_kept_after_an_uncertain_store_error() {
     // The client's commit that keeps the credit's batch applies, but its answer is lost, and
     // so is the read that would tell the batch kept: the error names no kept batch. The batch

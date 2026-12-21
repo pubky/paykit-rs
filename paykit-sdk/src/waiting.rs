@@ -415,7 +415,8 @@ impl Paykit {
     /// The call asks the payment method about each proof, as a receive does. It writes
     /// nothing shared and keeps no proof. Locally it drops the markers of a proof's later
     /// write whose batch the client no longer keeps. A proof whose sender the method states
-    /// didn't pay isn't listed: the next receive keeps nothing of it.
+    /// didn't pay isn't listed, and its kept copy goes locally at once, with no notice
+    /// ([`Paykit::judge`]).
     ///
     /// # Errors
     ///
@@ -942,8 +943,12 @@ impl Paykit {
     /// Why `one` waits, or that it may open its record now, judged anew; `None` when the
     /// method doesn't declare that it states who paid, or confirms its payment and states
     /// that its sender didn't pay it, so the app keeps nothing of it (Paykit spec 8.4, "Who
-    /// paid"). Locally it drops the marker of a
-    /// batch the client applied or dropped; it writes nothing shared.
+    /// paid"). Locally it drops the marker of a batch the client applied or dropped, and,
+    /// on `None`, the kept copy of `one` (`pr/`) at once, with no notice, whichever call
+    /// learns the answer: left until the next receive, the copy could take a place among
+    /// the kept replies, or be dropped from it as a message never processed, a re-send
+    /// asked. A stored entry's proof waits for its own placement, which keeps nothing of
+    /// it either. It writes nothing shared.
     pub(crate) async fn judge(
         &mut self,
         one: &Waiting,
@@ -972,7 +977,13 @@ impl Paykit {
         // spec 8.4, "Who paid").
         match self.who_paid(&one.stored, check, sender).await {
             WhoPaid::Sender => Ok(Some(ProofWait::Opens)),
-            WhoPaid::NotDeclared | WhoPaid::NotSender => Ok(None),
+            WhoPaid::NotDeclared | WhoPaid::NotSender => {
+                if let Some(kept_key) = &one.kept_key {
+                    self.end_kept_copy(kept_key, &one.stored, crate::stored::KeptEnd::Retired)
+                        .await?;
+                }
+                Ok(None)
+            }
             WhoPaid::NotNow => Ok(Some(ProofWait::MethodUnavailable)),
         }
     }
@@ -1074,15 +1085,8 @@ impl Paykit {
                     ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld,
                 ) => {}
                 // The method states that its sender didn't pay, or doesn't state who paid:
-                // nothing is kept of it, at once and with no notice (Paykit spec 8.4, "Who
-                // paid"). A stored entry's proof waits for its own placement, which keeps
-                // nothing of it either.
-                None => {
-                    if let Some(kept_key) = &one.kept_key {
-                        self.end_kept_copy(kept_key, &one.stored, crate::stored::KeptEnd::Retired)
-                            .await?;
-                    }
-                }
+                // `judge` kept nothing of it (Paykit spec 8.4, "Who paid").
+                None => {}
             }
         }
         Ok(())
@@ -1189,7 +1193,9 @@ impl Paykit {
                 Some(
                     ProofWait::NotConfirmed | ProofWait::MethodUnavailable | ProofWait::SenderHeld,
                 ) => waits = true,
-                // Kept nothing of at the next receive (Paykit spec 8.4, "Who paid").
+                // Kept nothing of by `judge`, as this call learnt it: the record still
+                // waits, for this call, as it did when the call began (Paykit spec 8.4,
+                // "Who paid").
                 None => waits = true,
             }
         }
