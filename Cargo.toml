@@ -30,8 +30,8 @@ pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev 
 # The service, for tests only: the limits a test Dispatch runs with.
 pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d" }
 # The `swap` protocol, a sibling of Paykit on the Dispatch (`specs/swap/spec.md`), pinned to a
-# commit of coreyphillips/pubky-swap that pins the same Dispatch revision as above: until its
-# pull request #147 merges, the head of #147, then its merge commit on main.
+# commit on the main branch of coreyphillips/pubky-swap that pins the same Dispatch revision as
+# above.
 swap-protocol = { git = "https://github.com/coreyphillips/pubky-swap", rev = "848b4ac31b296ffaf323d764b24e2d132b6c2439" }
 
 [patch.crates-io]

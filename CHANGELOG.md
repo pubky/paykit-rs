@@ -19,6 +19,42 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   even when Paykit's confirmed end ended reconcile mode first, so the order of
   the two calls doesn't matter. The signer keeps removals through a recovery
   and an overwrite, and gains `holds_claim`.
+- A payment without a request is credited only to a sender its payment
+  method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
+  asked who paid. A method whose declaration doesn't set
+  `RailDeclaration::states_payer` leaves the payer unknown: nothing is kept
+  of the proof, with no record, receipt or notice. A Kotlin, Swift or React
+  Native `PaymentMethod` can't state who paid yet, so on the bindings such a
+  proof is always kept nothing of. With a method that states who paid, the
+  proof opens its payee record only once the method confirms the payment and
+  states its sender paid it; until then it is kept, listed by
+  `Paykit::waiting_proofs`, and given up after 30 days; a proof whose sender
+  the method states didn't pay is kept nothing of at once. The same rule
+  holds for a proof the client stored, and for the credit of a record
+  already open, also one another own app opened: `confirm_payment` and
+  `verify_payment` return `None` unless this app's method states, for the
+  payment it confirms, that the record's payer paid it. `ProofWait` is now
+  `NotConfirmed`, `MethodUnavailable`, `SenderHeld`, `Opens` or
+  `OpeningPending`.
+- A payment without a request is never credited by hand and raises no
+  `CreditNeedsUser` (Paykit spec 8.1 step 4): `with_maybe_credited_confirmed`
+  and `with_unmarked_credit_confirmed` don't credit it, and `confirm_payment`
+  returns `None` while its credit can't be made with its mark, and while a
+  record of the same payer is divergent, whatever the user confirmed of it.
+  Requested payments are unchanged.
+- Removed, breaking for callers of release candidate 2: the user's pick of
+  who paid. Gone from the Rust SDK: `Paykit::pick_payer`,
+  `NoticeKind::PayerToPick` and `NoticeKind::PayerPickEnded`,
+  `SettlementSubject::PickNeeded` and `SettlementSubject::PickEnded`,
+  `ProofWait::PayerToPick` and `ProofWait::PaidByOther`, the `picked` field
+  of `ProofWait::Opens`, `Refusal::OpenedForOther` and
+  `HeldForUserReason::PayerToPick`. Gone from the bindings (Swift, Kotlin
+  and React Native): `pickPayer`, `waitingProofs`, `WaitingProof`,
+  `ProofWait`, `WalletNoticeKind.payerToPick` and `payerPickEnded`,
+  `NoticeSubject.pickNeeded` and `pickEnded`, `RefusalKind.openedForOther`
+  (code `opened_for_other`) and `HeldForUserKind.payerToPick` (code
+  `payer_to_pick`). The local state key family `wp/` is gone; a store or
+  backup that release candidate 2 wrote is refused by its schema version.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an
