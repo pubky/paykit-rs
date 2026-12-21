@@ -507,9 +507,14 @@ Paykit's part ends first (`App::end_reconcile_for`). Where the client refuses
 that for now, while the continuity is unverified (`App::chain_gap`) or after a
 restore whose own checks aren't done yet (the receive key check, then a read to
 the end of the feed), the user's confirmation ends reconcile mode for every
-protocol at once (`App::end_reconcile`). A host that runs another protocol
-beside Paykit ends it the same way, with `paykit_sdk::end_reconcile_confirmed`
-once that protocol's own steps ran.
+protocol at once (`App::end_reconcile`). So in an app that runs another
+protocol beside Paykit, `end_reconcile` ends Paykit's part only, and passes
+that refusal on: the host's confirmed end runs every protocol's own steps,
+Paykit's through `Paykit::prepare_end_reconcile`, then makes the end for every
+protocol its last step, through `Paykit::end_reconcile_every_protocol`. Each
+step is safe to run again, so a confirmed end stopped before its last write
+leaves reconcile mode on and is made again. Paykit's own restore-held messages
+aren't settled by these steps: a later `receive` decides them.
 
 A host can instead let a restore whose checks all pass finish by itself, with
 no user step: call `Paykit::finish_reconcile` after each `receive` while
@@ -518,7 +523,7 @@ reconciles as `reconcile` does, then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
   finish. Show nothing. Reconcile mode ends once every protocol has ended its
-  part.
+  part: the finish never ends another protocol's part.
 - `Later`: the checks aren't done yet: the records are still listing, a scope
   key is awaited, or Paykit hasn't yet taken the restore's verdict from the
   first read. Nothing ended. Show nothing and call again after a later
@@ -526,14 +531,16 @@ reconciles as `reconcile` does, then answers:
 - `NeedsUser`: a payment in doubt (`report.doubtful`), the restore question
   still open (`restore_question`), or continuity that can't be verified
   (`continuity_unverified`). Nothing ended. Show it as a reconciliation is
-  shown, and finish with the user's answer through `end_reconcile`.
+  shown, and finish with the user's answer through the confirmed end above.
 
 A transport, store or service failure stays an error, never `Later`: retry as
 for `receive`. Never pass a `UserConfirmed` the user didn't give to end a
 `Later` sooner. A wallet that runs `swap` finishes it with
 `finishSwapReconciliation`, which answers the same way, after the host's own
-swap steps: it read `swap.swaps` and the swaps' claims and marked uncertain any
-own attempt missing from its journal (`specs/swap/spec.md` Section 9.3).
+swap steps; a `NeedsUser` from either is answered by one confirmed call, which
+finishes both. The host's swap steps: it read `swap.swaps` and the swaps'
+claims and marked uncertain any own attempt missing from its journal
+(`specs/swap/spec.md` Section 9.3).
 
 After `Done`, these can still wait for the user, each where the host reads it
 today:

@@ -19,15 +19,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a
-  restore whose own checks aren't done yet. The confirmed ends keep their
-  behaviour: `Paykit::end_reconcile`, `NativeWallet::end_confirmed_reconciliation`
-  and `NativeWallet::end_swap_reconciliation` end reconcile mode for every
-  protocol at once there, through the new `paykit_sdk::end_reconcile_confirmed`,
-  and pass the restore question and an owed evidence upload through unchanged.
-  `end_swap_reconciliation` settles the swap messages a restore still holds
-  even when Paykit's confirmed end ended reconcile mode first, so the order of
-  the two calls doesn't matter. The signer keeps removals through a recovery
-  and an overwrite, and gains `holds_claim`.
+  restore whose own checks aren't done yet; there only the user's confirmation
+  ends reconcile mode, for every protocol at once. In an app that runs Paykit
+  alone, `Paykit::end_reconcile` still does it all. In an app that runs other
+  protocols beside Paykit, it ends Paykit's part only and passes that refusal
+  on; the new `Paykit::prepare_end_reconcile` (Paykit's own steps) and
+  `Paykit::end_reconcile_every_protocol` (the end, the last step) let the host
+  run every protocol's steps before the end. In a wallet that runs `swap`,
+  `NativeWallet::end_confirmed_reconciliation` and
+  `NativeWallet::end_swap_reconciliation` are now one operation, Paykit's
+  steps, then the swap's, then the end: either call alone finishes both, and
+  one stopped before its last write leaves reconcile mode on. The signer keeps
+  removals through a recovery and an overwrite, and gains `holds_claim`.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

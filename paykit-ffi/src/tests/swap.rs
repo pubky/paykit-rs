@@ -1169,9 +1169,27 @@ async fn restored_swap_wallet(
 /// live as long.
 type Restored = (Arc<NativeWallet>, (Arc<WalletHost>, tempfile::TempDir));
 
-async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> TestResult {
+/// The restored wallet's queue is as each confirmed end leaves it: reconcile mode over with
+/// the continuity, nothing the restore held, each request queued once, the commit gone.
+async fn assert_finished(restored: &NativeWallet, commit: &str, requests: &[String]) -> TestResult {
+    assert!(!restored.restore_state().await?.reconciling);
+    assert!(
+        !restored
+            .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
+            .await?
+    );
+    let (held, queued) = swap_queue(restored).await?;
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(queued, requests);
+    assert!(!queued.iter().any(|id| id == commit));
+    Ok(())
+}
+
+/// Either confirmed call alone, in a restored wallet that runs Paykit and `swap` and
+/// continues unverified, finishes both protocols; the other call after it changes nothing.
+async fn confirmed_end_alone(world: &World, swap_call: bool) -> TestResult {
     use pubky_dispatch_client::app::{AppError, Refusal};
-    let ((restored, _dir), phone, commit, requests) = restored_swap_wallet(world, true).await?;
+    let ((restored, _host), phone, commit, requests) = restored_swap_wallet(world, true).await?;
     let mut remaining = 8;
     loop {
         match restored.reconcile().await {
@@ -1204,31 +1222,88 @@ async fn confirmed_ends_in_either_order(world: &World, swap_first: bool) -> Test
     let (held, queued) = swap_queue(&restored).await?;
     assert_eq!(held, requests);
     assert_eq!(queued, requests, "the restore withdrew the commit");
-
-    if swap_first {
+    if swap_call {
         restored.end_swap_reconciliation().await?;
-        assert!(!restored.restore_state().await?.reconciling);
-        restored.end_confirmed_reconciliation().await?;
     } else {
         restored.end_confirmed_reconciliation().await?;
-        assert!(!restored.restore_state().await?.reconciling);
-        // Paykit's end settled nothing of `swap`'s: its requests wait for its own end.
-        assert_eq!(swap_queue(&restored).await?.0, requests);
-        restored.end_swap_reconciliation().await?;
     }
-    assert!(!restored.restore_state().await?.reconciling);
-    assert!(
-        !restored
-            .with_wallet(|app| Box::pin(async move { Ok(app.app().chain_gap()) }))
-            .await?
-    );
-    let (held, queued) = swap_queue(&restored).await?;
-    assert!(held.is_empty(), "{held:?}");
-    assert_eq!(queued, requests);
-    assert!(!queued.contains(&commit));
+    assert_finished(&restored, &commit, &requests).await?;
+    // The other call, and the same one, after it: nothing left to do.
+    restored.end_confirmed_reconciliation().await?;
+    restored.end_swap_reconciliation().await?;
+    assert_finished(&restored, &commit, &requests).await?;
     restored.shutdown().await?;
     phone.shutdown().await?;
     Ok(())
+}
+
+#[test]
+fn test_swap_confirmed_end_alone_finishes_both_with_continuity_unverified() {
+    run(Backend::Scripted, async |world: &World| {
+        confirmed_end_alone(world, false).await
+    });
+}
+
+#[test]
+fn test_swap_confirmed_swap_end_alone_finishes_both_with_continuity_unverified() {
+    run(Backend::Scripted, async |world: &World| {
+        confirmed_end_alone(world, true).await
+    });
+}
+
+/// A confirmed end stopped after one protocol's own steps and before the end, the wallet
+/// reopened: reconcile mode is still on, so a swap commit is still refused, and the other
+/// call, made after the reopen, finishes both.
+async fn stopped_between_the_steps(world: &World, paykit_steps: bool) -> TestResult {
+    let ((restored, (restored_host, _dir)), phone, commit, requests) =
+        restored_swap_wallet(world, true).await?;
+    let app_id = restored.app_id().await?;
+    restored
+        .with_wallet(move |app| {
+            Box::pin(async move {
+                if paykit_steps {
+                    app.prepare_end_reconcile().await?;
+                } else {
+                    crate::reconcile::settle_swap_held(app).await?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+    restored.shutdown().await?;
+    let reopened = restored_host.load(app_id).await?;
+    assert!(reopened.restore_state().await?.reconciling);
+    let provider = world.identity("provider")?.public();
+    let refused = reopened
+        .swap_commit(pubky_id(&provider), commit_body(), "{}".into(), None)
+        .await;
+    assert!(
+        matches!(&refused, Err(WalletError::NeedsUser { failure }) if failure.code() == "client_not_now"),
+        "{refused:?}"
+    );
+    if paykit_steps {
+        reopened.end_swap_reconciliation().await?;
+    } else {
+        reopened.end_confirmed_reconciliation().await?;
+    }
+    assert_finished(&reopened, &commit, &requests).await?;
+    reopened.shutdown().await?;
+    phone.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn test_swap_confirmed_end_stopped_after_paykit_steps_finishes_on_reopen() {
+    run(Backend::Scripted, async |world: &World| {
+        stopped_between_the_steps(world, true).await
+    });
+}
+
+#[test]
+fn test_swap_confirmed_end_stopped_after_swap_steps_finishes_on_reopen() {
+    run(Backend::Scripted, async |world: &World| {
+        stopped_between_the_steps(world, false).await
+    });
 }
 
 /// Finish Paykit's part of `wallet`'s reconciliation as a host does after each receive,
@@ -1323,27 +1398,13 @@ fn test_swap_finish_with_continuity_unverified_needs_the_user() {
         assert!(restored.restore_state().await?.reconciling);
         // The swap's finish settled the requests the restore held, as its own steps do.
         assert!(swap_queue(&restored).await?.0.is_empty());
-        restored.end_swap_reconciliation().await?;
+        // One confirmed call finishes both.
         restored.end_confirmed_reconciliation().await?;
         assert!(!restored.restore_state().await?.reconciling);
         assert_eq!(swap_queue(&restored).await?.1, requests);
         restored.shutdown().await?;
         phone.shutdown().await?;
         Ok(())
-    });
-}
-
-#[test]
-fn test_swap_confirmed_end_after_paykit_with_continuity_unverified() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_ends_in_either_order(world, false).await
-    });
-}
-
-#[test]
-fn test_swap_confirmed_end_before_paykit_with_continuity_unverified() {
-    run(Backend::Scripted, async |world: &World| {
-        confirmed_ends_in_either_order(world, true).await
     });
 }
 

@@ -323,9 +323,8 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
             Err(error) => return Err(error.into()),
         }
     }
-    assert!(restored.restore_state().await?.reconciling);
-    restored.end_confirmed_reconciliation().await?;
-    // Swap has restore steps of its own: the app stays in reconcile mode until they end.
+    // Swap has restore steps of its own: the app stays in reconcile mode until the
+    // confirmed end, which runs both protocols' steps, ends it.
     assert!(restored.restore_state().await?.reconciling);
     // The restore withdrew the commit before anything could send it; the requests wait
     // under the restore's hold.
@@ -366,7 +365,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     assert_eq!(held, requests);
     restored.end_swap_reconciliation().await?;
     assert!(!restored.restore_state().await?.reconciling);
-    // Section 9.3: the requests are released.
+    // Section 9.3: the requests are released; the commit queued since stays.
     let (held, queued) = swap_messages(&restored).await?;
     assert!(held.is_empty(), "{held:?}");
     let mut owed = vec![status.clone(), list.clone(), left.clone()];
