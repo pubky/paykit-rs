@@ -4262,17 +4262,13 @@ impl Paykit {
             let record = if disappeared {
                 None
             } else {
-                held.and_then(activity_value).and_then(|value| {
-                    crate::records::bind_activity(
-                        &value,
-                        &own,
-                        target.side.side(),
-                        target.label().as_ref(),
-                        &record_key,
-                        |t| self.app.record_key(t).ok(),
-                        &|endpoint, proof| self.rail.settlement_id(endpoint, proof),
-                    )
+                // Bound with the receive's one answer for the record's own proof
+                // (`Paykit::bind_held`), as every other reader of the record binds it.
+                held.filter(|h| {
+                    matches!(h.content, RecordContent::Value(_))
+                        && !h.different_write_at_held_version
                 })
+                .and_then(|h| self.bind_held(&h, target.side.side(), target.label().as_ref()))
             };
             // A message the record can't take, its sender not the record's counterparty,
             // isn't written: kept no longer than any other.

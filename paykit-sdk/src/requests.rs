@@ -1023,9 +1023,6 @@ impl Paykit {
     pub async fn verify_payment(&mut self, record: &[u8; 32]) -> Result<Option<u64>> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
-        // One read of the settlement's standing and one answer of the method per proof for
-        // the whole call.
-        let _answers = self.begin_call_answers();
         // The call's future goes on the heap, as `receive`'s does: it nests deep.
         on_heap(|| self.verify_payment_inner(record)).await
     }
@@ -1035,6 +1032,10 @@ impl Paykit {
         on_heap(|| self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
+        // One read of the settlement's standing and one answer of the method per proof for
+        // the rest of the call, begun after the first read, whose receive keeps and then
+        // forgets its own.
+        let _answers = self.begin_call_answers();
         // A record not open yet opens with its earliest waiting proof that may open it,
         // the proof alone, before the check (Paykit spec 8.4, "Opened once verified").
         if self.credit_input(record).await?.is_none()

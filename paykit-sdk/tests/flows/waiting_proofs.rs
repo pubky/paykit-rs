@@ -4050,7 +4050,8 @@ async fn test_waiting_proofs_retained_credit_unnamed_holds_a_copy_on_another_end
     w.rail.settlement_not_now_on("btc-lightning-bolt12", false);
     shop.receive(None).await.unwrap();
     let credited = shop.confirm_payment(&carol).await;
-    assert!(!matches!(credited, Ok(Some(_))), "{credited:?}");
+    assert!(matches!(credited, Ok(None)), "{credited:?}");
+    assert!(credited_elsewhere_told(shop, &carol).await);
     let retained = shop.retained_payee_receipts().await.unwrap();
     assert_eq!(retained.len(), 1, "{retained:?}");
     assert_eq!(retained[0].record, only.record);
@@ -6945,9 +6946,22 @@ async fn second_credit_refused(w: &World, shop: &mut Paykit) {
     w.rail.settlement_not_now_on("btc-lightning-bolt11", false);
     if let Some(carol) = carol {
         let credited = shop.confirm_payment(&carol.record).await;
-        assert!(!matches!(credited, Ok(Some(_))), "{credited:?}");
+        assert!(matches!(credited, Ok(None)), "{credited:?}");
+        assert!(credited_elsewhere_told(shop, &carol.record).await);
     }
     assert_eq!(receipted(shop).await, vec![w.alice_id()]);
+}
+
+/// Whether `shop` told its host that `record`'s settlement is credited to another
+/// occurrence already ([`NoticeKind::SettlementCreditedElsewhere`]).
+async fn credited_elsewhere_told(shop: &Paykit, record: &[u8; 32]) -> bool {
+    shop.notices().await.unwrap().iter().any(|n| {
+        n.kind == NoticeKind::SettlementCreditedElsewhere
+            && matches!(
+                n.settlement,
+                Some(SettlementSubject::CreditedElsewhere { record: at, .. }) if at == *record
+            )
+    })
 }
 
 #[tokio::test]
@@ -7313,4 +7327,85 @@ async fn test_waiting_proofs_retained_receipt_proof_asked_once_per_receive() {
         assert_eq!(waiting.len(), 1, "{waiting:?}");
         assert_eq!(waiting[0].wait, ProofWait::PaidByOther, "{waiting:?}");
     }
+}
+
+/// Alice's payment without a request opened bob's shop's record, and the shop is restored
+/// from a backup taken then: its first read is pending. The restored shop and the record.
+async fn restored_with_open_record(w: &World) -> (Paykit, [u8; 32]) {
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    paid(w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let record = shop.payee_activity().await.unwrap()[0].record;
+    let backup = shop.backup().await.unwrap();
+    drop(shop);
+    let shop = Paykit::restore(
+        w.env(&w.bob, crate::common::store()),
+        paykit_sdk::PaykitConfig::default(),
+        &backup,
+        std::sync::Arc::clone(&w.rail) as std::sync::Arc<dyn paykit_sdk::rail::Rail>,
+        w.timer(),
+    )
+    .await
+    .unwrap();
+    (shop, record)
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_verify_after_a_restore_asks_once_per_proof() {
+    // The restored shop's first read is made by `verify_payment` itself. The rest of the
+    // call keeps one answer of the method per proof, begun after that read: the record's
+    // proof is asked about once more, and a lookup failing after that answer changes
+    // nothing (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5).
+    let lookups = {
+        let w = World::new();
+        let (mut shop, record) = restored_with_open_record(&w).await;
+        let before = w.rail.settlement_lookups();
+        assert!(shop.verify_payment(&record).await.unwrap().is_some());
+        w.rail.settlement_lookups() - before
+    };
+    // Once by the first read's receive, once by the rest of the call.
+    assert_eq!(lookups, 2);
+    let w = World::new();
+    let (mut shop, record) = restored_with_open_record(&w).await;
+    w.rail.fail_settlement_lookup(lookups);
+    assert!(shop.verify_payment(&record).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_kept_copy_on_the_open_record_uses_the_receive_answer() {
+    // Alice's proof and carol's distinct copy of it, on the same endpoint, arrive together:
+    // alice's opens the record and carol's is kept for it. The kept copy is placed against
+    // the open record bound with the receive's one answer for alice's proof, never a
+    // further question to the method, so a lookup failing after the receive's answers
+    // changes nothing (Paykit spec 8.4, "Opened once verified"; Paykit wire 1.5).
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    w.rail.state_payer(&attempt, w.alice_id());
+    copy_with_member(
+        &w,
+        &shop,
+        attempt,
+        &w.carol,
+        "8a6f1d6e-3b2c-4c4e-9f1a-2b3c4d5e6f70",
+        Some("again"),
+    )
+    .await;
+    let before = w.rail.settlement_lookups();
+    // The steps and the passes before the placement ask the method four times; the
+    // placement asks nothing more, so a fifth lookup, set to fail, is never made.
+    w.rail.fail_settlement_lookup(4);
+    shop.receive(None).await.unwrap();
+    assert_eq!(w.rail.settlement_lookups() - before, 4);
+    assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
+    // The failure set above is withdrawn before the record is read back.
+    w.rail.fail_settlement_lookup(usize::MAX);
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(sales[0].payer, w.alice_id());
 }
