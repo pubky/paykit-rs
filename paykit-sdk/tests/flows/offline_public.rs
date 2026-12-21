@@ -103,6 +103,42 @@ async fn test_offline_public_payment_rechecks_the_selected_transfer_before_hando
     assert!(world.rail.all_executions().is_empty());
 }
 
+#[tokio::test]
+async fn test_offline_public_recorded_payment_keeps_the_settled_mark_with_its_done() {
+    // A payment made offline is recorded on reconnect and its `done` written: the
+    // obligation's SETTLED mark is committed with that `done`, before any read of the feed
+    // (Paykit spec 7.2, Kept proofs; 8.4).
+    let world = World::new();
+    let mut wallet = world.wallet("wallet").await;
+    let _shop = shop_with_endpoint(&world).await;
+    wallet.receive(None).await.unwrap();
+    world.router.remove(world.alice.origin());
+    let outcome = wallet
+        .pay_without_request(payment(&world))
+        .await
+        .outcome
+        .unwrap();
+    assert!(
+        matches!(outcome, PayOutcome::PaidOutcomeUnwritten { .. }),
+        "{outcome:?}"
+    );
+    world.clock.advance_ms(30 * 60_000);
+    world
+        .router
+        .add_dispatch(world.alice.origin(), world.alice.dispatch());
+    wallet.resume_payments().await.unwrap();
+    wallet.resume_payments().await.unwrap();
+    let entry = wallet.payments().await.unwrap().remove(0);
+    assert_eq!(entry.stage, Stage::Finished);
+    let mark = format!("so/{}", pubky_dispatch_core::enc::b64(&entry.obligation));
+    assert!(wallet
+        .app()
+        .protocol_get("paykit", mark.as_bytes())
+        .await
+        .unwrap()
+        .is_some());
+}
+
 pub(crate) async fn shop_with_endpoint(world: &World) -> paykit_sdk::Paykit {
     let mut shop = world
         .join_with(

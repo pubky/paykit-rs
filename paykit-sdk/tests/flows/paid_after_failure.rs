@@ -1110,3 +1110,40 @@ async fn test_paid_after_failure_repeat_over_the_doubt_the_user_confirmed_goes_o
     assert_eq!(w.rail.pay_calls(&second), 2, "{resumed:?}");
     assert_eq!(w.rail.executions(&second), 1);
 }
+
+#[tokio::test]
+async fn test_settled_mark_kept_with_the_payments_done() {
+    // The payment's `done` applies: the obligation's SETTLED mark is held once the payment
+    // returns, before any read of the feed, and after the app is loaded again, when no read
+    // brings the claim's change (Paykit spec 7.2, Kept proofs).
+    let w = World::new();
+    let base = crate::common::store();
+    let mut wallet = w.wallet_on("wallet", Arc::clone(&base)).await;
+    let app_id = wallet.app_id();
+    let mut shop = w.shop().await;
+    let request = request_from(&mut shop, w.alice_id(), undated()).await;
+    wallet.receive(None).await.unwrap();
+    let outcome = wallet
+        .pay_request(&request, PayOptions::default())
+        .await
+        .outcome
+        .unwrap();
+    assert!(matches!(outcome, PayOutcome::Paid { .. }), "{outcome:?}");
+    let obligation = wallet.payments().await.unwrap()[0].obligation;
+    let mark = format!("so/{}", b64(&obligation));
+    assert!(holds(&wallet, &mark).await);
+    drop(wallet);
+    let mut wallet = w
+        .load_on_clock(&w.alice, Arc::clone(&base), app_id, Arc::clone(&w.clock))
+        .await;
+    wallet.receive(None).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    assert!(holds(&wallet, &mark).await);
+    already_paid(
+        wallet
+            .pay_request(&request, PayOptions::default())
+            .await
+            .outcome,
+    );
+    assert_eq!(w.rail.all_pay_calls().len(), 1);
+}

@@ -4315,6 +4315,19 @@ impl Paykit {
         Ok(())
     }
 
+    /// The write of `entry`'s obligation's SETTLED mark that goes in the batch carrying its
+    /// `done`, committed only once the Dispatch applies it (Paykit spec 7.2, Kept proofs): the
+    /// mark held, if any, merged with the one the `done` gives before its answer
+    /// ([`state::SettledObligation::at_done`]), whose bound the answer's proof can only
+    /// raise ([`Paykit::keep_settled_mark`]).
+    pub(crate) async fn settled_mark_with_done(&self, entry: &JournalEntry) -> Result<LocalWrite> {
+        let slot = key::settled_obligation(&entry.obligation);
+        let at_done = state::SettledObligation::at_done(entry.deadline, self.service_time());
+        let held = self.local_get::<state::SettledObligation>(&slot).await?;
+        let mark = state::SettledObligation::merge_opt(held, Some(at_done)).unwrap_or(at_done);
+        state::local_put(&slot, &mark)
+    }
+
     /// The claim to attempt at, after its checks (Paykit spec 7.1, 7.2, 7.3): a
     /// SETTLED claim is paid, including kept SETTLED claim evidence when the service shows
     /// FREE or no claim (Paykit spec 7.2, Kept proofs; Dispatch spec 6.3; Dispatch wire 6.8),
@@ -7485,6 +7498,12 @@ impl Paykit {
             if let Some(write) = record_write {
                 batch = batch.entry(write);
             }
+            // The `done` settles the claim: the obligation's SETTLED mark is committed with
+            // it, once the Dispatch applies the batch, so no stop after the answer loses it
+            // (Paykit spec 7.2, Kept proofs).
+            if paid && step.is_some() {
+                batch = batch.local(self.settled_mark_with_done(entry).await?);
+            }
             if step.is_some() {
                 batch = on_heap(|| self.executor_outcome(entry, paid, batch)).await?;
                 // The ledger's read may have seen the payment made: no failure goes over it.
@@ -7568,6 +7587,11 @@ impl Paykit {
                     on_heap(|| self.keep_executor_reply(entry, &result.proofs)).await?;
                     *entry = finished;
                     self.learn_sent(entry).await?;
+                    // The answer's proof gives the mark its exact bound, best effort: the
+                    // mark the batch committed stands whatever happens here.
+                    if paid && step.is_some() {
+                        let _ = self.keep_settled_mark(&entry.obligation).await;
+                    }
                     return Ok(Written::Done);
                 }
                 // A repair builds on the version the user saw: one changed since is read

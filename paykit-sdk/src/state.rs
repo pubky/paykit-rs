@@ -1221,6 +1221,23 @@ impl SettledObligation {
         Some(Self { deletable_from_ms })
     }
 
+    /// Record the SETTLED claim the owner's `done` leaves, before the Dispatch's answer to
+    /// it: a claim pinned to `deadline` is deletable from that deadline plus the
+    /// reconciliation window, as its proof will say; one pinned to "none", from the verified
+    /// service time `service_now` plus the longest a claim lives, which is never later than
+    /// the proof's own time gives, so the mark never raises a rollback alarm the proof
+    /// wouldn't. Without a verified service time it gives no bound, and raises none.
+    pub(crate) fn at_done(deadline: Option<u64>, service_now: Option<u64>) -> Self {
+        let deletable_from_ms = match deadline {
+            Some(pinned) => {
+                Some(pinned.saturating_add(pubky_dispatch_core::claims::RECONCILIATION_MS))
+            }
+            None => service_now
+                .map(|now| now.saturating_add(pubky_dispatch_core::claims::MAX_CLAIM_AGE_MS)),
+        };
+        Self { deletable_from_ms }
+    }
+
     /// Merge two records of the same settled obligation, keeping the stricter bound.
     pub(crate) fn merge(self, other: Self) -> Self {
         let deletable_from_ms = match (self.deletable_from_ms, other.deletable_from_ms) {
@@ -5550,5 +5567,24 @@ mod tests {
             };
             assert!(record.attempt_ids().is_err(), "{record:?}");
         }
+    }
+
+    #[test]
+    fn test_settled_obligation_at_done_never_later_than_its_proof() {
+        use pubky_dispatch_core::claims::{MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+        let pinned = SettledObligation::at_done(Some(1_000), Some(5));
+        assert_eq!(pinned.deletable_from_ms, Some(1_000 + RECONCILIATION_MS));
+        let unpinned = SettledObligation::at_done(None, Some(5));
+        assert_eq!(unpinned.deletable_from_ms, Some(5 + MAX_CLAIM_AGE_MS));
+        assert_eq!(
+            SettledObligation::at_done(None, None).deletable_from_ms,
+            None
+        );
+        // The answer's proof, dated after the `done` was built, only raises the bound.
+        let proved = SettledObligation {
+            deletable_from_ms: Some(7 + MAX_CLAIM_AGE_MS),
+        };
+        assert_eq!(unpinned.merge(proved), proved);
+        assert_eq!(SettledObligation::at_done(None, None).merge(proved), proved);
     }
 }
