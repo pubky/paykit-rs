@@ -53,7 +53,7 @@ internal suspend fun checkAllowances(fixture: CheckoutFixture, wallet: NativeWal
 
     // Read the unlisted backup in a separate store, before its first receive (Paykit spec 6).
     fixture.hostForStore(EnrollmentStore()).use { host ->
-        host.restore(wallet.appId(), wallet.backup(), BackupDevice.IN_POSSESSION).use { restored ->
+        host.restore(wallet.appId(), wallet.backup()).use { restored ->
             try {
                 allowancesNotListed { restored.allowances() }
             } finally {
