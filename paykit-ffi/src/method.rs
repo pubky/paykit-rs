@@ -319,11 +319,11 @@ pub trait PaymentMethod: Send + Sync {
     /// method for which one transaction is one settlement returns the same ID for every proof
     /// of it, whatever the endpoint (Paykit wire 1.5): naming it apart would give one
     /// settlement two marks. Null for a proof that names none: a payment without a request
-    /// isn't credited by it. A failure reads as none, and that is not retried: a proof of a
-    /// payment that names no request is then dropped for good (the payee's feed moves past
-    /// it, and a resend of it is dropped as already processed), and a requested proof skips
-    /// the duplicate checks and asks the user whether it is credited already. So never fail
-    /// for a fault that may pass.
+    /// isn't credited by it. Fail when the method can't say now, as when its own source can't
+    /// be reached: the proof of a payment that names no request is then kept as a reply
+    /// before its record and asked about again after each later receive, for up to 30 days,
+    /// and a requested proof is credited by nothing until the method answers. Failing never
+    /// fails a receive, even for a proof the method fails on every time.
     fn settlement_id(
         &self,
         endpoint: String,
@@ -612,6 +612,25 @@ impl Rail for HostRail {
         })
         .ok()
         .flatten()
+    }
+
+    fn settlement_answer(
+        &self,
+        endpoint_id: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> paykit_sdk::SettlementAnswer {
+        // A proof that doesn't encode names nothing the method could read.
+        let Ok(proof) = serde_json::to_vec(proof) else {
+            return paykit_sdk::SettlementAnswer::NoSettlement;
+        };
+        match in_callback(|| {
+            self.method
+                .settlement_id(endpoint_id.as_str().to_owned(), proof)
+        }) {
+            Ok(Some(id)) => paykit_sdk::SettlementAnswer::Named(id),
+            Ok(None) => paykit_sdk::SettlementAnswer::NoSettlement,
+            Err(_) => paykit_sdk::SettlementAnswer::NotNow,
+        }
     }
 }
 

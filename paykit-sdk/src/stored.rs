@@ -875,11 +875,20 @@ impl Paykit {
             Body::PaymentProof(proof)
                 if first.is_none() && crate::protocol::writes_payee_label(&scopes, None) =>
             {
-                let Some(settlement) = self
-                    .rail
-                    .settlement_id(&proof.payment_endpoint_identifier, &proof.proof)
-                else {
-                    return Ok(None);
+                // The receive's one answer for this proof, which the judgement of its opening
+                // reads too (`Paykit::settlement_answer_of`).
+                let settlement = match self.settlement_answer_of(
+                    stored,
+                    &proof.payment_endpoint_identifier,
+                    &proof.proof,
+                ) {
+                    crate::rail::SettlementAnswer::Named(id) => id,
+                    // The method can't say now: kept, asked again after each later receive,
+                    // and given up at its 30 days (Paykit spec 8.4, "Opened once verified").
+                    crate::rail::SettlementAnswer::NotNow => return Ok(Some(Place::AwaitsWrite)),
+                    // A proof that names no settlement keeps nothing: taken with no effect, so
+                    // its entry goes with no notice (Paykit spec 8.4, "Opened once verified").
+                    _ => return Ok(Some(Place::Taken)),
                 };
                 record(
                     ActivityTarget::payee(
@@ -1165,22 +1174,29 @@ impl Paykit {
                         // neither counted nor given up, and the receive returns the error.
                     }) => {
                         // A proof of a payment without a request opens its record only once
-                        // it may (Paykit spec 8.1, "Stored entries"; 8.4). It is told by the
-                        // message itself, a proof naming no request, never by asking the
-                        // method again: a lookup that fails now must not let it open unjudged.
-                        let unrequested = matches!(stored.body(), Body::PaymentProof(_))
-                            && stored.message().refs.is_empty();
-                        let creates = if creates && unrequested {
+                        // it may (Paykit spec 8.1, "Stored entries"; 8.4).
+                        // Judged on the proof itself, not on a second answer of the method,
+                        // which may differ from the one that named this target.
+                        let unrequested = crate::receive::is_unrequested_proof(&stored);
+                        // The settlement the opening was judged on, carried to the writes
+                        // below rather than asked of the method again.
+                        let opening = if creates && unrequested {
                             Box::pin(self.may_open(&stored)).await?
+                        } else {
+                            None
+                        };
+                        let creates = if unrequested {
+                            opening.is_some()
                         } else {
                             creates
                         };
                         // The write that opens the record ends its pick, telling the host
                         // when it named another proof (Paykit spec 8.4, "Who paid").
                         let mut locals = Tx::default();
-                        if creates && unrequested {
+                        if let Some(settlement) = &opening {
                             let record = self.activity_key(&target)?;
-                            Box::pin(self.end_pick(&mut locals, &record, &stored)).await?;
+                            Box::pin(self.end_pick(&mut locals, &record, &stored, settlement))
+                                .await?;
                         }
                         self.place_note(&target, role, creates, stored.clone(), order, locals)
                             .await?
@@ -1192,7 +1208,26 @@ impl Paykit {
                             Placed::Not
                         }
                     }
-                    Some(Place::Taken) => Placed::Done,
+                    // Taken with no effect, but never while the client keeps a batch of
+                    // its write: that batch may still apply (Paykit spec 8.1, "Kept batch").
+                    Some(Place::Taken) => {
+                        if crate::receive::is_unrequested_proof(&stored)
+                            && self.held_write_kept(&stored).await?
+                        {
+                            Placed::Waits
+                        } else {
+                            Placed::Done
+                        }
+                    }
+                    // A proof the method can't name now is a message whose record the copy
+                    // may lack while the payee's records aren't listed: neither written nor
+                    // given up meanwhile (Paykit spec 8.1, "Records not listed yet").
+                    Some(Place::AwaitsWrite)
+                        if crate::receive::is_unrequested_proof(&stored)
+                            && self.side_unlisted(crate::hold::RecordSide::Payee).await? =>
+                    {
+                        Placed::Waits
+                    }
                     Some(Place::AwaitsWrite) => Placed::Not,
                     // Not decided yet: it waits, never given up meanwhile.
                     Some(Place::Undecided) => Placed::Waits,
@@ -1728,7 +1763,11 @@ impl Paykit {
         reply: &StoredMessage,
     ) -> Result<bool> {
         use crate::receive::OpeningMarker;
-        if !matches!(reply.body(), Body::PaymentProof(_)) || !reply.message().refs.is_empty() {
+        // A proof with no record yet opens none: no batch of it was ever built.
+        if !matches!(reply.body(), Body::PaymentProof(_))
+            || !reply.message().refs.is_empty()
+            || crate::receive::no_record_yet(record)
+        {
             return Ok(false);
         }
         let holds = crate::receive::holds_activity(self.app.shared_record(record).await?.as_ref());
@@ -2363,6 +2402,10 @@ pub(crate) mod tests {
             // Moved: a kept receipt goes to `dw/` in the commit that keeps it there, its
             // marker kept; and a bound's drop there.
             (("divergent.rs", "keep_over_paused"), 2),
+            // Moved: a proof kept with no record yet goes under its record's key once the
+            // method names its settlement, in the commit that keeps it there, the same copy
+            // (Paykit spec 8.4, "Opened once verified").
+            (("receive.rs", "file_unnamed_proof"), 1),
             // Dropped for a bound, as never processed: its pair forgotten in the same
             // commit, so its sender is asked again (Paykit spec 9, Messages dropped for a
             // bound); not a give-up. One eviction, with the pick naming the reply, serves the
