@@ -325,7 +325,8 @@ impl From<sdk::PayeeStatus> for PayeeStatus {
     }
 }
 
-/// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3).
+/// One Billing Period's record as this app holds it (Paykit spec 8.2, Paykit wire 5.3), or,
+/// on the payer's side, a period attempted with no record yet that may be paid.
 #[derive(uniffi::Record)]
 pub struct PeriodView {
     /// The period record key (Paykit wire 5.3). `verify_payment` and `confirm_payment` take
@@ -338,6 +339,10 @@ pub struct PeriodView {
     pub details: Vec<PeriodDetailsView>,
     /// Whether the record holds a proof of the period's payment, credited or not (Paykit wire 4.10).
     pub paid: bool,
+    /// The payer's: the period isn't shown paid, but a payment of it may have been made
+    /// (Paykit spec 7.2, 7.3). Show it as a one-time request's `MayBePaid`. Never set on the
+    /// payee's side.
+    pub may_be_paid: bool,
     /// Whether the payee issued a receipt for this period (Paykit wire 4.11).
     pub credited: bool,
     /// The receipt shown for the credit, when present (Paykit wire 4.11). Its Payment Reference
@@ -354,6 +359,7 @@ impl TryFrom<sdk::PeriodView> for PeriodView {
             billing_period: period.billing_period.into(),
             details: period.details.into_iter().map(Into::into).collect(),
             paid: period.paid,
+            may_be_paid: period.may_be_paid,
             credited: period.credited,
             receipt: period.receipt.map(TryInto::try_into).transpose()?,
         })

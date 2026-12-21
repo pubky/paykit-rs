@@ -20,7 +20,7 @@ use paykit_lib::bodies::{
 use paykit_lib::collections::Collection;
 use paykit_lib::derive::natural_key;
 use paykit_lib::kinds::Kind;
-use paykit_lib::periods::Recurrence;
+use paykit_lib::periods::{PeriodRef, Recurrence};
 use paykit_lib::records::{ActivityRecord, ActivitySide, RecordBinding, StoredMessage};
 use paykit_lib::scopes::{PaykitScope, ScopeName};
 use paykit_lib::{
@@ -510,7 +510,8 @@ pub struct RequestView {
     /// pays it with [`Paykit::pay_request`].
     pub manual_only: bool,
     /// A recurring request's period records this app holds, in period order, as its copy
-    /// shows them: for display.
+    /// shows them, and each period attempted with no record yet that may be paid
+    /// ([`PeriodView::may_be_paid`]): for display.
     pub periods: Vec<PeriodView>,
 }
 
@@ -2381,9 +2382,30 @@ impl Paykit {
         let Some((stored, request)) = request_of(record) else {
             return Ok(None);
         };
-        let periods = crate::periods::period_views(periods, record);
         let payee = record.counterparty;
         let hash = stored.hash();
+        let mut periods = crate::periods::period_views(periods, record);
+        // A period of a fixed price has no record before its proof: the request record lists
+        // it from its attempt on (Paykit spec 8.2), and it is shown while it may be paid.
+        let recorded: Vec<[u8; 32]> = periods.iter().map(|period| period.record).collect();
+        for start in &record.attempted_periods {
+            let recurrence = request.recurrence.as_ref();
+            let period = recurrence.and_then(|r| r.by_start_secs(*start).ok().flatten());
+            let target = ActivityTarget::payer(natural_key::period_record(&payee, &hash, *start));
+            let key = self.activity_key(&target)?;
+            if let Some(period) = period.filter(|_| !recorded.contains(&key)) {
+                periods.push(PeriodView::unrecorded(key, period.into()));
+            }
+        }
+        for period in periods.iter_mut().filter(|period| !period.paid) {
+            let named = period.billing_period;
+            let obligation = self.obligation(&payee, &hash, named.start_secs());
+            let view = self.app.claim_evidence(&obligation).await?.map(|e| e.view);
+            let status = self.payment_status(&obligation, view, Some(stored), Some(named), reads);
+            period.may_be_paid = Box::pin(status).await? == Some(RequestStatus::MayBePaid);
+        }
+        periods.retain(|period| period.may_be_paid || recorded.contains(&period.record));
+        periods.sort_by_key(|period| period.billing_period.starts_at);
         let mut status = self
             .request_status(record, request, &payee, &hash, reads)
             .await?;
@@ -2660,16 +2682,43 @@ impl Paykit {
         if cancelled(record) {
             return Ok(RequestStatus::Cancelled);
         }
+        let request_message = request_of(record).map(|(stored, _)| stored);
+        if let Some(status) = self
+            .payment_status(&obligation, view, request_message, None, reads)
+            .await?
+        {
+            return Ok(status);
+        }
+        // Expired once the deadline is at or before the highest service time verified (Paykit
+        // spec 7.1): a one-time request's attempt deadline.
+        if self.reached(expiry_deadline(record, request)) {
+            return Ok(RequestStatus::Expired);
+        }
+        Ok(RequestStatus::Open)
+    }
+
+    /// What the claim of `obligation`, as `view` shows it, and what this app keeps of its own
+    /// payments and of a provider loss say of its payment: made, being made, or maybe made.
+    /// `None` when nothing does. `request` is the payer's stored request, `period` its Billing
+    /// Period, if any.
+    async fn payment_status(
+        &self,
+        obligation: &[u8; 32],
+        view: Option<pubky_dispatch_core::claims::ClaimView>,
+        request: Option<&StoredMessage>,
+        period: Option<PeriodRef>,
+        reads: &mut ListReads,
+    ) -> Result<Option<RequestStatus>> {
         if let Some(view) = view {
             match view.status {
-                ClaimStatus::Settled => return Ok(RequestStatus::Paid),
+                ClaimStatus::Settled => return Ok(Some(RequestStatus::Paid)),
                 ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
-                    let doubt = self.left_in_doubt_by_restore(&obligation, Some(&view), reads);
-                    return Ok(if doubt.await? {
+                    let doubt = self.left_in_doubt_by_restore(obligation, Some(&view), reads);
+                    return Ok(Some(if doubt.await? {
                         RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingPaidHere
-                    });
+                    }));
                 }
                 ClaimStatus::Attempting => {
                     // Another own app's attempt stays open once orphaned, until it is
@@ -2697,11 +2746,11 @@ impl Paykit {
                                         .saturating_add(a.orphan_after.saturating_mul(1000)),
                                 )))
                     });
-                    return Ok(if orphaned {
+                    return Ok(Some(if orphaned {
                         RequestStatus::MayBePaid
                     } else {
                         RequestStatus::BeingHandledByOtherWallet
-                    });
+                    }));
                 }
                 ClaimStatus::Free => {
                     // Another own app's `failed` attempt holds as the payment would (Paykit
@@ -2709,7 +2758,7 @@ impl Paykit {
                     let me = self.app_id();
                     let doubtful = self
                         .app
-                        .claim_doubt(&obligation)
+                        .claim_doubt(obligation)
                         .await?
                         .is_some_and(|d| d.doubtful())
                         || view.attempts.iter().any(|a| {
@@ -2717,7 +2766,7 @@ impl Paykit {
                                 || a.outcome == Outcome::Failed && a.owner != me
                         });
                     if doubtful {
-                        return Ok(RequestStatus::MayBePaid);
+                        return Ok(Some(RequestStatus::MayBePaid));
                     }
                 }
             }
@@ -2725,29 +2774,15 @@ impl Paykit {
         // A restored attempt no claim shows open, as once its claim is gone, may have been paid
         // all the same (Paykit spec 7.2, 8.4).
         if self
-            .left_in_doubt_by_restore(&obligation, None, reads)
+            .left_in_doubt_by_restore(obligation, None, reads)
             .await?
         {
-            return Ok(RequestStatus::MayBePaid);
+            return Ok(Some(RequestStatus::MayBePaid));
         }
         // A loss can leave no claim at the new service while another app paid before it
         // (Paykit spec 7.3).
-        if self
-            .in_doubt_after_loss(
-                &obligation,
-                request_of(record).map(|(stored, _)| stored),
-                None,
-            )
-            .await?
-        {
-            return Ok(RequestStatus::MayBePaid);
-        }
-        // Expired once the deadline is at or before the highest service time verified (Paykit
-        // spec 7.1): a one-time request's attempt deadline.
-        if self.reached(expiry_deadline(record, request)) {
-            return Ok(RequestStatus::Expired);
-        }
-        Ok(RequestStatus::Open)
+        let lost = self.in_doubt_after_loss(obligation, request, period);
+        Ok(lost.await?.then_some(RequestStatus::MayBePaid))
     }
 
     /// What the payer sees of a recurring request, from its request record: rejected or

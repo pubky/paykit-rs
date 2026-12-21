@@ -1436,6 +1436,9 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
     let before = wallet.backup().await.unwrap();
     w.rail.next(Behaviour::Hang);
     let attempt = pending(by_policy(&mut wallet, &request, january()).await);
+    // Being paid by the wallet that started it is no doubt.
+    let shown = wallet.request(&request).await.unwrap().periods;
+    assert!(shown.iter().all(|period| !period.may_be_paid), "{shown:?}");
     let after = wallet.backup().await.unwrap();
     drop(wallet);
     case.lose(&w, &[attempt]);
@@ -1443,6 +1446,14 @@ async fn unresolved_period_stays_held(case: crate::finish_reconcile::LeftOpen) {
     let report = done(finish_after_receives(&mut app).await).expect("the report");
     assert!(reported(&report, attempt), "{case:?}: {report:?}");
     assert!(!app.app().reconcile_mode());
+    // The period shows that it may be paid, with a period record or none.
+    let shown = app.request(&request).await.unwrap().periods;
+    assert_eq!(shown.len(), 1, "{case:?}: {shown:?}");
+    assert_eq!(shown[0].billing_period, january(), "{case:?}");
+    assert!(
+        shown[0].may_be_paid && !shown[0].paid,
+        "{case:?}: {shown:?}"
+    );
 
     app.resume_payments().await.unwrap();
     for refused in [
