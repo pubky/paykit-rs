@@ -18,8 +18,20 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   withdraws and erases the counterparty's endpoints. After a restore, a list
   request from a counterparty the restored state holds nothing of causes a
   withdrawal whatever other counterparties' lists the host has set (Paykit
-  spec 8.4). A counterparty's list state an earlier development build wrote
-  doesn't read: it is refused as a corrupt store.
+  spec 8.4). These changes alter stored list state: a store or backup that
+  release candidate 2 or an earlier build wrote is refused by its schema
+  version, as the entry on version 5 says.
+- Paykit's local state is at schema version 5. A store or backup holding
+  Paykit state of another version, such as one release candidate 2 wrote, is
+  refused at every way in, as before. Discard such a store and start from an
+  empty one, or restore a backup this version made into an empty store; the
+  host guide's section on stores and backups of another version has the
+  details.
+- Wallet bindings, breaking for Swift, Kotlin and React Native callers: `WalletHost::restore`
+  no longer takes a `source_device` argument, so it is `restore(app_id, bytes)`.
+  The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
+  are removed. A user who says the previous device is lost or stolen revokes
+  that app in the signer and approves a new one instead of restoring.
 
 ## [0.2.0-rc2] - 2026-12-21
 

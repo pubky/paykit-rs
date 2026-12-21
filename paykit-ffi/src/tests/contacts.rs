@@ -7,7 +7,7 @@ use super::{
     wallet::{enrolled_wallet, host, run},
     TestResult,
 };
-use crate::{BackupDevice, ReplyOrigin, WalletError, WalletHost, WalletScopes};
+use crate::{ReplyOrigin, WalletError, WalletHost, WalletScopes};
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Request, Response, Transport, TransportError,
 };
@@ -182,9 +182,7 @@ async fn contacts_restore_runs_first_read_before_write(world: &World) -> TestRes
     let restored_dir = tempfile::tempdir()?;
     let restored_host = host(world, restored_dir.path(), account);
     let _ = DeviceStore::open(restored_dir.path());
-    let restored = restored_host
-        .restore(app_id, backup, BackupDevice::InPossession)
-        .await?;
+    let restored = restored_host.restore(app_id, backup).await?;
     restored.keep_peer(peer.into()).await?;
     assert!(restored.admits(peer.into()).await?);
     restored.shutdown().await?;

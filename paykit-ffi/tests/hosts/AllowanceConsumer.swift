@@ -50,7 +50,7 @@ func checkAllowances(fixture: CheckoutFixture, wallet: NativeWallet) async throw
 
     // Read the unlisted backup in a separate store, before its first receive (Paykit spec 6).
     let host = fixture.hostForStore(store: EnrollmentStore())
-    let restored = try await host.restore(appId: wallet.appId(), bytes: wallet.backup(), sourceDevice: .inPossession)
+    let restored = try await host.restore(appId: wallet.appId(), bytes: wallet.backup())
     do {
         try await allowancesNotListed { _ = try await restored.allowances() }
     } catch {

@@ -869,7 +869,7 @@ async fn journey(world: &World) -> TestResult {
     );
     // Bytes that aren't a backup are the caller's input, refused before any store is opened.
     assert!(matches!(
-        Box::pin(env.restore(vec![14; 16], vec![1, 2, 3], BackupDevice::InPossession)).await,
+        Box::pin(env.restore(vec![14; 16], vec![1, 2, 3])).await,
         Err(WalletError::InvalidInput { field }) if field == "backup"
     ));
     let identity = payer.identity().await?;
@@ -879,7 +879,7 @@ async fn journey(world: &World) -> TestResult {
     // unconfirmed release and retain the exact owner for the next open.
     let other_id = vec![12; 16];
     assert!(matches!(
-        Box::pin(env.restore(other_id.clone(), backup.clone(), BackupDevice::InPossession)).await,
+        Box::pin(env.restore(other_id.clone(), backup.clone())).await,
         Err(WalletError::Storage {
             failure: StorageError::Unavailable
         })
@@ -1295,7 +1295,7 @@ async fn wallet_config(world: &World) -> TestResult {
     wallet.lend(&check_record).await??;
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
-    let restored = Box::pin(host.restore(id, backup, BackupDevice::KnownWiped)).await?;
+    let restored = Box::pin(host.restore(id, backup)).await?;
     restored.lend(check_record).await??;
     restored.shutdown().await?;
     Ok(())

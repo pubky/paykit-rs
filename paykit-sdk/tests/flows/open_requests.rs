@@ -115,7 +115,7 @@ async fn seed_counted(
             record[1..9].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
             record[0] = 0xee;
             let value = json!({
-                "v": 4,
+                "v": 5,
                 "d": { "sender": b64(sender), "accepted_at_ms": at }
             });
             writes.push(LocalWrite::Put {
@@ -538,7 +538,7 @@ async fn mark_settled(wallet: &mut Paykit, request: &paykit_sdk::RequestRef) {
         &wallet.app().blind(&request.request_hash),
         0,
     );
-    let value = json!({ "v": 4, "d": { "deletable_from_ms": null } });
+    let value = json!({ "v": 5, "d": { "deletable_from_ms": null } });
     wallet
         .app_mut()
         .protocol_commit(
@@ -568,14 +568,14 @@ fn obligation_of(wallet: &Paykit, request: &paykit_sdk::RequestRef, start: u64) 
 /// claim or the method leaves once the claim view and the SETTLED mark are both gone.
 async fn mark_seen_paid(wallet: &mut Paykit, obligation: [u8; 32], seen: &[(&str, Option<&str>)]) {
     let attempts: Vec<_> = seen.iter().map(|(attempt, _)| *attempt).collect();
-    let named = json!({ "v": 4, "d": { "attempts": attempts, "deadline": null } });
+    let named = json!({ "v": 5, "d": { "attempts": attempts, "deadline": null } });
     let mut writes = vec![LocalWrite::Put {
         key: format!("ps/{}", b64(&obligation)).into_bytes(),
         value: serde_json::to_vec(&named).unwrap(),
     }];
     for (attempt, source) in seen {
         let Some(source) = source else { continue };
-        let facts = json!({ "v": 4, "d": {
+        let facts = json!({ "v": 5, "d": {
             "attempt_id": attempt, "proof": null, "paid_at_ms": null, "proof_msg_id": null,
             "method_failed": false, "failed_on_claim": false, "ask_again": false,
             "paid_seen": {
@@ -1464,7 +1464,7 @@ fn floor_record(w: &World) -> pubky_dispatch_client::app::RecordTarget {
 /// The wallet owes the block floor's raise for bob, to now, as another own app's unblock of
 /// him leaves it.
 async fn owe_raise_for_bob(w: &World, wallet: &mut Paykit) {
-    let pending = json!({ "v": 4, "d": {
+    let pending = json!({ "v": 5, "d": {
         "to_ms": w.clock.now_ms(),
         "senders": [w.bob_id()]
     } });

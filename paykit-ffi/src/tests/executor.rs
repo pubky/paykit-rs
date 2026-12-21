@@ -7,10 +7,9 @@ use super::{
     wallet::{enrolled_payer, enrolled_wallet, host, run},
 };
 use crate::{
-    AllowanceResume, AllowanceRole, AllowanceStatus, BackupDevice, DispatchAlarm, HostRail,
-    NativeWallet, PaymentDecision, PaymentOutcome, PaymentResult, RefusalKind, RequestId,
-    ResumeOutcome, ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost,
-    WalletScopes,
+    AllowanceResume, AllowanceRole, AllowanceStatus, DispatchAlarm, HostRail, NativeWallet,
+    PaymentDecision, PaymentOutcome, PaymentResult, RefusalKind, RequestId, ResumeOutcome,
+    ResumeUnavailable, RuntimeTimer, WalletError, WalletFailure, WalletHost, WalletScopes,
 };
 use paykit_lib::{
     allowances::AllowanceTerms, Asset, AttemptId, Decimal, PaymentAmount,
@@ -307,7 +306,7 @@ async fn confirmation(world: &World) -> TestResult {
     p.payer.shutdown().await?;
     let directory = tempfile::tempdir()?;
     let restored = host(world, directory.path(), p.account.clone())
-        .restore(id, backup, BackupDevice::InPossession)
+        .restore(id, backup)
         .await?;
     receive(&restored).await?;
     let mut remaining = 8;
@@ -377,9 +376,7 @@ async fn resume(world: &World) -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut restoring = (*host(world, directory.path(), p.account.clone())).clone();
     restoring.rail = Arc::new(p.account.rail_without_restored_history());
-    let restored = restoring
-        .restore(id, backup, BackupDevice::InPossession)
-        .await?;
+    let restored = restoring.restore(id, backup).await?;
     receive(&restored).await?;
     let mut remaining = 8;
     loop {
