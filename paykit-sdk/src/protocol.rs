@@ -2714,9 +2714,13 @@ struct StepSettlements<'a> {
     receive: (
         &'a crate::waiting::AnswersCell,
         [u8; 32],
-        Option<(paykit_lib::PaymentEndpointIdentifier, Map<String, Value>)>,
+        Option<ProofAsked>,
     ),
 }
+
+/// A proof as the method is asked about it: its Payment Endpoint Identifier and `proof`
+/// object.
+type ProofAsked = (paykit_lib::PaymentEndpointIdentifier, Map<String, Value>);
 
 /// One answer of [`StepSettlements`]: the Payment Endpoint Identifier and `proof` object
 /// asked about, and the answer given.

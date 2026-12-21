@@ -6042,6 +6042,7 @@ async fn test_waiting_proofs_unnamed_copies_under_two_msg_ids_credit_once() {
     assert_eq!(sales[0].status, PayeeStatus::Receipted);
     let again = shop.confirm_payment(&record).await.unwrap().unwrap();
     assert_eq!(again, receipt);
+    assert!(crate::stored::kept(&shop, "pr/").await.is_empty());
 }
 
 /// Bob's shop with alice's proof kept with no record yet while the method can't say which
@@ -7091,8 +7092,6 @@ async fn test_waiting_proofs_no_pick_while_another_proof_is_unnamed() {
         .any(|n| n.kind == NoticeKind::PayerToPick));
     w.rail.settlement_not_now_on(UNNAMED_ON, false);
     shop.receive(None).await.unwrap();
-    let mut both = vec![w.alice_id(), w.carol_id()];
-    both.sort_unstable();
     let offered = pick_offered(&mut shop).await.unwrap();
     assert!(offered.contains(&w.alice_id()), "{offered:?}");
     assert!(
