@@ -41,7 +41,8 @@ use paykit_lib::periods::{BillingPeriod, PeriodRef};
 use paykit_lib::records::{ActivityRecord, ActivitySide, DestinationSource, RecordBinding};
 use paykit_lib::{AttemptId, Body};
 use pubky_dispatch_client::app::{
-    ClaimOp, ObligationDeadline, OpBatch, RecordContent, UserConfirmed,
+    App, AppError, ClaimOp, ObligationDeadline, OpBatch, RecordContent, Refusal as ClientRefusal,
+    UserConfirmed,
 };
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, Outcome};
 use pubky_dispatch_core::ops::{Condition, OpKind};
@@ -1321,14 +1322,19 @@ impl Paykit {
     /// Paykit's reconciliation finished (Dispatch spec 12.4 step 2.4). The app stays in
     /// reconcile mode until every registered protocol has finished. The host completes
     /// its other protocols through
-    /// [`App::end_reconcile_for`](pubky_dispatch_client::app::App::end_reconcile_for).
-    /// New attempts wait until then.
+    /// [`App::end_reconcile_for`], or with the user's confirmation through
+    /// [`end_reconcile_confirmed`]. New attempts wait until then.
     ///
     /// After a restore, the re-send requests to open requests' counterparties are queued
     /// first if [`Paykit::reconcile`] didn't queue them (Paykit spec 7.2): a host that
     /// finishes without reconciling still asks once. Payments still wait for a reconcile
     /// under `paykit_pay` that runs the payer pass, if none has yet; Paykit's payee side
     /// doesn't require that payer pass.
+    ///
+    /// Paykit's part ends with [`end_reconcile_confirmed`]: where the client refuses it for
+    /// now, as while the continuity is unverified or after a restore whose own checks aren't
+    /// done yet, the user's confirmation ends reconcile mode for every protocol at once
+    /// ([`App::end_reconcile`]).
     ///
     /// # Errors
     ///
@@ -1361,10 +1367,40 @@ impl Paykit {
         // Before reconcile mode ends, so a store error here leaves it open for the host to
         // end again, which runs the sweep again.
         on_heap(|| self.drop_unbacked_left_out()).await?;
-        self.app
-            .end_reconcile_for(crate::protocol::BACKUP_NAME, confirmed)
-            .await?;
+        end_reconcile_confirmed(&mut self.app, crate::protocol::BACKUP_NAME, confirmed).await?;
         self.sync_continuity();
         Ok(())
+    }
+}
+
+/// End the reconciliation of the protocol `protocol` with the user's confirmation, once that
+/// protocol's own finishing steps ran (Dispatch spec 8.3, 12.4 step 2.4): the confirmed end
+/// [`Paykit::end_reconcile`] makes for Paykit, and a host makes for another protocol it runs
+/// beside Paykit, such as `swap`.
+///
+/// The protocol ends its part first ([`App::end_reconcile_for`]): reconcile mode ends once
+/// every registered protocol has. Where the client refuses that for now
+/// ([`ClientRefusal::NotNow`]), as while the continuity is unverified or after a restore
+/// whose own checks aren't done yet, the user's confirmation is the decision
+/// [`App::end_reconcile`] takes, and it ends the mode for every protocol at once. Outside
+/// reconcile mode it changes nothing.
+///
+/// # Errors
+///
+/// As [`App::end_reconcile_for`], and, after its [`ClientRefusal::NotNow`], as
+/// [`App::end_reconcile`]: the restore question still open
+/// ([`ClientRefusal::RestoreQuestionOpen`]) or a provider loss's evidence upload still owed
+/// ([`ClientRefusal::NotNow`]) are its refusals, passed on unchanged; a store failure.
+pub async fn end_reconcile_confirmed(
+    app: &mut App,
+    protocol: &str,
+    confirmed: UserConfirmed,
+) -> std::result::Result<(), AppError> {
+    match Box::pin(app.end_reconcile_for(protocol)).await {
+        Ok(_) => Ok(()),
+        Err(AppError::Refused(ClientRefusal::NotNow(_))) => {
+            Box::pin(app.end_reconcile(confirmed)).await
+        }
+        Err(error) => Err(error),
     }
 }

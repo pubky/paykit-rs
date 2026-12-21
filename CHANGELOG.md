@@ -7,6 +7,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
+  The client's `App::end_reconcile_for` takes no confirmation now, and refuses
+  for now (`Refusal::NotNow`) while the continuity is unverified or after a
+  restore whose own checks aren't done yet. The confirmed ends keep their
+  behaviour: `Paykit::end_reconcile`, `NativeWallet::end_confirmed_reconciliation`
+  and `NativeWallet::end_swap_reconciliation` end reconcile mode for every
+  protocol at once there, through the new `paykit_sdk::end_reconcile_confirmed`,
+  and pass the restore question and an owed evidence upload through unchanged.
+  `end_swap_reconciliation` settles the swap messages a restore still holds
+  even when Paykit's confirmed end ended reconcile mode first, so the order of
+  the two calls doesn't matter. The signer keeps removals through a recovery
+  and an overwrite, and gains `holds_claim`.
 - Each counterparty gets a Private Payment List of its own.
   `Paykit::publish_list_to(recipient, endpoints)` sets that counterparty's
   endpoints and shares them; it changes no other counterparty's list, and an

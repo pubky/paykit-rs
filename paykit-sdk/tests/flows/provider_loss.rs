@@ -4677,3 +4677,38 @@ async fn test_provider_loss_statement_never_carried_to_a_loss_only_recorded() {
     assert_eq!(shown_generation(&doubt_of(&again)), 3, "{again:?}");
     assert_eq!(executions(&w), 0);
 }
+
+#[tokio::test]
+async fn test_provider_loss_confirmed_end_waits_for_the_evidence_upload() {
+    // While the loss's evidence upload is owed, the confirmed end passes the client's
+    // refusal for now on and ends nothing; once the upload went, it ends reconcile mode
+    // (Dispatch spec 12.6 step 3).
+    use paykit_sdk::AppScopes;
+    use pubky_dispatch_client::app::{AppError, Refusal as ClientRefusal};
+    for stays in [true, false] {
+        let w = World::new();
+        let (mut app, _) =
+            loss_interrupted_at_upload(&w, AppScopes::new().pay().manage_contacts(), stays).await;
+        assert!(app.app().reconcile_mode());
+        if stays {
+            assert_eq!(
+                recovery_step(&app).await,
+                pubky_dispatch_client::app::RecoveryStep::Upload
+            );
+            let refused =
+                paykit_sdk::end_reconcile_confirmed(app.app_mut(), "paykit", UserConfirmed::new())
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(refused, AppError::Refused(ClientRefusal::NotNow(_))),
+                "{refused:?}"
+            );
+            assert!(app.end_reconcile(UserConfirmed::new()).await.is_err());
+            assert!(app.app().reconcile_mode());
+        } else {
+            assert!(recovery_step(&app).await > pubky_dispatch_client::app::RecoveryStep::Upload);
+            reconcile_and_end(&mut app).await;
+            assert!(!app.app().reconcile_mode());
+        }
+    }
+}
