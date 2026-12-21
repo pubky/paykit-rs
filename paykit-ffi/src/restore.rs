@@ -5,17 +5,6 @@ use paykit_sdk::{Paykit, PaykitBackup, UserConfirmed};
 use pubky_dispatch_client::app::EventId;
 use std::sync::Arc;
 
-/// Whether the user can still account for the source device (Dispatch spec 12.4).
-#[derive(uniffi::Enum)]
-pub enum BackupDevice {
-    /// The device is still in the user's possession.
-    InPossession,
-    /// The user knows that the previous device was wiped.
-    KnownWiped,
-    /// The source device was lost, stolen or its custody is unknown.
-    UnaccountedFor,
-}
-
 /// The installed client's current restore evidence (Dispatch spec 12.4).
 #[derive(uniffi::Record)]
 pub struct WalletRestoreState {
@@ -103,21 +92,16 @@ pub struct ApplicationRef {
 
 #[uniffi::export]
 impl WalletHost {
-    /// Ask the user about the source device first (Dispatch spec 12.4). A lost or stolen
-    /// device requires revoking the old app and enrolling new keys.
+    /// Restore the wallet from a protected backup (Dispatch spec 12.4).
     /// Supply the App ID saved alongside the protected backup. The exclusive store
     /// rejects reads and writes to any other app before an installation can change.
     pub async fn restore(
         &self,
         app_id: Vec<u8>,
         bytes: Vec<u8>,
-        source_device: BackupDevice,
     ) -> Result<Arc<NativeWallet>, WalletError> {
         let this = self.clone();
         crate::runtime::run(move || async move {
-            if matches!(source_device, BackupDevice::UnaccountedFor) {
-                return Err(WalletError::SourceDeviceUnaccountedFor);
-            }
             let id = fixed(app_id, "app id")?;
             // Bytes that don't read as a backup are the caller's input, refused before the
             // wallet opens.

@@ -39,7 +39,7 @@ internal suspend fun checkPeriods(fixture: CheckoutFixture, wallet: NativeWallet
 
     // Reading a restored copy before its first listing leaves the active wallet alone (Dispatch spec 12.4).
     fixture.hostForStore(EnrollmentStore()).use { host ->
-        host.restore(wallet.appId(), wallet.backup(), BackupDevice.IN_POSSESSION).use { restored ->
+        host.restore(wallet.appId(), wallet.backup()).use { restored ->
             try {
                 restored.recurringRequests()
                 error("listed recurring requests before the restored records were read")

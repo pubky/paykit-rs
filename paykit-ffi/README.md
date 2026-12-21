@@ -124,7 +124,7 @@ A Homeserver failure reaches the wallet's caller in one of four ways. None of th
 
 ## Restore the wallet from a protected backup
 
-Ask whether the source device is still in the user's possession or known to have been wiped. If its custody is unknown, have the signer revoke the old app and enroll a new one. For a device the user can account for, pass the original App ID, backup bytes and custody decision to `restore` (Dispatch spec §12.4). If a storage commit has an unknown result, use `load` on that store to learn what was installed.
+The restore asks nothing about the previous device; when the user says that device is lost or stolen, the host doesn't restore but has the signer revoke that app and approve a new one. Pass the original App ID and backup bytes to `restore` (Dispatch spec §12.4). If a storage commit has an unknown result, use `load` on that store to learn what was installed.
 
 1. Run the normal foreground `receive`. Follow additional pages and handle its recovery or availability notices. `restoreState` reports the current cursor verdict, any questioned registrations and whether reconciliation continues. After interruption, load the same App ID and read this state again.
 2. Show the questioned registrations to the user and ask whether the original device ran after the backup. Call `confirmRestoredRegistrations` with the displayed numbers only if the user recognizes them. Otherwise, `refuseRestoredRegistrations` stops the app and requests revocation. Read the resulting alarm. If the question changed, show its current registrations before asking again.

@@ -9,8 +9,8 @@ use super::{
     TestResult,
 };
 use crate::{
-    AccountEvent, BackupDevice, MessageDelivery, NativeWallet, PublicEndpoint, PublicationState,
-    RecordBaseCause, RuntimeTimer, WalletError, WalletEventData,
+    AccountEvent, MessageDelivery, NativeWallet, PublicEndpoint, PublicationState, RecordBaseCause,
+    RuntimeTimer, WalletError, WalletEventData,
 };
 use paykit_lib::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -206,7 +206,7 @@ async fn build_on_held_record(world: &World) -> TestResult {
     wallet.shutdown().await?;
 
     let restored = configured_host(world, fresh.path(), account, Some(config))
-        .restore(app_id, backup, BackupDevice::InPossession)
+        .restore(app_id, backup)
         .await?;
     // Before the restore's first read, that read comes first.
     refused(
@@ -395,9 +395,7 @@ async fn restored_over_unverifiable_entry(
         receive_key: Mutex::new(unverifiable_key_a()),
     });
     host.transport = entry.clone();
-    let restored = Arc::new(host)
-        .restore(app_id, backup, BackupDevice::InPossession)
-        .await?;
+    let restored = Arc::new(host).restore(app_id, backup).await?;
     read_restored(world, &restored).await?;
     let mut told = entry_unverified_told(&restored).await?;
     assert_eq!(told.len(), 1, "{told:?}");
