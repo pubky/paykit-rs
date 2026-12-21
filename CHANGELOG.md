@@ -105,6 +105,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   The `BackupDevice` type and the `WalletError::SourceDeviceUnaccountedFor` case
   are removed. A user who says the previous device is lost or stolen revokes
   that app in the signer and approves a new one instead of restoring.
+- The bindings gain `NativeWallet::sign_statement` (`signStatement`): it signs a
+  statement of the host's own protocol, a label and fields, with the wallet
+  app's key, and returns a `SignedStatement` with the signature and the app's
+  certificate, so a service can check the wallet against its identity's
+  `identity.json` (Dispatch spec 13.2). It refuses labels under
+  `pubky-dispatch/`, `paykit/` and `swap/`. The README of `paykit-ffi` gives
+  the signed bytes and the verifier's checks.
 
 ## [0.2.0-rc2] - 2026-12-21
 
