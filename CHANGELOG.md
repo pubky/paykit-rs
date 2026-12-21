@@ -7,6 +7,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+- `RequestView::created_at_ms` (bindings `OneTimeRequest.created_at_ms`)
+  gives the request's signed `created_at`, and
+  `AllowanceView::acceptance_created_at_ms` (bindings
+  `AllowanceView.acceptance_created_at_ms`) the signed `created_at` of the
+  Allowance's acceptance, `None` while the record holds none. A host can apply
+  its own rule on them, such as paying automatically only requests created
+  after the acceptance; the SDK compares neither.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

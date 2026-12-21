@@ -275,6 +275,7 @@ mod tests {
                     payment_reference: SECRET.into(),
                     label: None,
                     proposal_expires_at_ms: None,
+                    created_at_ms: 0,
                     recurring: false,
                     recurrence: None,
                     status: RequestStatus::Open,

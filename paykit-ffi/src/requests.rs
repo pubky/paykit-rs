@@ -20,6 +20,12 @@ pub struct OneTimeRequest {
     pub label: Option<String>,
     /// The proposal expiry in Unix milliseconds, when present.
     pub proposal_expires_at_ms: Option<u64>,
+    /// The request's signed creation time, in Unix milliseconds, by the payee app's clock;
+    /// informational (Dispatch spec 5.3). It and `AllowanceView::acceptance_created_at_ms` are
+    /// signed claims from two different clocks, so a host comparing them allows the 5-minute
+    /// clock tolerance; a payee can always date its own request later, so the comparison keeps
+    /// older requests out of automatic payment and is no proof. The SDK compares neither.
+    pub created_at_ms: u64,
     /// What the user sees.
     pub status: OneTimeRequestStatus,
     /// The original restored hold. Pass it back only after showing the risk of cancellation.
@@ -287,6 +293,7 @@ impl NativeWallet {
                             payment_reference: r.payment_reference,
                             label: r.label,
                             proposal_expires_at_ms: r.proposal_expires_at_ms,
+                            created_at_ms: r.created_at_ms,
                             held: r.held.map(|held| {
                                 Arc::new(PaymentRefusal(Refusal::HeldAfterRestore {
                                     held: Box::new(held),

@@ -271,6 +271,8 @@ async fn incoming(
     assert_eq!(view.role, Some(role));
     assert!(!view.proposed_here);
     assert_eq!(view.status, AllowanceStatus::Proposed);
+    // A proposal not answered holds no acceptance.
+    assert_eq!(view.acceptance_created_at_ms, None);
     check_terms(&view)?;
     Ok(view)
 }
@@ -323,6 +325,13 @@ async fn accept_and_end(world: &World) -> TestResult {
             .find(|v| v.allowance_id.as_str() == view.allowance_id)
             .ok_or("missing shop Allowance")?;
         assert_eq!(peer.status, sdk::AllowanceStatus::Accepted);
+        // Both sides carry the acceptance's signed `created_at`, read from their records.
+        let accepted_at = wallet
+            .allowance(record.clone())
+            .await?
+            .acceptance_created_at_ms;
+        assert!(accepted_at.is_some());
+        assert_eq!(peer.acceptance_created_at_ms, accepted_at);
         let end = wallet.end_allowance(record.clone()).await?;
         check_uuid_v4(&end)?;
         assert_ne!(end, msg_id);

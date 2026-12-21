@@ -419,6 +419,16 @@ async fn payment(
     assert_eq!(views[0].payment_reference, "checkout-7");
     assert!(matches!(views[0].status, OneTimeRequestStatus::Open));
     assert!(!views[0].manual_only);
+    // The binding carries the request's signed `created_at` as the SDK view gives it.
+    let signed = payer
+        .lend(
+            async |original| -> Result<u64, Box<dyn std::error::Error>> {
+                Ok(original.request(&request).await?.created_at_ms)
+            },
+        )
+        .await??;
+    assert_eq!(views[0].created_at_ms, signed);
+    assert!(signed > 0);
     let missing = RequestId {
         payee: request.payee.into(),
         request_hash: vec![0; 32],
