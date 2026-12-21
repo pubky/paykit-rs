@@ -616,7 +616,7 @@ impl Paykit {
 
     /// Which occurrence a verified receipt credits: `record`'s own, retained by this app, or
     /// another, held live or retained, by `standing`, the settlement's one answer of who it
-    /// is credited to ([`Paykit::settlement_standing`]) (Paykit spec 6, "Verified receipts",
+    /// is credited to ([`Paykit::standing_with`]) (Paykit spec 6, "Verified receipts",
     /// and 8.1 step 4). The retained receipts are `index`, read once with the standing; each
     /// is matched to `record` before it is checked, and one whose own check is refused says
     /// nothing. A receipt of `record` wins over another occurrence's.

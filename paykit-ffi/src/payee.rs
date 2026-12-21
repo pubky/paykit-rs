@@ -443,90 +443,6 @@ impl TryFrom<sdk::PayeeActivity> for PayeeRequest {
     }
 }
 
-/// A proof of a payment without a request kept because its record isn't open yet (Paykit
-/// spec 8.4, "Opened once verified").
-#[derive(uniffi::Record)]
-pub struct WaitingProof {
-    /// The key of the record the proof opens, which `verify_payment`, `confirm_payment` and
-    /// `pick_payer` take.
-    pub record: Vec<u8>,
-    /// The proof's message ID, which `pick_payer` takes with `sender`: each sender chooses its
-    /// own message IDs, so one names a proof only with its sender.
-    pub msg_id: String,
-    /// The identity that sent the proof: the one claiming to have paid. `pick_payer` takes it.
-    pub sender: Vec<u8>,
-    /// The Payment Endpoint Identifier the proof names (Paykit wire 1.4).
-    pub endpoint: String,
-    /// The amount the proof states, if any (Paykit wire 4.10).
-    pub amount: Option<Amount>,
-    /// When the inbox accepted the proof, in Unix milliseconds of service time. The proof is
-    /// given up 30 days later, the host told, unless its record opens first.
-    pub accepted_at_ms: u64,
-    /// Why it waits now.
-    pub wait: ProofWait,
-}
-
-/// Why a waiting proof hasn't opened its record (Paykit spec 8.4).
-#[derive(uniffi::Enum)]
-pub enum ProofWait {
-    /// The payment method doesn't confirm the payment; asked again after each receive.
-    NotConfirmed,
-    /// The payment method can't answer now; asked again after each receive.
-    MethodUnavailable,
-    /// The lists show the sender blocked or flagged, or aren't known yet.
-    SenderHeld,
-    /// The method confirms the payment but doesn't state who paid: the user picks one of
-    /// `senders` with `pick_payer`. Nothing is credited automatically, even with one sender.
-    PayerToPick {
-        /// The senders whose kept proofs claim this settlement.
-        senders: Vec<Vec<u8>>,
-    },
-    /// Another sender paid: the payment is credited already to another sender's record, a
-    /// record of it, under any endpoint, is open for another sender, or the method states
-    /// that another kept proof's sender paid. Once credited, for good.
-    PaidByOther,
-    /// The proof may open its record: at the next receive, or now through
-    /// `verify_payment` or `confirm_payment`.
-    Opens {
-        /// The user picked this proof.
-        picked: bool,
-    },
-    /// A batch that opens the record is kept; its outcome decides.
-    OpeningPending,
-}
-
-impl From<sdk::ProofWait> for ProofWait {
-    fn from(wait: sdk::ProofWait) -> Self {
-        match wait {
-            sdk::ProofWait::NotConfirmed => Self::NotConfirmed,
-            sdk::ProofWait::MethodUnavailable => Self::MethodUnavailable,
-            sdk::ProofWait::SenderHeld => Self::SenderHeld,
-            sdk::ProofWait::PayerToPick { senders } => Self::PayerToPick {
-                senders: senders.into_iter().map(Vec::from).collect(),
-            },
-            sdk::ProofWait::PaidByOther => Self::PaidByOther,
-            sdk::ProofWait::Opens { picked } => Self::Opens { picked },
-            sdk::ProofWait::OpeningPending => Self::OpeningPending,
-            // A wait this binding doesn't know yet shows as one the method decides.
-            _ => Self::NotConfirmed,
-        }
-    }
-}
-
-impl From<sdk::WaitingProof> for WaitingProof {
-    fn from(proof: sdk::WaitingProof) -> Self {
-        Self {
-            record: proof.record.into(),
-            msg_id: proof.msg_id,
-            sender: proof.sender.into(),
-            endpoint: proof.endpoint.as_str().to_owned(),
-            amount: proof.amount.as_ref().map(Into::into),
-            accepted_at_ms: proof.accepted_at_ms,
-            wait: proof.wait.into(),
-        }
-    }
-}
-
 /// The payee's choices when issuing a Payment Receipt (Paykit wire 4.11, 5.7).
 #[derive(Default, uniffi::Record)]
 pub struct ReceiptDetails {
@@ -536,7 +452,10 @@ pub struct ReceiptDetails {
     /// Opaque seller metadata encoded as a JSON object (Paykit wire 1.1, 4.11).
     #[uniffi(default = None)]
     pub metadata_json: Option<Vec<u8>>,
-    /// The payee's reference for a payment without a request (Paykit wire 4.11).
+    /// The payee's reference for a payment without a request (Paykit wire 4.11). A method
+    /// through the bindings can't state who paid, so no payment without a request is
+    /// credited here and a reference is never sent: leave it unset. A receipt of a request
+    /// refuses one (Paykit spec 8.4, "Who paid").
     #[uniffi(default = None)]
     pub payment_reference: Option<String>,
     /// The user accepts a possible second credit when the settlement mark cannot be written (Paykit wire 5.7).
@@ -737,50 +656,6 @@ impl NativeWallet {
                     .into_iter()
                     .map(TryInto::try_into)
                     .collect()
-            })
-        })
-        .await
-    }
-
-    /// List the proofs of payments without a request kept because their record isn't open
-    /// yet, with why each waits (Paykit spec 8.4). Show the `PayerToPick` ones to the user.
-    /// It asks the payment method about each proof. It writes nothing shared and keeps no
-    /// proof. Locally it drops the markers of a proof's later write whose batch the client no
-    /// longer keeps, and, where the method states who paid, ends a pick of another sender
-    /// with its `PayerPickEnded` notice.
-    pub async fn waiting_proofs(&self) -> Result<Vec<WaitingProof>, WalletError> {
-        self.with_wallet(|app| {
-            Box::pin(async move {
-                Ok(app
-                    .waiting_proofs()
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect())
-            })
-        })
-        .await
-    }
-
-    /// Record the user's pick of `sender`, whose proof `msg_id` is kept, as who paid the payment without a request
-    /// whose record `record` isn't open yet (Paykit spec 8.4, "Who paid"). The record opens
-    /// only for that sender: at the next receive with the proof alone, or now with the
-    /// receipt through `confirm_payment`. Call it only on the user's explicit choice. It fails
-    /// with `not_found` for a proof not kept, and `rejected` while the method states that
-    /// another sender paid. A later pick replaces it; a restore doesn't keep it.
-    pub async fn pick_payer(
-        &self,
-        record: Vec<u8>,
-        sender: Vec<u8>,
-        msg_id: String,
-    ) -> Result<(), WalletError> {
-        let record = fixed(record, "record")?;
-        let sender = fixed(sender, "sender")?;
-        self.with_wallet(move |app| {
-            Box::pin(async move {
-                Ok(app
-                    .pick_payer(&record, &sender, &msg_id, UserConfirmed::new())
-                    .await?)
             })
         })
         .await

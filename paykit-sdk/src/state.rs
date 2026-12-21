@@ -91,7 +91,6 @@
 //! | `ud/<sender>` | a mark of a sender's entries dropped unverified, as `pd/` holds (`marks.rs`) | |
 //! | `kw/<sender>` | a mark of a sender's entries the client dropped while they waited for a scope key, as `pd/` holds, with the data epochs they waited for; it asks only while the app holds every key of those epochs (`marks.rs`) | |
 //! | `pr/<sender>/<record key>/<msg_id>` | a payer's reply, or a payee's period details, for a request the app holds no record of yet, or whose record it holds but can't open, read or bind, kept until it does, placed only once the record names its sender, a proof of a payment without a request for the payee's record of its settlement that the app holds but can't read, placed once it reads naming its sender and removed if it names another, or a receipt for a payer record the app holds but can't read and that isn't paused as divergent, kept until it reads, and moved to `dw/` if it reads paused (`receive.rs`), or a counterparty's Allowance answer the receive step took, which it never writes into the record's response itself: a rejection placed after the read, or kept before the app holds its Allowance record, or waiting over a record seen divergent for the user's confirmation; an acceptance kept unplaced if it would fill the record's empty `response` (Paykit spec 8.3.1; `allowances.rs`); each with the feed `seq` its entry was read at, which orders it (`records::KeptOrder`) | |
-//! | `wp/<record key>` | the user's pick of who paid a payment without a request whose record isn't open yet: the sender and the `msg_id` of its kept proof (`waiting.rs`, Paykit spec 8.4, "Who paid"); deleted with the write that opens the record, or when the payment method states that another sender paid; never restored, so a restored app asks its user again | |
 //! | `dt/<event ID>` | a duty event the SDK has taken (`stored.rs`), until it is acknowledged; never restored: a restore's events are taken again, which changes nothing, since a dropped entry's time is already in its sender's mark | |
 //! | `dv/<record key>` | the pause mark of a record the app has seen divergent: paused until the user confirms, or the write the user confirmed over, with the write a credit's refusal showed it at and the write a credit's confirmation was given over, which is always the write that showing names, at or before the plain confirmation: any other stored state reads as a corrupt store (`divergent.rs`); a restore installs it paused, neither shown nor confirmed for a credit | |
 //! | `dw/<record key>/<role>/<sender>/<msg_id>` | a received message, by its sender and `msg_id`, whose write over a divergent record waits for the user's confirmation, or for the messages kept over the record before it, to write into its record later, in the order its inbox accepted them (by acceptance time, then the feed `seq` its entry was read at, as the kept replies are, never by `msg_id`), a receipt over a payer record that doesn't read included, written once the record also reads, and one kept in `pr/` whose record read paused; never one from anyone but the counterparty of a record that reads; given up at its 30 days, also one that no longer points to its record (`divergent.rs`) | |
@@ -1023,17 +1022,6 @@ impl Stored for crate::extensions::ExtensionMessage {
             {
                 Ok(())
             }
-            _ => corrupt(),
-        }
-    }
-}
-
-impl sealed::Sealed for crate::waiting::PayerPick {}
-
-impl Stored for crate::waiting::PayerPick {
-    fn bind(&self, _: &str, family: &StateKey, _: &Binder<'_>) -> Result<()> {
-        match family {
-            StateKey::PayerPick(_) => Ok(()),
             _ => corrupt(),
         }
     }
@@ -3216,11 +3204,6 @@ pub(crate) mod key {
         format!("{OPENING_BATCHES}{}/{msg_id}", b64(sender))
     }
 
-    pub(crate) const PAYER_PICKS: &str = "wp/";
-    pub(crate) fn payer_pick(record: &[u8; 32]) -> String {
-        format!("{PAYER_PICKS}{}", b64(record))
-    }
-
     /// The earliest cancellation under this signing certificate for the payer's request record (Paykit spec 8.1, Messages that cross).
     pub(crate) fn kept_cancellation(
         record_key: &[u8; 32],
@@ -3453,8 +3436,6 @@ pub(crate) enum StateKey {
     Denied,
     /// `bk/<pubky>`: this app's block or unblock of `pubky` kept unanswered.
     OwnBlock([u8; 32]),
-    /// `wp/<record key>`: the user's pick of who paid a payment without a request.
-    PayerPick([u8; 32]),
     /// `ob/<sender>/<msg_id>`: the receipt batch that opens a record with that proof.
     OpeningBatch {
         sender: [u8; 32],
@@ -3797,7 +3778,6 @@ impl StateKey {
                         }
                     }
                     "bk" => Self::OwnBlock(b64_32(rest)?),
-                    "wp" => Self::PayerPick(b64_32(rest)?),
                     "ob" => {
                         let (sender, id) = rest.split_once('/')?;
                         Self::OpeningBatch {
@@ -5161,7 +5141,6 @@ mod tests {
             (key::FLAGGED_BEHIND.into(), StateKey::FlaggedBehind),
             (key::DENIED.into(), StateKey::Denied),
             (key::own_block(&pubky), StateKey::OwnBlock(pubky)),
-            (key::payer_pick(&pubky), StateKey::PayerPick(pubky)),
             (
                 key::opening_batch(&pubky, id),
                 StateKey::OpeningBatch {
