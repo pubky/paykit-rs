@@ -8,8 +8,8 @@ use super::{
     TestResult,
 };
 use crate::{
-    BackupDevice, EndpointSupport, HomeserverError, WalletEnrollment, WalletError,
-    WalletHomeserver, WalletHost, WalletScopes,
+    EndpointSupport, HomeserverError, WalletEnrollment, WalletError, WalletHomeserver, WalletHost,
+    WalletScopes,
 };
 use pubky_dispatch_client::{
     app::{HomeserverReader, HomeserverWriter},
@@ -291,9 +291,7 @@ async fn self_enrollment_with_swap_joins_and_reloads(world: &World) -> TestResul
     let restored_dir = tempfile::tempdir()?;
     let restored_account = Arc::new(Account::open(restored_dir.path(), world.clock().clone()));
     let restored_host = host(world, restored_dir.path(), restored_account);
-    let restored = restored_host
-        .restore(app_id.clone(), backup, BackupDevice::InPossession)
-        .await?;
+    let restored = restored_host.restore(app_id.clone(), backup).await?;
     let (scopes, swap_registered) = restored
         .with_wallet(|app| {
             Box::pin(async move {

@@ -6,10 +6,7 @@ use super::{
     refusal::categorized,
     wallet::{enrolled_payer, run},
 };
-use crate::{
-    ApnsEnv, BackupDevice, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData,
-    WalletPushRelay,
-};
+use crate::{ApnsEnv, DeliveryEvent, NativeWallet, PushPlatform, WalletEventData, WalletPushRelay};
 use pubky_dispatch_client::app::MAX_DEVICE_TOKEN_BYTES;
 use pubky_dispatch_client::transport::{
     BoxFuture, FirstSend, Header, Request, Response, Transport, TransportError,
@@ -194,9 +191,7 @@ async fn restored_pushing_wallet(
     let scripted = ScriptedRelay::over(host.transport.clone());
     let mut relayed = (*host).clone();
     relayed.transport = scripted.clone();
-    let restored = relayed
-        .restore(app_id, backup, BackupDevice::InPossession)
-        .await?;
+    let restored = relayed.restore(app_id, backup).await?;
     assert!(restored.restore_state().await?.cursor.is_none());
     Ok((restored, scripted))
 }

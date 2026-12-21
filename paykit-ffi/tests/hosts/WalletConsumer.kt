@@ -36,8 +36,6 @@ internal class EnrollmentStore : WalletStore {
         }
     }
 
-    @Synchronized fun untouched() = rows.isEmpty() && acquisitions == 0
-    private var acquisitions = 0
     private val owners = mutableMapOf<String, ByteArray>()
     private val rows = mutableMapOf<Pair<String, String>, ByteArray>()
     private var failingRead: String? = null
@@ -72,7 +70,6 @@ internal class EnrollmentStore : WalletStore {
             .take(limit.toLong().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).toList()
 
     @Synchronized override fun acquire(namespace: String, owner: ByteArray): Boolean {
-        acquisitions++
         return owners.putIfAbsent(namespace, owner.copyOf()) == null
     }
 

@@ -479,7 +479,7 @@ fn test_doubtful_attempt_resolves_its_original_claim_until_expiry() {
 /// provider loss: the new service holds no claim for it, so only the journal entry's own
 /// handle can carry the user's answer (Paykit spec 7.2, 7.3).
 async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> TestResult {
-    use crate::{BackupDevice, PaymentOptions, PaymentStage};
+    use crate::{PaymentOptions, PaymentStage};
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
     use std::sync::atomic::Ordering;
     let root = tempfile::tempdir()?;
@@ -550,7 +550,7 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
     account.lookup_pending.store(true, Ordering::SeqCst);
     let other = tempfile::tempdir()?;
     let host = super::wallet::host(world, other.path(), account.clone());
-    let restored = host.restore(id, backup, BackupDevice::InPossession).await?;
+    let restored = host.restore(id, backup).await?;
     receive(&restored, opening.generation()).await?;
     reconcile(&restored).await?;
     let entries = restored.payments().await?;
@@ -592,7 +592,7 @@ async fn restored_handoff(world: &World, resolution: ConfirmedResolution) -> Tes
 /// host, or after that window, where the host's lookup answers; the window is set by the test,
 /// not by how long the steps take.
 async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult {
-    use crate::{BackupDevice, PaymentDecision, PaymentOptions, PaymentOutcome, PaymentStage};
+    use crate::{PaymentDecision, PaymentOptions, PaymentOutcome, PaymentStage};
     use paykit_lib::{PaymentEndpointIdentifier, PaymentEndpointPayload};
     use std::sync::atomic::Ordering;
     let root = tempfile::tempdir()?;
@@ -632,9 +632,7 @@ async fn late_answer_after_restore(world: &World, in_flight: bool) -> TestResult
     flights.set_in_flight(&attempt_id, in_flight);
     let backup = wallet.backup().await?;
     wallet.shutdown().await?;
-    let restored = host
-        .restore(id.clone(), backup, BackupDevice::InPossession)
-        .await?;
+    let restored = host.restore(id.clone(), backup).await?;
     let lookups_before = account.lookups.load(Ordering::SeqCst);
     reconcile(&restored).await?;
     let lookups = account.lookups.load(Ordering::SeqCst) - lookups_before;

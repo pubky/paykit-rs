@@ -904,7 +904,7 @@ The Kotlin and Swift wallet bindings run every wallet call on their own runtime 
 
 ### Restoring a backup
 
-Before restoring, ask who has the device the backup came from (`WalletHost::restore` takes the answer). If it may be lost or stolen, revoke its app and enroll a new one instead.
+The restore asks nothing about the previous device; when the user says that device is lost or stolen, the host doesn't restore but has the signer revoke that app and approve a new one.
 
 After `Paykit::restore`, call `receive`, or `Paykit::read_first_after_restore`, before using the Dispatch App directly, as for a push registration; Paykit's own outgoing calls make that first read themselves. `App::restore_held_cursor` gives the first read's verdict once a page settles it: `Clean` releases this restore's hold, though the hold of an earlier restore that wasn't clean, or of a missed feed item, can remain, and a later page found `Ahead` ends the verdict; `Ahead` and `Unknown` keep open requests on hold until the user confirms each, or evidence shows it ended. Run `reconcile` and show its report: each outcome it resolved, the obligations in doubt, and whether payer obligations were skipped because the certificate lacks `paykit_pay`. After the user has seen it, call `end_reconcile` (`endConfirmedReconciliation` in the wallet bindings); an open restore question must be answered first. When payer obligations were skipped, payments still wait for a reconcile by an app holding `paykit_pay`.
 
