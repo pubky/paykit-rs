@@ -51,6 +51,9 @@ pub(crate) enum SettlementCredit {
     SameOccurrence,
     AlreadyCredited,
     Write(Box<SettlementWrite>),
+    /// A payment without a request whose credit can't be made with its mark now: nothing is
+    /// credited and nothing raised, as it is never credited by hand (Paykit spec 8.1 step 4).
+    Uncredited,
 }
 
 /// A record accepted as the current value of a settlement bucket.
@@ -182,6 +185,14 @@ impl Paykit {
             }
             CreditDecision::Marked(_) => return Ok(SettlementCredit::AlreadyCredited),
             CreditDecision::Credit { bucket, .. } => Some(bucket),
+            CreditDecision::Full if kind == OccurrenceKind::PaymentWithoutRequest => {
+                return Ok(SettlementCredit::Uncredited)
+            }
+            CreditDecision::NeedsUser | CreditDecision::Lost
+                if kind == OccurrenceKind::PaymentWithoutRequest =>
+            {
+                return Ok(SettlementCredit::Uncredited)
+            }
             CreditDecision::Full => {
                 self.raise_settlement_notice(SettlementSubject::Bucket(number), payer)
                     .await?;

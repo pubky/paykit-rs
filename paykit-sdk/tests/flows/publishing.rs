@@ -4202,3 +4202,104 @@ async fn test_publication_without_the_request_scope_names_the_scope() {
         "{refused:?}"
     );
 }
+
+/// How alice's standing reads in bob's shop when her payment without a request arrives
+/// ([`proof_with_no_stated_payer`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Standing {
+    Admitted,
+    Blocked,
+    Flagged,
+    ListsUnknown,
+}
+
+/// Bob's shop, whose payment method declares that it can't state who paid, publishes a list
+/// to alice whose arrival it can't tell; alice pays from it without a request, and the
+/// shop receives her proof with her standing as `standing`. Returns whether the proof was
+/// taken as the list's arrival, after checking that nothing is kept of the proof: no
+/// record, kept reply, stored entry, receipt or notice (Paykit spec 8.4, "Who paid").
+async fn proof_with_no_stated_payer(standing: Standing) -> bool {
+    use pubky_dispatch_client::testing::Fault;
+    use std::sync::Arc;
+
+    let w = World::new();
+    w.rail.declare_no_payer(true);
+    let mut buyer = w.wallet("wallet").await;
+    let payer = buyer.identity();
+    let lists = Arc::new(crate::common::ListsStore::default());
+    let mut shop = w
+        .join_with(
+            &w.bob,
+            "shop",
+            paykit_sdk::AppScopes::new()
+                .request()
+                .manage_contacts()
+                .build()
+                .unwrap(),
+            paykit_sdk::PaykitConfig::default(),
+            Arc::clone(&lists) as Arc<dyn pubky_dispatch_client::store::StateStore>,
+        )
+        .await;
+    shop.app_mut().invite(&payer).await.unwrap();
+    shop.set_list_endpoints(offered("lno1first")).await.unwrap();
+    w.alice.dispatch().fail_next(Fault::LoseAnswer {
+        path: "/inbox".into(),
+    });
+    shop.publish_list_to(payer).await.unwrap();
+    let key = shop.app().record_key(&target(&shop, &payer, 1)).unwrap();
+    let held = shop.app().shared_record(&key).await.unwrap().unwrap();
+    let list = ListPublicationRecord::read(held.content.value().unwrap()).unwrap();
+    assert!(shop
+        .app_mut()
+        .withdraw_message("paykit", &list.msg_id)
+        .await
+        .unwrap());
+    shop.receive(None).await.unwrap();
+    unknown_shown(shop.publish_list_to(payer).await.unwrap_err());
+    buyer.receive(None).await.unwrap();
+    assert!(pays(&w, &mut buyer).await);
+    match standing {
+        Standing::Admitted => {}
+        Standing::Blocked => shop.block(&payer).await.unwrap(),
+        Standing::Flagged => lists.flag(&payer),
+        Standing::ListsUnknown => lists.lists_unknown(true),
+    }
+    let notices = shop.notices().await.unwrap();
+    let _ = shop.receive(None).await;
+    for prefix in ["pr/", "se/", "rc/", "ob/", "hw/"] {
+        let kept = shop.app().protocol_scan("paykit", prefix.as_bytes()).await;
+        assert!(kept.unwrap().is_empty(), "{standing:?}: {prefix}");
+    }
+    assert!(shop
+        .app()
+        .records_of(paykit_lib::collections::Collection::PayeeActivity.name())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(shop.waiting_proofs().await.unwrap().is_empty());
+    assert!(shop.retained_payee_receipts().await.unwrap().is_empty());
+    // No notice is raised: only the list's own may go.
+    let after = shop.notices().await.unwrap();
+    assert!(
+        after.iter().all(|n| notices.contains(n)),
+        "{standing:?}: {after:?}"
+    );
+    list_notices(&shop).await.is_empty()
+}
+
+#[tokio::test]
+async fn test_publication_proof_with_no_stated_payer_keeps_nothing_but_shows_the_arrival() {
+    // A method that doesn't state who paid leaves the payer unknown: nothing is kept of the
+    // proof. Its sender admitted under a known copy of the lists, the list version it names
+    // still shows that the list arrived (Paykit spec 8.4, "Who paid"; 9).
+    assert!(proof_with_no_stated_payer(Standing::Admitted).await);
+}
+
+#[tokio::test]
+async fn test_publication_proof_with_no_stated_payer_from_a_held_sender_shows_nothing() {
+    // Its sender blocked or flagged, or the copy of the lists not known, the proof kept
+    // nothing of shows nothing either (Paykit spec 8.4, "Who paid"; 9).
+    for standing in [Standing::Blocked, Standing::Flagged, Standing::ListsUnknown] {
+        assert!(!proof_with_no_stated_payer(standing).await, "{standing:?}");
+    }
+}

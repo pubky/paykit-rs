@@ -242,6 +242,7 @@ pub(crate) fn effect(
     continuity: crate::loss::Continuity,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
+    states_payer: bool,
 ) -> Result<(), Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -333,6 +334,7 @@ pub(crate) fn effect(
                 continuity.recovery_from,
                 settlement,
                 not_named_now,
+                states_payer,
             )?;
         }
         Body::PaymentRequestCancellation(_) => {
@@ -361,6 +363,7 @@ pub(crate) fn effect(
                         continuity.recovery_from,
                         settlement,
                         not_named_now,
+                        states_payer,
                     )?;
                 }
                 return Ok(());
@@ -397,6 +400,7 @@ pub(crate) fn effect(
                             continuity.recovery_from,
                             settlement,
                             not_named_now,
+                            states_payer,
                         )?;
                     }
                     return Ok(());
@@ -1881,6 +1885,9 @@ fn keeps_stored_of(
 /// A payer's acceptance, rejection, cancellation or proof, at the payee (Paykit spec 3.4,
 /// 6, 8.4). Returns whether it is about a record of this app's: a request it holds, or a
 /// payment without a request.
+// The step's inputs and what the method answers or declares for its proof, each its own
+// value, as `effect` passes them.
+#[allow(clippy::too_many_arguments)]
 fn payer_reply(
     cx: &mut ReceiveContext<'_>,
     stored: &StoredMessage,
@@ -1889,6 +1896,7 @@ fn payer_reply(
     recovery_from: Option<u64>,
     settlement: Settlement<'_>,
     not_named_now: NotNamedNow<'_>,
+    states_payer: bool,
 ) -> Result<bool, Fail> {
     let seq = position.seq;
     let sender = stored.sender();
@@ -1998,6 +2006,17 @@ fn payer_reply(
             let Body::PaymentProof(proof) = stored.body() else {
                 return Ok(false);
             };
+            // A method that doesn't state who paid leaves its payer unknown: nothing is kept
+            // of the proof, at once, before its record, its sender's standing or the method
+            // is asked, and no notice is raised. It shows which list version its sender held
+            // only while the lists copy is known and its sender neither blocked nor flagged
+            // (Paykit spec 8.4, "Who paid"; 9).
+            if !states_payer {
+                if sender_admitted(cx, &sender, scopes)? == Some(true) {
+                    crate::publish::answers::note_proof(cx, stored, proof)?;
+                }
+                return Ok(true);
+            }
             let Some(settled) = settlement(&proof.payment_endpoint_identifier, &proof.proof) else {
                 // The method can't say now which settlement it names: the proof is kept as a
                 // reply before its record all the same, under no record key yet, as new state
@@ -3295,11 +3314,7 @@ pub(crate) fn make_room_for_reply(
             Err(AppError::Refused(ClientRefusal::Usage(_))) => {}
             Err(error) => return Err(error.into()),
         }
-        let pick = state::cx_get::<crate::waiting::PayerPick>(cx, &key::payer_pick(&gone.record))?;
-        let now = cx.highest_service_time().unwrap_or(0);
-        for write in evicted_reply_writes(gone, pick.as_ref(), now).map_err(|_| Fail::corrupt())? {
-            keep_local(cx, write);
-        }
+        keep_local(cx, evicted_reply_write(gone));
         marks.push((gone.sender, (gone.at.0, gone.at.0)));
     }
     if drops.arriving_dropped {
@@ -3310,32 +3325,15 @@ pub(crate) fn make_room_for_reply(
     mark_dropped(cx, marks)
 }
 
-/// The local writes that evict `gone`, a kept reply dropped for the bounds, with what hangs
-/// on it: its copy (`pr/`), and the user's pick of who paid (`wp/<record>`) when `pick`, the
-/// record's, names it, so a re-sent copy of the same sender and message ID is never taken
-/// as picked, with the host's notice that the pick ended, told at `now`, in the same writes
-/// (Paykit spec 8.1, "Replies before their record"; 8.4, "Who paid"; 9). The one eviction
-/// both the receive step's admission ([`make_room_for_reply`]) and the trim after a read
+/// The local write that evicts `gone`, a kept reply dropped for the bounds: the delete of its
+/// copy (`pr/`) (Paykit spec 8.1, "Replies before their record"; 9). The one eviction both
+/// the receive step's admission ([`make_room_for_reply`]) and the trim after a read
 /// (`Paykit::keep_replies_in_bounds`) commit with the processed pair forgotten.
-pub(crate) fn evicted_reply_writes(
-    gone: &PoolEntry,
-    pick: Option<&crate::waiting::PayerPick>,
-    now: u64,
-) -> crate::error::Result<Vec<LocalWrite>> {
+pub(crate) fn evicted_reply_write(gone: &PoolEntry) -> LocalWrite {
     let kept_key = &gone.key;
-    let mut writes = vec![LocalWrite::Delete {
+    LocalWrite::Delete {
         key: kept_key.as_bytes().to_vec(),
-    }];
-    // A proof with no record yet is in no pick: a pick is of a record.
-    let pick = pick.filter(|_| !no_record_yet(&gone.record));
-    if let Some(pick) = pick.filter(|pick| pick.names(gone.sender, &gone.msg_id)) {
-        writes.push(LocalWrite::Delete {
-            key: key::payer_pick(&gone.record).into_bytes(),
-        });
-        let (at, notice) = crate::waiting::pick_ended_notice(&gone.record, pick, now);
-        writes.push(state::local_put(&at, &notice)?);
     }
-    Ok(writes)
 }
 
 /// One kept reply as the bounds on kept replies count it ([`pool_drops`]), read by whichever
@@ -3384,9 +3382,8 @@ pub(crate) struct PoolDrops {
 /// most, a tie going against the lower identity: "Past a sender's 64, the app drops that
 /// sender's reply accepted earliest; past 128 in all, the reply accepted earliest of the
 /// sender identity that holds the most such replies" (Paykit spec 8.1, "Replies before their
-/// record"). A reply the user's pick names is a reply like any other here, and nothing local
-/// changes the order: its eviction ends the pick, the host told in the same commit, and the
-/// sender is asked to send again. As many go as bring the pool within
+/// record"). Nothing local changes the order: the sender of a reply evicted is asked to
+/// send again. As many go as bring the pool within
 /// both, so a pool left over them, as by an exemption that ended, comes back within them.
 /// `None` when nothing goes or `arriving` is a first answer outside the pool;
 /// [`Fail::AwaitAdmission`] when the reply that must go can't be told apart now. Admission
@@ -3532,7 +3529,7 @@ pub(crate) enum OpeningMarker {
 /// Which proof can open a record is the judgement of the pass over the waiting proofs
 /// ([`Paykit::open_waiting_proofs`]), which runs after each read, never before it: a proof
 /// it found able to open opened then, so the only one still kept that will open is the one
-/// whose opening batch the client keeps. Any other proof counts, a picked one included, in
+/// whose opening batch the client keeps. Any other proof counts, in
 /// the order of [`pool_drops`]. A later write to a record
 /// already open counts too, as it updates it. Neither view asks the method, nor the client
 /// about the batch, so a marker that names one counts as kept.
@@ -4131,9 +4128,6 @@ impl Paykit {
             held.push((kept.order()?, rest, kept));
         }
         held.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        // A proof of a payment without a request given up below may leave its record waiting
-        // for nothing: its pick and the notice asking for one go then (Paykit spec 8.4).
-        let mut gave_up_proof = false;
         for (order, rest, kept) in held {
             // Read bound to its key, as a restore reads it: a message that fails it is a
             // corrupt store, so the receive fails rather than drop, give up or place it.
@@ -4218,7 +4212,6 @@ impl Paykit {
                                             self.app.shared_record(&record).await?.as_ref(),
                                         )))
                             {
-                                gave_up_proof = true;
                                 self.give_up(&kept_key, &reply).await?;
                             }
                             continue;
@@ -4242,7 +4235,6 @@ impl Paykit {
                         .await?
                 {
                     let end = if unrequested {
-                        gave_up_proof = true;
                         crate::stored::KeptEnd::GivenUp(crate::notices::GivenUpOrigin::KeptReply)
                     } else {
                         crate::stored::KeptEnd::Retired
@@ -4359,13 +4351,8 @@ impl Paykit {
             if crate::stored::later_write(placed, accepted_at, self.service_time())
                 == crate::stored::LaterWrite::GiveUp
             {
-                gave_up_proof |= unrequested;
                 self.give_up(&kept_key, &reply).await?;
             }
-        }
-        if gave_up_proof {
-            let waiting = self.waiting().await?;
-            self.clear_stale_picks(&waiting).await?;
         }
         Ok(())
     }
@@ -5477,45 +5464,6 @@ mod tests {
 
     /// A kept reply from `sender` accepted at `at`, for `record`, an Allowance answer of a
     /// held proposal when `answers`.
-    #[test]
-    fn test_kept_replies_eviction_takes_the_pick_naming_the_reply() {
-        // An evicted reply goes with the pick that names it and the notice that the pick
-        // ended, in the same writes, and leaves a pick of another proof of its record alone
-        // (Paykit spec 8.4, "Who paid").
-        let gone = entry(1, 10, 7, false);
-        let pick_key = key::payer_pick(&[7; 32]).into_bytes();
-        let keys = |writes: Vec<LocalWrite>| -> Vec<Vec<u8>> {
-            writes
-                .into_iter()
-                .map(|w| match w {
-                    LocalWrite::Delete { key } | LocalWrite::Put { key, .. } => key,
-                    other => panic!("{other:?}"),
-                })
-                .collect()
-        };
-        let naming = crate::waiting::PayerPick {
-            sender: [1; 32],
-            msg_id: "1-10".into(),
-            proof: [9; 32],
-        };
-        let (ended, _) = crate::waiting::pick_ended_notice(&[7; 32], &naming, 5);
-        assert_eq!(
-            keys(evicted_reply_writes(&gone, Some(&naming), 5).unwrap()),
-            vec![gone.key.as_bytes().to_vec(), pick_key, ended.into_bytes()]
-        );
-        let other = crate::waiting::PayerPick {
-            sender: [2; 32],
-            msg_id: "1-10".into(),
-            proof: [9; 32],
-        };
-        for pick in [None, Some(&other)] {
-            assert_eq!(
-                keys(evicted_reply_writes(&gone, pick, 5).unwrap()),
-                vec![gone.key.as_bytes().to_vec()]
-            );
-        }
-    }
-
     fn entry(sender: u8, at: u64, record: u8, answers: bool) -> PoolEntry {
         PoolEntry {
             key: format!("pr/{sender}/{at}"),

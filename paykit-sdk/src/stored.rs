@@ -1190,16 +1190,15 @@ impl Paykit {
                         } else {
                             creates
                         };
-                        // The write that opens the record ends its pick, telling the host
-                        // when it named another proof (Paykit spec 8.4, "Who paid").
-                        let mut locals = Tx::default();
-                        if let Some(settlement) = &opening {
-                            let record = self.activity_key(&target)?;
-                            Box::pin(self.end_pick(&mut locals, &record, &stored, settlement))
-                                .await?;
-                        }
-                        self.place_note(&target, role, creates, stored.clone(), order, locals)
-                            .await?
+                        self.place_note(
+                            &target,
+                            role,
+                            creates,
+                            stored.clone(),
+                            order,
+                            Tx::default(),
+                        )
+                        .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -1649,14 +1648,12 @@ impl Paykit {
     /// which waits on it as the step does, and the other senders' drops go on; a drop whose
     /// recovery state wouldn't fit stops it there. Run after the receive's pass that opens
     /// and places what it can ([`Paykit::place_kept_replies`]), so no reply that could go
-    /// into its record in this receive is dropped for the bounds. Returns whether any reply
-    /// went.
+    /// into its record in this receive is dropped for the bounds.
     ///
     /// # Errors
     ///
     /// A store failure, or a kept reply that doesn't read.
-    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<bool> {
-        let mut trimmed = false;
+    pub(crate) async fn keep_replies_in_bounds(&mut self) -> Result<()> {
         // Senders whose next drop the client refused now: left for the next admission.
         let mut refused = std::collections::BTreeSet::<[u8; 32]>::new();
         loop {
@@ -1664,7 +1661,7 @@ impl Paykit {
             let pool = self.local_scan::<KeptMessage>(key::KEPT_REPLIES).await?;
             // No pool this small stands over either bound.
             if pool.len() <= crate::receive::MAX_KEPT_REPLIES_PER_SENDER {
-                return Ok(trimmed);
+                return Ok(());
             }
             let mut entries = Vec::with_capacity(pool.len());
             for (rest, kept) in pool {
@@ -1697,7 +1694,7 @@ impl Paykit {
                 self.app.received_order(a, b)
             }) {
                 Ok(Some(drops)) => drops,
-                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(trimmed),
+                Ok(None) | Err(crate::receive::Fail::AwaitAdmission) => return Ok(()),
                 Err(_) => return Err(PaykitError::corrupt()),
             };
             let Some(gone) = drops
@@ -1706,7 +1703,7 @@ impl Paykit {
                 .filter_map(|index| entries.get(*index))
                 .find(|entry| !refused.contains(&entry.sender))
             else {
-                return Ok(trimmed);
+                return Ok(());
             };
             let marks = self
                 .local_scan::<crate::marks::DropMark>(crate::marks::MarkFamily::Replies.prefix())
@@ -1724,17 +1721,10 @@ impl Paykit {
                 self.service_time().unwrap_or(0),
             )?
             else {
-                return Ok(trimmed);
+                return Ok(());
             };
             writes.extend(retiring);
-            let pick = self
-                .local_get::<crate::waiting::PayerPick>(&key::payer_pick(&gone.record))
-                .await?;
-            writes.extend(crate::receive::evicted_reply_writes(
-                gone,
-                pick.as_ref(),
-                self.service_time().unwrap_or(0),
-            )?);
+            writes.push(crate::receive::evicted_reply_write(gone));
             match self
                 .app
                 .forget_processed(
@@ -1745,7 +1735,7 @@ impl Paykit {
                 )
                 .await
             {
-                Ok(_) => trimmed = true,
+                Ok(_) => {}
                 Err(AppError::Refused(ClientRefusal::NotNow(_))) => {
                     refused.insert(gone.sender);
                 }
@@ -1984,7 +1974,7 @@ impl Paykit {
                 // holds its credit (`ch/`): the message is one for the record it saw, written
                 // nowhere, as the receive step decides it (Paykit spec 8.1, "Records not
                 // listed yet"; `receive::place`). The local writes the caller staged with it,
-                // a kept copy's drop and a pick's end among them, go all the same.
+                // a kept copy's drop among them, go all the same.
                 if content.is_some()
                     && (self.app.record_seen(&key).await?.is_some()
                         || (target.side.side() == paykit_lib::records::ActivitySide::Payee
@@ -2408,11 +2398,10 @@ pub(crate) mod tests {
             (("receive.rs", "file_unnamed_proof"), 1),
             // Dropped for a bound, as never processed: its pair forgotten in the same
             // commit, so its sender is asked again (Paykit spec 9, Messages dropped for a
-            // bound); not a give-up. One eviction, with the pick naming the reply, serves the
-            // receive step's admission (`make_room_for_reply`) and the trim outside it
-            // (`keep_replies_in_bounds`), whose delete, mark and forgetting go in one client
-            // commit (`forget_processed`).
-            (("receive.rs", "evicted_reply_writes"), 1),
+            // bound); not a give-up. One eviction serves the receive step's admission
+            // (`make_room_for_reply`) and the trim outside it (`keep_replies_in_bounds`), whose
+            // delete, mark and forgetting go in one client commit (`forget_processed`).
+            (("receive.rs", "evicted_reply_write"), 1),
             (("divergent.rs", "step_keep"), 1),
             // Cleanup of a note whose entry is done: placed, or released by the client as a
             // duplicate of one it processed.

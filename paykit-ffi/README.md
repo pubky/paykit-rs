@@ -167,6 +167,8 @@ Both calls can raise settlement notices, which `notices` lists and `acknowledgeN
 
 `PayeeRequest` doesn't say which side cancelled, and carries neither the request's Payment Reference nor its proposal expiry or payment deadline: keep them with the order. A request stays `Requested` after its proposal expiry, because a payment started before then can still be credited when the payment method dates it by the payment deadline, even when its proof arrives after that deadline. After a crash between `sendRequest` and storing its request hash, a record can be matched to its order only by payer, amount and label, among records whose `requestHash` is set and whose `recurring` matches the order. A payment without a request has no request hash and is never a candidate. Send the request again only after a `receive` since reopening that succeeded with `more` and `stopped` both false and reported no `KeptBatchesWaiting` event, and only while `payeeActivity` still shows no such record. The "Selling with a request" section of the [host guide](../docs/paykit-host-guide.md#selling-with-a-request) gives the rules for each of these.
 
+A payment without a request is credited only to a sender its payment method states paid it (Paykit spec 8.4, "Who paid"). A `PaymentMethod` through the bindings can't state who paid yet, so the wallet keeps nothing of a proof of a payment without a request: no record, receipt or notice, and the user is never asked who paid.
+
 ## Generate both languages
 
 From the workspace root, build the generator and native library from this same checkout. Set `OUT` to a scratch directory. The commands below use the standard Cargo target directory. Substitute your configured target directory when it differs.

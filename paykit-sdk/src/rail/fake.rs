@@ -179,7 +179,8 @@ impl FakeRail {
     }
 
     /// Whether the rail declares it can't state who paid (`states_payer` false), as every
-    /// method through the bindings does: the user's pick is then the only way to say.
+    /// method through the bindings does: the app then keeps nothing of a proof of a payment
+    /// without a request.
     pub fn declare_no_payer(&self, no_payer: bool) {
         self.lock().declares_no_payer = no_payer;
     }
@@ -259,7 +260,7 @@ impl FakeRail {
         }
     }
 
-    /// Whether the rail states no sender as who paid, for a payment no
+    /// Whether the rail states that no sender paid, for a payment no
     /// [`FakeRail::state_payer`] names. By default it states the sender of any proof of a
     /// payment it confirms.
     pub fn state_no_payer(&self, none: bool) {
