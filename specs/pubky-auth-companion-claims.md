@@ -41,9 +41,9 @@ The URL must also contain one valid 32-byte base64url-no-pad `secret` and one
 absolute HTTP(S) `relay` URL. Duplicate, missing, empty, or mismatched values
 are invalid.
 
-Pubky Dispatch app approvals and renewals use the separate signer flow
-below. The generic helper's unsigned payload, capability selection and
-signup steps do not apply to them.
+Pubky Dispatch app approvals and renewals delivered through a Pubky Auth
+inbox use the separate signer flow below. The generic helper's unsigned
+payload, capability selection and signup steps do not apply to them.
 
 ## Request-Bound Signature
 
@@ -90,24 +90,30 @@ the claim-specific channel identifier.
 
 ## Dispatch app approvals
 
-For enrollment and renewal, use the [Dispatch app request][request],
-[signed approval][approval] and [inbox delivery rules][inbox]. The Dispatch
-client provides the inbox operations. The host handles consent, signer
-state, grant issuance, storage and retries. Never send a signed approval
-through the generic helper or sign it again.
+For enrollment or renewal through a Pubky Auth inbox, use the
+[Dispatch app request][request], [signed approval][approval] and
+[inbox delivery rules][inbox]. Self-enrollment and renewals over the
+Dispatch feed do not use this inbox.
 
-Before handoff, protect the pending auth state, including the client's
-proof-of-possession key, and the approval link. The [SDK](paykit-sdk.md#pubkysessionprovider)
-and [bindings](paykit-sdk-bindings.md#pubky-session-binding-shape) treat
-the grant as one-shot. Save the authenticated issuer and usable session
-or credential immediately. Losing a consumed grant before that save
-requires a new sign-in. Missing pieces do not. Read them again with the
-saved link while the relay retains them. Delete pending auth state on
-completion, expiry or abandonment.
+The Dispatch client provides the inbox operations. The host handles
+consent, signer state, grant issuance, storage and retries. Never send a
+signed approval through the generic helper or sign it again.
 
-For every enrollment and renewal, each app must verify the signed claim
-against the authenticated issuer and original request. Check the
-certificate, scopes and permissions under
+Before handoff, securely persist the complete pending auth state, including
+the client's proof-of-possession key. Save the approval link separately
+in protected storage so it survives grant completion and app restarts.
+
+The [SDK](paykit-sdk.md#pubkysessionprovider) and
+[bindings](paykit-sdk-bindings.md#pubky-session-binding-shape) treat the
+grant as one-shot. Save the authenticated issuer and usable session or
+credential immediately. Delete pending auth state on grant completion,
+expiry or abandonment. Losing a consumed grant before saving the session
+or credential requires a new sign-in. Missing pieces do not. Read them
+again with the saved link while the relay retains them.
+
+For every enrollment or renewal delivered through this inbox, each app
+must verify the signed claim against the authenticated issuer and original
+request. Check the certificate, scopes and permissions under
 [Paykit spec 3.2](v0.2/spec.md#32-dispatch-permissions). Durably accept
 the approval before acknowledging it.
 
@@ -117,14 +123,14 @@ the same enrollment reference, authenticated identity and signed claim
 to `WalletEnrollment::accept_approval`. Renewals and other apps use their
 own acceptance path.
 
-For both flows, the host records acceptance and the Dispatch delivery
+For each inbox delivery, the host records acceptance and the Dispatch
 receipt (`Delivery.receipt`) together in one protected, durable write
 bound to the original request and link. Only then start acknowledgment.
 If the wallet stops after `accept_approval` but before this write, it can
 reread the retained message and repeat that call with the same inputs.
 Losing the receipt does not undo acceptance. If an app cannot finish
-joining because the approval expired before acceptance, offer revocation
-and use fresh app keys for a new enrollment.
+joining because the inbox messages expired before acceptance, offer
+revocation and use fresh app keys for a new enrollment.
 
 After a deletion, the link alone may no longer recover the receipt. If
 acknowledgment fails, save the updated receipt and earliest retry time
