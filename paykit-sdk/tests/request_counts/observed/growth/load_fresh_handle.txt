@@ -13,8 +13,8 @@ axis: records
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
   store calls: 93 at N, 107 at 8N
-  entries read or scanned: 105 at N, 259 at 8N
-  store bytes scanned: 559668 at N, 1865332 at 8N
+  entries read or scanned: 106 at N, 260 at 8N
+  store bytes scanned: 559770 at N, 1865434 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -47,7 +47,7 @@ axis: records
     naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/: 1 at N, 1 at 8N; 20 at N, 34 at 8N; 18295 at N, 20745 at 8N
+    p/paykit/: 1 at N, 1 at 8N; 21 at N, 35 at 8N; 18397 at N, 20847 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -96,8 +96,8 @@ axis: messages
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
   store calls: 93 at N, 107 at 8N
-  entries read or scanned: 111 at N, 307 at 8N
-  store bytes scanned: 627492 at N, 2407540 at 8N
+  entries read or scanned: 112 at N, 308 at 8N
+  store bytes scanned: 627594 at N, 2407642 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -130,7 +130,7 @@ axis: messages
     naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/: 1 at N, 1 at 8N; 20 at N, 34 at 8N; 18295 at N, 20745 at 8N
+    p/paykit/: 1 at N, 1 at 8N; 21 at N, 35 at 8N; 18397 at N, 20847 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -179,8 +179,8 @@ axis: journal
   requests: 0 at N, 0 at 8N
   rounds: 0 at N, 0 at 8N
   store calls: 93 at N, 107 at 8N
-  entries read or scanned: 127 at N, 370 at 8N
-  store bytes scanned: 743638 at N, 3331373 at 8N
+  entries read or scanned: 128 at N, 371 at 8N
+  store bytes scanned: 743740 at N, 3331475 at 8N
   reads by key family (calls; entries; bytes):
     alarm: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     asked/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
@@ -213,7 +213,7 @@ axis: journal
     naming-part: 1 at N, 1 at 8N; 1 at N, 1 at 8N; 1488 at N, 1488 at 8N
     opq/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     out/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
-    p/paykit/: 1 at N, 1 at 8N; 26 at N, 82 at 8N; 34647 at N, 151615 at 8N
+    p/paykit/: 1 at N, 1 at 8N; 27 at N, 83 at 8N; 34749 at N, 151717 at 8N
     p/paykit/ae/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/ao/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
     p/paykit/bd/: 1 at N, 1 at 8N; 0 at N, 0 at 8N; 0 at N, 0 at 8N
