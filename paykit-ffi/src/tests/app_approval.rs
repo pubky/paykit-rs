@@ -7,12 +7,14 @@ use super::{
     wallet::{host, run},
 };
 use crate::{
-    AppPermission, AppReviewView, AppScope, AppStandingView, NativeWallet, StorageError,
-    WalletEnrollment, WalletError, WalletHost, WalletScopes,
+    read_app_request, AppPermission, AppReviewView, AppScope, AppStandingView, NativeWallet,
+    StorageError, WalletEnrollment, WalletError, WalletHost, WalletScopes,
 };
 use pubky_dispatch_client::{approval::ApprovalLink, testing::TestIdentity};
 use pubky_dispatch_core::{
-    enc::{b64, pubky_id},
+    enc::{b64, pubky_id, zbase32_encode},
+    keys::{AppKeys, IdentityKey},
+    labels,
     records::{app_record_path, AuthRequest},
 };
 use pubky_dispatch_harness::{parties::Asking, Backend, World};
@@ -32,7 +34,7 @@ const LABELLED: &[&str] = &[
 fn link(
     auth: &AuthRequest,
     signed: &[u8],
-    signer: Option<&TestIdentity>,
+    signer: Option<&IdentityKey>,
     origin: Option<&str>,
 ) -> TestResult<String> {
     let mut grant = format!(
@@ -43,7 +45,7 @@ fn link(
         b64(&auth.secret)
     );
     if let Some(signer) = signer {
-        grant.push_str(&format!("&spk={}", signer.key().id()));
+        grant.push_str(&format!("&spk={}", signer.id()));
     }
     Ok(ApprovalLink::attach(&grant, signed, origin).map_err(|_| "the link doesn't build")?)
 }
@@ -180,7 +182,7 @@ async fn review_shows_the_request(world: &World) -> TestResult {
     let signed = serde_json::to_vec(books.request.signed())?;
     let proposed = Some("https://elsewhere.payments.test");
     let review = own
-        .review(&link(&books.auth, &signed, Some(&own.id), proposed)?)
+        .review(&link(&books.auth, &signed, Some(own.id.key()), proposed)?)
         .await?;
     assert_eq!(review.app_id, books.keys.app_id_bytes());
     assert_eq!(review.client_id, books.auth.client_id);
@@ -249,7 +251,7 @@ async fn review_refuses(world: &World) -> TestResult {
     let books = asking(world, &own.id, "books", LABELLED, 21)?;
     let signed = serde_json::to_vec(books.request.signed())?;
     let other = world.identity("other")?;
-    assert!(refused(&link(&books.auth, &signed, Some(&other), None)?).await);
+    assert!(refused(&link(&books.auth, &signed, Some(other.key()), None)?).await);
     // The wallet's own request.
     assert!(refused(&own.own_link).await);
     // A scope no protocol of this signer knows; one of Paykit's without those it requires.
@@ -403,6 +405,57 @@ fn test_app_approval_lists_and_revokes_with_the_wallet_open() {
 #[test]
 fn test_app_approval_answers_only_on_the_identity_signer() {
     run(Backend::Scripted, only_the_signer_answers);
+}
+
+/// A request read from its link alone, with no identity key and no signer.
+#[test]
+fn test_app_request_reads_the_app_from_its_link() -> TestResult {
+    let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+    let scopes = ["paykit_request:books", "notes"];
+    let asking = Asking::for_scopes_with_paths(keys, &scopes, &[], [21; 32])?;
+    let signed = serde_json::to_vec(asking.request.signed())?;
+    let identity = IdentityKey::from_secret([5; 32]);
+    let request = read_app_request(link(&asking.auth, &signed, Some(&identity), None)?)?;
+    assert_eq!(request.app_id, asking.keys.app_id_bytes());
+    assert_eq!(request.client_id, asking.auth.client_id);
+    let (label, name) = ("books".to_owned(), "notes".to_owned());
+    assert_eq!(
+        request.scopes,
+        [AppScope::RequestLabel { label }, AppScope::Other { name }]
+    );
+    assert_eq!(request.expected_signer, Some(identity.public().to_vec()));
+    let unnamed = read_app_request(asking_link(&asking)?)?;
+    assert_eq!(unnamed.expected_signer, None);
+    Ok(())
+}
+
+#[test]
+fn test_app_request_refuses_another_sign_in_and_a_foreign_app_id() -> TestResult {
+    let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+    let asking = Asking::for_scopes_with_paths(keys, LABELLED, &[], [21; 32])?;
+    let whole = asking_link(&asking)?;
+    let request = b64(&serde_json::to_vec(asking.request.signed())?);
+    // The app's own key signs its request again, with the App ID given.
+    let signed_as = |app_id: [u8; 16]| -> TestResult<String> {
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&asking.request.signed().body_bytes()?)?;
+        body["app_id"] = zbase32_encode(&app_id).into();
+        let body = serde_json::to_vec(&body)?;
+        let signed = asking.keys.sign_doc(labels::sig::APP_REQUEST, &[], body);
+        Ok(whole.replace(&request, &b64(&serde_json::to_vec(&signed)?)))
+    };
+    read_app_request(signed_as(asking.keys.app_id_bytes())?)?;
+
+    let foreign = AppKeys::from_secrets([6; 32], [7; 32]).app_id_bytes();
+    let other_sign_in = whole.replace(&b64(&asking.auth.secret), &b64(&[22; 32]));
+    for link in [signed_as(foreign)?, other_sign_in] {
+        assert_ne!(link, whole);
+        assert!(matches!(
+            read_app_request(link),
+            Err(WalletError::InvalidInput { field }) if field == "sign-in link"
+        ));
+    }
+    Ok(())
 }
 
 #[test]

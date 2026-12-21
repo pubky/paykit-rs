@@ -61,8 +61,9 @@ pub enum AppScope {
     Swap,
     /// `swap_provide`: provide swaps (`specs/swap/spec.md` Section 2).
     SwapProvide,
-    /// A scope these bindings don't know, held by an app another signer approved. A review
-    /// never shows one: the signer refuses a request for it (Dispatch wire 3.9 step 1).
+    /// A scope these bindings don't know, asked for in a request or held by an app another
+    /// signer approved. A review never shows one: the signer refuses a request for it (Dispatch
+    /// wire 3.9 step 1).
     Other {
         /// The scope's name.
         name: String,
@@ -121,6 +122,49 @@ impl From<&Permission> for AppPermission {
             Permission::ReplyAdd => Self::ReplyAdd,
         }
     }
+}
+
+/// An app's request as its sign-in link carries it (Dispatch wire 3.9, 3.10.1).
+#[derive(Clone, uniffi::Record)]
+pub struct AppRequestView {
+    /// The 16-byte App ID, derived from the key that signed the request (Dispatch wire 3.1).
+    pub app_id: Vec<u8>,
+    /// UNVERIFIED: the client ID, a text the app chose for itself, as in
+    /// `AppReviewView::client_id`.
+    pub client_id: String,
+    /// The scopes asked for (Paykit spec 3.1), one no protocol here knows included.
+    pub scopes: Vec<AppScope>,
+    /// The 32-byte public key of the identity the link is made to, if it names one.
+    pub expected_signer: Option<Vec<u8>>,
+}
+
+/// Read which app asks to join in a sign-in link, without the identity key: for a wallet whose
+/// identity another app signs for, to recognize an app it knows by its App ID.
+///
+/// An answer proves that the holder of the App ID's key made this request for this sign-in
+/// (Dispatch wire 3.9 steps 1 and 2). It proves neither who shows the link nor what the app
+/// calls itself. It doesn't say what permissions the app would get, whether it is listed
+/// already or whether the request can be approved: only the identity's signer can, as
+/// `WalletHost::review_app` does where this wallet is the signer.
+///
+/// A link that doesn't read or verify is `InvalidInput`, field `sign-in link`. The link holds
+/// the sign-in secret: keep it out of logs.
+#[uniffi::export]
+pub fn read_app_request(link: String) -> Result<AppRequestView, WalletError> {
+    let link = parse_link(link)?;
+    let request = link.request().body();
+    Ok(AppRequestView {
+        app_id: request.app_id.into(),
+        client_id: request.client_id.clone(),
+        scopes: request.scopes.iter().map(AppScope::from).collect(),
+        expected_signer: link.expected_signer().map(|identity| identity.to_vec()),
+    })
+}
+
+/// The verified request of a sign-in link, whose text, which holds the secret, is wiped.
+fn parse_link(link: String) -> Result<ApprovalLink, WalletError> {
+    let link = Zeroizing::new(link);
+    ApprovalLink::parse(&link).map_err(|_| WalletError::invalid("sign-in link"))
 }
 
 /// What to show the user about an app that asks to join the identity (Dispatch spec 12.1 step
@@ -312,9 +356,9 @@ impl WalletHost {
         identity_secret: Vec<u8>,
         link: String,
     ) -> Result<Arc<ReviewedApp>, WalletError> {
-        let link = Zeroizing::new(link);
-        let keyring = own_keyring(identity_secret)?;
-        let link = ApprovalLink::parse(&link).map_err(|_| WalletError::invalid("sign-in link"))?;
+        // Both are taken before either is refused, so both secrets are wiped.
+        let (keyring, link) = (own_keyring(identity_secret), parse_link(link));
+        let (keyring, link) = (keyring?, link?);
         if link
             .expected_signer()
             .is_some_and(|named| *named != keyring.public_key())

@@ -945,6 +945,8 @@ A wallet that approved itself with `approveOwnEnrollment` or took over signing w
 - `apps(identitySecret)` lists the identity's apps, the wallet's own included, with their scopes, their certificates' expiry and their standing. The signer keeps no names: store the name the user knows an app by.
 - `revokeApp(identitySecret, appId)` removes an app for good. Show which app it is and that it can come back only with new keys, and call it once the user confirms. Then do what is left: revoke every Homeserver grant of the identity that names the returned `appRecordPath`, at once and whatever the `standing`, since the signer revokes no grant and the app can write there until then; and while the `standing` is `Revoking`, call it again later until it is `Removed`.
 
+Where another app signs for the identity, `readAppRequest(link)` still tells which app asks, by its App ID and with no identity secret, so the wallet can recognize one it knows; whether the request can be approved is for the identity's signer to say.
+
 `NotSigner` means this device doesn't sign for the identity: another app or device does, or the wallet hasn't approved itself yet. Send the user to where the identity signs; don't offer `restoreOwnSigner` for it. The wallet's own app is refused with `ApprovalRefused`, in a review and in a revocation.
 
 ### Thread stack for a Rust host
