@@ -233,14 +233,18 @@ impl NativeWallet {
     /// Paykit's part of reconcile mode with no confirmation when nothing is in doubt. Call it
     /// after each `receive` while a restore is unfinished:
     ///
-    /// - `Done`: Paykit's part is over; show nothing. Payments resume once every protocol
-    ///   the wallet runs has finished (a wallet that runs `swap` also calls
-    ///   [`Self::finish_swap_reconciliation`]).
-    /// - `Later`: the checks aren't done yet. Nothing ended; call again after a later
-    ///   `receive` and show nothing.
-    /// - `NeedsUser`: a payment in doubt, the restore question still open, or continuity that
-    ///   can't be verified. Show it as a reconciliation is shown today, then finish with the
-    ///   user's answer: [`Self::end_confirmed_reconciliation`].
+    /// - `Done`: Paykit's part is over; ask nothing. Payments resume once every protocol the
+    ///   wallet runs has finished (a wallet that runs `swap` also calls
+    ///   [`Self::finish_swap_reconciliation`]). Payments in doubt don't hold it: each stays
+    ///   "may have been paid" on its own row, held as before, and the user decides it there.
+    ///   The report it carries lists them, for information.
+    /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
+    ///   read to the end of the feed, the records still listing, or a provider loss's
+    ///   evidence upload. Nothing ended; call again after the next `receive`, show nothing.
+    /// - `NeedsUser`: the restore question, unverified continuity, a record sealed under a
+    ///   key not held, or checks the client says only the user's decision ends. Show it and
+    ///   answer it, always, with the confirmed end:
+    ///   [`Self::end_confirmed_reconciliation`].
     ///
     /// Transport, store and service failures stay errors, never `Later`.
     pub async fn finish_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
@@ -253,42 +257,38 @@ impl NativeWallet {
     /// Finish `swap` reconciliation by itself where nothing needs the user (`specs/swap/spec.md`
     /// Section 9.3; Dispatch spec 12.4). The host's own restore steps come first, as for
     /// [`Self::end_swap_reconciliation`]: it read `swap.swaps` and the swaps' claims and
-    /// marked uncertain any own attempt missing from its journal. The call then settles the
-    /// messages the restore held, as `end_swap_reconciliation` does, and ends `swap`'s part
-    /// of reconcile mode with no confirmation:
+    /// marked uncertain any own attempt missing from its journal. The call first judges the
+    /// state as `finish_reconciliation` does; only when nothing holds the end does it settle
+    /// the messages the restore held, as `end_swap_reconciliation` does, and end `swap`'s
+    /// part of reconcile mode with no confirmation:
     ///
     /// - `Done`: `swap`'s part is over; show nothing.
-    /// - `Later`: the restore's own checks, or a provider loss's evidence upload, aren't done
-    ///   yet. Nothing ended; call again after a later `receive`. What it settled of the held
-    ///   messages stays settled.
-    /// - `NeedsUser`: the restore question is open, or the continuity can't be verified; it
-    ///   carries no report. Finish with the user's answer: `end_swap_reconciliation`.
+    /// - `Later`: only this wallet's next reads are missing: the restore's first read, a
+    ///   read to the end of the feed, a listing, or a provider loss's evidence upload.
+    ///   Nothing changed; call again after the next `receive`.
+    /// - `NeedsUser`: the restore question, unverified continuity, the certificate lacking
+    ///   `swap` or its key, a `swap.swaps` record sealed under a key not held, or checks the
+    ///   client says only the user's decision ends. It carries no report. Nothing ended;
+    ///   answer it, always, with the confirmed end: `end_swap_reconciliation`.
     ///
     /// A wallet that doesn't run `swap` refuses it as invalid input.
     pub async fn finish_swap_reconciliation(&self) -> Result<ReconciliationFinish, WalletError> {
         self.with_wallet(move |app| {
             Box::pin(async move {
                 require_swap(app)?;
-                let guard = match swap_end_guard(app).await {
-                    Ok(guard) => guard,
-                    Err(error) => return swap_finish_refused(app, error),
-                };
-                match guard {
-                    SwapGuard::QuestionOpen => return Ok(swap_needs_user(app, true)),
-                    SwapGuard::UploadOwed => return Ok(ReconciliationFinish::Later),
-                    SwapGuard::Clear => {}
-                }
-                if let Err(error) = settle_swap_held(app).await {
-                    return swap_finish_refused(app, error);
-                }
-                match app
-                    .app_mut()
-                    .end_reconcile_for(swap_protocol::PROTOCOL)
-                    .await
+                // The one judge of every protocol's end, before the swap's steps change
+                // anything (Paykit spec 7.3; Dispatch spec 12.4).
+                if let Some(held) = app
+                    .protocol_reconcile_held("swap", swap_protocol::collection::SWAPS)
+                    .await?
                 {
-                    Ok(_) => Ok(ReconciliationFinish::Done),
-                    Err(error) => swap_finish_refused(app, error.into()),
+                    return Ok(held.into());
                 }
+                settle_swap_held(app).await?;
+                Ok(app
+                    .end_protocol_reconcile(swap_protocol::PROTOCOL)
+                    .await?
+                    .into())
             })
         })
         .await
@@ -299,60 +299,33 @@ impl NativeWallet {
 /// 2.4): the user's confirmation ends reconcile mode for every protocol at once, so both
 /// protocols' own steps run first, in one operation, and the end is its last write.
 async fn confirmed_end_with_swap(app: &mut paykit_sdk::Paykit) -> Result<(), WalletError> {
-    use pubky_dispatch_client::app::{AppError, Refusal};
-    match swap_end_guard(app).await? {
-        SwapGuard::Clear => {}
-        SwapGuard::QuestionOpen => return Err(WalletError::RestoreQuestionOpen),
-        SwapGuard::UploadOwed => {
-            return Err(AppError::Refused(Refusal::NotNow(
-                "a provider loss's evidence upload is owed".into(),
-            ))
-            .into())
-        }
+    use pubky_dispatch_client::app::{AppError, RecoveryStep, Refusal};
+    // Reload what a failed commit may have left stale before reading anything.
+    app.app_mut().pending_duty_events().await?;
+    // The first read after the restore settles the restore question and the receive key
+    // before anything ends reconcile mode (Dispatch spec 12.4).
+    app.read_first_after_restore().await?;
+    if !app.app().restore_question().is_empty() {
+        return Err(WalletError::RestoreQuestionOpen);
+    }
+    // A provider loss's evidence upload goes before every other write (Dispatch spec 12.6),
+    // so the end would be refused after the steps: refuse first.
+    let upload_owed = app
+        .app()
+        .recovery_info()
+        .await?
+        .is_some_and(|info| info.step <= RecoveryStep::Upload);
+    if upload_owed {
+        return Err(AppError::Refused(Refusal::NotNow(
+            "a provider loss's evidence upload is owed".into(),
+        ))
+        .into());
     }
     app.prepare_end_reconcile().await?;
     settle_swap_held(app).await?;
     app.end_reconcile_every_protocol(paykit_sdk::UserConfirmed::new())
         .await?;
     Ok(())
-}
-
-/// Whether a wallet that runs `swap` may run its end steps now ([`swap_end_guard`]).
-enum SwapGuard {
-    /// The steps may run.
-    Clear,
-    /// The restore question is open: nothing was changed.
-    QuestionOpen,
-    /// A provider loss's evidence upload is owed, which goes before every other write
-    /// (Dispatch spec 12.6), so the end would be refused after the steps: nothing was
-    /// changed.
-    UploadOwed,
-}
-
-/// The checks before a wallet that runs `swap` runs its end steps: after the first read
-/// since the restore, which settles the restore question and the receive key before
-/// anything ends reconcile mode (Dispatch spec 12.4), the question and an owed evidence
-/// upload stop it before anything changes.
-async fn swap_end_guard(
-    app: &mut paykit_sdk::Paykit,
-) -> Result<SwapGuard, paykit_sdk::PaykitError> {
-    use pubky_dispatch_client::app::RecoveryStep;
-    // Reload what a failed commit may have left stale before reading anything.
-    app.app_mut().pending_duty_events().await?;
-    app.read_first_after_restore().await?;
-    if !app.app().restore_question().is_empty() {
-        return Ok(SwapGuard::QuestionOpen);
-    }
-    let upload_owed = app
-        .app()
-        .recovery_info()
-        .await?
-        .is_some_and(|info| info.step <= RecoveryStep::Upload);
-    Ok(if upload_owed {
-        SwapGuard::UploadOwed
-    } else {
-        SwapGuard::Clear
-    })
 }
 
 /// The swap's own restore steps (`specs/swap/spec.md` Section 9.3): each `swap.commit` the
@@ -391,50 +364,21 @@ fn require_swap(app: &paykit_sdk::Paykit) -> Result<(), WalletError> {
     }
 }
 
-/// The answer of [`NativeWallet::finish_swap_reconciliation`] for `error`: a refusal for
-/// now is `Later`, or the user's when it comes of the continuity or the restore question;
-/// anything else stays an error.
-fn swap_finish_refused(
-    app: &paykit_sdk::Paykit,
-    error: paykit_sdk::PaykitError,
-) -> Result<ReconciliationFinish, WalletError> {
-    use paykit_sdk::PaykitError;
-    use pubky_dispatch_client::app::{AppError, Refusal};
-    match &error {
-        PaykitError::Refused(paykit_sdk::Refusal::NotNow(_)) => Ok(ReconciliationFinish::Later),
-        PaykitError::Client(AppError::Refused(Refusal::RestoreQuestionOpen)) => {
-            Ok(swap_needs_user(app, true))
-        }
-        PaykitError::Client(AppError::Refused(Refusal::NotNow(_))) => {
-            Ok(if app.app().chain_gap() {
-                swap_needs_user(app, false)
-            } else {
-                ReconciliationFinish::Later
-            })
-        }
-        _ => Err(error.into()),
-    }
-}
-
-/// `NeedsUser` for the swap's end, as the client stands now: it carries no report.
-fn swap_needs_user(app: &paykit_sdk::Paykit, restore_question: bool) -> ReconciliationFinish {
-    ReconciliationFinish::NeedsUser {
-        needs: ReconciliationNeeds {
-            report: None,
-            restore_question: restore_question || !app.app().restore_question().is_empty(),
-            continuity_unverified: app.app().chain_gap(),
-        },
-    }
-}
-
 /// What a reconciliation's finish answers (Paykit spec 7.3; Dispatch spec 12.4).
 #[derive(uniffi::Enum)]
 pub enum ReconciliationFinish {
-    /// This protocol's part of reconcile mode is over, or there was nothing to finish. Show
-    /// nothing.
-    Done,
-    /// The checks aren't done yet. Nothing ended: call again after a later `receive`, and
-    /// show nothing.
+    /// This protocol's part of reconcile mode is over, or there was nothing to finish. Ask
+    /// nothing. `report` is the reconciliation Paykit's finish ran, if any: its payments in
+    /// doubt stay "may have been paid" on their own rows, held as before, until the user
+    /// decides each one there (`resolveConfirmedAttempt`), when they choose to.
+    Done {
+        /// The reconciliation's report; `None` for the swap's finish and when nothing ran.
+        report: Option<WalletReconciliation>,
+    },
+    /// Only this wallet's next reads are missing. Nothing ended: call again after the next
+    /// `receive`, and show nothing. A restore whose own checks can't finish by reading, as
+    /// while the own directory entry doesn't verify, stays in reconcile mode until the
+    /// confirmed call.
     Later,
     /// Something only the user can decide. Nothing ended: show it, then finish with the
     /// user's answer through the confirmed call.
@@ -459,7 +403,9 @@ pub struct ReconciliationNeeds {
 impl From<paykit_sdk::ReconcileFinish> for ReconciliationFinish {
     fn from(finish: paykit_sdk::ReconcileFinish) -> Self {
         match finish {
-            paykit_sdk::ReconcileFinish::Done => Self::Done,
+            paykit_sdk::ReconcileFinish::Done(report) => Self::Done {
+                report: report.map(Into::into),
+            },
             paykit_sdk::ReconcileFinish::Later => Self::Later,
             paykit_sdk::ReconcileFinish::NeedsUser(needs) => Self::NeedsUser {
                 needs: ReconciliationNeeds {

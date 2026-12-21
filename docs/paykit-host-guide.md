@@ -516,35 +516,51 @@ step is safe to run again, so a confirmed end stopped before its last write
 leaves reconcile mode on and is made again. Paykit's own restore-held messages
 aren't settled by these steps: a later `receive` decides them.
 
-A host can instead let a restore whose checks all pass finish by itself, with
-no user step: call `Paykit::finish_reconcile` after each `receive` while
-reconcile mode lasts (`finishReconciliation` in the wallet bindings). It
-reconciles as `reconcile` does, then answers:
+A host can instead let a restore finish by itself, with no user step: call
+`Paykit::finish_reconcile` after each `receive` while reconcile mode lasts
+(`finishReconciliation` in the wallet bindings). It reconciles as `reconcile`
+does, judges each cause in one place (`ReconcileWait::answer`), then answers:
 
 - `Done`: Paykit's part of reconcile mode is over, or there was nothing to
-  finish. Show nothing. Reconcile mode ends once every protocol has ended its
-  part: the finish never ends another protocol's part.
-- `Later`: the checks aren't done yet: the records are still listing, a scope
-  key is awaited, or Paykit hasn't yet taken the restore's verdict from the
-  first read. Nothing ended. Show nothing and call again after a later
-  `receive`. A `Later` never counts the restore as not clean.
-- `NeedsUser`: a payment in doubt (`report.doubtful`), the restore question
-  still open (`restore_question`), or continuity that can't be verified
-  (`continuity_unverified`). Nothing ended. Show it as a reconciliation is
-  shown, and finish with the user's answer through the confirmed end above.
+  finish. Ask nothing. Payments the restore left in doubt don't hold it: from
+  the end on, uncertainty is per obligation (Dispatch spec 12.4 step 2.4).
+  `Done` carries the reconciliation's report, which lists them. Each stays
+  "may be paid" on its own row (`RequestStatus::MayBePaid`), held from every
+  automatic payment and repeat, and paid by hand only over its doubt; the user
+  decides it there, when they choose to (`resolve_attempt`). The finish
+  decides, acknowledges or clears nothing of them. A restore whose first read
+  gave no verdict counts as not clean, as at the confirmed end. Reconcile mode
+  ends once every protocol has ended its part: the finish never ends another
+  protocol's part.
+- `Later`: only this app's own next reads are missing: the restore's first
+  read, a read to the end of the feed, the records still listing (or a scope
+  key the signer still has to store), or a provider loss's evidence upload.
+  Nothing ended. Show nothing and call again after the next `receive`. A
+  restore whose own checks can't finish by reading, as while the own directory
+  entry doesn't verify, stays in reconcile mode until the confirmed end.
+- `NeedsUser`: the restore question still open (`restore_question`),
+  continuity that can't be verified (`continuity_unverified`), a record sealed
+  under a scope key the app doesn't hold, or checks the client says only the
+  user's decision ends (`cause` names which). Nothing ended. Show it and answer
+  it, always, with the confirmed end above.
 
-A transport, store or service failure stays an error, never `Later`: retry as
-for `receive`. Never pass a `UserConfirmed` the user didn't give to end a
-`Later` sooner. A wallet that runs `swap` finishes it with
-`finishSwapReconciliation`, which answers the same way, after the host's own
-swap steps; a `NeedsUser` from either is answered by one confirmed call, which
-finishes both. The host's swap steps: it read `swap.swaps` and the swaps'
-claims and marked uncertain any own attempt missing from its journal
-(`specs/swap/spec.md` Section 9.3).
+Each call answers from state only: a `Later` or `NeedsUser` stays the answer
+until the state changes. A transport, store or service failure stays an error,
+never `Later`: retry as for `receive`. Never pass a `UserConfirmed` the user
+didn't give to end a `Later` sooner. A wallet that runs `swap` finishes it
+with `finishSwapReconciliation`, after the host's own swap steps. It judges
+the same causes, and also waits while a listing is owed and asks while the
+certificate lacks `swap` or its key, or a `swap.swaps` record is sealed under
+a key not held. It settles the swap's held messages only when nothing holds
+its end, and changes nothing otherwise. A `NeedsUser` from either is answered
+by one confirmed call, which finishes both. The host's swap steps: it read
+`swap.swaps` and the swaps' claims and marked uncertain any own attempt
+missing from its journal (`specs/swap/spec.md` Section 9.3).
 
 After `Done`, these can still wait for the user, each where the host reads it
 today:
 
+- payments in doubt, each on its own row, decided with `resolve_attempt`;
 - payment outcomes in `report.resolved`, acknowledged with
   `acknowledge_payment_outcome`;
 - divergent records, in `divergent_records`, confirmed with

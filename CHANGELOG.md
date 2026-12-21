@@ -7,15 +7,22 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
-- A restore whose checks all pass finishes by itself: the new
-  `Paykit::finish_reconcile` reconciles and ends Paykit's part of reconcile mode
-  with no confirmation, answering `ReconcileFinish::Done`, `Later` (the checks
-  aren't done yet; nothing ended) or `NeedsUser(ReconcileNeeds)` (a payment in
-  doubt, the restore question open, or continuity unverified; nothing ended).
-  The wallet bindings add `finishReconciliation` and `finishSwapReconciliation`,
-  returning `ReconciliationFinish` with `ReconciliationNeeds`. New public types:
-  `ReconcileFinish`, `ReconcileNeeds`, `ReconciliationFinish`,
-  `ReconciliationNeeds`; nothing existing changes.
+- A restore finishes by itself: the new `Paykit::finish_reconcile` reconciles
+  and ends Paykit's part of reconcile mode with no confirmation, answering
+  `ReconcileFinish::Done(report)`, `Later` (only this app's next reads are
+  missing; nothing ended) or `NeedsUser(ReconcileNeeds)` (the restore question,
+  unverified continuity, a record sealed under a key not held, or checks only
+  the user's decision ends; nothing ended). Payments in doubt don't hold the
+  end: they stay held on their own obligations, and an own attempt a restore
+  left in doubt now shows `RequestStatus::MayBePaid` instead of
+  `BeingPaidHere`. Each cause and its answer is `ReconcileWait::answer`.
+  `Paykit::protocol_reconcile_held` and `Paykit::end_protocol_reconcile` let a
+  host finish another protocol's part by the same judge. The wallet bindings
+  add `finishReconciliation` and `finishSwapReconciliation`, returning
+  `ReconciliationFinish` (`Done { report }`, `Later`, `NeedsUser`) with
+  `ReconciliationNeeds`. New public types: `ReconcileFinish`, `ReconcileNeeds`,
+  `ReconcileWait`, `ReconcileAnswer`, `ReconciliationFinish`,
+  `ReconciliationNeeds`.
 - The Dispatch crates move to `af8ce9f`, and `swap-protocol` with them.
   The client's `App::end_reconcile_for` takes no confirmation now, and refuses
   for now (`Refusal::NotNow`) while the continuity is unverified or after a

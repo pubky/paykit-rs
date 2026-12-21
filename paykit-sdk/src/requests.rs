@@ -415,14 +415,14 @@ impl AcceptOptions {
 pub enum RequestStatus {
     /// Nothing done yet.
     Open,
-    /// This app's attempt is open.
+    /// This app's attempt is open, and no restore left it in doubt.
     BeingPaidHere,
     /// "Being handled by your other wallet": another own app's attempt is open and not
     /// orphaned.
     BeingHandledByOtherWallet,
-    /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, or a
-    /// one-time request whose payer record lost its payment history to deletion (Paykit spec
-    /// 6, 7.1, 8.3).
+    /// An `unknown` or orphaned attempt, a `failed` attempt another own app made, an own
+    /// open attempt a restore left in doubt, or a one-time request whose payer record lost
+    /// its payment history to deletion (Paykit spec 6, 7.1, 7.2, 8.3).
     MayBePaid,
     /// SETTLED, or the record holds the proof of a payment: "Paid" only then.
     Paid,
@@ -2568,6 +2568,37 @@ impl Paykit {
         })
     }
 
+    /// Whether this app's open attempt on `obligation`, as `view` shows it, is one a restore
+    /// left in doubt (Paykit spec 7.2, What a restore loses): a restored journal entry with
+    /// no proof from the method, or an own open attempt no journal entry holds after a
+    /// restore. Read from existing state only; the obligation's holds are unchanged.
+    async fn left_in_doubt_by_restore(
+        &self,
+        obligation: &[u8; 32],
+        view: &pubky_dispatch_core::claims::ClaimView,
+    ) -> Result<bool> {
+        let entries = self.journal_for_obligation(obligation).await?;
+        let open: Vec<&crate::journal::JournalEntry> =
+            entries.iter().filter(|e| e.open()).collect();
+        if open.iter().any(|e| e.restored && e.rail_proof.is_none()) {
+            return Ok(true);
+        }
+        let held: Vec<[u8; 16]> = open
+            .iter()
+            .filter_map(|e| e.attempt().ok().map(AttemptId::to_bytes))
+            .collect();
+        let me = self.app_id();
+        let unjournaled = view
+            .attempts
+            .iter()
+            .any(|a| a.owner == me && a.outcome == Outcome::Open && !held.contains(&a.attempt_id));
+        Ok(unjournaled
+            && self
+                .local_get::<crate::hold::RestoreHold>(key::RESTORE_HOLD)
+                .await?
+                .is_some())
+    }
+
     async fn request_status(
         &self,
         record: &ActivityRecord,
@@ -2606,7 +2637,13 @@ impl Paykit {
             match view.status {
                 ClaimStatus::Settled => return Ok(RequestStatus::Paid),
                 ClaimStatus::Attempting if view.owner == Some(self.app_id()) => {
-                    return Ok(RequestStatus::BeingPaidHere);
+                    return Ok(
+                        if self.left_in_doubt_by_restore(&obligation, &view).await? {
+                            RequestStatus::MayBePaid
+                        } else {
+                            RequestStatus::BeingPaidHere
+                        },
+                    );
                 }
                 ClaimStatus::Attempting => {
                     // Another own app's attempt stays open once orphaned, until it is

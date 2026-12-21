@@ -784,6 +784,15 @@ pub struct Paykit {
     pub(crate) config: PaykitConfig,
     /// Whether this load made the restore's identity-confirmed first read.
     pub(crate) first_read_done: bool,
+    /// Whether a read since this load processed a feed page to the end of the feed, with
+    /// nothing more to follow (`Paykit::reconcile_waits`): before one, a restore's own
+    /// checks can't be done (Dispatch spec 12.4 step 2.4), and the next such read ends the
+    /// wait.
+    pub(crate) feed_end_read: bool,
+    /// Whether [`Paykit::finish_reconcile`] ran the payer pass outside reconcile mode in
+    /// this load and left its mark (`Paykit::payer_pass_owed`) for the end that answers it:
+    /// the user's confirmed end clears it then (Paykit spec 7.3).
+    pub(crate) pass_ran_unmarked: bool,
     /// A read made before a public write, to include in the host's next receive summary.
     pub(crate) first_read_summary: Option<Box<ReceiveSummary>>,
     /// Whether this handle still owes the read before the first edit of the app's own record
@@ -930,6 +939,8 @@ impl Paykit {
             last_public_read: None,
             config,
             first_read_done: false,
+            feed_end_read: false,
+            pass_ran_unmarked: false,
             first_read_summary: None,
             own_record_read_owed: false,
             complete_history_answer: None,
@@ -1754,6 +1765,10 @@ impl Paykit {
             if let AppEvent::ClaimChanged { claim_key } = event {
                 self.keep_settled_mark(claim_key).await?;
             }
+        }
+        // A page processed with nothing more to follow reached the end of the feed.
+        if !report.stopped && !report.more && report.held_cursor.is_some() {
+            self.feed_end_read = true;
         }
         // A read to the end of the feed took any newer record of the app's (Dispatch spec 4.2).
         if self.own_record_read_owed && self.read_to_feed_end(&report).await? {
