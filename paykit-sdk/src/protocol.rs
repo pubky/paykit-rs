@@ -796,15 +796,18 @@ pub(crate) fn restore_paykit_layer(
     // State an earlier build wrote is refused before anything else is read: the
     // installation's a restore in place keeps first, then the backup's
     // (`state::LOCAL_VERSION`). The restore writes only once this returns.
-    let installed = restoring
-        .previous_local_scan(b"")
-        .map_err(|_| "the installation's Paykit state cannot be read")?;
-    if state::other_version_held(
-        installed
-            .iter()
-            .map(|(key, value)| (key.as_slice(), value.as_slice())),
-    ) {
-        return Err(OTHER_VERSION_INSTALLED.into());
+    {
+        // Scoped, so the installation's whole state isn't held through the reads below.
+        let installed = restoring
+            .previous_local_scan(b"")
+            .map_err(|_| "the installation's Paykit state cannot be read")?;
+        if state::other_version_held(
+            installed
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice())),
+        ) {
+            return Err(OTHER_VERSION_INSTALLED.into());
+        }
     }
     let Some(layer) = layer else {
         return Err("a Paykit App's backup carries Paykit's layer, with its journal".into());

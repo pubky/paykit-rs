@@ -649,6 +649,9 @@ pub struct FailingRecordReads {
     forgets_fail: std::sync::atomic::AtomicBool,
     /// The next listing of local keys under this prefix fails, once.
     failing_scan: std::sync::Mutex<Option<Vec<u8>>>,
+    /// The next one-row listing of the held records fails, once: a restore's read of the
+    /// installation's records pages them one at a time.
+    failing_record_row: std::sync::atomic::AtomicBool,
     /// A read of this key fails once, after the given number of reads of it pass.
     failing_get: std::sync::Mutex<Option<(Vec<u8>, u32)>>,
     /// How many scans of the retained receipts (`rc/`) were made.
@@ -706,6 +709,12 @@ impl FailingRecordReads {
     pub fn fail_forgets(&self, fail: bool) {
         self.forgets_fail
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fail the next one-row listing of the held records, once.
+    pub fn fail_next_record_row(&self) {
+        self.failing_record_row
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fail the next listing of local keys under `prefix`, once.
@@ -800,6 +809,14 @@ impl StateStore for FailingRecordReads {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         if prefix.starts_with(b"rec/") && self.scans_armed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pubky_dispatch_client::error::StoreError::Unavailable);
+        }
+        if prefix == b"rec/"
+            && limit == 1
+            && self
+                .failing_record_row
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             return Err(pubky_dispatch_client::error::StoreError::Unavailable);
         }

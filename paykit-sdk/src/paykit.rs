@@ -1132,7 +1132,8 @@ impl Paykit {
     /// checking stored deletions, noting a lost go-ahead or settling saved record edits,
     /// may have written to the client's own state by then. No earlier format is read:
     /// discard the store and start from an empty one, or restore a backup this version made
-    /// into an empty store.
+    /// into an empty store. Ordinary corruption gives the same answer, so a host can restore
+    /// into a separate empty store first and remove the unreadable one once that succeeds.
     pub async fn load(
         env: AppEnv,
         config: PaykitConfig,
@@ -1223,8 +1224,9 @@ impl Paykit {
             })?);
             check_orphan_window(&config, rail.as_ref())?;
             let wallet = Self::assemble(app, protocol, config, rail, timer);
-            // State an earlier build wrote is refused before anything of it is read or
-            // written, and before the protocol is bound (`state::LOCAL_VERSION`).
+            // State an earlier build wrote is refused before any record of it is interpreted
+            // or anything of Paykit's is written, and before the protocol is bound
+            // (`state::LOCAL_VERSION`).
             wallet.refuse_other_version().await?;
             if wallet.app.reconcile_mode()
                 || wallet
