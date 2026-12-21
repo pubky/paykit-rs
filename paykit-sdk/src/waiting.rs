@@ -188,6 +188,8 @@ fn decides_settlement(placed: crate::stored::Placed) -> bool {
 pub(crate) struct Waiting {
     /// The kept copy's key; `None` for a stored entry's, which `stored.rs` places.
     pub(crate) kept_key: Option<String>,
+    /// A stored entry's note key (`se/`); `None` for a kept copy's.
+    pub(crate) note_key: Option<String>,
     pub(crate) stored: StoredMessage,
     pub(crate) order: KeptOrder,
     pub(crate) record: [u8; 32],
@@ -299,7 +301,8 @@ pub(crate) enum StoredOpening {
     Opens,
     /// It waits, placed again at a later receive.
     Waits,
-    /// Nothing is kept of it: it is taken with no effect (Paykit spec 8.4, "Who paid").
+    /// Nothing is kept of it: its note and entry are ended already, where the answer was
+    /// learnt ([`Paykit::judge`]; Paykit spec 8.4, "Who paid").
     KeepsNothing,
 }
 
@@ -490,16 +493,17 @@ impl Paykit {
                 out.push(one);
             }
         }
-        for (_, crate::stored::BoundNote { note, message }) in
+        for (rest, crate::stored::BoundNote { note, message }) in
             self.local_scan(key::STORED_NOTES).await?
         {
             if note.placed {
                 continue;
             }
-            if let Some(one) = self
+            if let Some(mut one) = self
                 .waiting_one(None, message, note.message.order()?, None, &mut unread)
                 .await?
             {
+                one.note_key = Some(format!("{}{rest}", key::STORED_NOTES));
                 out.push(one);
             }
         }
@@ -547,6 +551,7 @@ impl Paykit {
         let held = crate::receive::holds_activity(held.as_ref());
         Ok(Some(Waiting {
             kept_key,
+            note_key: None,
             stored,
             order,
             record,
@@ -944,11 +949,12 @@ impl Paykit {
     /// method doesn't declare that it states who paid, or confirms its payment and states
     /// that its sender didn't pay it, so the app keeps nothing of it (Paykit spec 8.4, "Who
     /// paid"). Locally it drops the marker of a batch the client applied or dropped, and,
-    /// on `None`, the kept copy of `one` (`pr/`) at once, with no notice, whichever call
-    /// learns the answer: left until the next receive, the copy could take a place among
-    /// the kept replies, or be dropped from it as a message never processed, a re-send
-    /// asked. A stored entry's proof waits for its own placement, which keeps nothing of
-    /// it either. It writes nothing shared.
+    /// on `None`, ends `one` at once, with no notice, whichever call learns the answer: a
+    /// kept copy (`pr/`) is retired, and a stored entry's note (`se/`) ended with its
+    /// entry, as its placement ends it ([`Paykit::end_stored_note`]). Left until the next
+    /// receive, a kept copy could take a place among the kept replies, or be dropped from
+    /// it as a message never processed, a re-send asked; either would come back as waiting
+    /// while the method can't say again. It writes nothing shared.
     pub(crate) async fn judge(
         &mut self,
         one: &Waiting,
@@ -981,6 +987,13 @@ impl Paykit {
                 if let Some(kept_key) = &one.kept_key {
                     self.end_kept_copy(kept_key, &one.stored, crate::stored::KeptEnd::Retired)
                         .await?;
+                } else if let Some(note_key) = &one.note_key {
+                    if let Some(note) = self
+                        .local_get::<crate::stored::StoredNote>(note_key)
+                        .await?
+                    {
+                        self.end_stored_note(note_key, note).await?;
+                    }
                 }
                 Ok(None)
             }
@@ -1134,8 +1147,9 @@ impl Paykit {
     /// What `stored`, a stored entry's proof of a payment without a request, may do now
     /// ([`StoredOpening`]): open its record, when it may and no proof the inbox accepted
     /// earlier for that record may; wait; or keep nothing, when [`Paykit::judge`] keeps
-    /// nothing of it, whatever another sender's proof claims (Paykit spec 8.1, "Stored
-    /// entries"; 8.4, "Who paid").
+    /// nothing of it and has ended its note, whatever another sender's proof claims (Paykit
+    /// spec 8.1, "Stored entries"; 8.4, "Who paid"). An earlier proof judged here may have
+    /// its own note ended too: the placement skips a note gone since its scan.
     pub(crate) async fn may_open(&mut self, stored: &StoredMessage) -> Result<StoredOpening> {
         let all = self.waiting().await?;
         let msg_id = &stored.message().msg_id;

@@ -1152,7 +1152,12 @@ impl Paykit {
         } else {
             self.read_lists_if_behind(proofs).await?;
         }
-        for (order, note_key, mut note, stored) in notes {
+        for (order, note_key, note, stored) in notes {
+            // A note may go since the scan, ended where the method's answer that keeps
+            // nothing of its proof was learnt ([`Paykit::end_stored_note`]).
+            if self.local_get::<StoredNote>(&note_key).await?.is_none() {
+                continue;
+            }
             if !note.placed {
                 // A kept message carries its entry's acceptance time; one without it is a
                 // corrupt store, never a message past its window.
@@ -1187,28 +1192,24 @@ impl Paykit {
                         // which may differ from the one that named this target.
                         let creates = if crate::receive::is_unrequested_proof(&stored) {
                             match Box::pin(self.may_open(&stored)).await? {
-                                crate::waiting::StoredOpening::Opens => Some(true),
-                                crate::waiting::StoredOpening::Waits => Some(false),
-                                crate::waiting::StoredOpening::KeepsNothing => None,
+                                crate::waiting::StoredOpening::Opens => true,
+                                crate::waiting::StoredOpening::Waits => false,
+                                // Its note and entry went where the answer was learnt
+                                // (`Paykit::judge`).
+                                crate::waiting::StoredOpening::KeepsNothing => continue,
                             }
                         } else {
-                            Some(creates)
+                            creates
                         };
-                        match creates {
-                            Some(creates) => {
-                                self.place_note(
-                                    &target,
-                                    role,
-                                    creates,
-                                    stored.clone(),
-                                    order,
-                                    Tx::default(),
-                                )
-                                .await?
-                            }
-                            // Taken with no effect: its entry goes with no notice.
-                            None => Placed::Done,
-                        }
+                        self.place_note(
+                            &target,
+                            role,
+                            creates,
+                            stored.clone(),
+                            order,
+                            Tx::default(),
+                        )
+                        .await?
                     }
                     Some(Place::AwaitsRequest(side)) => {
                         if self.side_unlisted(side).await? {
@@ -1243,45 +1244,64 @@ impl Paykit {
                     None => Placed::Not,
                 };
                 let later = later_write(placed, accepted_at, self.service_time());
-                note.placed = later == LaterWrite::Done;
-                if !note.placed {
-                    // Never given up while the client still keeps a batch of its write; placed
-                    // when the client applied one (`Paykit::give_up_stored`).
-                    if later != LaterWrite::GiveUp
+                // Never given up while the client still keeps a batch of its write; placed
+                // when the client applied one (`Paykit::give_up_stored`).
+                if later != LaterWrite::Done
+                    && (later != LaterWrite::GiveUp
                         || Box::pin(self.give_up_stored(&note_key, &note, &stored)).await?
-                            != Ended::Placed
-                    {
-                        continue;
-                    }
-                    note.placed = true;
+                            != Ended::Placed)
+                {
+                    continue;
                 }
-                self.local_put(&note_key, &note).await?;
             }
-            // The note's entry, found by its ID and bound to the hash the note keeps: an
-            // entry at that ID holding another message is a corrupt store, and nothing is
-            // forgotten or dropped. The client forgets by the note's own hash, never the
-            // entry's.
-            let summary = self
+            self.end_stored_note(&note_key, note).await?;
+        }
+        Ok(())
+    }
+
+    /// End the note at `note_key` of an entry that is done: placed, taken with no effect,
+    /// or released by the client. The note is marked placed first, so a forget that fails
+    /// leaves it to be ended at the next receive; then the client forgets the entry and the
+    /// note goes. One function for every caller: a receive's placement, and a call that
+    /// learns that the method keeps nothing of the entry's proof ([`Paykit::judge`]; Paykit
+    /// spec 8.4, "Who paid"). Local only: nothing shared is written.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or an entry at the note's ID holding another message.
+    pub(crate) async fn end_stored_note(
+        &mut self,
+        note_key: &str,
+        mut note: StoredNote,
+    ) -> Result<()> {
+        if !note.placed {
+            note.placed = true;
+            self.local_put(note_key, &note).await?;
+        }
+        // The note's entry, found by its ID and bound to the hash the note keeps: an
+        // entry at that ID holding another message is a corrupt store, and nothing is
+        // forgotten or dropped. The client forgets by the note's own hash, never the
+        // entry's.
+        let summary = self
+            .app
+            .parked_entries()
+            .await?
+            .into_iter()
+            .find(|entry| entry.stored_id == note.stored_id);
+        let gone = match summary {
+            None => true,
+            Some(entry) if entry.hash != note.hash => return Err(PaykitError::corrupt()),
+            Some(_) => self
                 .app
-                .parked_entries()
-                .await?
-                .into_iter()
-                .find(|entry| entry.stored_id == note.stored_id);
-            let gone = match summary {
-                None => true,
-                Some(entry) if entry.hash != note.hash => return Err(PaykitError::corrupt()),
-                Some(_) => self
-                    .app
-                    .forget_parked(note.stored_id, &note.hash)
-                    .await
-                    .is_ok(),
-            };
-            if gone {
-                let mut tx = Tx::default();
-                tx.delete(&note_key)
-                    .delete(&key::left_out(&note.sender, &note.msg_id));
-                self.local_commit(tx).await?;
-            }
+                .forget_parked(note.stored_id, &note.hash)
+                .await
+                .is_ok(),
+        };
+        if gone {
+            let mut tx = Tx::default();
+            tx.delete(note_key)
+                .delete(&key::left_out(&note.sender, &note.msg_id));
+            self.local_commit(tx).await?;
         }
         Ok(())
     }
@@ -2415,7 +2435,7 @@ pub(crate) mod tests {
             (("divergent.rs", "step_keep"), 1),
             // Cleanup of a note whose entry is done: placed, or released by the client as a
             // duplicate of one it processed.
-            (("stored.rs", "place_stored"), 1),
+            (("stored.rs", "end_stored_note"), 1),
             (("stored.rs", "take_stored_event"), 1),
         ]
         .into_iter()
@@ -3085,6 +3105,62 @@ pub(crate) mod tests {
             let opened = answer == "paid";
             assert_eq!(sales(&wallet).await, usize::from(opened), "{answer}");
             assert_eq!(no_notes(&wallet).await, opened, "{answer}");
+        }
+    }
+
+    /// A stored entry's proof of a payment without a request, kept while the method can't
+    /// say who paid, goes at once when a call outside a receive learns that its sender didn't
+    /// pay: listing the waiting proofs, or a check or credit of its record. Its note and its
+    /// entry go, no notice is raised, and it isn't listed again when the method can't say
+    /// once more (Paykit spec 8.4, "Who paid").
+    #[tokio::test]
+    async fn test_stored_unrequested_proof_ruled_out_goes_where_it_is_learnt() {
+        for call in ["waiting_proofs", "verify_payment", "confirm_payment"] {
+            let (mut wallet, rail, _) = Box::pin(unrequested_proof_noted()).await;
+            let bob = wallet
+                .local_scan::<BoundNote>(key::STORED_NOTES)
+                .await
+                .unwrap()[0]
+                .1
+                .message
+                .sender();
+            rail.set_paid_by_unanswered(bob, true);
+            Box::pin(wallet.place_stored(None)).await.unwrap();
+            assert!(!no_notes(&wallet).await, "{call}");
+            let waiting = Box::pin(wallet.waiting_proofs()).await.unwrap();
+            let [proof] = waiting.as_slice() else {
+                panic!("{call}: {waiting:?}")
+            };
+            let record = proof.record;
+            rail.set_paid_by_unanswered(bob, false);
+            rail.state_no_payer(true);
+            match call {
+                "waiting_proofs" => {
+                    assert!(Box::pin(wallet.waiting_proofs()).await.unwrap().is_empty());
+                }
+                "verify_payment" => {
+                    assert_eq!(
+                        Box::pin(wallet.verify_payment(&record)).await.unwrap(),
+                        None
+                    );
+                }
+                _ => assert!(matches!(
+                    Box::pin(wallet.confirm_payment(&record)).await,
+                    Ok(None)
+                )),
+            }
+            rail.set_paid_by_unanswered(bob, true);
+            assert!(no_notes(&wallet).await, "{call}");
+            assert!(
+                wallet.app_mut().parked_entries().await.unwrap().is_empty(),
+                "{call}"
+            );
+            assert!(
+                Box::pin(wallet.waiting_proofs()).await.unwrap().is_empty(),
+                "{call}"
+            );
+            assert_eq!(sales(&wallet).await, 0, "{call}");
+            assert!(wallet.notices().await.unwrap().is_empty(), "{call}");
         }
     }
 }
