@@ -1806,6 +1806,7 @@ async fn test_period_payments_standing_rate_policy_checks_each_occurrence_and_ke
         .outcome
         .unwrap();
     assert!(matches!(first_payment, PayOutcome::Paid { .. }));
+    assert_eq!(w.rail.pay_call_contexts(), [(false, None)]);
     w.clock.set_ms(periods[1].starts_at);
     let prior = wallet
         .pay_period_automatically(&request, &periods[1], PeriodPrice::AtRate(&first))

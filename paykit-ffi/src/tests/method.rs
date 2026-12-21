@@ -27,6 +27,7 @@ pub(super) struct Account {
     /// The clock the account stamps each payment's verified time from.
     clock: Arc<dyn pubky_dispatch_client::clock::Clock>,
     pub calls: AtomicUsize,
+    pub last_context: std::sync::Mutex<(bool, Option<Vec<u8>>)>,
     pub lookups: AtomicUsize,
     /// A proof check never answers.
     pub stall_verify: AtomicBool,
@@ -73,6 +74,7 @@ impl Account {
             file,
             clock,
             calls: AtomicUsize::new(0),
+            last_context: std::sync::Mutex::new((true, None)),
             lookups: AtomicUsize::new(0),
             stall_verify: AtomicBool::new(false),
             throw_after_charge: AtomicBool::new(false),
@@ -219,6 +221,7 @@ impl PaymentMethod for Account {
     }
     async fn pay(&self, p: MethodPayment) -> Result<MethodOutcome, MethodError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_context.lock().unwrap() = (p.user_started, p.allowance_record_key);
         if self.fail_pay.load(Ordering::SeqCst) {
             self.entered.notify_one();
             if self.park.load(Ordering::SeqCst) {

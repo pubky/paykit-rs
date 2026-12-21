@@ -44,7 +44,7 @@ private suspend fun checkExecutorCheckout(
         }
         val request = fixture.sendCheckout()
         wallet.finishReceive()
-        val result = wallet.payUnderAllowance(request, record)
+        val result = wallet.payUnderAllowance(request, record, "btc-lightning-bolt11")
         check(result.publicFailures.isEmpty())
         val refused = (result.decision as PaymentDecision.Error).error
         (refused as WalletException.Permanent).failure.use { check(it.code() == "not_automatic") }

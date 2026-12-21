@@ -140,6 +140,40 @@ async fn test_one_time_request_paid_proven_and_receipted() {
 }
 
 #[tokio::test]
+async fn test_requests_view_carries_signed_created_at() {
+    // The view carries the request's signed `created_at`, the payee app's time, not the
+    // time the payer received it.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let sent_at = w.clock.now_ms();
+    let request = request_from(&mut shop, w.alice_id(), draft("0.00025", sent_at)).await;
+    w.clock.advance_ms(60_000);
+    wallet.receive(None).await.unwrap();
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Open);
+    assert_eq!(view.created_at_ms, sent_at);
+    assert_ne!(view.created_at_ms, w.clock.now_ms());
+}
+
+#[tokio::test]
+async fn test_requests_unrecorded_view_carries_signed_created_at() {
+    // A request whose record write the Dispatch refused for good shows its signed
+    // `created_at` too.
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let mut shop = w.shop().await;
+    let sent_at = w.clock.now_ms();
+    let request = request_from(&mut shop, w.alice_id(), draft("0.00025", sent_at)).await;
+    w.clock.advance_ms(60_000);
+    crate::common::refuse_writes(&w.alice, 2);
+    wallet.receive(None).await.unwrap();
+    let view = wallet.request(&request).await.unwrap();
+    assert_eq!(view.status, RequestStatus::Unrecorded);
+    assert_eq!(view.created_at_ms, sent_at);
+}
+
+#[tokio::test]
 async fn test_one_time_payer_rejects_and_the_payee_sees_it() {
     let w = World::new();
     let mut wallet = w.wallet("wallet").await;

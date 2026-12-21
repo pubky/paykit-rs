@@ -476,6 +476,13 @@ pub struct RequestView {
     pub label: Option<String>,
     /// The proposal expiry.
     pub proposal_expires_at_ms: Option<u64>,
+    /// The request's signed `created_at`, in Unix milliseconds: the time the payee's app put
+    /// on it, by its own clock, informational (Dispatch spec 5.3). Always present. It and
+    /// [`crate::AllowanceView::acceptance_created_at_ms`] are signed claims from two
+    /// different clocks, so a host comparing them chooses its own clock tolerance; a
+    /// payee can always date its own request later, so the comparison keeps older requests
+    /// out of automatic payment and is no proof. The SDK compares neither.
+    pub created_at_ms: u64,
     /// Whether it is recurring.
     pub recurring: bool,
     /// A recurring request's Billing Periods (Paykit spec 8.2).
@@ -519,6 +526,7 @@ impl std::fmt::Debug for RequestView {
             )
             .field("label", &self.label)
             .field("proposal_expires_at_ms", &self.proposal_expires_at_ms)
+            .field("created_at_ms", &self.created_at_ms)
             .field("recurring", &self.recurring)
             .field("recurrence", &self.recurrence)
             .field("status", &self.status)
@@ -2438,6 +2446,7 @@ impl Paykit {
             payment_reference: request.payment_reference.as_str().to_owned(),
             label: request.label.as_ref().map(|l| l.as_str().to_owned()),
             proposal_expires_at_ms: request.proposal_expires_at,
+            created_at_ms: stored.message().created_at_ms,
             recurring: request.is_recurring(),
             recurrence: request.recurrence,
             status,

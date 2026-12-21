@@ -350,6 +350,10 @@ pub struct RailPayment {
     pub idempotency_key: AttemptId,
     /// The request's payment reference, copied into the payment where the method allows it.
     pub payment_reference: Option<String>,
+    /// Whether the user started the original attempt, even when it resumes automatically.
+    pub user_started: bool,
+    /// The original attempt's Allowance record key, if any. It grants no authority.
+    pub allowance_record_key: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for RailPayment {
@@ -776,10 +780,10 @@ mod tests {
             },
             idempotency_key: AttemptId::from_bytes([1; 16]),
             payment_reference: Some("order-secret".into()),
+            user_started: false,
+            allowance_record_key: Some([7; 32]),
         };
-        let text = format!("{payment:?}");
-        assert!(!text.contains("secret"), "{text}");
-        assert!(text.contains("btc-lightning-bolt11"));
+        assert_eq!(format!("{payment:?}"), "RailPayment(btc-lightning-bolt11)");
     }
 
     #[test]

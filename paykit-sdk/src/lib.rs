@@ -238,6 +238,8 @@ mod tests {
                     amount: btc(),
                     idempotency_key: AttemptId::from_bytes([3; 16]),
                     payment_reference: Some(SECRET.into()),
+                    user_started: true,
+                    allowance_record_key: None,
                 }
             ),
             format!(
@@ -278,6 +280,7 @@ mod tests {
                     payment_reference: SECRET.into(),
                     label: None,
                     proposal_expires_at_ms: None,
+                    created_at_ms: 0,
                     recurring: false,
                     recurrence: None,
                     status: RequestStatus::Open,
