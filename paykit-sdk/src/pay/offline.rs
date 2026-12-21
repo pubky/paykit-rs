@@ -63,6 +63,8 @@ impl Paykit {
             amount: entry.call_amount()?,
             idempotency_key: attempt_id,
             payment_reference: None,
+            user_started: entry.user_started,
+            allowance_record_key: None,
         };
         match self.rail.pay(payment).await {
             Ok(outcome) => self.take_outcome(&mut entry, outcome, None).await,

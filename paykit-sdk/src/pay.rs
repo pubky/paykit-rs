@@ -6897,12 +6897,23 @@ impl Paykit {
         claim: Option<&ClaimView>,
     ) -> Result<PayOutcome> {
         let attempt_id = entry.attempt()?;
+        // A manual payment may resume in the background on a request that names an Allowance.
+        // Use the original attempt's reservation, never the current initiator (Paykit spec 7.2).
+        let allowance_record_key = match &entry.allowance {
+            Some(under) => Some(self.app.record_key(&crate::allowances::allowance_target(
+                &entry.payee,
+                &under.id()?,
+            ))?),
+            None => None,
+        };
         let payment = RailPayment {
             endpoint_id: entry.destination.endpoint_id()?,
             payload: entry.destination.payload()?,
             amount: entry.call_amount()?,
             idempotency_key: attempt_id,
             payment_reference: entry.payment_reference.clone(),
+            user_started: entry.user_started,
+            allowance_record_key,
         };
         // The one retry this call may still make, with the claim view its pay gate judges;
         // none for a staged attempt whose commit stage has run, which a hold leaves staged.
