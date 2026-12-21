@@ -191,6 +191,11 @@ pub struct MethodPayment {
     pub attempt_id: String,
     /// The request's payment reference, copied into the payment where the method allows it.
     pub payment_reference: Option<String>,
+    /// Whether the user started this attempt, even on a later call for it.
+    pub user_started: bool,
+    /// The original attempt's Allowance record, if any. It grants no authority.
+    #[uniffi(default = None)]
+    pub allowance_record_key: Option<Vec<u8>>,
 }
 /// The outcome of a handoff, as the method reports it.
 #[derive(Clone, uniffi::Enum)]
@@ -474,6 +479,8 @@ impl Rail for HostRail {
                 amount: (&p.amount).into(),
                 attempt_id: attempt.clone(),
                 payment_reference: p.payment_reference,
+                user_started: p.user_started,
+                allowance_record_key: p.allowance_record_key.map(Into::into),
             };
             // Authoritative: nothing is submitted, so the SDK may record the attempt failed.
             if !self.has_lookup() {
