@@ -203,6 +203,15 @@ struct Prepared {
     /// the commit that keeps the ledger shown, since a later read compares preparations only
     /// with the kept version and the current write.
     applied: Vec<String>,
+    /// What the read of `checkpoint` verified beside a complete history and kept nothing of
+    /// ([`super::restore::ReconciledLedger::unkept`]): the strong sightings, by attempt, and
+    /// the attempts of this installation the history listed. The confirmation keeps them, in
+    /// the commit that keeps `checkpoint`, so a payment by hand finds an attempt paid, and an
+    /// attempt the history listed is never asked of the method again, however the method
+    /// answers later (Paykit spec 7.1, No new attempt once paid; 7.2, No second execution;
+    /// 8.3, Resuming on confirmation).
+    sightings: Vec<crate::pay::KeptSighting>,
+    listed: Vec<(paykit_lib::AttemptId, [u8; 32])>,
 }
 
 impl Paykit {
@@ -211,11 +220,23 @@ impl Paykit {
     /// spec 8.3, Resuming on confirmation). It reads the own `identity.json`, the Allowance
     /// record and its ledger afresh.
     ///
+    /// Beside a complete history, the read of the checkpoint a confirmation would keep, which
+    /// judges as every later read does, keeps nothing. The call as a whole writes only what
+    /// any read of the Allowance writes: it deletes this installation's ledger preparations
+    /// found refused or never sent, raises the rollback alarm on a rollback it sees, and ends
+    /// a resume confirmed since the restore that it finds behind the ledger, read at one
+    /// head, so the Allowance's view names a resume needed again. Where it first checks
+    /// Resuming the same executor, that check is a recording read of the ledger, and keeps
+    /// what such a read keeps.
+    ///
     /// # Errors
     ///
     /// [`Refusal::IdentityUnavailable`] when the own `identity.json` can't be confirmed
-    /// now, [`Refusal::NotNow`] without a service time yet; reading the store or the
-    /// service can fail too.
+    /// now, [`Refusal::NotNow`] without a service time yet. Where the offer would also
+    /// confirm the Allowance, what refuses [`Paykit::confirm_allowance_executor`] from local
+    /// state refuses it too, before anything is offered: a missing scope, or
+    /// [`crate::RecoveryReason::PayerPassOwed`] until the first reconcile after the restore.
+    /// Reading the store or the service can fail too.
     pub async fn allowance_resume(&mut self, record: &[u8; 32]) -> Result<AllowanceResume> {
         // A delivery operation for the whole call (Paykit spec 8.1).
         let _delivery = self.delivery_operation();
@@ -228,7 +249,10 @@ impl Paykit {
     /// `offer` shows and binds is the same: its figures, for the same periods, included. Then
     /// this app keeps that ledger write as its kept version and counts every attempt it lists
     /// that isn't `done`, and every `totals.failed` item, spent for good; their obligations
-    /// are never paid automatically again. It writes no ledger and settles no attempt.
+    /// are never paid automatically again. In the same commit it keeps the payments that
+    /// confirmation's own read of the kept checkpoint saw made, beside a complete history, with
+    /// their obligations named paid, so a payment by hand finds them (Paykit spec 7.1, No new
+    /// attempt once paid). It writes no ledger and settles no attempt.
     ///
     /// The confirmation is a local commit bound to the grant entry, the ledger version and
     /// the service time of its last read, the ledger read at the same signed head as the
@@ -243,11 +267,16 @@ impl Paykit {
     ///
     /// # Errors
     ///
-    /// As [`Paykit::allowance_resume`]. A changed write, hold or condition isn't an error: it
-    /// is [`ResumeOutcome::Changed`], with nothing kept. Where the Allowance's own
-    /// confirmation is then refused, as [`Paykit::confirm_allowance_executor`] refuses, the
-    /// resume itself stays kept: the Allowance's view still shows `confirmation_needed`, and
-    /// [`Paykit::confirm_allowance_executor`] takes it.
+    /// As [`Paykit::allowance_resume`], checked again before the resume is kept, so what
+    /// refuses the Allowance's own confirmation from local state refuses with nothing kept. A
+    /// changed write, hold or condition isn't an error: it is [`ResumeOutcome::Changed`],
+    /// with nothing kept. The Allowance's own confirmation reads the service again after the
+    /// resume is kept, and where that read fails or finds something new, it is refused as
+    /// [`Paykit::confirm_allowance_executor`] refuses, and the resume itself stays kept: the
+    /// host reads the Allowance's view again before offering anything. Where the Allowance
+    /// is unchanged, the view shows `confirmation_needed` and no resume needed, and
+    /// [`Paykit::confirm_allowance_executor`] takes it; where an end landed meanwhile, the
+    /// Allowance is no longer active, which no confirmation lifts.
     pub async fn confirm_allowance_resume(
         &mut self,
         offer: &AllowanceResumeOffer,
@@ -273,6 +302,9 @@ impl Paykit {
             &key::executor_checkpoint(&offer.record),
             &ExecutorHistory(vec![prepared.checkpoint]),
         )?;
+        // What the read of that checkpoint saw paid, which it kept nothing of, is kept with it.
+        self.stage_kept_reads(&mut tx, &prepared.sightings, &prepared.listed)
+            .await?;
         self.local_commit(tx).await?;
         // The Allowance's own hold after a restore that isn't clean: lifted on the same
         // confirmation, with every check of the executor's confirmation, once the resume is
@@ -337,6 +369,11 @@ impl Paykit {
             let (now, prepared, settled) = Box::pin(self.resume_read(record)).await?;
             if !settled {
                 continue;
+            }
+            // An offer that also confirms the Allowance is refused as that confirmation
+            // would refuse from local state, before it is shown or kept.
+            if matches!(&now, AllowanceResume::Offered(offer) if offer.confirms_allowance) {
+                self.grant_refused_before_reading().await?;
             }
             return Ok((now, prepared));
         }
@@ -546,6 +583,15 @@ impl Paykit {
         // fails only where the ledger moved more than one own write past it, which the read
         // can't check step by step (`restored_behind`).
         let continues = !restored_behind(true, &current, &accepted.application, own);
+        // A confirmed resume that no longer continues ends, as at any read, so the views name
+        // a resume needed whichever read found it behind; only on the Allowance record and
+        // the ledger read at one head, as `executor_ledger` reads them: here, or once the
+        // reads after the trial find both at one head.
+        let stale = (confirmed_since && !continues && history.0.len() == 1)
+            .then(|| ExecutorHistory(vec![checkpoint.clone()]));
+        if let Some(kept) = stale.as_ref().filter(|_| settled) {
+            Box::pin(self.end_continuation(record, kept, true)).await?;
+        }
         // The ledger shown is judged before anything is answered from it: the rollback alarm
         // above, then whether it is accepted as built on the version kept, here. Only then
         // does a resume confirmed since the restore that still continues answer `NotHeld`,
@@ -596,7 +642,8 @@ impl Paykit {
             return no(Why::UsageNotEstablished);
         }
         let Some(applied) =
-            Box::pin(self.prepared_ledger(record, &accepted, &current, &exact_grant)).await?
+            Box::pin(self.prepared_ledger(record, &accepted, &current, &exact_grant, &[], false))
+                .await?
         else {
             return no(Why::UsageNotEstablished);
         };
@@ -634,40 +681,77 @@ impl Paykit {
             return no(Why::LedgerNotAccepted);
         }
         // Beside a complete history, the checkpoint the confirmation would keep is read as
-        // every later read reads it, on that same history: an offer is made only where that
-        // read establishes usage, so no confirmation answers `Resumed` and leaves usage
-        // unknown. The read sees the ledger again; one that moved since is read afresh
-        // (Paykit spec 8.3, Resuming on confirmation).
-        if let Some(complete) = complete {
-            let trial = Box::pin(self.restore_executor_ledger(
-                record,
-                &kept_checkpoint,
-                &opening,
-                super::restore::LedgerRead::Inventory,
-                Some(complete),
-                true,
-            ))
-            .await;
-            match trial {
-                Ok(Some(checked)) => {
-                    let Condition::RecordCurrent { revision, .. } = checked.current else {
-                        return no(Why::UsageNotEstablished);
-                    };
-                    if revision != current.revision {
-                        return Ok((
-                            AllowanceResume::NotOffered(Why::UsageNotEstablished),
-                            None,
-                            false,
-                        ));
+        // every later read reads it, by the same rules, on that same history, with the
+        // preparations the confirmation deletes taken as deleted: an offer is made only where
+        // that read establishes usage, so no confirmation answers `Resumed` and leaves usage
+        // unknown. The read keeps nothing (Paykit spec 8.3, Resuming on confirmation).
+        let (at, settled, unkept) = match complete {
+            Some(complete) => {
+                let trial = Box::pin(self.restore_executor_ledger(
+                    record,
+                    &kept_checkpoint,
+                    &opening,
+                    super::restore::LedgerRead::Inventory,
+                    Some(complete),
+                    Some(&applied.suffixes),
+                ))
+                .await;
+                // An error of the trial is returned as itself, never retried as a read that
+                // moved: only its answers, usage established or not, depend on what the
+                // reads below may find changed.
+                let established = match trial {
+                    Ok(checked) => checked,
+                    Err(error)
+                        if matches!(error.refusal(), Some(crate::Refusal::HeldForUser(_))) =>
+                    {
+                        None
                     }
+                    Err(error) => return Err(error),
+                };
+                // The trial reads after the two reads above: the Allowance record and the
+                // ledger are read again at one signed head, and any change since the first
+                // reads reads everything again. Only then is the trial's answer taken, and the
+                // figures judged at the service time after these last reads. Unchanged, the
+                // first two reads stand at that one head too.
+                let unchanged =
+                    Box::pin(self.read_at_one_head(&allow, &led, fresh.revision, current.revision))
+                        .await?;
+                let moved = established.as_ref().is_some_and(|checked| {
+                    checked.current
+                        != Condition::RecordCurrent {
+                            key: ledger_key,
+                            revision: current.revision,
+                            deleted: false,
+                        }
+                });
+                if !unchanged || moved {
+                    return Ok((
+                        AllowanceResume::NotOffered(Why::UsageNotEstablished),
+                        None,
+                        false,
+                    ));
                 }
-                Ok(None) => return no(Why::UsageNotEstablished),
-                Err(error) if matches!(error.refusal(), Some(crate::Refusal::HeldForUser(_))) => {
-                    return no(Why::UsageNotEstablished)
+                if let Some(kept) = stale.as_ref().filter(|_| !settled) {
+                    Box::pin(self.end_continuation(record, kept, true)).await?;
                 }
-                Err(error) => return Err(error),
+                let no = |why| Ok((AllowanceResume::NotOffered(why), None, true));
+                if established.is_none() {
+                    return no(Why::UsageNotEstablished);
+                }
+                let at = self.service_time().ok_or(Refusal::NotNow(
+                    crate::NotNowReason::NoServiceTime("Paykit spec 8.3: the resume's figures"),
+                ))?;
+                if super::spend::outside_window(&terms, at).is_some() {
+                    return no(Why::Inactive);
+                }
+                let unkept = established
+                    .map(|checked| checked.unkept)
+                    .unwrap_or_default();
+                (at, true, unkept)
             }
-        }
+            None => (at, settled, Default::default()),
+        };
+        let no = |why| Ok((AllowanceResume::NotOffered(why), None, settled));
         let Ok(usage) = resume_usage(&terms, &ledger, at) else {
             return no(Why::LedgerNotAccepted);
         };
@@ -698,9 +782,36 @@ impl Paykit {
             Some(Prepared {
                 checkpoint: kept_checkpoint,
                 applied: applied.suffixes,
+                sightings: unkept.sightings.into_values().collect(),
+                listed: unkept.listed,
             }),
             settled,
         ))
+    }
+
+    /// Whether the Allowance record at `allow` and its ledger at `led`, read afresh, the
+    /// ledger last, are still at `record` and `ledger`, both read at one signed head
+    /// ([`Paykit::resume_read`]).
+    async fn read_at_one_head(
+        &mut self,
+        allow: &pubky_dispatch_client::app::RecordTarget,
+        led: &pubky_dispatch_client::app::RecordTarget,
+        record: ApplicationRef,
+        ledger: ApplicationRef,
+    ) -> Result<bool> {
+        let Some((fresh, _, record_head)) =
+            Box::pin(self.current_executor_record_at(allow)).await?
+        else {
+            return Ok(false);
+        };
+        let Some((current, _, ledger_head)) =
+            Box::pin(self.current_executor_record_at(led)).await?
+        else {
+            return Ok(false);
+        };
+        Ok(fresh.revision == record
+            && current.revision == ledger
+            && self.app.received_order(record_head, ledger_head) == Some(std::cmp::Ordering::Equal))
     }
 }
 

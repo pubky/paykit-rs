@@ -153,6 +153,21 @@ impl Paykit {
         Box::pin(self.apply_executor_grant(&hold.record(), Some(hold))).await
     }
 
+    /// What refuses the executor's confirmation from local state alone, before anything is
+    /// read: a missing scope, or the payer pass a restore owes. A resume offer that also
+    /// confirms the Allowance is checked by it before it is offered and again before the
+    /// resume is kept, so none of these refuses that confirmation after the resume is kept
+    /// (Paykit spec 8.3, Resuming on confirmation).
+    pub(super) async fn grant_refused_before_reading(&self) -> Result<()> {
+        if !self.holds("paykit_allowance") {
+            return Err(Refusal::ScopeMissing("paykit_allowance".into()).into());
+        }
+        if !self.holds("paykit_allowance_execute") {
+            return Err(Refusal::ScopeMissing("paykit_allowance_execute".into()).into());
+        }
+        self.refuse_while_payer_pass_owed().await
+    }
+
     pub(super) async fn apply_executor_grant(
         &mut self,
         record: &[u8; 32],
@@ -162,13 +177,7 @@ impl Paykit {
         Box::pin(self.first_read_before_writing()).await?;
         self.refresh_own()?;
         self.records_known().await?;
-        if !self.holds("paykit_allowance") {
-            return Err(Refusal::ScopeMissing("paykit_allowance".into()).into());
-        }
-        if !self.holds("paykit_allowance_execute") {
-            return Err(Refusal::ScopeMissing("paykit_allowance_execute".into()).into());
-        }
-        self.refuse_while_payer_pass_owed().await?;
+        self.grant_refused_before_reading().await?;
         // An Allowance already known to have stopped for good refuses so first, kept grant or
         // not: nothing sent again changes it.
         let shown = Box::pin(self.allowance_inner(record)).await?;
