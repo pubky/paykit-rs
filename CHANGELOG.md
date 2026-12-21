@@ -7,6 +7,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased v0.2]
 
+## [0.2.0-rc2] - 2026-12-21
+
+Second published build of Paykit v0.2, for integration work. It is not the
+launch build.
+
 - Paykit's local state is at schema version 4. A store or backup holding
   Paykit state of another version, such as one the earlier release candidate
   wrote, is refused at every way in. `Paykit::load` and `Paykit::attach`

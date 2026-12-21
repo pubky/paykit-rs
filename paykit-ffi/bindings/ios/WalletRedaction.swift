@@ -17,6 +17,12 @@ extension AllowancePeriodUsage: CustomStringConvertible, CustomDebugStringConver
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension AllowanceResumeOffer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AllowanceResumeOffer(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension AllowanceTerms: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AllowanceTerms(<redacted>)" }
     public var debugDescription: String { description }
@@ -211,6 +217,18 @@ extension MissedEntries: CustomStringConvertible, CustomDebugStringConvertible, 
 
 extension OneTimeRequest: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "OneTimeRequest(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension PayeePublicEndpoint: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "PayeePublicEndpoint(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension PayeePublicEndpoints: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "PayeePublicEndpoints(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -431,8 +449,38 @@ extension StoredMessageIdentity: CustomStringConvertible, CustomDebugStringConve
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension SwapAnswer: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapAnswer(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapHeld: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapHeld(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapRecordRead: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapRecordRead(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapSent: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapSent(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension Version: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "Version(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension WaitingProof: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "WaitingProof(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -505,6 +553,12 @@ extension WalletScopes: CustomStringConvertible, CustomDebugStringConvertible, C
 
 extension AccountEvent: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "AccountEvent(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension AllowanceResume: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "AllowanceResume(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
@@ -623,6 +677,12 @@ extension PeriodPriceChoice: CustomStringConvertible, CustomDebugStringConvertib
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ProofWait: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ProofWait(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension PublicationState: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "PublicationState(<redacted>)" }
     public var debugDescription: String { description }
@@ -677,6 +737,12 @@ extension RequestDestination: CustomStringConvertible, CustomDebugStringConverti
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+extension ResumeOutcome: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "ResumeOutcome(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 extension StopSubject: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "StopSubject(<redacted>)" }
     public var debugDescription: String { description }
@@ -685,6 +751,12 @@ extension StopSubject: CustomStringConvertible, CustomDebugStringConvertible, Cu
 
 extension StoreWrite: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String { "StoreWrite(<redacted>)" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
+extension SwapWrite: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "SwapWrite(<redacted>)" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
