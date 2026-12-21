@@ -128,15 +128,17 @@ pub struct PayOptions {
     /// [`Refusal::Destination`], the attempt written `failed`; a repeat after a handoff that
     /// may have paid is never written `failed` on it, and stays open (Paykit spec 7.2).
     ///
-    /// For a payment of a one-time request ([`Paykit::pay_request`]), in either mode, the
-    /// hash of the payload of the [`ShownDestination`] the user was shown, with `list_app` set
-    /// to its `app_id` and `endpoint` to its `endpoint_id`. The payment then chooses its
-    /// destination as one naming nothing would, and so as the preview did, and is made only
-    /// when that is the one named; when it would use another it is refused with
-    /// [`crate::HeldForUserReason::DestinationChanged`] before an attempt, an activity record
-    /// or a journal entry is made (Paykit spec 8.1, 8.4). Naming never widens what may be
-    /// paid: every check runs as without it, and a resumed attempt pays the destination its
-    /// journal entry holds.
+    /// For a payment of a one-time request ([`Paykit::pay_request`]) to a Private Payment
+    /// List or to the request's own endpoints, the hash of the payload of the
+    /// [`ShownDestination`] the user was shown, with `list_app` set to its `app_id` and
+    /// `endpoint` to its `endpoint_id`. Those select as they always do, and the payment is
+    /// made only when the destination selected offers that payload under that app and
+    /// identifier; otherwise it is refused before an attempt, an activity record or a journal
+    /// entry is made, with [`crate::HeldForUserReason::DestinationChanged`], or, when nothing
+    /// the name selects is offered and a payment naming nothing would wait or be refused,
+    /// with that answer (Paykit spec 8.1, 8.4). Naming never widens what may be paid: every
+    /// check runs as without it, and a resumed attempt pays the destination its journal entry
+    /// holds. A request paid to public endpoints binds the read as above.
     ///
     /// Refused as [`Refusal::Usage`] without `list_app` and `endpoint`, and for any other
     /// destination: a Private Payment List paid without a request, or a Billing Period.
@@ -165,6 +167,9 @@ pub struct PayOptions {
     pub rate_authorized: Option<PricedPayment>,
     /// Inspect the selected endpoint without opening an attempt or asking for a list.
     pub(crate) quote_only: bool,
+    /// Find the destination for a preview, which writes no payment state and asks for a
+    /// list only when one is due ([`Paykit::request_destination_preview`]).
+    pub(crate) previewing: bool,
     /// The signed rate details to use for a Billing Period, identified by their message ID.
     /// By default the latest usable details that price the chosen endpoint are used.
     pub period_details: Option<String>,
@@ -2771,6 +2776,7 @@ impl Paykit {
         reads: Reads,
         public_failures: &mut Vec<PublicAppFailure>,
     ) -> Result<Planned> {
+        options.previewing = reads == Reads::Only;
         self.refuse_held_back()?;
         self.refresh_own()?;
         if reads == Reads::Only {
@@ -2783,9 +2789,6 @@ impl Paykit {
             self.refresh_own()?;
             self.records_known().await?;
         }
-        // The destination the user was shown, taken out of the options so the payment chooses
-        // as the preview did, and compared once chosen (Paykit spec 8.4).
-        let named = Named::take(&mut options)?;
         self.require_pay()?;
         self.app
             .may_attempt(by == Initiator::Automatic)
@@ -2802,9 +2805,9 @@ impl Paykit {
         if body.is_recurring() {
             return Err(Refusal::Recurring.into());
         }
-        if let Some(named) = &named {
-            selected_app(&body.destination, &named.as_app_choice())?;
-        }
+        // The payload the user was shown, taken out of the options and compared with the
+        // destination chosen (Paykit spec 8.4).
+        let named = Named::take(&mut options, &body.destination)?;
         if record.shows_paid() {
             return Err(Refusal::AlreadyPaid.into());
         }
@@ -2870,12 +2873,22 @@ impl Paykit {
             )
             .await?;
         // A blocked payee's request is paid only once the user confirms it (Paykit spec 8.1).
-        // A preview doesn't read the deny list, which a read may act on by writing.
-        let blocked = reads == Reads::Writing && self.denied_for_user(&request.payee).await?;
+        // A preview reads no deny list, which a read may act on by writing: it refuses a payee
+        // only as the copy held names it.
+        let blocked = if reads == Reads::Only {
+            self.denied_as_last_read(&request.payee).await?
+        } else {
+            self.denied_for_user(&request.payee).await?
+        };
         let restored = self.restored_attempts(&obligation).await?;
-        let claim = self
-            .payable_claim(&obligation, &stored, None, deadline, restored, &options, by)
-            .await?;
+        let claim = if reads == Reads::Only {
+            // A preview answers from the claim as kept: reading it from the Dispatch, or asking
+            // the method about an earlier attempt, may write what it learns.
+            self.claim_as_kept(&obligation).await?
+        } else {
+            self.payable_claim(&obligation, &stored, None, deadline, restored, &options, by)
+                .await?
+        };
         let step = claim.as_ref().map_or(0, |view| view.step);
         // No attempt once the deadline is at or before the highest service time verified
         // (Paykit spec 7.1); the service refuses one from its own clock anyway. The claim is
@@ -3001,25 +3014,42 @@ impl Paykit {
                 public_failures,
             )
         })
-        .await?;
-        if reads == Reads::Only {
-            return Ok(Planned::Shown(ShownDestination::of(&chosen)?));
-        }
+        .await;
         // Before the journal entry, the attempt and any record write (Paykit spec 8.4).
-        if let Some(named) = &named {
-            named.refuse_other(&chosen)?;
-        }
-        let Chosen {
-            destination,
-            carrier,
-            reserve,
-            bound,
-            payment_amount,
-            paid,
-            price,
-        } = chosen;
+        let chosen = match (chosen, &named) {
+            (Ok(chosen), Some(named)) => {
+                named.refuse_other(&chosen)?;
+                chosen
+            }
+            (Ok(chosen), None) => chosen,
+            // Nothing the name selects is offered: the payment answers as one naming nothing
+            // would when that waits or is refused, and otherwise is held, the destination
+            // having changed.
+            (Err(error), Some(_)) if Named::offers_nothing(&error) => {
+                let unnamed = PayOptions {
+                    list_app: None,
+                    endpoint: None,
+                    ..options.clone()
+                };
+                Box::pin(self.request_destination(
+                    &request.payee,
+                    &stored,
+                    &body,
+                    &unnamed,
+                    accepted.as_deref(),
+                    &pricing,
+                    &mut payee_identity,
+                    public_failures,
+                ))
+                .await?;
+                return Err(Named::changed());
+            }
+            (Err(error), _) => return Err(error),
+        };
+        // A blocked payee's request is paid, and shown in a preview, only once the user
+        // confirms it (Paykit spec 8.1).
         if blocked {
-            let amount = paid.ok_or_else(|| {
+            let amount = chosen.paid.clone().ok_or_else(|| {
                 Refusal::Destination(
                     "Paykit spec 8.1: the blocked payment's transfer amount is unknown".into(),
                 )
@@ -3032,6 +3062,18 @@ impl Paykit {
             };
             refuse_blocked(true, shown, options.blocked_confirmed.as_ref())?;
         }
+        if reads == Reads::Only {
+            return Ok(Planned::Shown(ShownDestination::of(&chosen)?));
+        }
+        let Chosen {
+            destination,
+            carrier,
+            reserve,
+            bound,
+            payment_amount,
+            paid: _,
+            price,
+        } = chosen;
         let entry = JournalEntry {
             user_started: by == Initiator::User,
             attempt_id: AttemptId::generate()?.to_text(),
@@ -4779,6 +4821,24 @@ impl Paykit {
         }
     }
 
+    /// The claim as this app keeps it, for a preview, read from nothing else (Paykit spec 8.1,
+    /// "Showing the destination"): refused as paid when a settled mark or a SETTLED view is
+    /// kept, as in progress while a kept view shows an open attempt. A payment reads the
+    /// claim itself and asks the method about earlier attempts ([`Paykit::payable_claim`]).
+    pub(crate) async fn claim_as_kept(&self, obligation: &[u8; 32]) -> Result<Option<ClaimView>> {
+        let settled = self
+            .local_get::<crate::state::SettledObligation>(&key::settled_obligation(obligation))
+            .await?;
+        if settled.is_some() {
+            return Err(Refusal::AlreadyPaid.into());
+        }
+        let Some(evidence) = self.app.claim_evidence(obligation).await? else {
+            return Ok(None);
+        };
+        self.refuse_claim(&evidence.view)?;
+        Ok(Some(evidence.view))
+    }
+
     fn refuse_claim(&self, view: &ClaimView) -> Result<()> {
         match view.status {
             ClaimStatus::Settled => Err(Refusal::AlreadyPaid.into()),
@@ -5360,8 +5420,16 @@ impl Paykit {
         // list.
         if !paused_lists.is_empty() {
             if !options.quote_only && !held.is_empty() && !unsupported_only && !unusable {
-                self.ask_for_lists(payee, app, &held, &installed, &[], &paused_apps)
-                    .await?;
+                self.ask_for_lists(
+                    payee,
+                    app,
+                    &held,
+                    &installed,
+                    &[],
+                    &paused_apps,
+                    options.previewing,
+                )
+                .await?;
             }
             on_heap(|| self.refuse_while_paused(&paused_lists)).await?;
         }
@@ -5402,8 +5470,16 @@ impl Paykit {
         if asks_nothing {
             on_heap(|| self.refuse_while_paused(&paused_held_records)).await?;
         }
-        self.ask_for_lists(payee, app, &held, &installed, &others, &paused_apps)
-            .await?;
+        self.ask_for_lists(
+            payee,
+            app,
+            &held,
+            &installed,
+            &others,
+            &paused_apps,
+            options.previewing,
+        )
+        .await?;
         Err(Refusal::WaitingForList {
             device_clock_behind,
         }
@@ -5682,6 +5758,9 @@ impl Paykit {
     /// answer, and a request it dropped is asked once more after that, so a payer waits at
     /// most a day for one more chance. The request is queued before its mark is kept: a crash
     /// between the two asks again, rather than never.
+    // Each list held, installed, other and paused is a separate input the asks are judged
+    // on; bundling them would hide which one a caller leaves out.
+    #[allow(clippy::too_many_arguments)]
     async fn ask_for_lists(
         &mut self,
         payee: &[u8; 32],
@@ -5690,8 +5769,8 @@ impl Paykit {
         installed: &[([u8; 16], ListVersion)],
         others: &[[u8; 16]],
         paused: &[[u8; 16]],
+        previewing: bool,
     ) -> Result<()> {
-        self.refuse_while_sends_held(payee).await?;
         let held_of = |app: [u8; 16]| installed.iter().find(|(a, _)| *a == app).map(|(_, v)| *v);
         let asks: Vec<(Option<[u8; 16]>, Option<ListVersion>)> = match app {
             // An app whose record is paused is never asked (Paykit spec 8.4).
@@ -5710,6 +5789,7 @@ impl Paykit {
                 .collect(),
         };
         let now = self.now();
+        let mut due = Vec::with_capacity(asks.len());
         for (app_id, held_version) in asks {
             let mark = key::list_ask(payee, app_id.as_ref());
             // Read bound to its key: a mark naming another payee or app than its key is a
@@ -5724,6 +5804,15 @@ impl Paykit {
                     continue;
                 }
             }
+            due.push((mark, app_id, held_version));
+        }
+        // A preview enters the send path, with its deny-list read, only for a request due
+        // (Paykit spec 8.1, "Showing the destination").
+        if previewing && due.is_empty() {
+            return Ok(());
+        }
+        self.refuse_while_sends_held(payee).await?;
+        for (mark, app_id, held_version) in due {
             let body = PrivatePaymentListRequest {
                 held_version,
                 app_id,

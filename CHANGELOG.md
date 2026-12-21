@@ -12,12 +12,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `Paykit::request_destination_preview(request, options)` and
   `NativeWallet::request_destination_preview(id, options)` return a
   `ShownDestination` (app, identifier, payload, payload hash, amount) chosen as
-  the payment would choose it, and write nothing. A request payment that sets
-  `list_app`, `endpoint` and `expected_payload_hash` from it is made only to
-  it, and is refused with the new `HeldForUserReason::DestinationChanged`
-  (bindings: `destination_changed`) before any write when it would use
-  another. In the bindings, `expected_payload_hash` on `pay_request` no longer
-  needs `public_endpoints_confirmed`.
+  the payment would choose it. The preview writes no payment state and calls
+  the payment method only to select. A request payment to a Private Payment
+  List or to the request's own endpoints may now set `expected_payload_hash`
+  with `list_app` and `endpoint`, which select as before: it is made only to
+  that payload, and refused with the new
+  `HeldForUserReason::DestinationChanged` (bindings: `destination_changed`)
+  before any write otherwise. A request payment to public endpoints is
+  unchanged. In the bindings, `expected_payload_hash` on `pay_request` no
+  longer needs `public_endpoints_confirmed`.
 - A payment without a request is credited only to a sender its payment
   method states paid it (Paykit spec 8.4, "Who paid"), and the user is never
   asked who paid. A method whose declaration doesn't set

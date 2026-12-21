@@ -128,12 +128,15 @@ pub struct PaymentOptions {
     /// (Paykit spec 7.2, 8.4). Refused as invalid input without `public_endpoints_confirmed`,
     /// `list_app` or `endpoint`.
     ///
-    /// For `pay_request`, with or without `public_endpoints_confirmed`, the `payload_hash`
-    /// of the `ShownDestination` the user was shown, with `list_app` and `endpoint` set to its
-    /// `app_id` and `identifier`: the payment is made only to it, and refused as `NeedsUser`
-    /// with `destination_changed` before any write when it would now use another (Paykit
-    /// spec 8.1, 8.4). Refused as invalid input without `list_app` or `endpoint`, and as
-    /// `NotSent` with `usage` for a request that requires another app than `list_app`.
+    /// For `pay_request` to a Private Payment List or to the request's own endpoints, without
+    /// `public_endpoints_confirmed`, the `payload_hash` of the `ShownDestination` the user was
+    /// shown, with `list_app` and `endpoint` set to its `app_id` and `identifier`, which
+    /// select as they always do: the payment is made only to that payload, and refused before
+    /// any write as `NeedsUser` with `destination_changed` when the destination selected
+    /// offers another, or with what a payment naming nothing would answer when it would wait
+    /// or be refused (Paykit spec 8.1, 8.4). Refused as invalid input without `list_app` or
+    /// `endpoint`, and as `NotSent` with `usage` for a request that requires another app than
+    /// `list_app`.
     #[uniffi(default = None)]
     pub expected_payload_hash: Option<Vec<u8>>,
 }
@@ -376,14 +379,20 @@ impl NativeWallet {
         .await
     }
     /// The destination a payment of the request would use now, for the approval screen
-    /// (Paykit spec 8.1, "Showing the destination"); it writes nothing. Build the payment's
-    /// `options` once, preview with them, then set `list_app`, `endpoint` and
-    /// `expected_payload_hash` from what was shown and pay with `pay_request`: only that
-    /// destination is paid, and `destination_changed` asks for a new preview. A request the
-    /// payment would hold answers with the same refusal; with no usable list the payee is
-    /// asked for one and the answer is `waiting_for_list`. The deny list isn't read: the
-    /// payment refuses a blocked payee as `blocked`. Invalid input with `list_app`,
-    /// `endpoint` or `expected_payload_hash` set: the preview shows the payment's own choice.
+    /// (Paykit spec 8.1, "Showing the destination"). Build the payment's `options` once,
+    /// preview with them, then set `list_app`, `endpoint` and `expected_payload_hash` from
+    /// what was shown and pay with `pay_request`: only that destination is paid, and
+    /// `destination_changed` asks for a new preview.
+    ///
+    /// The preview never calls the payment method to pay or look a payment up, and writes no
+    /// payment state; it answers from what the wallet keeps (paid, or a payment in progress)
+    /// and keeps only the public records it saw and a divergence it found. With no usable
+    /// list it sends a list request only when one is due, as any list request is sent, and
+    /// answers `waiting_for_list`. A request the payment would hold answers with the same
+    /// refusal; a payee the deny list held names as blocked answers `blocked`, without a new
+    /// read of it. As `pay_request`, a method without a history lookup is refused. Invalid
+    /// input with `list_app`, `endpoint` or `expected_payload_hash` set: the preview shows
+    /// the payment's own choice.
     pub async fn request_destination_preview(
         &self,
         id: RequestId,
@@ -397,8 +406,13 @@ impl NativeWallet {
         }
         let request = id.try_into()?;
         let options = options.for_request()?;
+        let rail = self.rail();
         self.with_wallet(move |app| {
             Box::pin(async move {
+                // Refused as the payment would be, on Paykit's thread like every callback.
+                if !rail.has_lookup() {
+                    return Err(WalletError::PaymentMethodWithoutLookup);
+                }
                 Ok(app
                     .request_destination_preview(&request, options)
                     .await?

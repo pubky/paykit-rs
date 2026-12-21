@@ -104,16 +104,25 @@ async fn payment_after_restart(wallet: &Paykit, attempt_id: &AttemptId) -> Resul
 ```
 
 To show the user where the payment goes before they approve it, preview it with
-`request_destination_preview`, which writes nothing, and name what was shown in
-the payment (Paykit spec 8.1, "Showing the destination"; 8.4). Build the
-payment's options once, preview with them, then add what was shown and pay.
-The payment is made only to that destination. When it would now use another,
-it is refused with `HeldForUserReason::DestinationChanged` (bindings:
-`destination_changed`) before any write: preview again and show the new one. A
-request the payment would hold answers the preview with the same refusal, and
-with no usable list the preview asks the payee for one and answers
-`WaitingForList`. The preview doesn't read the deny list, which a read may act
-on by writing: the payment refuses a blocked payee as `Refusal::Blocked`.
+`request_destination_preview` and name what was shown in the payment (Paykit
+spec 8.1, "Showing the destination"; 8.4). Build the payment's options once,
+preview with them, then add what was shown and pay.
+The payment is made only to that destination. When the destination selected
+offers another payload, it is refused with `HeldForUserReason::DestinationChanged`
+(bindings: `destination_changed`) before any write: preview again and show the
+new one. A request paid to public endpoints keeps the public endpoints' rule,
+`PublicEndpointChanged`.
+
+The preview never calls the payment method to pay or look a payment up, and
+writes no payment state: no journal entry, attempt, claim, activity record,
+paid or settled mark. It answers from what the wallet keeps, and keeps only the
+public records it saw and a divergence it found, so that a later payment is
+never shown older data. A request the payment would hold answers the preview
+with the same refusal. With no usable list, the preview sends a list request
+only when one is due, as any list request is sent (reading the deny list
+first), and answers `WaitingForList`. It doesn't read the deny list otherwise:
+a payee the copy held names as blocked is refused with `Refusal::Blocked`, as
+the payment refuses it.
 
 ```rust
 use paykit_sdk::{PayOptions, PayResult, Paykit, RequestRef, Result, ShownDestination};
