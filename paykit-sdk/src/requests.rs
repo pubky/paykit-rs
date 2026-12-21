@@ -904,12 +904,8 @@ impl Paykit {
         // or credit, as every other reader of it (`Paykit::settlement_answer_of`).
         let own = bound.proof.clone();
         let target = ActivityTarget::payee(
-            bound.natural_key_with(&self.identity(), &|endpoint, proof| match &own {
-                Some(stored) => match self.settlement_answer_of(stored, endpoint, proof) {
-                    crate::rail::SettlementAnswer::Named(id) => Some(id),
-                    _ => None,
-                },
-                None => self.rail.settlement_id(endpoint, proof),
+            bound.natural_key_with(&self.identity(), &|endpoint, proof| {
+                self.settlement_id_of(own.as_ref(), endpoint, proof)
             })?,
             label.as_ref(),
         );

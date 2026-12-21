@@ -1118,6 +1118,24 @@ impl Paykit {
         answer
     }
 
+    /// The settlement ID the method names for `stored`'s proof, `proof` on `endpoint`, from
+    /// the one answer of this receive or credit ([`Paykit::settlement_answer_of`]); asked of
+    /// the method directly only for a record that holds no proof.
+    pub(crate) fn settlement_id_of(
+        &self,
+        stored: Option<&StoredMessage>,
+        endpoint: &PaymentEndpointIdentifier,
+        proof: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Vec<u8>> {
+        match stored {
+            Some(stored) => match self.settlement_answer_of(stored, endpoint, proof) {
+                crate::rail::SettlementAnswer::Named(id) => Some(id),
+                _ => None,
+            },
+            None => self.rail.settlement_id(endpoint, proof),
+        }
+    }
+
     /// Run `f` on the method's answers kept for this receive, if one is under way.
     fn with_answers<T>(&self, f: impl FnOnce(&mut MethodAnswers) -> T) -> Option<T> {
         self.method_answers.lock().as_mut().map(f)

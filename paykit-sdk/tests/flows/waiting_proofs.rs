@@ -3833,22 +3833,28 @@ async fn test_waiting_proofs_retained_credit_without_its_record_stays_paid_by_ot
     }
 }
 
-/// [`test_waiting_proofs_retained_credit_without_its_record_stays_paid_by_other`], carol's
-/// copy naming the endpoint `on`: another endpoint, or alice's own, whose record the
-/// retained receipt names.
-async fn retained_credit_without_its_record(on: &str) {
-    // The shop credits alice's payment and retains the receipt. It is then restored in place
-    // from a backup taken before the payment, and a provider loss leaves her record absent
-    // from bob's Dispatch: only the retained receipt holds the credit. Carol's copy of the
-    // proof arrives, on another endpoint or on alice's own, whose record key is the one the
-    // receipt names. The retained receipt credits the settlement to alice, another sender
-    // whatever the key: carol's copy is paid by another, no pick is asked, and the pick of
-    // her is refused (Paykit spec 6, "Verified receipts"; 8.4, "Who paid").
+/// Bob's shop credited alice's payment without a request and retained the receipt, was
+/// then restored in place from a backup taken before the payment, and a provider loss left
+/// her record absent from bob's Dispatch: only the retained receipt holds the credit (Paykit
+/// spec 6, "Verified receipts").
+struct RetainedOnly {
+    shop: Paykit,
+    /// Alice's record, the one the retained receipt names.
+    record: [u8; 32],
+    attempt: paykit_lib::AttemptId,
+    /// Bob's Dispatch after the loss.
+    next: std::sync::Arc<pubky_dispatch_client::testing::ScriptedDispatch>,
+    carol_wallet: Paykit,
+    _wallet: Paykit,
+}
+
+/// [`RetainedOnly`], the method stating no payer. Alice's credit is marked unless the user
+/// confirmed it without a mark (`marked` false), as in [`request_credit`].
+async fn retained_only(w: &World, marked: bool) -> RetainedOnly {
     use pubky_dispatch_client::testing::ScriptedDispatch;
     use pubky_dispatch_core::records::Inbox;
     use std::sync::Arc;
 
-    let w = World::new();
     let mut wallet = w.wallet("wallet").await;
     let carol_wallet = w
         .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
@@ -3864,10 +3870,25 @@ async fn retained_credit_without_its_record(on: &str) {
         )
         .await;
     let before_payment = shop.backup().await.unwrap();
-    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    let attempt = paid(w, &mut wallet, &mut shop).await;
     shop.receive(None).await.unwrap();
     let first = shop.payee_activity().await.unwrap()[0].record;
-    assert!(shop.confirm_payment(&first).await.unwrap().is_some());
+    let mut details = paykit_sdk::ReceiptDetails::new();
+    if !marked {
+        w.bob
+            .dispatch()
+            .fail_next(pubky_dispatch_client::testing::Fault::Error {
+                path: "/ops".into(),
+                code: pubky_dispatch_core::http::ErrorCode::TooLarge,
+                current: serde_json::Value::Null,
+            });
+        details = details.with_unmarked_credit_confirmed(UserConfirmed::new());
+    }
+    assert!(shop
+        .confirm_payment_with(&first, details)
+        .await
+        .unwrap()
+        .is_some());
     assert_eq!(shop.retained_payee_receipts().await.unwrap().len(), 1);
     w.rail.state_no_payer(true);
     drop(shop);
@@ -3904,43 +3925,75 @@ async fn retained_credit_without_its_record(on: &str) {
     w.router.add_dispatch(next_origin, &next);
     let _ = crate::provider_loss::follow_loss(&mut shop).await;
     assert!(shop.app().shared_record(&first).await.unwrap().is_none());
-
-    let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
-        paykit_sdk::rail::Rail::payment(&*w.rail, attempt)
-            .await
-            .unwrap()
-    else {
-        panic!("not paid")
-    };
-    let body = paykit_lib::bodies::PaymentProof {
-        attempt_id: attempt,
-        billing_period: None,
-        payment_endpoint_identifier: endpoint(on),
-        payment_app_id: shop.app_id(),
-        list_version: None,
-        amount: Some(btc("0.0015")),
-        allowance_id: None,
-        label: None,
-        payment_reference: None,
-        proof: paid.proof,
+    RetainedOnly {
+        shop,
+        record: first,
+        attempt,
+        next,
+        carol_wallet,
+        _wallet: wallet,
     }
-    .to_body(0)
-    .unwrap();
-    let signed = w.sign_as(
-        &w.carol,
-        "wallet",
-        &w.bob,
-        "paykit.payment_proof",
-        Vec::new(),
-        body,
-    );
-    next.send_plaintext(
-        w.carol_id(),
-        carol_wallet.app().cert(),
-        &signed,
-        &[shop.app_id()],
-    )
-    .unwrap();
+}
+
+impl RetainedOnly {
+    /// Carol sends the shop a copy of alice's proof on the endpoint `on`, on bob's Dispatch
+    /// after the loss.
+    async fn carol_copy_on(&self, w: &World, on: &str) {
+        let Some(paykit_sdk::rail::RailOutcome::Paid(paid)) =
+            paykit_sdk::rail::Rail::payment(&*w.rail, self.attempt)
+                .await
+                .unwrap()
+        else {
+            panic!("not paid")
+        };
+        let body = paykit_lib::bodies::PaymentProof {
+            attempt_id: self.attempt,
+            billing_period: None,
+            payment_endpoint_identifier: endpoint(on),
+            payment_app_id: self.shop.app_id(),
+            list_version: None,
+            amount: Some(btc("0.0015")),
+            allowance_id: None,
+            label: None,
+            payment_reference: None,
+            proof: paid.proof,
+        }
+        .to_body(0)
+        .unwrap();
+        let signed = w.sign_as(
+            &w.carol,
+            "wallet",
+            &w.bob,
+            "paykit.payment_proof",
+            Vec::new(),
+            body,
+        );
+        self.next
+            .send_plaintext(
+                w.carol_id(),
+                self.carol_wallet.app().cert(),
+                &signed,
+                &[self.shop.app_id()],
+            )
+            .unwrap();
+    }
+}
+
+/// [`test_waiting_proofs_retained_credit_without_its_record_stays_paid_by_other`], carol's
+/// copy naming the endpoint `on`: another endpoint, or alice's own, whose record the
+/// retained receipt names.
+async fn retained_credit_without_its_record(on: &str) {
+    // The shop credits alice's payment and retains the receipt. It is then restored in place
+    // from a backup taken before the payment, and a provider loss leaves her record absent
+    // from bob's Dispatch: only the retained receipt holds the credit. Carol's copy of the
+    // proof arrives, on another endpoint or on alice's own, whose record key is the one the
+    // receipt names. The retained receipt credits the settlement to alice, another sender
+    // whatever the key: carol's copy is paid by another, no pick is asked, and the pick of
+    // her is refused (Paykit spec 6, "Verified receipts"; 8.4, "Who paid").
+    let w = World::new();
+    let mut only = retained_only(&w, true).await;
+    only.carol_copy_on(&w, on).await;
+    let (shop, first) = (&mut only.shop, only.record);
     for _ in 0..2 {
         shop.receive(None).await.unwrap();
     }
@@ -3965,6 +4018,42 @@ async fn retained_credit_without_its_record(on: &str) {
         .unwrap_err();
     assert_eq!(refused.refusal(), Some(&Refusal::Rejected), "{on}");
     assert!(shop.payee_activity().await.unwrap().is_empty(), "{on}");
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_retained_credit_unnamed_holds_a_copy_on_another_endpoint() {
+    // Only the retained receipt holds the credit of alice's payment without a request
+    // ([`retained_only`]), which the user confirmed without a mark, and the method can't say
+    // now which settlement her proof names on her endpoint. Carol's copy arrives on another
+    // endpoint, which the method states she paid, and opens its record. Its credit waits
+    // for the user, as possibly credited already, and once alice's endpoint answers again
+    // it is refused: the settlement keeps its one receipt (Paykit spec 6, "Verified
+    // receipts"; 7.3; 8.1 step 4).
+    let w = World::new();
+    let mut only = retained_only(&w, false).await;
+    w.rail.settlement_not_now_on("btc-lightning-bolt12", true);
+    w.rail.state_payer(&only.attempt, w.carol_id());
+    only.carol_copy_on(&w, "btc-onchain").await;
+    let shop = &mut only.shop;
+    for _ in 0..2 {
+        shop.receive(None).await.unwrap();
+    }
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    assert_eq!(sales[0].payer, w.carol_id());
+    let carol = sales[0].record;
+    let credited = shop.confirm_payment(&carol).await;
+    assert!(
+        matches!(&credited, Err(e) if e.refusal() == Some(&Refusal::MaybeCredited)),
+        "{credited:?}"
+    );
+    w.rail.settlement_not_now_on("btc-lightning-bolt12", false);
+    shop.receive(None).await.unwrap();
+    let credited = shop.confirm_payment(&carol).await;
+    assert!(!matches!(credited, Ok(Some(_))), "{credited:?}");
+    let retained = shop.retained_payee_receipts().await.unwrap();
+    assert_eq!(retained.len(), 1, "{retained:?}");
+    assert_eq!(retained[0].record, only.record);
 }
 
 #[tokio::test]
@@ -7176,4 +7265,52 @@ async fn test_waiting_proofs_stale_pick_ends_while_another_proof_is_unnamed() {
     shop.receive(None).await.unwrap();
     assert_eq!(unnamed(&shop).await, 1);
     assert!(crate::stored::kept(&shop, "wp/").await.is_empty());
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_live_record_proof_asked_once_per_receive() {
+    // Alice's payment without a request opened its record; carol's copy of the proof waits
+    // on another endpoint, the method stating no payer. Each receive judges carol's copy
+    // against the settlement's records, alice's read and bound included: the method is
+    // asked once per proof, carol's and alice's, and the receive acts on that one answer
+    // (Paykit spec 8.4, "Opened once verified").
+    let w = World::new();
+    let mut wallet = w.wallet("wallet").await;
+    let _carol = w
+        .join(&w.carol, "wallet", AppScopes::new().pay().build().unwrap())
+        .await;
+    let mut shop = w.shop().await;
+    let attempt = paid(&w, &mut wallet, &mut shop).await;
+    shop.receive(None).await.unwrap();
+    let sales = shop.payee_activity().await.unwrap();
+    assert_eq!(sales.len(), 1, "{sales:?}");
+    w.rail.state_no_payer(true);
+    copy_on_endpoint(&w, &shop, attempt, &w.carol, "btc-onchain").await;
+    for _ in 0..2 {
+        let before = w.rail.settlement_lookups();
+        shop.receive(None).await.unwrap();
+        assert_eq!(w.rail.settlement_lookups() - before, 2);
+        assert_eq!(shop.waiting_proofs().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn test_waiting_proofs_retained_receipt_proof_asked_once_per_receive() {
+    // Only the retained receipt holds the credit of alice's payment ([`retained_only`]), and
+    // carol's copy of the proof waits on another endpoint. Each receive judges carol's copy
+    // against the retained receipt, matched to the settlement and then checked: the method
+    // is asked once per proof, carol's and the receipt's (Paykit spec 6, "Verified
+    // receipts"; 8.4, "Opened once verified").
+    let w = World::new();
+    let mut only = retained_only(&w, true).await;
+    only.carol_copy_on(&w, "btc-onchain").await;
+    only.shop.receive(None).await.unwrap();
+    for _ in 0..2 {
+        let before = w.rail.settlement_lookups();
+        only.shop.receive(None).await.unwrap();
+        assert_eq!(w.rail.settlement_lookups() - before, 2);
+        let waiting = only.shop.waiting_proofs().await.unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        assert_eq!(waiting[0].wait, ProofWait::PaidByOther, "{waiting:?}");
+    }
 }
